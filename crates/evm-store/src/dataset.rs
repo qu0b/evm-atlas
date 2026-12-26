@@ -150,12 +150,37 @@ fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     temp.rename(path)
 }
 
-/// Wait until no other promotion updates the index in `index_dir`, and keep others waiting until
-/// the returned file is closed.
-fn lock_index(index_dir: &Path) -> Result<fs::File> {
-    let path = index_dir.join(".promote.lock");
+/// Every promotion locks this file in its index directory.
+const INDEX_LOCK: &str = ".promote.lock";
+
+/// Wait for the promotions that update an index which one of `outputs` belongs to, and keep others
+/// waiting until the returned files are closed. Whoever writes to an index has to do this before
+/// reading the segments, or an older report could replace a newer one. A directory that no promotion
+/// has used is left alone.
+pub fn lock_indexes_of(outputs: &[&Path]) -> Result<Vec<fs::File>> {
+    // Sorted, so that two processes cannot wait for each other. Each file once, or this process
+    // would wait for itself.
+    let mut locks = BTreeSet::new();
+    for output in outputs {
+        let lock = output.with_file_name(INDEX_LOCK);
+        match lock.canonicalize() {
+            Ok(lock) => {
+                locks.insert(lock);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to find {}", lock.display()));
+            }
+        }
+    }
+    locks.iter().map(|path| lock_file(path)).collect()
+}
+
+/// Wait until nobody else has locked the file at `path`, and keep others waiting until the returned
+/// file is closed.
+fn lock_file(path: &Path) -> Result<fs::File> {
     let context = || format!("failed to lock {}", path.display());
-    let file = fs::File::create(&path).with_context(context)?;
+    let file = fs::File::create(path).with_context(context)?;
     match file.lock() {
         Err(err) if err.kind() != ErrorKind::Unsupported => Err(err).with_context(context),
         _ => Ok(file),
@@ -385,7 +410,7 @@ fn promote_staging_saving_every(
 
     // 3. Roll up entire segments/ tree into index/manifest.json + index/progress.json. Another
     //    promotion may have added segments, and must not replace this index with an older one.
-    let _lock = lock_index(&opts.index_dir)?;
+    let _lock = lock_file(&opts.index_dir.join(INDEX_LOCK))?;
     let (progress, mut manifest): (ProgressReport, SegmentManifest) = rollup_segments(
         &[indexed_dest],
         &[sourcify_dest],
@@ -1292,6 +1317,59 @@ mod tests {
             .unwrap();
             addresses.sort_unstable();
             assert_eq!(addresses, expected, "chain {chain}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exports_do_not_depend_on_the_order_in_which_a_catalog_was_filled() {
+        let root = temp_dir("order");
+        // Two addresses share a contract, and neither the order of the addresses nor the one of the
+        // hashes is the order here or its reverse.
+        let rows = [(3, 1), (1, 2), (5, 3), (2, 1), (4, 4)];
+        let export = |name: &str, rows: &[(u8, u8)]| {
+            let mut store = AtlasStore::open_in_memory().unwrap();
+            for (address, code) in rows {
+                let address = format!("0x{}", hex::encode([*address; 20]));
+                let contract = store
+                    .upsert_bytecode(&[0x60, *code, 0x00], Some(&address), Some(7), "rpc", None)
+                    .unwrap();
+                store
+                    .conn
+                    .execute(
+                        "INSERT OR IGNORE INTO verified_ground_truth (codehash, source_provider, abi_json) \
+                         VALUES (?1, 'sourcify_v2', '[]')",
+                        [&contract.codehash],
+                    )
+                    .unwrap();
+            }
+            let (indexed, refs) = (
+                root.join(format!("{name}-i")),
+                root.join(format!("{name}-r")),
+            );
+            export_indexed_segment(&store, &indexed, &ExportIndexedOptions::default()).unwrap();
+            export_sourcify_refs_segment(&store, &refs, 1).unwrap();
+            [indexed, refs].map(|path| fs::read_to_string(path).unwrap())
+        };
+        let field = |text: &str, name: &str| -> Vec<String> {
+            text.lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()[name].to_string())
+                .collect()
+        };
+
+        let [indexed, refs] = export("first", &rows);
+        assert!(field(&indexed, "address").is_sorted());
+        let pairs = field(&refs, "codehash")
+            .into_iter()
+            .zip(field(&refs, "address"));
+        assert!(pairs.clone().is_sorted());
+        assert_eq!(pairs.count(), rows.len());
+        for start in 1..rows.len() {
+            let mut other = rows;
+            other.rotate_left(start);
+            assert_eq!(export("other", &other), [indexed.clone(), refs.clone()]);
+            other.reverse();
+            assert_eq!(export("other", &other), [indexed.clone(), refs.clone()]);
         }
         let _ = fs::remove_dir_all(&root);
     }

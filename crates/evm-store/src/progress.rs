@@ -1380,6 +1380,34 @@ mod tests {
         assert_eq!(report.tiers.unresolved.unique_codehashes, 1);
     }
 
+    #[test]
+    fn the_first_of_two_equal_results_in_a_catalog_is_credited() {
+        for (code, times) in [
+            (1, ["2026-01-02", "2026-01-01"]),
+            (2, ["2026-01-01", "2026-01-02"]),
+        ] {
+            let mut store = AtlasStore::open_in_memory().unwrap();
+            let contract = store
+                .upsert_bytecode(&[0x60, code, 0x00], None, None, "rpc", None)
+                .unwrap();
+            for (model, time) in times.iter().enumerate() {
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO decompilations (codehash, pass_name, model, source_code, created_at) \
+                         VALUES (?1, 't0_exact', ?2, 'contract C {}', ?3)",
+                        (&contract.codehash, format!("model {model}"), time),
+                    )
+                    .unwrap();
+            }
+            let report = store.progress_report().unwrap();
+            let credited: Vec<&str> = report.models.iter().map(|m| m.name.as_str()).collect();
+            let first = times.iter().position(|t| *t == "2026-01-01").unwrap();
+            assert_eq!(credited, [format!("model {first}")]);
+            assert_eq!(report.dedup_stats.duplicate_submissions_skipped, 1);
+        }
+    }
+
     /// Roll up `(address, block, code)` rows, one file each, and `(address, code)` references.
     fn roll_up(indexed: &[(u8, Option<u64>, u8)], refs: &[(u8, u8)]) -> ProgressReport {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
