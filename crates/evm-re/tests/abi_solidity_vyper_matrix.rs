@@ -211,7 +211,7 @@ fn build_erc20() -> Vec<u8> {
     let mut b = CodeBuilder::new();
 
     // CALLDATASIZE < 4 -> revert
-    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    b.raw(&[0x60, 0x04, 0x36, 0x10]);
     b.push_label("revert");
     b.op(0x57);
 
@@ -287,7 +287,7 @@ fn build_erc20() -> Vec<u8> {
 fn build_erc721() -> Vec<u8> {
     let mut b = CodeBuilder::new();
 
-    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    b.raw(&[0x60, 0x04, 0x36, 0x10]);
     b.push_label("revert");
     b.op(0x57);
 
@@ -342,7 +342,7 @@ fn build_erc721() -> Vec<u8> {
 fn build_erc4626_vault() -> Vec<u8> {
     let mut b = CodeBuilder::new();
 
-    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    b.raw(&[0x60, 0x04, 0x36, 0x10]);
     b.push_label("revert");
     b.op(0x57);
 
@@ -406,7 +406,7 @@ fn build_via_ir_binary_dispatch() -> Vec<u8> {
     let mut b = CodeBuilder::new();
 
     // CALLDATASIZE < 4 -> revert
-    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    b.raw(&[0x60, 0x04, 0x36, 0x10]);
     b.push_label("revert");
     b.op(0x57);
 
@@ -514,7 +514,8 @@ fn build_via_ir_binary_dispatch() -> Vec<u8> {
 fn build_mined_zero_xor_sub_dispatch() -> Vec<u8> {
     let mut b = CodeBuilder::new();
 
-    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    // calldatasize() < 4
+    b.raw(&[0x60, 0x04, 0x36, 0x10]);
     b.push_label("revert");
     b.op(0x57);
 
