@@ -110,7 +110,7 @@ fn types_with(mut analysis: ContractAnalysis, code: &[u8], selectors: &[String])
 }
 
 /// What the code does not show in some builds, where the test expects `?` and not another type.
-fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Option<&'static str> {
+fn known_gap(signature: &str, contract: &str, compiler: &str) -> Option<&'static str> {
     let minor: u32 = compiler.split('.').nth(1)?.parse().ok()?;
     match (signature, contract) {
         // ABI coder v1 copies the elements to memory without a look at them, and so does the function.
@@ -118,7 +118,6 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         // Only the difference is cleaned, which can also be a conversion.
         ("since(uint32[])", _) if minor < 8 => Some("?[]"),
         // An index into two elements, checked like an enum with two members.
-        ("index(uint256)", "ValueProbe") if mode == "via-ir-optimized" => Some("?"),
         ("index(uint256)", "VyperProbe") if minor >= 3 && compiler != "0.3.1" => Some("?"),
         _ => None,
     }
@@ -144,7 +143,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             .collect();
         let found = types_of(&hex::decode(runtime).expect("hex"), &selectors);
         for ((signature, expected), found) in functions.iter().zip(found) {
-            let expected = known_gap(signature, contract, compiler, mode).unwrap_or(expected);
+            let expected = known_gap(signature, contract, compiler).unwrap_or(expected);
             if found != expected {
                 wrong.push(format!(
                     "{contract} {compiler} {mode} {signature}: {found}, not {expected}"
