@@ -13,7 +13,7 @@ use crate::verify::{
     shorten,
 };
 use crate::{AtlasStore, normalize_hex_lower};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -93,6 +93,11 @@ impl From<anyhow::Error> for Refusal {
             Self::Rejected(reason)
         }
     }
+}
+
+/// This run was started without something that it needs to check the bundle.
+fn not_configured(missing: &str) -> Refusal {
+    anyhow!("{missing}").context(HostFault).into()
 }
 
 /// The result for one file, before it is compared with those of the files before it.
@@ -300,14 +305,15 @@ impl Worker<'_> {
         covered(checked)?;
         let bundle: SubmissionBundle = serde_json::from_slice(raw)
             .map_err(|err| format!("invalid SubmissionBundle JSON: {err}"))?;
-        let store = self
-            .store
-            .as_ref()
-            .ok_or("no --db store configured to resolve target runtime bytecode")?;
+        let store = self.store.as_ref().ok_or_else(|| {
+            not_configured("no --db store configured to resolve target runtime bytecode")
+        })?;
         checked.codehash = Some(normalize_hex_lower(&bundle.codehash));
         covered(checked)?;
         self.compilers.select(&bundle).map_err(|option| {
-            format!("no {option} configured to recompile the submitted sources")
+            not_configured(&format!(
+                "no {option} configured to recompile the submitted sources"
+            ))
         })?;
         let target = store
             .lock()

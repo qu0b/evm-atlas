@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::verify::{
-    Compilers, VerificationTier, keccak256_hex, verify_recompiled, verify_submission_with_compiler,
+    Compilers, HostFault, VerificationTier, keccak256_hex, verify_recompiled,
+    verify_submission_with_compiler,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -627,9 +628,15 @@ fn a_directory_provides_the_compiler_for_each_version() {
         root.join("v0.4.1b4/vyper")
     );
     let error = |version| {
-        resolve_compiler(&root, "solc", version)
-            .unwrap_err()
-            .to_string()
+        let err = resolve_compiler(&root, "solc", version).unwrap_err();
+        // An invalid version is the fault of the submission, a missing compiler is not.
+        let message = format!("{err:#}");
+        assert_eq!(
+            err.is::<HostFault>(),
+            message.contains("no solc"),
+            "{message}"
+        );
+        message
     };
     // Another build of a release is not a substitute for it.
     for version in ["0.8.4", "0.5.3", "0.8.3-nightly.2021.3.1", "0.8.3-.."] {
@@ -695,7 +702,8 @@ mod with_fake_compiler {
             |_| {},
         )
         .unwrap_err();
-        assert!(err.to_string().contains("did not finish"), "{err}");
+        assert!(format!("{err:#}").contains("did not finish"), "{err:#}");
+        assert!(err.is::<HostFault>());
 
         // A compiler that stops without reading its input: the message is its own.
         let err = run_standard_json(
@@ -714,6 +722,34 @@ mod with_fake_compiler {
         run_standard_json("solc", &fake_solc(), input.into(), limits, |_| {})
             .map(|output| String::from_utf8(output).unwrap())
             .map_err(|err| err.to_string())
+    }
+
+    /// A slow machine must not cost anyone their submission, and an endless compilation must end.
+    #[test]
+    fn only_cpu_time_counts_against_a_submission() {
+        let limits = Limits {
+            cpu: Duration::from_secs(1),
+            time: Duration::from_secs(120),
+            ..COMPILER_LIMITS
+        };
+        let err = run_standard_json("solc", &fake_solc(), compute_forever(), limits, |_| {});
+        let err = err.unwrap_err();
+        assert_eq!(err.to_string(), "solc used more than 1 seconds of CPU time");
+        assert!(!err.is::<HostFault>());
+
+        // The same compilation, but the machine is too busy to get to that limit.
+        let limits = Limits {
+            time: Duration::from_secs(1),
+            ..COMPILER_LIMITS
+        };
+        let err = run_standard_json("solc", &fake_solc(), compute_forever(), limits, |_| {});
+        assert!(err.unwrap_err().is::<HostFault>());
+    }
+
+    fn compute_forever() -> Vec<u8> {
+        json!({"sources": {"a": {"content": "compute without end"}}})
+            .to_string()
+            .into()
     }
 
     #[test]
@@ -773,7 +809,7 @@ mod with_fake_compiler {
                 ..COMPILER_LIMITS
             };
             let err = run_standard_json("solc", &fake_solc(), input.clone(), limit, |_| {});
-            assert!(err.unwrap_err().to_string().contains("did not finish"));
+            assert!(format!("{:#}", err.unwrap_err()).contains("did not finish"));
             let id = fs::read_to_string(&file).ok()?;
             id.ends_with('\n').then_some(id)
         });

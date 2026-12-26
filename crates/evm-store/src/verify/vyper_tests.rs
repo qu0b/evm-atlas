@@ -556,8 +556,10 @@ mod with_fake_compiler {
         let old = fixtures().nth(2).unwrap();
         let orders = json!([old["output"], "hang"]);
         let (b, _) = printing(&old, &orders);
+        // The extra time for a busy machine is only for the first attempt.
         let limits = Limits {
-            time: Duration::from_secs(4),
+            cpu: Duration::from_secs(4),
+            time: Duration::from_secs(60),
             ..COMPILER_LIMITS
         };
         let vyper = with_vyper().vyper.unwrap();
@@ -574,7 +576,7 @@ mod with_fake_compiler {
                     });
                     assert_eq!(&result.unwrap(), first);
                     // An attempt with a limit of its own would end here at the earliest.
-                    assert!(started.elapsed() < used + limits.time);
+                    assert!(started.elapsed() < used + limits.cpu);
                 });
             }
         });
@@ -582,11 +584,14 @@ mod with_fake_compiler {
         // Without any result there is nothing to fall back to.
         let (b, _) = printing(&old, &json!("hang"));
         let limits = Limits {
-            time: Duration::from_secs(1),
+            cpu: Duration::from_secs(1),
+            time: Duration::from_secs(3),
             ..limits
         };
+        let started = Instant::now();
         let err = compile_within(limits, &b, &vyper, |_| true).unwrap_err();
-        assert!(err.to_string().contains("did not finish"), "{err}");
+        assert!(started.elapsed() > Duration::from_secs(2));
+        assert!(format!("{err:#}").contains("did not finish"), "{err:#}");
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use super::compiler::{
     COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, release, resolve_compiler,
-    run_standard_json, validate_source_path,
+    run_and_read, run_standard_json, validate_source_path,
 };
 use super::{ImmutableRange, SubmissionBundle, solc_before_json};
 use anyhow::{Context, Result, bail};
@@ -170,10 +170,17 @@ fn compile(submission: &SubmissionBundle, solc: &Path, limits: Limits) -> Result
     if solc_before_json::lacks_standard_json(&submission.compiler_version) {
         return solc_before_json::compile(submission, solc, limits);
     }
-    let output = run_standard_json("solc", solc, input, limits, |_| {})?;
-    let output: Value =
-        serde_json::from_slice(&output).context("failed to parse solc standard-json stdout")?;
-    read_solc_output(submission, &output)
+    run_and_read(
+        "solc",
+        solc,
+        &submission.compiler_version,
+        || run_standard_json("solc", solc, input, limits, |_| {}),
+        |output| {
+            let output = serde_json::from_slice(output)
+                .context("failed to parse solc standard-json stdout")?;
+            read_solc_output(submission, &output)
+        },
+    )
 }
 
 /// Bytes of the hash in the metadata. IPFS puts two bytes before it that say which hash it is.

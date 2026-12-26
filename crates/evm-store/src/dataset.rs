@@ -75,8 +75,8 @@ pub struct PromotionSummary {
     pub bundles_rejected: u64,
     pub bundles_skipped_duplicate: u64,
     pub rejected_details: Vec<RejectedBundle>,
-    /// Bundles that this machine could not check, because of its memory or disk for example. They
-    /// may be good, so they must stay staged.
+    /// Bundles that this machine could not check, because of its memory or disk, or because it lacks
+    /// the compiler that they need. They may be good, so they must stay staged.
     #[serde(default)]
     pub bundles_not_checked: u64,
     #[serde(default)]
@@ -945,7 +945,7 @@ mod tests {
         }
         assert_eq!(at_the_end.progress, each.progress);
 
-        // This directory has no compiler, so every bundle that would be compiled is rejected: T3,
+        // This directory has no compiler, so no bundle that would be compiled is checked: T3,
         // which may do better with a later version, and the same contract from somebody else, which
         // may be an exact match.
         stage("6-other.json", &targets[0], "bob", &first);
@@ -953,16 +953,17 @@ mod tests {
         fs::create_dir_all(&no_compilers).unwrap();
         for segments in ["at-the-end", "each"] {
             let again = promote(segments, no_compilers.clone(), SAVE_INTERVAL);
-            assert_eq!(bundle_counts(&again), (0, 4, 2));
-            for (rejected, name) in again
-                .rejected_details
+            assert_eq!(bundle_counts(&again), (0, 4, 0));
+            assert_eq!(again.bundles_not_checked, 2);
+            for (not_checked, name) in again
+                .not_checked_details
                 .iter()
                 .zip(["3-t3.json", "6-other.json"])
             {
-                assert!(rejected.path.ends_with(name), "{rejected:?}");
+                assert!(not_checked.path.ends_with(name), "{not_checked:?}");
                 assert!(
-                    rejected.reason.contains("no solc 0.8.26 in"),
-                    "{rejected:?}"
+                    not_checked.reason.contains("no solc 0.8.26 in"),
+                    "{not_checked:?}"
                 );
             }
             assert_eq!(again.progress, at_the_end.progress);
@@ -1118,10 +1119,12 @@ mod tests {
         assert_eq!(summary.segments_promoted, 1);
         assert_eq!(summary.segments_rejected, 1);
         assert_eq!(summary.bundles_accepted, 0);
-        assert_eq!(summary.bundles_rejected, 1);
+        assert_eq!(summary.bundles_rejected, 0);
+        assert_eq!(summary.bundles_not_checked, 1);
         let reasons: Vec<&str> = summary
             .rejected_details
             .iter()
+            .chain(&summary.not_checked_details)
             .map(|r| r.reason.as_str())
             .collect();
         assert!(reasons[0].contains("cannot be staged"), "{reasons:?}");

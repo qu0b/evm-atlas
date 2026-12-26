@@ -100,7 +100,8 @@ pub struct PromoteArgs {
     #[arg(long)]
     pub db: Option<PathBuf>,
     /// solc binary, or directory with one per version (as kept by solc-select or svm), used to
-    /// recompile staged Solidity bundles. Without it they are rejected.
+    /// recompile staged Solidity bundles. A bundle whose version is missing is neither accepted nor
+    /// rejected, and the exit code is 1.
     #[arg(long)]
     pub solc: Option<PathBuf>,
     /// Same as --solc for Vyper bundles (directory as kept by vvm, or with v<version>/vyper files).
@@ -219,7 +220,7 @@ pub fn run(args: Args) -> Result<()> {
             // not take these for rejected.
             if let Some(first) = summary.not_checked_details.first() {
                 bail!(
-                    "{} of {} bundles were neither accepted nor rejected, run this again; the first is {}: {}",
+                    "{} of {} bundles were neither accepted nor rejected; run this again when the cause is gone. The first is {}: {}",
                     summary.bundles_not_checked,
                     summary.staged_bundles_checked,
                     first.path,

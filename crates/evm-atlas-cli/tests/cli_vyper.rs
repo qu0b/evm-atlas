@@ -124,17 +124,21 @@ fn promote_recompiles_vyper() {
             compiler.to_str().unwrap(),
             "--json",
         ]);
-        assert!(
+        let summary: PromotionSummary = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
             out.status.success(),
+            summary.bundles_not_checked == 0,
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        serde_json::from_slice::<PromotionSummary>(&out.stdout).unwrap()
+        summary
     };
 
     let summary = promote("--solc", &fake_vyper().with_file_name("fake-solc.py"));
-    assert_eq!((summary.bundles_accepted, summary.bundles_rejected), (0, 1));
-    assert!(summary.rejected_details[0].reason.contains("no --vyper"));
+    assert_eq!((summary.bundles_accepted, summary.bundles_rejected), (0, 0));
+    assert_eq!(summary.bundles_not_checked, 1);
+    let reason = &summary.not_checked_details[0].reason;
+    assert!(reason.contains("no --vyper"), "{reason}");
 
     let summary = promote("--vyper", &fake_vyper());
     assert_eq!((summary.bundles_accepted, summary.bundles_rejected), (1, 0));
