@@ -247,8 +247,7 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     list a length of its own, so that a comparison shows whose it is. Values that are equal change together and
     alone, and all equalities that the code asked for become true at once, because
     `and(eq(a.length, b.length), eq(b.length, c.length))` has no branch in between. Lengths go up to 32 KB, and
-    256 items for a list. Only the slots that were read and the calls that were made before a comparison are
-    changed for it.
+    256 items for a list. Storage is only changed for comparisons behind a read, and answers for those behind a call.
     A branch on a plain value, such as `require(isOpen)`, counts as a comparison with zero.
     A zero that is packed with other values is replaced where the code took it from. Code that several checks
     share, such as `isAdmin(a)` and `isAdmin(b)`, counts as a new place up to 4 times in a call.
