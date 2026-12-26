@@ -6,6 +6,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -523,6 +524,30 @@ def test_deploy_fills_in_immutables():
     assert code[1:13] == bytes(12) and code[13:33].count(0) < 5  # an address
     assert code[1:33] == code[35:67]
     assert (code[0], code[33], code[34]) == (0x7F, 0x5B, 0x7F)
+    # Solar pushes an address with 20 bytes. Writing 32 would move everything behind it.
+    runtime = {
+        "object": "73" + "00" * 20 + "5b",
+        "immutableReferences": {"7": [{"start": 1, "length": 20}]},
+    }
+    assert generated._deploy({"evm": {"deployedBytecode": runtime}}) == (
+        b"\x73" + code[13:33] + b"\x5b"
+    )
+
+
+def test_solar_is_known_by_the_version_that_it_stands_for(tmp_path):
+    path = tmp_path / "solar"
+    version = "0.8.39+commit.a849fe3d.solar.0.3.1"
+    lines = (
+        f"solar 0.3.1+commit.a849fe3d\nSolidity Version: 0.8.39\nSolc-Compatible Version: {version}"
+    )
+    path.write_text(f"#!{sys.executable}\nprint({lines!r})", encoding="utf-8")
+    path.chmod(0o755)
+    compiler = load_compiler(str(path))
+    assert (compiler.name, compiler.full_version, compiler.version) == (
+        "solar",
+        version,
+        (0, 8, 39),
+    )
 
 
 def write_solc(path, output, version="0.8.28+commit.7893614a"):

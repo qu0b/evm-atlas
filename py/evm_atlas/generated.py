@@ -108,7 +108,7 @@ class Compiler:
     path: str
     # As the compiler reports it, such as `0.8.28+commit.7893614a`.
     full_version: str
-    name: str = "solc"  # or "vyper"
+    name: str = "solc"  # or "solar", or "vyper"
 
     @property
     def version(self) -> Version:
@@ -118,12 +118,15 @@ class Compiler:
 
 def load_compiler(path: str) -> Compiler:
     result = subprocess.run([path, "--version"], capture_output=True, text=True, check=True)
-    # Vyper prints nothing but the version.
-    match = re.search(r"(Version: |\A)(\d+\.\d+\.\d+\S*)", result.stdout)
+    # Vyper prints nothing but the version. Solar prints its own first, then the one that it stands for.
+    is_solar = result.stdout.startswith("solar ")
+    label = "Solc-Compatible Version: " if is_solar else "Version: "
+    match = re.search(rf"({label}|\A)(\d+\.\d+\.\d+\S*)", result.stdout)
     if match is None:
         raise ValueError(f"{path} does not report a solc or Vyper version")
-    compiler = Compiler(path, match.group(2), "solc" if match.group(1) else "vyper")
-    oldest = OLDEST_SOLC if compiler.name == "solc" else OLDEST_VYPER
+    name = "solar" if is_solar else "solc" if match.group(1) else "vyper"
+    compiler = Compiler(path, match.group(2), name)
+    oldest = OLDEST_VYPER if name == "vyper" else OLDEST_SOLC
     if compiler.version < oldest:
         raise ValueError(f"{path} is older than {'.'.join(map(str, oldest))}")
     return compiler
@@ -1078,7 +1081,8 @@ def _deploy(contract: dict[str, Any]) -> bytes:
     for name, places in runtime.get("immutableReferences", {}).items():
         value = bytes.fromhex(keccak_hex(name.encode())[2:42]).rjust(32, b"\0")
         for place in places:
-            code[place["start"] : place["start"] + place["length"]] = value
+            # Solar leaves 20 bytes for an address, solc always 32.
+            code[place["start"] : place["start"] + place["length"]] = value[-place["length"] :]
     return bytes(code)
 
 

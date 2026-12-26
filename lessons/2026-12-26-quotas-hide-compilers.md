@@ -11,6 +11,10 @@
     707 right labels on dev counted as wrong. Declared fallbacks are not in those ABIs either.
   - One gap is the engine's: Solar returns single words through scratch memory, so almost no return types are
     declared. Idiom `results-in-scratch-memory`.
+  - Another gap is a regression in the open PRs: for EVM versions before Shanghai, Solar writes zero as
+    `RETURNDATASIZE`, and the merged engine finds none of 594 functions in 29 generated contracts. `main` finds
+    most of them. With `PUSH0` it finds all 996. Idiom `returndatasize-as-zero`. The 20 Solar contracts of dev do
+    not show it. On the blind half 5 of 192 functions are missed. Compiling own sources with Solar showed it.
 - Retry of: no
 - Killed by: -
 - Worth retrying: yes. Read `without_quota` in the output of each draw. A new compiler shows up there.
@@ -19,4 +23,6 @@
   - A label for "unknown compiler, version begins with a digit" put Solar into `solidity 0.8` and Fe into
     `solidity 26.1`.
   - Before calling an accuracy of 0 % an engine error, call the functions on the chain.
+  - The first generated Solar contracts were broken: Solar leaves 20 bytes for an immutable address, and the
+    generator wrote 32. The scores looked like a bad engine. Check that jumps lead to a `JUMPDEST` first.
 - Evidence: `py/evm_atlas/sampling.py`, `py/tests/test_split.py`

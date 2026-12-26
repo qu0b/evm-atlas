@@ -1,0 +1,45 @@
+# Before `PUSH0`, Solar writes zero as `RETURNDATASIZE`. The selector is then read from an "unknown" offset.
+id = "returndatasize-as-zero"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+`RETURNDATASIZE` is 0 until the first call or creation of a frame returns (EIP-211), and costs less gas than
+`PUSH1 0`. For EVM versions before Shanghai, Solar uses it for every zero that it needs before a call:
+
+    returndatasize calldataload push1 0xe0 shr      the selector
+    returndatasize sload                            slot 0
+    push1 0x20 returndatasize return                a result in scratch memory
+
+An analysis for which the size of the return data is always unknown does not see where the selector comes from,
+and finds no function at all. Contracts written by hand, such as minimal proxies, do the same.
+"""
+
+rule = """
+`RETURNDATASIZE` is 0 on every path from the start of the code that has no `CALL`, `CALLCODE`, `DELEGATECALL`,
+`STATICCALL`, `CREATE`, or `CREATE2`. Behind one of them it is unknown, also where such a path joins another.
+"""
+
+counterexamples = [
+  "`returndatasize()` behind a call is the size of its answer: `returndatacopy(0, 0, returndatasize())`.",
+  "In a loop that contains a call it is 0 in the first round only.",
+  "A failed creation leaves its revert data, and a successful one leaves none. Unknown is right for both.",
+]
+
+# Compiled by Solar 0.3.1 with 200 runs. Both versions have the same two functions.
+[reproduction]
+solar = "0.3.1"
+optimizer_runs = 200
+selectors = ["0x1003e2d2", "0x9fa6a6e3"]
+values = [0]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0 <0.9.0;
+contract Counter {
+    uint256 total;
+    function add(uint256 amount) external { total += amount; }
+    function current() external view returns (uint256) { return total; }
+}
+"""
+runtime_london = "0x34601d573d3560e01c80631003e2d214603c5780639fa6a6e3146021575b3d3dfd5b3d543d5260203df35b6011602052634e487b713d526024601cfd5b60243610601d573d546004358101908110602a573d55"
+runtime_shanghai = "0x34601d575f3560e01c80631003e2d214603c5780639fa6a6e3146021575b5f5ffd5b5f545f5260205ff35b6011602052634e487b715f526024601cfd5b60243610601d575f546004358101908110602a575f55"

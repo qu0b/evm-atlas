@@ -303,6 +303,9 @@ uv run evm-atlas-py generate-catalog --db "$GENERATED_VYPER" --seed 1 --vyper /p
 uv run evm-atlas-py eval --fresh --db "$GENERATED"
 ```
 
+`--solc` also takes [Solar](https://github.com/paradigmxyz/solar), another compiler for Solidity with its own code
+generator. Its contracts get the stratum `solar 0.8`.
+
 `generate-catalog` writes random Solidity and Vyper and compiles it with random settings: optimizer off
 or at extreme `runs`, via-ir, and old EVM versions, for any solc from 0.4.22 on, and every optimizer
 mode and Venom for any Vyper from 0.2.4 on. Real contracts rarely use most of these. The ground truth is exact: every declared event, error, and variable is used, and
