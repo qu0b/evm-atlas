@@ -100,6 +100,15 @@
 - An earlier rule relied on what compilers do, so it failed for bytes changed at random, in 7 of 36,000
   programs, and the tests avoided such changes. With the walk and without exceptions, 0 of 96,000 such programs
   run code that is hidden. The tests now change any byte, and storage can hold any address.
+- Solar computes jump targets from a bounded index: `row + 5 * (selector & 15)`, or a byte of a constant. These
+  counted as not known, so its factories were reported with the findings of what they deploy. All values that
+  such an index can lead to are looked at now. Keeping a list of values for each instruction worked, but costs
+  2 KB for 3 bytes of code. `plus + times * index` says the same and has one size. 240,000 random programs, of
+  which 195,553 run the copied code: 0 hidden; 5,512 if a remainder is taken to be one lower than it can be.
+- A limit has to count work when it is queued. The walk counted a state when its turn came, so a table with
+  4,000 entries that is reached with 1,200 stacks queued 4.8 million states first: 3.4 s and 346 MB for 22 KB
+  of code. The first two versions of that program were harmless and showed nothing: in one all stacks were
+  equal, in the other the walk came to the entries before it came to the next stack.
 - Lost on purpose: 10 errors that one diamond throws only in its constructor. The ABI lists them, but
   all jumps in the 210 bytes that can run are static, and none leads there.
 - Retry of: 2026-12-25-scored-sets-miss-data-contracts.md

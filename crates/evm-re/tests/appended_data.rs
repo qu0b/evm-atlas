@@ -473,6 +473,178 @@ fn a_jump_through_a_table_lands_only_at_its_entries() {
     }
 }
 
+/// Solar jumps into a row of code: `JUMP(row + 5 * (selector & 15))`. Each entry jumps on, and what is copied
+/// from behind the row is data, unless one of the entries, or an index, leads there.
+#[test]
+fn a_jump_into_a_row_of_code_lands_only_at_its_entries() {
+    // PUSH0; CALLDATALOAD; `index`; PUSH1 row; ADD; JUMP, and then the row. Each entry is JUMPDEST; PUSH1 to;
+    // JUMP; STOP. The copied tail selfdestructs behind its `JUMPDEST`.
+    let program = |index: &str, entries: usize, to: &dyn Fn(usize, u8) -> u8| {
+        let index = hex::decode(index).unwrap();
+        let row = 6 + 2 + index.len() + 4;
+        let stop = (row + 5 * entries) as u8;
+        let tail = stop + 2;
+        let mut head = vec![0x60, 5, 0x60, tail, 0x5f, 0x39, 0x5f, 0x35];
+        head.extend(&index);
+        head.extend([0x60, row as u8, 0x01, 0x56]);
+        assert_eq!(head.len(), row);
+        for entry in 0..entries {
+            // The address of the `JUMPDEST` in the tail, see `tail_is_reported`.
+            head.extend([0x5b, 0x60, to(entry, tail + 2), 0x56, 0x00]);
+        }
+        head.extend([0x5b, 0x00]);
+        tail_is_reported(&head, &[])
+    };
+    let stop = |entries: usize, index: &str| {
+        let stop = 6 + 2 + index.len() / 2 + 4 + 5 * entries;
+        move |_: usize, _: u8| stop as u8
+    };
+    // `& 3` and `* 5`, the same with the operands swapped, and `% 4`.
+    for index in ["600316600502", "60031660059002", "60049006600502"] {
+        assert!(!program(index, 4, &stop(4, index)), "{index}");
+        // Each entry counts.
+        for bad in 0..4 {
+            let stop = stop(4, index);
+            let to = |entry, hidden| if entry == bad { hidden } else { stop(entry, 0) };
+            assert!(program(index, 4, &to), "{index}: entry {bad}");
+        }
+    }
+    // The size of an entry can be a power of two.
+    let shifted = "60031660001b600502";
+    assert!(!program(shifted, 4, &stop(4, shifted)));
+
+    for (name, index) in [
+        // The last entry lies behind the row: 7 * 5 bytes and more are in the tail.
+        ("an index without a bound", "600502"),
+        ("an index that is not multiplied", "63ffffffff16"),
+        ("a bound that the caller chooses", "602035166005 02"),
+        ("a factor that the caller chooses", "600316602035 02"),
+        ("too many entries to look at", "61ffff166005 02"),
+    ] {
+        let index = index.replace(' ', "");
+        assert!(program(&index, 4, &stop(4, &index)), "{name}");
+    }
+    // The row has two entries, and the third one that the index can choose is the `JUMPDEST` in the tail:
+    // STOP lies at 10, the tail at 12, and its `JUMPDEST` at 14.
+    let exact = |index: &str| program(index, 2, &stop(2, index));
+    assert!(!exact("600116600502"));
+    assert!(exact("600116600e02"));
+    // No remainder is as large as its divisor.
+    assert!(!exact("60019006600e02"));
+    assert!(exact("60029006600e02"));
+}
+
+/// Of a target that is computed from an index, exactly the values that it can have count.
+#[test]
+fn all_values_of_a_computed_target_are_looked_at() {
+    let every_byte: String = (1..=32).map(|byte| format!("{byte:02x}")).collect();
+    let every: Vec<usize> = (0..=32).collect();
+    let up_to = |last: usize| (0..=last).collect::<Vec<_>>();
+    // What the code does with a word of calldata, and the values up to 300 that this can have.
+    let expressions = [
+        ("x & 3", "600316".to_string(), up_to(3)),
+        ("x % 4", "60049006".to_string(), up_to(3)),
+        ("x % 1", "60019006".to_string(), vec![0]),
+        ("x % 0", "5f9006".to_string(), vec![0]),
+        (
+            "(x & 3) * 5",
+            "600316600502".to_string(),
+            vec![0, 5, 10, 15],
+        ),
+        (
+            "((x & 3) + 1) * 5",
+            "600316600101600502".to_string(),
+            vec![5, 10, 15, 20],
+        ),
+        (
+            "(x & 3) + 1 + 7",
+            "600316600101600701".to_string(),
+            vec![8, 9, 10, 11],
+        ),
+        (
+            "((x & 3) + 1) << 4",
+            "60031660010160041b".to_string(),
+            vec![16, 32, 48, 64],
+        ),
+        (
+            "((x & 255) * 9) & 1",
+            "60ff16600902600116".to_string(),
+            up_to(1),
+        ),
+        (
+            "byte(x, 1..32)",
+            format!("7f{every_byte}901a"),
+            every.clone(),
+        ),
+        (
+            "2 * byte(x, 0x0309) + 1",
+            "610309901a600202600101".to_string(),
+            vec![1, 7, 19],
+        ),
+        // As many as are looked at, and one more, so that nothing is known.
+        ("x & 255", "60ff16".to_string(), up_to(255)),
+        ("x & 256", "61010016".to_string(), up_to(300)),
+        // The caller chooses these.
+        ("x * 5", "600502".to_string(), up_to(300)),
+        ("4 % x", "600406".to_string(), up_to(300)),
+        ("byte(1, x)", "60011a".to_string(), up_to(300)),
+        ("1 << x", "6001901b".to_string(), up_to(300)),
+        ("(x & 3) + x", "6003165f3501".to_string(), up_to(300)),
+    ];
+    let to = 402u16;
+    for (name, code, values) in expressions {
+        for value in 0..=300u16 {
+            // CODECOPY(0, 400, 5); PUSH0; CALLDATALOAD; `code`; PUSH2 (to - value); ADD; JUMP
+            let [a, b] = (to - value).to_be_bytes();
+            let code = hex::decode(&code).unwrap();
+            let mut head = [&[0x60, 5, 0x61, 1, 144, 0x5f, 0x39, 0x5f, 0x35], &code[..]].concat();
+            head.extend([0x61, a, b, 0x01, 0x56]);
+            head.resize(400, 0x00);
+            let can_be = values.contains(&usize::from(value));
+            assert_eq!(tail_is_reported(&head, &[]), can_be, "{name}: {value}");
+        }
+    }
+}
+
+/// For few functions, Solar puts the table into a word: `JUMP(BYTE(selector % 3, word))`. The entries can also be
+/// relative to an address.
+#[test]
+fn a_jump_through_a_word_lands_only_at_its_bytes() {
+    // PUSH1 5; PUSH1 tail; PUSH0; CODECOPY; PUSH3 table; PUSH1 3; PUSH0; CALLDATALOAD; MOD; PUSH1 29;
+    // ADD; BYTE; `add`; JUMP; JUMPDEST; STOP
+    let program = |base: u8, table: [i8; 3]| {
+        let add = if base > 0 {
+            vec![0x60, base, 0x01]
+        } else {
+            vec![]
+        };
+        let stop = 6 + 4 + 9 + add.len() + 1;
+        let tail = stop as u8 + 2;
+        // An entry of 0 is the `STOP` in front of the tail, others are distances from the `JUMPDEST` in there.
+        let to = |entry: i8| match entry {
+            0 => stop as u8 - base,
+            _ => (tail + 2).wrapping_add_signed(entry - 1) - base,
+        };
+        let head = [
+            &[0x60, 5, 0x60, tail, 0x5f, 0x39][..],
+            &[0x62, to(table[0]), to(table[1]), to(table[2])],
+            &[0x60, 3, 0x5f, 0x35, 0x06, 0x60, 29, 0x01, 0x1a],
+            &add,
+            &[0x56, 0x5b, 0x00],
+        ];
+        assert_eq!(head.concat()[stop], 0x5b);
+        tail_is_reported(&head.concat(), &[])
+    };
+    for base in [0, 3, 20] {
+        assert!(!program(base, [0, 0, 0]), "{base}");
+        for table in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+            assert!(program(base, table), "{base}: {table:?}");
+        }
+        // Next to the `JUMPDEST`.
+        assert!(!program(base, [2, 0, 0]), "{base}");
+    }
+}
+
 /// The lookalikes that compilers write: an address in a value that is masked, and numbers that equal an
 /// address in the data by chance.
 #[test]
@@ -1197,6 +1369,30 @@ fn hostile_code_of_maximum_size_is_fast() {
             &[0x00; 9],
         ]
         .concat(),
+        // CODECOPY(0, 0x5ff0, 5); PUSH2 x; JUMP; 4000 times JUMPDEST; STOP; x: JUMPDEST. A jump that takes a
+        // return address, then 1200 times PUSH2 (a JUMPDEST); CALLDATASIZE; PUSH2 t; JUMPI, so t is reached
+        // with 1200 stacks. t: JUMPDEST; JUMP(entry), where the entry is any of the 4000. Its table follows.
+        // The walk goes from the back to the front, so 1200 * 4000 jumps would wait for their turn.
+        {
+            let (x, t) = (11 + 4001, 11 + 4001 + 11 + 9601);
+            let mut code = hex::decode(format!("6005615ff05f3961{x:04x}56")).unwrap();
+            code.extend([0x5b; 4000]);
+            let returns = format!("005b61{:04x}61{:04x}565b565b", x + 10, x + 8);
+            code.extend(hex::decode(returns).unwrap());
+            for i in 0..1200 {
+                code.extend(hex::decode(format!("61{:04x}3661{t:04x}57", 11 + i)).unwrap());
+            }
+            code.push(0x00);
+            assert_eq!(code.len(), t);
+            let jump = format!("5b6002610fa05f350660011b61{:04x}01601e395f5156", t + 22);
+            code.extend(hex::decode(jump).unwrap());
+            assert_eq!(code.len(), t + 22);
+            code.extend((11..4011u16).flat_map(u16::to_be_bytes));
+            code.resize(0x5ff0, 0x00);
+            code.extend([0x60, 0x00, 0x5b, 0x33, 0xff]);
+            code.resize(24_576, 0x00);
+            code
+        },
         // CODECOPY(0, 0x5ff0, 5). 1500 times a loop that pushes its own address, and one that pops:
         // a: JUMPDEST; PUSH2 a; CALLVALUE; PUSH2 a; JUMPI; b: JUMPDEST; POP; CALLVALUE; PUSH2 b; JUMPI
         [

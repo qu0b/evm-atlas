@@ -698,10 +698,13 @@ fn may_land_in(
                 Some((_, Some(bits), of, _) | (of, _, _, Some(bits))) => (of, mask & bits),
                 _ => {
                     let table = tables.entries(insns, bytecode, target);
+                    let table = table.or_else(|| computed_entries(insns, target));
                     let table = table.filter(|table| entries + table.len() <= MAX_TRACE_STEPS);
                     break table.map(|table| {
                         entries += table.len();
-                        Target::Entries(table.into_iter().map(|to| to & mask).collect())
+                        let valid = |to: &usize| cfg.valid_jumpdests.contains(to);
+                        let table = table.into_iter().map(|to| to & mask).filter(valid);
+                        Target::Entries(table.collect())
                     });
                 }
             };
@@ -715,8 +718,8 @@ fn may_land_in(
 enum Target {
     /// To a value, of which only the bits of a mask count.
     Value(Source, usize),
-    /// To one of these.
-    Entries(Vec<usize>),
+    /// To one of these `JUMPDEST`s.
+    Entries(BTreeSet<usize>),
 }
 
 /// What is known about a value on the stack while [`gets_to`] walks.
@@ -872,10 +875,12 @@ fn gets_to(
                 left.collect::<Vec<Value>>()
             };
             let mut go = |to: usize, left: Vec<Value>| {
-                let top = stacks.push(to, rest, left, &mut work);
+                let top = stacks.push(to, rest, left, &mut work)?;
                 if seen.insert((to, top)) {
+                    stacks.charge(STEP)?;
                     work.insert((to, top));
                 }
+                Some(())
             };
             let (mut jumps, mut goes_on) = (true, true);
             let mut branches = [None; 2];
@@ -900,8 +905,8 @@ fn gets_to(
                     }
                 }
                 for to in to {
-                    if cfg.valid_jumpdests.contains(&to) {
-                        go(to, after(branches[0]));
+                    if cfg.valid_jumpdests.contains(&to) && go(to, after(branches[0])).is_none() {
+                        return true;
                     }
                 }
             }
@@ -909,7 +914,9 @@ fn gets_to(
                 let undefined =
                     (block_insns(insns, block).last()).filter(|i| i.opcode.is_unknown());
                 for to in edges(false).chain(undefined.map(|_| block.end_pc)) {
-                    go(to, after(branches[1]));
+                    if go(to, after(branches[1])).is_none() {
+                        return true;
+                    }
                 }
             }
         }
@@ -960,19 +967,22 @@ impl Stacks {
     }
 
     /// Puts what a block leaves for the block `to` on the stack `below`. Returns the new top. If this shows
-    /// more of what lies below a value, the blocks that took it come back to `work`.
+    /// more of what lies below a value, the blocks that took it come back to `work`. `None` if there are too
+    /// many paths.
     fn push(
         &mut self,
         to: usize,
         below: usize,
         left: Vec<Value>,
         work: &mut BTreeSet<(usize, usize)>,
-    ) -> usize {
+    ) -> Option<usize> {
+        // This also pays for finding out that `to` was seen before.
+        self.charge(left.len().max(1))?;
         if left.is_empty() {
-            return below;
+            return Some(below);
         }
         let above = left.len() - 1;
-        let mut cost = left.len();
+        let mut cost = 0;
         let nodes = &mut self.nodes;
         let lowest = *self.rows.entry((to, left)).or_insert_with_key(|(_, left)| {
             let lowest = nodes.len();
@@ -984,17 +994,22 @@ impl Stacks {
         });
         let known = &mut nodes[lowest];
         if known.below.insert(below) {
-            work.extend(&known.taken_by);
-            cost += known.taken_by.len();
+            for &state in &known.taken_by {
+                cost += if work.insert(state) { 1 + STEP } else { 1 };
+            }
         }
-        self.budget = self.budget.saturating_sub(cost);
-        lowest + above
+        self.charge(cost)?;
+        Some(lowest + above)
+    }
+
+    fn charge(&mut self, cost: usize) -> Option<()> {
+        self.budget = self.budget.checked_sub(cost)?;
+        Some(())
     }
 
     /// Each way to take `count` values from the stack of a block: the values from the top, and the stack below.
     /// `None` if there are too many paths.
     fn split(&mut self, of: (usize, usize), count: usize) -> Option<Vec<(Vec<Value>, usize)>> {
-        self.budget = self.budget.checked_sub(STEP)?;
         let mut ways = vec![(Vec::with_capacity(count), of.1)];
         for taken in 0..count {
             let mut more = Vec::new();
@@ -1011,7 +1026,7 @@ impl Stacks {
                 *top = first;
                 true
             });
-            self.budget = (self.budget).checked_sub(ways.len() + more.len() * taken)?;
+            self.charge(ways.len() + more.len() * taken)?;
             if !more.is_empty() {
                 ways.append(&mut more);
                 ways.sort_unstable();
@@ -1022,8 +1037,8 @@ impl Stacks {
     }
 }
 
-/// Limits the work of [`gets_to`], in values that the blocks on its way take and leave. Each
-/// block costs a `STEP` as well.
+/// Limits the work of [`gets_to`], in values that the blocks on its way take and leave. Each block costs a
+/// `STEP` as well, as soon as it waits for its turn: a table leads to thousands at once.
 const MAX_WALK: usize = 1 << 20;
 const STEP: usize = 32;
 
@@ -1083,6 +1098,84 @@ impl TableLoads {
         Some(entries.map(low).collect())
     }
 }
+
+/// All values that `target` can have if the block computes it from an index with a bound. Solar has two tables
+/// like this. The row holds a piece of code for each entry, which jumps on, and the word one byte for each:
+///
+/// - `JUMP(row + 5 * (selector & 15))`
+/// - `JUMP(base + BYTE(selector % 15, word))`, mostly without a base
+///
+/// This can return more values than occur, because not every index has to.
+fn computed_entries(block: &[Instruction], target: Source) -> Option<Vec<usize>> {
+    // Whatever value the code computes it from, the result is `plus + times * index`.
+    #[derive(Clone, Copy)]
+    struct Entry {
+        index: Index,
+        times: usize,
+        plus: usize,
+    }
+    #[derive(Clone, Copy)]
+    enum Index {
+        UpTo(usize),
+        /// Any byte of the constant that this instruction pushes, or 0.
+        ByteOf(usize),
+    }
+    let any = |index| Entry {
+        index,
+        times: 1,
+        plus: 0,
+    };
+    let mut known: Vec<Option<Entry>> = vec![None; block.len()];
+    trace_operands(block, |at, operands| {
+        let of = |operand: Source| known[operand.ok()?];
+        let constant = |operand| of(operand).filter(|e| e.times == 0).map(|e| e.plus);
+        let either = |a, b| (constant(a).map(|n| (n, b))).or_else(|| constant(b).map(|n| (n, a)));
+        let multiply = |entry: Entry, by| {
+            Some(Entry {
+                times: entry.times.checked_mul(by)?,
+                plus: entry.plus.checked_mul(by)?,
+                ..entry
+            })
+        };
+        // The top of the stack is the first operand, and the last one here.
+        known[at] = match (block[at].opcode.byte, operands) {
+            (0x01, &[a, b]) => either(a, b).and_then(|(n, entry)| {
+                let entry = of(entry)?;
+                let plus = entry.plus.checked_add(n)?;
+                Some(Entry { plus, ..entry })
+            }),
+            (0x02, &[a, b]) => either(a, b).and_then(|(n, entry)| multiply(of(entry)?, n)),
+            (0x06, &[n, _]) => constant(n).map(|n| any(Index::UpTo(n.saturating_sub(1)))),
+            (0x16, &[a, b]) => either(a, b).map(|(mask, _)| any(Index::UpTo(mask))),
+            (0x1a, &[Ok(word), _]) => {
+                (block[word].imm_as_word32()).map(|_| any(Index::ByteOf(word)))
+            }
+            (0x1b, &[entry, shift]) => constant(shift).and_then(|shift| {
+                multiply(of(entry)?, 1usize.checked_shl(shift.try_into().ok()?)?)
+            }),
+            _ => block[at].imm_as_u64().and_then(|value| {
+                Some(Entry {
+                    index: Index::UpTo(0),
+                    times: 0,
+                    plus: value.try_into().ok()?,
+                })
+            }),
+        };
+    });
+    let Entry { index, times, plus } = known[target.ok()?]?;
+    let value = |index: usize| index.checked_mul(times)?.checked_add(plus);
+    match index {
+        Index::UpTo(last) if last < MAX_ROW => (0..=last).map(value).collect(),
+        Index::UpTo(_) => None,
+        // An index of 32 or more gives 0.
+        Index::ByteOf(word) => ([0].into_iter().chain(block[word].imm_as_word32()?))
+            .map(|byte| value(byte.into()))
+            .collect(),
+    }
+}
+
+/// Limits the entries of a table, see [`computed_entries`]. Solar writes up to 128.
+const MAX_ROW: usize = 256;
 
 /// What [`constants`] knows about a block.
 struct Constants {
