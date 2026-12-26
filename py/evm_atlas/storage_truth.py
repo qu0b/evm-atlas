@@ -29,6 +29,9 @@ FIRST_HASHED_SLOT = 1 << 64
 PLACED = "placedByAssembly"
 # Marks a variable or a member that no function mentions which the contract can run.
 UNUSED = "unused"
+# Marks a struct whose slot assembly hashes together with more bytes. If they are a key, the struct is a mapping
+# that no layout can show, and if they are a constant, it is none. So a mapping there is neither right nor wrong.
+KEYED = "keyedByAssembly"
 _NEAR = 256
 # Upgradeable contracts reserve slots for later versions with arrays such as `uint256[50] __gap`.
 _RESERVED_NAME = re.compile(r"_+gap", re.IGNORECASE)
@@ -85,6 +88,17 @@ def _members(
         yield from _members(types, kind["base"], slot, (*arrays, (count, size)), used)
     else:
         yield "values", Slots(slot, arrays), used
+
+
+def _keyed_slots(types: dict[str, Any], type_id: str, slot: int) -> Iterator[int]:
+    """Where a type at `slot` has structs that assembly uses with keys. In arrays only the first ones."""
+    kind = types[type_id]
+    if kind.get(KEYED):
+        yield slot
+    for member in kind.get("members", ()):
+        yield from _keyed_slots(types, member["type"], slot + int(member["slot"]))
+    if kind["encoding"] == "inplace" and "base" in kind:
+        yield from _keyed_slots(types, kind["base"], slot)
 
 
 def declared_variables(layout: Any) -> set[Variable] | None:
@@ -209,13 +223,18 @@ def score_storage(layout: Any, analysis: Any, code: bytes | None) -> dict[str, A
         near = any(start <= slot < start + _NEAR for start in placed)
         return slot in judged or near or bool(layout.get("exact"))
 
+    keyed = {
+        slot
+        for entry in layout["storage"]
+        for slot in _keyed_slots(layout["types"], entry["type"], int(entry["slot"]))
+    }
     counts = Counter(contracts=1, with_code=int(code is not None))
     errors: dict[str, list[str]] = {}
     for kind in KINDS:
         slots = recovered[kind]
         declared = [v for v in variables if v.kind == kind]
         unmatched = {slot for slot in slots if not any(slot in v.slots for v in declared)}
-        extra = set(filter(is_judged, unmatched))
+        extra = set(filter(is_judged, unmatched)) - (keyed if kind == "mappings" else set())
         missed = [v for v in declared if not any(slot in v.slots for slot in slots)]
         unused = [v for v in missed if v.root in reserved or not _occurs(v, literals, code or b"")]
         counts[f"correct_{kind}"] = len(slots) - len(unmatched)

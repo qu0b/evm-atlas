@@ -81,6 +81,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   - It adds the structs that assembly places at a constant slot, as diamonds and ERC-7201 do. solc prints their layouts
     for a small contract that declares them. Then each member counts, and an undeclared slot up to 255 behind the start
     of such a struct is wrong. This is the only score of real contracts that notices a wrong or a missed member.
+  - It marks structs whose slot assembly hashes together with more bytes, such as Solady's sets. A mapping there is
+    neither right nor wrong, because the layout cannot tell a key from a constant. It counts as `unlisted_slots`.
   - It marks variables and members that no function mentions which the contract can run. They no longer count as
     attainable, so **read each miss that is left.** Some are still no fault: the optimizer removes an access behind a
     constant condition, and `roles[ROLE]` may be hashed in advance.

@@ -3,7 +3,8 @@
 `StateStorage storage $; assembly { $.slot := POSITION }` is how diamonds and ERC-7201 keep variables, and
 solc's `storageLayout` omits them. Without them a recovered member cannot be judged, and a missed one is not
 noticed. The syntax tree tells which struct goes where, and a small contract that declares these structs as
-ordinary variables makes solc print their layouts.
+ordinary variables makes solc print their layouts. Assembly can also hash the slot of a struct with a key, as
+Solady's sets do, and a layout shows only the members that the struct declares. Such structs get a mark.
 
 A layout also lists variables that nothing uses, and no analysis can find those. So variables and members of
 structs get a mark if no function mentions them that the contract can run. A mention is no proof that the
@@ -31,7 +32,7 @@ from .generated import Compiler, Version, run_standard_json
 from .limits import LIMITS
 from .sourcify import fetch_sourcify_contract
 from .split import is_blind, keccak_hex
-from .storage_truth import PLACED, UNUSED
+from .storage_truth import KEYED, PLACED, UNUSED
 
 _WORD = 1 << 256
 _OLDEST: Version = (0, 6, 0)  # before, the syntax tree has assembly as text
@@ -77,6 +78,12 @@ def _nodes(tree: Any) -> Iterator[dict[str, Any]]:
 
 def _is(node: Any, *kinds: str) -> bool:
     return isinstance(node, dict) and node.get("nodeType") in kinds
+
+
+def _yul_number(node: Any) -> int | None:
+    if not _is(node, "YulLiteral") or node.get("kind") != "number":
+        return None
+    return int(node["value"], 0)
 
 
 def _type(expression: Any) -> str:
@@ -306,6 +313,48 @@ class _Program:
         named = self.variables.get(str(entry.get("label")), set())
         return bool(self.used & ({entry.get("astId")} & named or named))
 
+    def keyed_structs(self) -> set[str]:
+        """The structs whose slot assembly hashes together with more bytes, as `Library.Name`.
+
+        Only ranges at literal addresses are followed, and only within one block of assembly.
+        """
+        found: set[int] = set()
+        same: list[tuple[int, int]] = []  # `a.slot := b.slot` gives a struct another type
+        for function in self.functions:
+            for assembly in _nodes(function):
+                if not _is(assembly, "InlineAssembly"):
+                    continue
+                names = {r["src"]: r for r in assembly.get("externalReferences") or ()}
+
+                def struct_at(node: Any, names: Mapping[str, Any] = names) -> int | None:
+                    name = names.get(node.get("src")) if _is(node, "YulIdentifier") else None
+                    if not name or not (name.get("isSlot") or name.get("suffix") == "slot"):
+                        return None
+                    return (self._struct(self.nodes.get(name["declaration"])) or {}).get("id")
+
+                words: dict[int, int | None] = {}  # where the slot of which struct is in memory
+                parts = _nodes(assembly.get("AST"))
+                for node in sorted(parts, key=lambda n: int(n["src"].split(":")[0])):
+                    if _is(node, "YulAssignment") and len(node["variableNames"]) == 1:
+                        pair = struct_at(node["variableNames"][0]), struct_at(node["value"])
+                        if pair[0] is not None and pair[1] is not None:
+                            same.append((pair[0], pair[1]))
+                    if not _is(node, "YulFunctionCall") or len(node["arguments"]) != 2:
+                        continue
+                    name, (first, second) = node["functionName"]["name"], node["arguments"]
+                    if (start := _yul_number(first)) is None:
+                        continue
+                    if name == "mstore":
+                        words = {at: s for at, s in words.items() if abs(at - start) >= 32}
+                        words[start] = struct_at(second)
+                    elif name == "keccak256" and (size := _yul_number(second) or 0) > 32:
+                        inside = range(start, start + size - 31)
+                        found |= {s for at, s in words.items() if s is not None and at in inside}
+        while more := {b for a, b in same if a in found} - found:
+            found |= more
+        structs = [self.nodes[number] for number in found]
+        return {struct.get("canonicalName") or struct["name"] for struct in structs}
+
     def _assignments(self, function: dict[str, Any]) -> Iterator[tuple[dict[str, Any], Any]]:
         """Each struct whose slot assembly sets, with an expression or the number of a variable."""
         for assembly in _nodes(function):
@@ -377,15 +426,17 @@ def _probe(placed: Sequence[Placed]) -> str:
     return "\n".join([*imports, "contract Structs__ {", *variables, "}"])
 
 
-def _marked(types: dict[str, Any], used: set[tuple[str, str]]) -> dict[str, Any]:
-    """The same types, with a mark on the members of structs that are not `used`."""
+def _marked(types: dict[str, Any], used: set[tuple[str, str]], keyed: set[str]) -> dict[str, Any]:
+    """The same types, with a mark on the members of structs that are not `used`, and on `keyed` structs."""
     result = {}
     for name, kind in types.items():
         if "members" in kind:
             struct = kind["label"].removeprefix("struct ")
             members = [{k: v for k, v in m.items() if k != UNUSED} for m in kind["members"]]
             members = [m if (struct, m["label"]) in used else m | {UNUSED: True} for m in members]
-            kind = kind | {"members": members}
+            kind = {k: v for k, v in kind.items() if k != KEYED} | {"members": members}
+            if struct in keyed:
+                kind[KEYED] = True
         result[name] = kind
     return result
 
@@ -453,7 +504,9 @@ def refine_layout(
     for entry, item in zip(structs["storage"], placed, strict=True):
         place = {"slot": str(item.slot), "type": entry["type"] + _SUFFIX, PLACED: True}
         storage.append(entry | {"label": item.struct} | place)
-    types = _marked(kinds | _renamed(structs["types"]), program.used_members())
+    keyed = program.keyed_structs()
+    types = _marked(kinds | _renamed(structs["types"]), program.used_members(), keyed)
+    counts["keyed_structs"] = sum(bool(kind.get(KEYED)) for kind in types.values())
     return layout | {"storage": storage, "types": types}, counts
 
 

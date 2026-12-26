@@ -15,7 +15,7 @@ from evm_atlas.generated import Compiler, load_compiler, run_standard_json
 from evm_atlas.layout_truth import refine_layout, refine_layouts
 from evm_atlas.skeleton_storage import typed_variables
 from evm_atlas.split import keccak_hex
-from evm_atlas.storage_truth import PLACED, UNUSED, declared_variables, score_storage
+from evm_atlas.storage_truth import KEYED, PLACED, UNUSED, declared_variables, score_storage
 
 SOLC = Compiler("/solc", "0.8.20", "solc")
 STATE = """
@@ -278,6 +278,103 @@ def test_nothing_in_an_unused_struct_is_used():
     layout = placed({}, {})
     layout["storage"][0][UNUSED] = True
     assert [v.used for v in declared_variables(layout)] == [False, False]
+
+
+def test_a_mapping_at_the_slot_of_a_keyed_struct_is_neither_right_nor_wrong():
+    def score(layout, *slots, is_mapping=True):
+        analysis = {"symbolic": {"storage_slots": []}}
+        for slot in slots:
+            entry = {"slot": hex(slot), "is_mapping": is_mapping}
+            analysis["symbolic"]["storage_slots"].append(entry)
+        return score_storage(layout, analysis, None)
+
+    assert score(placed({}, {}), BASE)["extra_mappings"] == [hex(BASE)]
+    keyed = placed({}, {})
+    keyed["types"]["struct"][KEYED] = True
+    result = score(keyed, BASE, BASE + 1)
+    assert result["extra_mappings"] == [hex(BASE + 1)]  # only its own slot
+    counts = result["counts"]
+    assert (counts["correct_mappings"], counts["pred_mappings"], counts["unlisted"]) == (0, 1, 1)
+    assert counts["gt_mappings"] == counts["attainable_mappings"] == 0  # and it is not missed
+    # A value behind the members is wrong as before.
+    assert score(keyed, BASE + 2, is_mapping=False)["extra_values"] == [hex(BASE + 2)]
+    # So is a value where its first member is a mapping.
+    types = keyed["types"]
+    types["struct"]["members"][0]["type"] = "map"
+    types["map"] = {"encoding": "mapping", "numberOfBytes": "32", "key": "word", "value": "word"}
+    assert score(keyed, BASE, is_mapping=False)["extra_values"] == [hex(BASE)]
+    assert score(keyed, BASE)["counts"]["correct_mappings"] == 1
+    types["struct"]["members"][0]["type"] = "word"
+    # Inside another struct, and in an array.
+    types["pair"] = {"encoding": "inplace", "numberOfBytes": "128", "base": "struct"}
+    members = [
+        {"label": "a", "slot": "0", "type": "word"},
+        {"label": "b", "slot": "1", "type": "pair"},
+    ]
+    types["outer"] = {"encoding": "inplace", "numberOfBytes": "160", "members": members}
+    keyed["storage"][0]["type"] = "outer"
+    assert score(keyed, BASE, BASE + 1)["extra_mappings"] == [hex(BASE)]
+
+
+KEYS = """
+struct Seeded { uint a; }
+struct Alias { uint a; }
+struct Keyed { uint a; }
+struct Alone { uint a; }
+struct Cut { uint a; }
+struct Gone { uint a; }
+struct Moved { uint a; }
+struct Unknown { uint a; }
+struct Dead { uint a; }
+struct Replaced { uint a; }
+struct InMemory { uint a; }
+contract Main {
+    Seeded seeded; Alias aliased; Keyed keyed; Alone alone; Cut cut; Gone gone; Moved moved; Unknown unknown; Dead dead;
+    Replaced replaced; InMemory inMemory;
+    function root(Seeded storage s) private pure returns (bytes32 r) {
+        assembly { mstore(0x04, 0x978aab92) mstore(0x00, s.slot) r := keccak256(0x00, 0x24) }
+    }
+    function cast(Alias storage s) private pure returns (Seeded storage c) { assembly { c.slot := s.slot } }
+    function run(uint k) external returns (bytes32 r) {
+        r = root(seeded) ^ root(cast(aliased));
+        Keyed storage b = keyed; Alone storage d = alone; Cut storage e = cut;
+        assembly { mstore(0, k) mstore(32, b.slot) r := xor(r, keccak256(0, 64)) }
+        assembly { mstore(0, d.slot) r := xor(r, keccak256(0, 32)) }
+        assembly { mstore(0, k) mstore(32, e.slot) r := xor(r, keccak256(0, 60)) }
+        others(gone, moved, unknown, k);
+        more(replaced, inMemory, k);
+        assembly { sstore(r, k) }
+    }
+    function others(Gone storage g, Moved storage m, Unknown storage u, uint k) private returns (bytes32 r) {
+        assembly { mstore(0, g.slot) mstore(16, k) r := keccak256(0, 64) }
+        assembly { mstore(0, m.slot) mstore(32, k) r := xor(r, keccak256(32, 64)) }
+        assembly { mstore(k, u.slot) r := xor(r, keccak256(0, 64)) sstore(r, 1) }
+    }
+    function more(Replaced storage p, InMemory memory m, uint k) private pure returns (bytes32 r) {
+        assembly { mstore(0, p.slot) mstore(0, k) mstore(32, k) r := keccak256(0, 64) }
+        assembly { mstore(0, k) mstore(32, m) r := xor(r, keccak256(0, 64)) }
+    }
+    function unreached(Dead storage s, uint k) private pure returns (bytes32 r) {
+        assembly { mstore(0, k) mstore(32, s.slot) r := keccak256(0, 64) }
+    }
+}
+"""
+
+
+@needs_solc
+def test_structs_whose_slot_is_hashed_with_more_are_marked():
+    compiler = load_compiler(shutil.which("solc"))
+    payload = given(version=compiler.full_version, source=KEYS)
+    outputs = {"outputSelection": {"a.sol": {"Main": ["storageLayout"]}}}
+    answer = run_standard_json(compiler, payload["stdJsonInput"] | {"settings": outputs})
+    layout = answer["contracts"]["a.sol"]["Main"]["storageLayout"]
+    refined, counts = refine_layout(payload, layout, [compiler])
+    marked = {kind["label"] for kind in refined["types"].values() if kind.get(KEYED)}
+    assert marked == {"struct Seeded", "struct Alias", "struct Keyed"}
+    assert counts["keyed_structs"] == 3
+    # Another run removes marks that the sources do not give.
+    old = {k: v | {KEYED: True} if "members" in v else v for k, v in refined["types"].items()}
+    assert refine_layout(payload, refined | {"types": old}, [compiler])[0] == refined
 
 
 def test_members_that_nobody_mentions_are_not_attainable():
