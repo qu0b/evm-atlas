@@ -18,6 +18,8 @@ const CALLDATALOAD: u8 = 0x35;
 const MSTORE: u8 = 0x52;
 const SLOAD: u8 = 0x54;
 const PUSH1: u8 = 0x60;
+const DUP1: u8 = 0x80;
+const DUP2: u8 = 0x81;
 const SWAP1: u8 = 0x90;
 const STOP: u8 = 0x00;
 
@@ -145,6 +147,21 @@ fn a_number_that_is_computed_from_a_hash_is_no_element() {
     masked[31] = 0;
     assert_eq!(variables(&program(&constant, mask)), plain(masked));
     assert!(variables(&program(&unknown, mask)).is_empty());
+
+    // keccak256(keccak256(..)) & ~0xff, and the hash of one word at an address that is not known, as `abi.encode` leaves it
+    let of_one = |mut word: Word| {
+        word = keccak(&word);
+        word[31] = 0;
+        plain(word)
+    };
+    let again = [&[PUSH1, 0, MSTORE, PUSH1, 0x20, PUSH1, 0, KECCAK256], mask].concat();
+    assert_eq!(variables(&program(&constant, &again)), of_one(hash));
+    assert!(variables(&program(&unknown, &again)).is_empty());
+    let store = [PUSH1, 4, CALLDATALOAD, PUSH1, 5, DUP2, MSTORE];
+    let length = [DUP1, DUP1, PUSH1, 0x20, ADD, SUB];
+    let anywhere = [&store[..], &length, &[SWAP1, KECCAK256]].concat();
+    let anywhere = [&anywhere, mask, &[SLOAD, STOP]].concat();
+    assert_eq!(variables(&anywhere), of_one(number(5)));
 
     // An element, or a member of it. With an index added first, minus one is still an element.
     let index = [PUSH1, 0x24, CALLDATALOAD, ADD];

@@ -874,10 +874,7 @@ impl AbsState {
             })
         };
         let nested = |word: Option<AbsVal>| match word {
-            Some(AbsVal::Region(r)) if r.layout != Layout::InPlace => Some(Region {
-                position: Position::Start(ValueId::TOP),
-                ..r
-            }),
+            Some(AbsVal::Region(r)) if r.layout != Layout::InPlace => Some(r),
             _ => None,
         };
         let is_slot =
