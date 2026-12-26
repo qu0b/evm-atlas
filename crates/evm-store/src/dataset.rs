@@ -75,6 +75,12 @@ pub struct PromotionSummary {
     pub bundles_rejected: u64,
     pub bundles_skipped_duplicate: u64,
     pub rejected_details: Vec<RejectedBundle>,
+    /// Bundles that this machine could not check, because of its memory or disk for example. They
+    /// may be good, so they must stay staged.
+    #[serde(default)]
+    pub bundles_not_checked: u64,
+    #[serde(default)]
+    pub not_checked_details: Vec<RejectedBundle>,
     pub segments_promoted: u64,
     pub segments_rejected: u64,
     pub manifest_path: String,
@@ -374,6 +380,8 @@ fn promote_staging_saving_every(
         bundles_rejected,
         bundles_skipped_duplicate: bundles.skipped_duplicate,
         rejected_details,
+        bundles_not_checked: bundles.not_checked.len() as u64,
+        not_checked_details: bundles.not_checked,
         segments_promoted,
         segments_rejected,
         manifest_path: manifest_path.to_string_lossy().into_owned(),

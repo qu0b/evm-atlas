@@ -367,3 +367,76 @@ fn a_bundle_that_makes_the_verifier_panic_is_rejected_alone() {
         );
     }
 }
+
+/// Staged files are deleted after a rejection, so a problem of this machine must not cause one.
+#[test]
+fn a_problem_of_the_machine_does_not_reject_a_bundle() {
+    let targets: Vec<Vec<u8>> = (0..6).map(dispatcher).collect();
+    let setup = Setup::new("machine", &targets);
+    let problem = setup.root.join("problem");
+    fs::write(&problem, "").unwrap();
+    let names = [
+        "0-good",
+        "1-killed",
+        "2-aborts",
+        "3-damaged",
+        "4-empty",
+        "5-good",
+    ];
+    for (name, target) in names.iter().zip(&targets) {
+        let (runtime, more) = match *name {
+            "1-killed" => (&target[..], json!({"signal": [9, problem]})),
+            // A compiler can end itself, by a failed assertion for example. The bundle causes that.
+            "2-aborts" => (&target[..], json!({"signal": [6, setup.root]})),
+            "4-empty" => (&[][..], json!({})),
+            _ => (&target[..], json!({})),
+        };
+        setup.stage(name, target, runtime, more);
+    }
+    let db = rusqlite::Connection::open(setup.root.join("atlas.db")).unwrap();
+    let set_code = |code: &[u8]| {
+        db.execute(
+            "UPDATE bytecodes SET bytecode_zstd = ?1 WHERE codehash = ?2",
+            (code, keccak256_hex(&targets[3])),
+        )
+        .unwrap()
+    };
+    let staged = |details: &[RejectedBundle]| -> Vec<String> {
+        let stem = |r: &RejectedBundle| Path::new(&r.path).file_stem().unwrap().to_owned();
+        let names = details.iter().map(|r| stem(r).into_string().unwrap());
+        names.collect()
+    };
+
+    let stored = zstd::stream::encode_all(&targets[3][..], 3).unwrap();
+    for jobs in [1, 6] {
+        let out = format!("{jobs}");
+        fs::write(&problem, "").unwrap();
+        assert_eq!(set_code(&stored[..stored.len() - 3]), 1);
+        let summary = setup.promote(&out, jobs, Duration::MAX).unwrap();
+        assert_eq!(staged(&summary.rejected_details), ["2-aborts", "4-empty"]);
+        assert_eq!(
+            staged(&summary.not_checked_details),
+            ["1-killed", "3-damaged"]
+        );
+        assert_eq!((summary.bundles_accepted, summary.bundles_rejected), (2, 2));
+        assert_eq!(summary.bundles_not_checked, 2);
+        let reasons = summary.not_checked_details.iter().map(|r| &r.reason);
+        for (reason, cause) in reasons.zip(["SIGKILL", "incomplete frame"]) {
+            assert!(
+                reason.starts_with("could not be checked on this machine: "),
+                "{reason}"
+            );
+            assert!(reason.contains(cause), "{reason}");
+        }
+
+        fs::remove_file(&problem).unwrap();
+        assert_eq!(set_code(&stored), 1);
+        let summary = setup.promote(&out, jobs, Duration::MAX).unwrap();
+        assert_eq!(staged(&summary.rejected_details), ["2-aborts", "4-empty"]);
+        assert_eq!(
+            (summary.bundles_accepted, summary.bundles_not_checked),
+            (2, 0)
+        );
+        assert_eq!(setup.records(&out).len(), 4);
+    }
+}

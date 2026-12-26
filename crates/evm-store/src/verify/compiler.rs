@@ -1,17 +1,28 @@
 //! What the compiler runners share: finding the compiler, running it, and what it returns.
 
 use super::ImmutableRange;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
+use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+
+/// Marks an error that is no fault of the submission: it could not be checked on this machine, now.
+#[derive(Debug)]
+pub(crate) struct HostFault;
+
+impl fmt::Display for HostFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("could not be checked on this machine")
+    }
+}
 
 /// What one compilation may use. The sources are untrusted, and a few lines can ask for more than any
 /// machine has: if every contract creates the two before it, each is 1.6 times as large as the last.
@@ -190,6 +201,19 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Whether something outside killed the compiler. If the machine runs out of memory, the system sends
+/// SIGKILL. A compiler that reaches its own limit fails to allocate, and ends in another way.
+fn was_killed(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    let killed = std::os::unix::process::ExitStatusExt::signal(&status) == Some(9);
+    #[cfg(not(unix))]
+    let killed = {
+        let _ = status;
+        false
+    };
+    killed
+}
+
 /// The command `compiler`, with limited memory where the system supports it.
 fn limited_command(compiler: &Path, limits: Limits) -> Command {
     #[cfg(unix)]
@@ -247,7 +271,7 @@ pub(super) fn run_compiler(
     limits: Limits,
     configure: impl FnOnce(&mut Command),
 ) -> Result<Vec<u8>> {
-    let dir = EmptyDir::new()?;
+    let dir = EmptyDir::new().context(HostFault)?;
     let mut command = limited_command(compiler, limits);
     command.args(options);
     configure(&mut command);
@@ -257,7 +281,8 @@ pub(super) fn run_compiler(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("failed to spawn {name} binary {}", compiler.display()))?;
+        .with_context(|| format!("failed to spawn {name} binary {}", compiler.display()))
+        .context(HostFault)?;
     let mut stdin = child.stdin.take().context("compiler stdin is not piped")?;
     let mut stdout = child
         .stdout
@@ -310,7 +335,11 @@ pub(super) fn run_compiler(
     };
     let status = child
         .wait()
-        .context("failed while waiting for the compiler")?;
+        .context("failed while waiting for the compiler")
+        .context(HostFault)?;
+    if was_killed(status) {
+        return Err(anyhow!("{name} exited with {status}").context(HostFault));
+    }
     if !status.success() {
         bail!(
             "{name} exited with {status}: {}",

@@ -884,3 +884,62 @@ fn progress_show_reads_a_report_from_a_url_but_not_an_endless_one() {
     assert!(server.join().unwrap() < limit);
     let _ = fs::remove_dir_all(&root);
 }
+
+/// An exit code of 0 would tell whoever cleans up `staging/` that every bundle was judged.
+#[cfg(unix)]
+#[test]
+fn promote_fails_after_its_work_if_the_machine_could_not_check_a_bundle() {
+    let root = temp_dir("not_checked");
+    let bundles = root.join("staging/bundles");
+    fs::create_dir_all(&bundles).unwrap();
+    let db = root.join("atlas.db");
+    let code = [0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+    let mut store = AtlasStore::open(&db).unwrap();
+    let codehash = store
+        .upsert_bytecode(&code, None, None, "rpc", None)
+        .unwrap()
+        .codehash;
+    drop(store);
+    let bundle = serde_json::json!({
+        "schema_version": 1, "codehash": codehash, "submitter": "someone", "license": "MIT",
+        "language": "solidity", "compiler": "solc", "compiler_version": "0.8.26",
+        "sources": {"A.sol": "contract A {}"},
+    });
+    fs::write(bundles.join("a.json"), bundle.to_string()).unwrap();
+
+    let promote = |more: &[&str]| {
+        Command::new(cli_bin())
+            .args(["dataset", "promote", "--solc", "true"])
+            .args(more)
+            .arg("--staging")
+            .arg(root.join("staging"))
+            .arg("--segments")
+            .arg(root.join("segments"))
+            .arg("--index")
+            .arg(root.join("index"))
+            .arg("--db")
+            .arg(&db)
+            .env("TMPDIR", root.join("missing"))
+            .output()
+            .unwrap()
+    };
+    let out = promote(&["--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["bundles_not_checked"], 1);
+    assert_eq!(summary["bundles_rejected"], 0);
+    assert!(root.join("index/progress.json").is_file());
+    let message = String::from_utf8(out.stderr).unwrap();
+    for part in [
+        "1 of 1 bundles were neither accepted nor rejected",
+        "a.json",
+        "os error 2",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    let out = promote(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("rejected=0 not_checked=1"), "{text}");
+    let _ = fs::remove_dir_all(&root);
+}

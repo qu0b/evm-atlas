@@ -1,5 +1,5 @@
 use crate::util::print;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use evm_store::AtlasStore;
 use evm_store::dataset::{
     ExportIndexedOptions, PromoteOptions, export_indexed_segment, export_sourcify_refs_segment,
@@ -201,11 +201,12 @@ pub fn run(args: Args) -> Result<()> {
                 format!("{}\n", serde_json::to_string_pretty(&summary)?)
             } else {
                 format!(
-                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={}\n  segments: promoted={} rejected={}\n  manifest: {}\n  progress: {}\n\n{}",
+                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={} not_checked={}\n  segments: promoted={} rejected={}\n  manifest: {}\n  progress: {}\n\n{}",
                     summary.staged_bundles_checked,
                     summary.bundles_accepted,
                     summary.bundles_skipped_duplicate,
                     summary.bundles_rejected,
+                    summary.bundles_not_checked,
                     summary.segments_promoted,
                     summary.segments_rejected,
                     summary.manifest_path,
@@ -213,7 +214,19 @@ pub fn run(args: Args) -> Result<()> {
                     render_progress_summary(&summary.progress)
                 )
             };
-            print(&out)
+            print(&out)?;
+            // Everything else is done by now. Whoever cleans up staging/ after a successful run must
+            // not take these for rejected.
+            if let Some(first) = summary.not_checked_details.first() {
+                bail!(
+                    "{} of {} bundles were neither accepted nor rejected, run this again; the first is {}: {}",
+                    summary.bundles_not_checked,
+                    summary.staged_bundles_checked,
+                    first.path,
+                    first.reason
+                );
+            }
+            Ok(())
         }
     }
 }

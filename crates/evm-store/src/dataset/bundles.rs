@@ -9,10 +9,11 @@ use super::{
 use crate::progress::VerifiedSubmissionRecord;
 use crate::segment::open_staged;
 use crate::verify::{
-    Compilers, SubmissionBundle, VerificationReport, VerificationTier, sha256_hex, shorten,
+    Compilers, HostFault, SubmissionBundle, VerificationReport, VerificationTier, sha256_hex,
+    shorten,
 };
 use crate::{AtlasStore, normalize_hex_lower};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -59,15 +60,46 @@ pub(super) struct Outcome {
     pub accepted: u64,
     pub skipped_duplicate: u64,
     pub rejected: Vec<RejectedBundle>,
+    pub not_checked: Vec<RejectedBundle>,
     pub segments: u64,
+}
+
+/// Why a bundle was not accepted.
+enum Refusal {
+    Rejected(String),
+    /// The submission may be good. The rest of the run goes on, because a bundle can bring this about
+    /// itself, for example by needing more memory than the machine has.
+    NotChecked(String),
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self::Rejected(reason)
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        Self::Rejected(reason.to_string())
+    }
+}
+
+impl From<anyhow::Error> for Refusal {
+    fn from(err: anyhow::Error) -> Self {
+        let reason = format!("{err:#}");
+        if err.is::<HostFault>() {
+            Self::NotChecked(reason)
+        } else {
+            Self::Rejected(reason)
+        }
+    }
 }
 
 /// The result for one file, before it is compared with those of the files before it.
 struct Checked {
     artifact_sha256: Option<String>,
     codehash: Option<String>,
-    /// The error is the reason for a rejection.
-    record: Result<VerifiedSubmissionRecord, String>,
+    record: Result<VerifiedSubmissionRecord, Refusal>,
 }
 
 struct State {
@@ -195,8 +227,12 @@ impl Worker<'_> {
             }
             let record = match checked.record {
                 Ok(record) => record,
-                Err(reason) => {
+                Err(Refusal::Rejected(reason)) => {
                     state.outcome.rejected.push(rejected(path, reason));
+                    continue;
+                }
+                Err(Refusal::NotChecked(reason)) => {
+                    state.outcome.not_checked.push(rejected(path, reason));
                     continue;
                 }
             };
@@ -233,11 +269,11 @@ impl Worker<'_> {
         let mut checked = Checked {
             artifact_sha256: None,
             codehash: None,
-            record: Err(String::new()),
+            record: Err("".into()),
         };
         checked.record = match read_bundle(path) {
             Ok(raw) => self.verify(&raw, &mut checked),
-            Err(err) => Err(format!("read error: {err:#}")),
+            Err(err) => Err(format!("read error: {err:#}").into()),
         };
         checked
     }
@@ -246,7 +282,7 @@ impl Worker<'_> {
         &self,
         raw: &[u8],
         checked: &mut Checked,
-    ) -> Result<VerifiedSubmissionRecord, String> {
+    ) -> Result<VerifiedSubmissionRecord, Refusal> {
         let covered = |checked: &Checked| {
             let (artifact, codehash) = (&checked.artifact_sha256, &checked.codehash);
             if self
@@ -277,17 +313,16 @@ impl Worker<'_> {
             .lock()
             .unwrap()
             .bytecode_by_codehash(&bundle.codehash)
-            .map_err(|err| format!("store lookup failed: {err}"))?
+            .context(HostFault)?
             .ok_or_else(|| format!("target codehash {} not found in store", bundle.codehash))?;
         // Without this, a bug that one bundle triggers would end the promotion of all, on every run.
         // Nothing that the threads share is locked or changed in here.
         let report = catch_unwind(AssertUnwindSafe(|| {
             (self.verify)(&bundle, &target, self.compilers)
         }))
-        .map_err(|panic| format!("bug in the verifier: {}", panic_message(panic.as_ref())))?
-        .map_err(|err| err.to_string())?;
+        .map_err(|panic| format!("bug in the verifier: {}", panic_message(panic.as_ref())))??;
         if !report.accepted {
-            return Err(report.reason);
+            return Err(report.reason.into());
         }
         Ok(VerifiedSubmissionRecord {
             codehash: report.target_codehash,
