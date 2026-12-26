@@ -218,6 +218,8 @@ fn a_copy_of_a_proven_bundle_is_not_compiled() {
 
 fn worker<'a>(files: &'a [PathBuf], compilers: &'a Compilers, segments: &'a Path) -> Worker<'a> {
     Worker {
+        // No test with this worker has a directory that changes.
+        staging: files[0].parent().unwrap(),
         files,
         store: None,
         compilers,
@@ -380,6 +382,7 @@ fn a_bundle_that_makes_the_verifier_panic_is_rejected_alone() {
             fs::create_dir_all(dir).unwrap();
         }
         let outcome = BundleQueue {
+            staging: &setup.root,
             files: &files,
             store: Some(AtlasStore::open(&setup.root.join("atlas.db")).unwrap()),
             compilers: &compilers,
@@ -715,4 +718,52 @@ fn the_bundle_of_an_old_record_is_checked_before_it_is_published() {
         (again.bundles_accepted, again.bundles_skipped_duplicate),
         (0, 1)
     );
+}
+
+/// The files are listed once, and the last one may be read hours later. Until then, whoever can write
+/// to a directory in `staging/` can replace it by a link to one that only the promoter can read.
+#[test]
+fn a_directory_that_becomes_a_link_does_not_show_other_files() {
+    use crate::dataset::staging;
+    use crate::progress::SegmentKind;
+    use crate::segment::promote_segment;
+    use std::os::unix::fs::symlink;
+
+    let x = dispatcher(1);
+    for swapped in ["alice/bundles", "alice"] {
+        let setup = Setup::new("swapped", std::slice::from_ref(&x));
+        let staging = setup.root.join("staging");
+        setup.stage("a", &x, &x, json!({}));
+        let private = setup.root.join("private").join(swapped);
+        for dir in [private.clone(), staging.join("alice/bundles")] {
+            let dir = if dir.ends_with("alice") {
+                dir.join("bundles")
+            } else {
+                dir
+            };
+            fs::create_dir_all(&dir).unwrap();
+            fs::copy(setup.bundle("a"), dir.join("a.json")).unwrap();
+        }
+        fs::remove_file(setup.bundle("a")).unwrap();
+        let files = staging::collect(&staging).unwrap().bundles;
+        assert_eq!(files, [staging.join("alice/bundles/a.json")]);
+
+        fs::rename(staging.join(swapped), setup.root.join("before")).unwrap();
+        symlink(&private, staging.join(swapped)).unwrap();
+        let err = read_bundle(&staging, &files[0]).unwrap_err().to_string();
+        assert!(err.contains("symbolic link"), "{swapped}: {err}");
+        let (kind, dest) = (SegmentKind::Indexed, setup.root.join("dest"));
+        let promoted = promote_segment(&staging, &files[0], kind, &dest, |_| Ok(()));
+        let err = promoted.unwrap().unwrap_err().to_string();
+        assert!(err.contains("symbolic link"), "{swapped}: {err}");
+
+        // The promoter may use a link for the whole directory.
+        fs::remove_file(staging.join(swapped)).unwrap();
+        fs::rename(setup.root.join("before"), staging.join(swapped)).unwrap();
+        let link = setup.root.join("link");
+        symlink("staging", &link).unwrap();
+        let files = staging::collect(&link).unwrap().bundles;
+        assert_eq!(files, [link.join("alice/bundles/a.json")]);
+        read_bundle(&link, &files[0]).unwrap();
+    }
 }

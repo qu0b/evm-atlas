@@ -188,7 +188,7 @@ fn verification_promotion_and_rollup_refuse_the_same_rows() {
         let before = dest.names();
 
         let verified = read_segment(&path, kind, |_| {});
-        let promoted = promote_segment(&path, kind, &dest.0, |_| Ok(())).unwrap();
+        let promoted = promote_segment(&dir.0, &path, kind, &dest.0, |_| Ok(())).unwrap();
         let mut inputs = [vec![], vec![], vec![]];
         inputs[kind as usize] = vec![path];
         let rolled_up = rollup_segments(&inputs[0], &inputs[1], &inputs[2], 1);
@@ -385,17 +385,25 @@ fn promotion_repairs_a_segment_that_an_earlier_run_left_incomplete() {
     let name = format!("{}.ndjson.zst", sha256_hex(&packed));
     dest.file(&name, &packed[..packed.len() / 2]);
 
-    promote_segment(&staged, SegmentKind::Indexed, &dest.0, |_| Ok(()))
-        .unwrap()
-        .unwrap();
+    promote_segment(&staging.0, &staged, SegmentKind::Indexed, &dest.0, |_| {
+        Ok(())
+    })
+    .unwrap()
+    .unwrap();
     assert_eq!(dest.names(), std::slice::from_ref(&name));
     assert_eq!(fs::read(dest.0.join(&name)).unwrap(), packed);
 
     // The same rows without compression.
     let plain = staging.file("a.ndjson", &ndjson(30));
-    let entry = promote_segment(&plain, SegmentKind::Indexed, &dest.0, |_| Ok(()))
-        .unwrap()
-        .unwrap();
+    let entry = promote_segment(
+        &staging.0,
+        &plain,
+        SegmentKind::Indexed,
+        &dest.0,
+        |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(verify(Path::new(&entry.path)).unwrap(), entry);
     assert_eq!(entry.content_sha256, sha256_hex(&ndjson(30)));
 }
@@ -459,7 +467,7 @@ fn staged_links_and_special_files_are_listed_but_never_opened() {
     let _socket = UnixListener::bind(staged.join("socket.ndjson")).unwrap();
 
     let files = collect_staged_files(&staged, is_segment_name).unwrap();
-    let (good, bad): (Vec<_>, Vec<_>) = files.iter().partition(|f| open_staged(f).is_ok());
+    let (good, bad): (Vec<_>, Vec<_>) = files.iter().partition(|f| open_staged(&staged, f).is_ok());
     let names = |files: Vec<&PathBuf>| -> Vec<String> {
         let name = |f: &PathBuf| f.strip_prefix(&staged).unwrap().display().to_string();
         files.into_iter().map(name).collect()
@@ -495,7 +503,7 @@ fn staged_links_and_special_files_are_listed_but_never_opened() {
     assert!(made.unwrap().success());
     let files = collect_staged_files(&deep, is_segment_name).unwrap();
     assert_eq!(files.len(), 2);
-    assert!(open_staged(&files[0]).is_err());
+    assert!(open_staged(&deep, &files[0]).is_err());
     assert_eq!(files[1], deep.join("good.ndjson"));
     assert!(collect_segment_files(std::slice::from_ref(&deep)).is_err());
 
@@ -506,7 +514,7 @@ fn staged_links_and_special_files_are_listed_but_never_opened() {
         collect_staged_files(&link, is_segment_name).unwrap(),
         std::slice::from_ref(&link)
     );
-    assert!(open_staged(&link).is_err());
+    assert!(open_staged(root, &link).is_err());
     assert!(
         collect_staged_files(&root.join("missing"), is_segment_name)
             .unwrap()
@@ -547,7 +555,7 @@ fn nothing_is_copied_before_the_staged_segment_passed_every_check() {
         let file = File::options().write(true).open(&staged).unwrap();
         file.set_len(1 << 30).unwrap();
         let dest = staging.0.join("dest");
-        let err = promote_segment(&staged, SegmentKind::Indexed, &dest, |_| Ok(()))
+        let err = promote_segment(&staging.0, &staged, SegmentKind::Indexed, &dest, |_| Ok(()))
             .unwrap()
             .unwrap_err();
         assert!(format!("{err:#}").contains(reason), "{name}: {err:#}");
@@ -571,7 +579,7 @@ fn unusual_but_honest_compression_is_accepted() {
     assert!(packed.len() < ndjson(500).len());
     let staged = dir.file("a.ndjson.zst", &packed);
     let dest = dir.0.join("dest");
-    let entry = promote_segment(&staged, SegmentKind::Indexed, &dest, |_| Ok(()))
+    let entry = promote_segment(&dir.0, &staged, SegmentKind::Indexed, &dest, |_| Ok(()))
         .unwrap()
         .unwrap();
     assert_eq!(entry.content_sha256, sha256_hex(&ndjson(500)));
@@ -606,9 +614,15 @@ fn only_the_content_of_a_staged_segment_is_published() {
     assert_eq!(exported.content_sha256, sha256_hex(&rows));
     let staged = files.map(|(name, bytes)| staging.file(name, &bytes));
     for staged in staged.iter().chain([&PathBuf::from(&exported.path)]) {
-        let entry = promote_segment(staged, SegmentKind::Indexed, &dest.0, |_| Ok(()))
-            .unwrap()
-            .unwrap();
+        let entry = promote_segment(
+            &staging.0,
+            staged,
+            SegmentKind::Indexed,
+            &dest.0,
+            |_| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(entry.sha256, exported.sha256, "{}", staged.display());
     }
     let name = format!("{}.ndjson.zst", exported.sha256);
