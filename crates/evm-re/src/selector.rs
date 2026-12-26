@@ -1,8 +1,19 @@
 use crate::cfa::{CfaResult, run_rc_cfa};
-use crate::cfg::{ControlFlowGraph, EdgeKind};
+use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod dispatcher;
+mod events;
+mod word;
+
+use dispatcher::{Body, Dispatcher, Entry, Jumpdests, Unfollowed};
+
+/// CFA states explored per function whose paths could not all be followed. These functions share the
+/// budget of the contract evenly, so the work stays bounded however many there are.
+const MAX_FUNCTION_STATES: usize = 16_384;
+const MAX_CONTRACT_STATES: usize = 1 << 19;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -43,7 +54,9 @@ pub struct EventTopic {
 pub struct DispatchAnalysis {
     pub functions: Vec<FunctionEntry>,
     pub events: Vec<EventTopic>,
+    /// True if a call matching no recovered selector can do something other than revert.
     pub has_fallback_or_receive: bool,
+    /// Blocks whose outgoing edge depends on the selector.
     pub dispatcher_blocks: Vec<usize>,
     #[serde(default)]
     pub resolved_dynamic_jump_blocks: usize,
@@ -51,161 +64,25 @@ pub struct DispatchAnalysis {
     pub cfa_states_explored: usize,
 }
 
-/// Walk the dispatcher subgraph from PC 0 to recover function selectors, entry PCs, and mutability,
-/// and scan all blocks for static `LOG1`..`LOG4` event topic0 hashes.
+/// Evaluate the dispatcher from PC 0 to recover function selectors, entry PCs, and mutability, and
+/// collect the constant topic0 of every `LOG1`..`LOG4` the contract may execute.
 pub fn analyze_dispatch_and_events(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
 ) -> DispatchAnalysis {
-    let mut selector_entries: BTreeMap<[u8; 4], usize> = BTreeMap::new();
-    let mut visited_dispatch = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    let mut has_fallback_or_receive = false;
-
-    if cfg.blocks.contains_key(&0) {
-        visited_dispatch.insert(0usize);
-        queue.push_back(0usize);
-    }
-
-    // Track whether we have seen calldata selector extraction (CALLDATALOAD / SHR 0xe0 / DIV 2**224).
-    let mut saw_selector_extract = false;
-
-    while let Some(block_pc) = queue.pop_front() {
-        if visited_dispatch.len() > 2048 {
-            break;
-        }
-        let Some(block) = cfg.blocks.get(&block_pc) else {
-            continue;
-        };
-        let b_insns = &insns[block.insn_start..block.insn_end];
-
-        // Detect selector extraction (`CALLDATALOAD` followed by `SHR` or `DIV` or `AND`).
-        if b_insns.iter().any(|i| i.opcode.byte == 0x35) {
-            saw_selector_extract = true;
-        }
-
-        // Detect CALLDATASIZE < 4 branch -> fallback / receive candidate.
-        if b_insns.iter().any(|i| i.opcode.byte == 0x36)
-            && b_insns
-                .iter()
-                .any(|i| i.opcode.byte == 0x10 || i.opcode.byte == 0x15)
-        {
-            for edge in &block.edges {
-                if edge.kind == EdgeKind::ConditionalJumpTrue
-                    && let Some(target_blk) = cfg.blocks.get(&edge.target_pc)
-                    && !target_blk.ends_with_revert
-                {
-                    has_fallback_or_receive = true;
-                }
-            }
-        }
-
-        // Classify this block's terminal comparison if it ends with JUMPI.
-        let last = b_insns.last();
-        if let Some(last_insn) = last {
-            if last_insn.opcode.byte == 0x57 {
-                // Constant-true Vyper skip-over-internal-functions jump:
-                // `PUSH1 0x00 / PUSH0; ISZERO; PUSH <target>; JUMPI`
-                if is_const_true_jumpi(b_insns) {
-                    if let Some(edge) = block
-                        .edges
-                        .iter()
-                        .find(|e| e.kind == EdgeKind::ConditionalJumpTrue)
-                        && cfg.blocks.contains_key(&edge.target_pc)
-                        && visited_dispatch.insert(edge.target_pc)
-                    {
-                        queue.push_back(edge.target_pc);
-                    }
-                    continue;
-                }
-
-                // JUMPI
-                if let Some(match_info) =
-                    classify_dispatcher_jumpi(b_insns, block, saw_selector_extract)
-                {
-                    match match_info {
-                        DispatcherBranch::SelectorEq {
-                            selector,
-                            body_pc,
-                            next_dispatch_pc,
-                        } => {
-                            selector_entries.entry(selector).or_insert(body_pc);
-                            if let Some(next_pc) = next_dispatch_pc
-                                && cfg.blocks.contains_key(&next_pc)
-                                && visited_dispatch.insert(next_pc)
-                            {
-                                queue.push_back(next_pc);
-                            }
-                            continue;
-                        }
-                        DispatcherBranch::BinaryPivot { true_pc, false_pc } => {
-                            for pc in [true_pc, false_pc].into_iter().flatten() {
-                                if cfg.blocks.contains_key(&pc) && visited_dispatch.insert(pc) {
-                                    queue.push_back(pc);
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                }
-
-                // Non-selector guard in preamble (e.g., CALLDATASIZE < 4):
-                // Follow false (fallthrough) branch into the selector table, and also follow
-                // jump target only if we haven't seen selector extraction yet (e.g. JUMPI to dispatch table).
-                for edge in &block.edges {
-                    match edge.kind {
-                        EdgeKind::ConditionalJumpFalse => {
-                            if cfg.blocks.contains_key(&edge.target_pc)
-                                && visited_dispatch.insert(edge.target_pc)
-                            {
-                                queue.push_back(edge.target_pc);
-                            }
-                        }
-                        EdgeKind::ConditionalJumpTrue if !saw_selector_extract => {
-                            if let Some(target_blk) = cfg.blocks.get(&edge.target_pc)
-                                && !target_blk.ends_with_revert
-                                && visited_dispatch.insert(edge.target_pc)
-                            {
-                                queue.push_back(edge.target_pc);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            } else if last_insn.opcode.byte == 0x56 || !last_insn.opcode.is_terminator {
-                // Unconditional JUMP or Fallthrough within dispatcher preamble
-                for edge in &block.edges {
-                    if cfg.blocks.contains_key(&edge.target_pc)
-                        && visited_dispatch.insert(edge.target_pc)
-                    {
-                        queue.push_back(edge.target_pc);
-                    }
-                }
-            }
-        }
-    }
+    let code = dispatcher::assemble(insns);
+    let dispatcher = dispatcher::walk(&code, insns, cfg);
 
     // Run Stage 3A RC-CFA to resolve dynamic jumps, global/dominating CALLVALUE guards,
     // and cross-block LOG1..LOG4 topic0 values!
-    let entry_pcs: Vec<usize> = selector_entries.values().copied().collect();
-    let cfa = run_rc_cfa(insns, cfg, &entry_pcs);
+    let entry_pcs: Vec<usize> = dispatcher.entries.values().map(|e| e.pc).collect();
+    let runnable = events::runnable_blocks(insns, cfg, &entry_pcs);
+    let roots: Vec<usize> = entry_pcs.iter().chain(&runnable).copied().collect();
+    let cfa = run_rc_cfa(insns, cfg, &roots);
 
-    // Build FunctionEntry list with RC-CFA-backed mutability inference.
-    let mut functions = Vec::with_capacity(selector_entries.len());
-    for (sel, entry_pc) in selector_entries {
-        let (mutability, has_nonpayable_guard, reachable_blocks, has_dynamic_jumps) =
-            infer_function_mutability(insns, cfg, &cfa, entry_pc);
-        functions.push(FunctionEntry {
-            selector: format!("0x{}", hex::encode(sel)),
-            entry_pc,
-            mutability,
-            has_nonpayable_guard,
-            reachable_blocks,
-            has_dynamic_jumps,
-        });
-    }
+    let functions = describe_functions(&code, insns, cfg, &cfa, &dispatcher);
 
-    // Merge RC-CFA inter-block LOG topic0s (primary) with local window fallback.
+    // RC-CFA follows topics across blocks. If it ran out of states, the rest is read block by block.
     let mut seen_topics = BTreeSet::new();
     let mut events = Vec::new();
     for ev in &cfa.resolved_log_topics {
@@ -217,7 +94,7 @@ pub fn analyze_dispatch_and_events(
             });
         }
     }
-    for ev in extract_event_topics(insns) {
+    for ev in events::topics_within_blocks(insns, cfg, &runnable) {
         if seen_topics.insert(ev.topic0.clone()) {
             events.push(ev);
         }
@@ -226,335 +103,291 @@ pub fn analyze_dispatch_and_events(
     DispatchAnalysis {
         functions,
         events,
-        has_fallback_or_receive,
-        dispatcher_blocks: visited_dispatch.into_iter().collect(),
+        has_fallback_or_receive: dispatcher.accepts_unmatched_calls,
+        dispatcher_blocks: (dispatcher.blocks.union(&dispatcher.source_blocks))
+            .copied()
+            .collect(),
         resolved_dynamic_jump_blocks: cfa.resolved_dynamic_edges.len(),
         cfa_states_explored: cfa.states_explored,
     }
 }
 
-enum DispatcherBranch {
-    SelectorEq {
-        selector: [u8; 4],
-        body_pc: usize,
-        next_dispatch_pc: Option<usize>,
-    },
-    BinaryPivot {
-        true_pc: Option<usize>,
-        false_pc: Option<usize>,
-    },
-}
-
-/// Detect `PUSH0 / PUSH1 0x00; ISZERO; PUSH <dst>; JUMPI` (Vyper 0.2.x constant-true jump over helpers).
-fn is_const_true_jumpi(b_insns: &[Instruction]) -> bool {
-    let n = b_insns.len();
-    if n < 4 {
-        return false;
-    }
-    b_insns[n - 1].opcode.byte == 0x57
-        && b_insns[n - 2].opcode.is_push()
-        && b_insns[n - 3].opcode.byte == 0x15
-        && b_insns[n - 4].opcode.is_push()
-        && b_insns[n - 4].imm_as_u64() == Some(0)
-}
-
-/// Inspect the tail of a basic block ending in `JUMPI` to see if it is:
-/// - `PUSH1..4 <sel>`, `EQ` (or `XOR`/`SUB` + optional `ISZERO`), [`ISZERO`], `PUSH <dst>`, `JUMPI`
-/// - `DUP1`, `ISZERO`, `PUSH <dst>`, `JUMPI` (mined `0x00000000` zero-selector optimization)
-/// - `PUSH1..4 <pivot>`, `GT`/`LT`, `PUSH <dst>`, `JUMPI`
-fn classify_dispatcher_jumpi(
-    b_insns: &[Instruction],
-    block: &crate::cfg::BasicBlock,
-    saw_selector_extract: bool,
-) -> Option<DispatcherBranch> {
-    if b_insns.len() < 4 {
-        return None;
-    }
-    let true_pc = block
-        .edges
-        .iter()
-        .find(|e| e.kind == EdgeKind::ConditionalJumpTrue)
-        .map(|e| e.target_pc);
-    let false_pc = block
-        .edges
-        .iter()
-        .find(|e| e.kind == EdgeKind::ConditionalJumpFalse)
-        .map(|e| e.target_pc);
-
-    // Last instruction is JUMPI (idx = len - 1), preceded by PUSH <target> (idx = len - 2).
-    let n = b_insns.len();
-    if !b_insns[n - 2].opcode.is_push() {
-        return None;
-    }
-
-    // Mined zero selector (`0x00000000`): `DUP1; ISZERO; PUSH <body_pc>; JUMPI` after selector extraction.
-    if saw_selector_extract
-        && b_insns[n - 3].opcode.byte == 0x15
-        && b_insns[n - 4].opcode.byte == 0x80
-        && let Some(body_pc) = true_pc
-    {
-        return Some(DispatcherBranch::SelectorEq {
-            selector: [0, 0, 0, 0],
-            body_pc,
-            next_dispatch_pc: false_pc,
-        });
-    }
-
-    let mut cmp_idx = n - 3;
-    let mut inverted = false;
-    // Handle `EQ; ISZERO; PUSH <next>; JUMPI` (via-ir / Vyper / inverted branch)
-    if b_insns[cmp_idx].opcode.byte == 0x15 {
-        inverted = true;
-        if cmp_idx == 0 {
-            return None;
-        }
-        cmp_idx -= 1;
-    }
-
-    let cmp_byte = b_insns[cmp_idx].opcode.byte;
-    let sel_opt = find_nearby_selector_push(b_insns, cmp_idx);
-
-    match cmp_byte {
-        0x14 => {
-            // EQ
-            let selector = sel_opt?;
-            if inverted {
-                // If selector != target, jump to next_dispatch; else fall through to body
-                let body_pc = false_pc?;
-                Some(DispatcherBranch::SelectorEq {
-                    selector,
-                    body_pc,
-                    next_dispatch_pc: true_pc,
-                })
-            } else {
-                // If selector == target, jump to body; else fall through to next_dispatch
-                let body_pc = true_pc?;
-                Some(DispatcherBranch::SelectorEq {
-                    selector,
-                    body_pc,
-                    next_dispatch_pc: false_pc,
-                })
-            }
-        }
-        0x18 | 0x03 => {
-            // XOR/SUB:
-            // - With ISZERO (`inverted == true`): zero => equal => jump to `true_pc` (body)
-            // - Without ISZERO (`inverted == false`): non-zero => not equal => jump to `true_pc` (next/revert), fall through to `false_pc` (body)
-            let selector = sel_opt?;
-            if inverted {
-                let body_pc = true_pc?;
-                Some(DispatcherBranch::SelectorEq {
-                    selector,
-                    body_pc,
-                    next_dispatch_pc: false_pc,
-                })
-            } else {
-                let body_pc = false_pc?;
-                Some(DispatcherBranch::SelectorEq {
-                    selector,
-                    body_pc,
-                    next_dispatch_pc: true_pc,
-                })
-            }
-        }
-        0x10 | 0x11 => {
-            // LT or GT binary-search pivot in dispatcher
-            if sel_opt.is_some() {
-                Some(DispatcherBranch::BinaryPivot { true_pc, false_pc })
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn find_nearby_selector_push(b_insns: &[Instruction], cmp_idx: usize) -> Option<[u8; 4]> {
-    let start = cmp_idx.saturating_sub(4);
-    // Avoid mistaking `CALLDATASIZE < 4` (`PUSH1 0x04; CALLDATASIZE; LT`) for a selector pivot.
-    if b_insns[start..cmp_idx]
-        .iter()
-        .any(|i| i.opcode.byte == 0x36)
-    {
-        return None;
-    }
-
-    let mut idx = cmp_idx;
-    while idx > start {
-        idx -= 1;
-        let insn = &b_insns[idx];
-        // Skip Vyper's `PUSH1 0x00 / PUSH0; MLOAD` (loads the 4-byte selector from scratch memory 0x00).
-        if insn.opcode.byte == 0x51 && idx > start && b_insns[idx - 1].opcode.is_push() {
-            idx -= 1;
-            continue;
-        }
-        if (0x60..=0x63).contains(&insn.opcode.byte) {
-            return insn.imm_as_selector4();
-        }
-        if insn.opcode.byte == 0x5f {
-            return Some([0, 0, 0, 0]);
-        }
-    }
-    None
-}
-
-/// Infer mutability for a function entrypoint using RC-CFA global/dominating `CALLVALUE == 0`
-/// guards, bounded prologue guard scanning (handling Vyper `@nonreentrant` decorators),
-/// and resolved-CFG reachability across dynamic return `JUMP`s.
-fn infer_function_mutability(
+/// Infer the mutability of every function from the call-value check seen while dispatching (decisive
+/// for jump tables), RC-CFA global/dominating `CALLVALUE == 0` guards, evaluation of the function with
+/// a nonzero call value, and everything that the function can run.
+fn describe_functions(
+    code: &[u8],
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     cfa: &CfaResult,
-    entry_pc: usize,
-) -> (Mutability, bool, usize, bool) {
-    let has_nonpayable_guard = cfa.callvalue_guarded_blocks.contains(&entry_pc)
-        || detect_nonpayable_guard(insns, cfg, entry_pc);
-    let (reachable, has_unresolved_dynamic_jumps) =
-        CfaResult::reachable_from_context_sensitive(insns, cfg, entry_pc, 2_048);
-    let mut modifies_state = false;
-    let mut reads_state = false;
-
-    for &pc in &reachable {
-        let Some(blk) = cfg.blocks.get(&pc) else {
-            continue;
-        };
-        for insn in &insns[blk.insn_start..blk.insn_end] {
-            if insn.opcode.is_state_modifying {
-                modifies_state = true;
-            }
-            if insn.opcode.is_state_reading {
-                reads_state = true;
-            }
+    dispatcher: &Dispatcher,
+) -> Vec<FunctionEntry> {
+    let vyper = compares_selectors_like_vyper(insns, cfg, &dispatcher.blocks);
+    let library = dispatcher::is_solidity_library(insns, cfg);
+    let effects_of = |blk: &BasicBlock, builtin_calls: &BTreeSet<usize>| {
+        let block = &insns[blk.insn_start..blk.insn_end];
+        let (writes, reads) = dispatcher::state_access(block, builtin_calls);
+        Effects {
+            writes,
+            reads: reads || reads_immutable(block, code.len(), vyper),
         }
-    }
-
-    let mutability = if !has_nonpayable_guard {
-        Mutability::Payable
-    } else if modifies_state {
-        Mutability::Nonpayable
-    } else if reads_state || has_unresolved_dynamic_jumps {
-        Mutability::View
-    } else {
-        Mutability::Pure
     };
+    let effects: BTreeMap<usize, Effects> = (cfg.blocks.iter())
+        .map(|(pc, blk)| (*pc, effects_of(blk, &BTreeSet::new())))
+        .collect();
 
-    (
-        mutability,
-        has_nonpayable_guard,
-        reachable.len(),
-        has_unresolved_dynamic_jumps,
-    )
-}
+    let mut limits = dispatcher::Limits::default();
+    let guards: Vec<bool> = (dispatcher.entries.values())
+        .map(|entry| {
+            entry.value_rejected
+                || !entry.from_table
+                    && (cfa.callvalue_guarded_blocks.contains(&entry.pc)
+                        || dispatcher::rejects_value(code, insns, cfg, entry.pc, &mut limits))
+        })
+        .collect();
 
-/// Check whether the function prologue (up to 4 non-reverting hops from `entry_pc`, handling
-/// trampolines and Vyper `@nonreentrant` pre-checks) enforces a `CALLVALUE` revert guard.
-fn detect_nonpayable_guard(insns: &[Instruction], cfg: &ControlFlowGraph, entry_pc: usize) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(entry_pc);
-    queue.push_back((entry_pc, 0usize));
-
-    while let Some((pc, depth)) = queue.pop_front() {
-        let Some(blk) = cfg.blocks.get(&pc) else {
-            continue;
-        };
-        if block_has_callvalue_guard(insns, cfg, blk) {
-            return true;
-        }
-        if depth >= 4 {
-            continue;
-        }
-        // Only follow straight-line/guard-pass edges (not into state writes or revert sinks).
-        let writes_state = insns[blk.insn_start..blk.insn_end]
-            .iter()
-            .any(|i| matches!(i.opcode.byte, 0xa0..=0xa4 | 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xff));
-        if writes_state {
-            continue;
-        }
-        for edge in &blk.edges {
-            if let Some(next_blk) = cfg.blocks.get(&edge.target_pc)
-                && !next_blk.ends_with_revert
-                && visited.insert(edge.target_pc)
-            {
-                queue.push_back((edge.target_pc, depth + 1));
+    let explored = |body: Body| Explored {
+        effects: (body.blocks.iter().filter_map(|pc| cfg.blocks.get(pc)))
+            .map(|blk| {
+                let mut calls = body.builtin_calls.range(blk.start_pc..blk.end_pc);
+                match calls.next() {
+                    Some(_) => effects_of(blk, &body.builtin_calls),
+                    None => effects[&blk.start_pc],
+                }
+            })
+            .fold(Effects::default(), Effects::or),
+        blocks: body.blocks.len(),
+        has_unresolved_jumps: false,
+    };
+    let mut bodies: Vec<Result<Explored, Unfollowed>> = (0..dispatcher.entries.len())
+        .map(|_| Err(Unfollowed::OutOfWork))
+        .collect();
+    let jumpdests = Jumpdests::new(insns, cfg);
+    for max_work in dispatcher::BODY_WORK_LIMITS {
+        for (entry, body) in dispatcher.entries.values().zip(&mut bodies) {
+            if matches!(body, Err(Unfollowed::OutOfWork)) {
+                let (pc, limits) = (entry.pc, &mut limits);
+                *body = dispatcher::follow_all_paths(insns, cfg, &jumpdests, pc, max_work, limits)
+                    .map(explored);
             }
         }
     }
-    false
+
+    let unfinished = bodies.iter().filter(|body| body.is_err()).count();
+    let behind = if unfinished > 0 {
+        effects_behind(insns, cfg, &effects)
+    } else {
+        BTreeMap::new()
+    };
+    let max_states = (MAX_CONTRACT_STATES / unfinished.max(1)).min(MAX_FUNCTION_STATES);
+
+    (dispatcher.entries.iter().zip(guards).zip(bodies))
+        .map(|(((selector, entry), has_nonpayable_guard), body)| {
+            let body = body.unwrap_or_else(|unfollowed| {
+                let mut body = explore(insns, cfg, entry, max_states, &behind);
+                body.effects.writes |= unfollowed == Unfollowed::StoredJump;
+                body
+            });
+            let effects = body.effects.or(entry.before);
+            // A library cannot declare `payable`, so solc emits no call-value check for it.
+            let mutability = if !has_nonpayable_guard && !library {
+                Mutability::Payable
+            } else if effects.writes {
+                Mutability::Nonpayable
+            } else if effects.reads {
+                Mutability::View
+            } else {
+                Mutability::Pure
+            };
+            FunctionEntry {
+                selector: format!("0x{}", hex::encode(selector)),
+                entry_pc: entry.pc,
+                mutability,
+                has_nonpayable_guard,
+                reachable_blocks: body.blocks,
+                has_dynamic_jumps: body.has_unresolved_jumps,
+            }
+        })
+        .collect()
 }
 
-fn block_has_callvalue_guard(
+/// What some code does with chain state. Reading an immutable counts, because it requires `view`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+struct Effects {
+    writes: bool,
+    reads: bool,
+}
+
+impl Effects {
+    fn or(self, other: Self) -> Self {
+        Self {
+            writes: self.writes || other.writes,
+            reads: self.reads || other.reads,
+        }
+    }
+}
+
+/// What a function can run.
+struct Explored {
+    effects: Effects,
+    blocks: usize,
+    has_unresolved_jumps: bool,
+}
+
+/// Explore a function whose paths cannot all be followed.
+fn explore(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
-    blk: &crate::cfg::BasicBlock,
+    entry: &Entry,
+    max_states: usize,
+    behind: &BTreeMap<usize, Effects>,
+) -> Explored {
+    let (reachable, unresolved) =
+        CfaResult::reachable_from_context_sensitive(insns, cfg, entry.pc, max_states);
+    let mut effects = (reachable.iter())
+        .filter_map(|pc| behind.get(pc).copied())
+        .fold(Effects::default(), Effects::or);
+    // Unexplored code may write, so `view` would be a claim without evidence.
+    effects.writes |= reachable.len() >= max_states
+        || stopped_early(cfg, &reachable)
+        || entry.in_source && unresolved;
+    effects.reads |= unresolved;
+    Explored {
+        effects,
+        blocks: reachable.len(),
+        has_unresolved_jumps: unresolved,
+    }
+}
+
+/// The effects of each block and of everything that may run after it, whether or not exploration
+/// enters it: the side of a branch or the target of a jump that is dropped when the states run out,
+/// and everything behind a jump with an unknown target.
+///
+/// The caller has to handle a pointer that was read from storage.
+fn effects_behind(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    effects: &BTreeMap<usize, Effects>,
+) -> BTreeMap<usize, Effects> {
+    let mut before: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (pc, blk) in &cfg.blocks {
+        for next in may_run_next(insns, cfg, blk) {
+            before.entry(next).or_default().push(*pc);
+        }
+    }
+    let mut behind = effects.clone();
+    let mut work: Vec<usize> = effects.keys().copied().collect();
+    while let Some(pc) = work.pop() {
+        let Some(after) = behind.get(&pc).copied() else {
+            continue;
+        };
+        for previous in before.get(&pc).into_iter().flatten() {
+            let known = behind.entry(*previous).or_default();
+            let joined = known.or(after);
+            if *known != joined {
+                *known = joined;
+                work.push(*previous);
+            }
+        }
+    }
+    behind
+}
+
+/// Where the jumps of a block lead, and where a later one may go because of it.
+///
+/// A computed jump can only land where some code pointed it. Compilers write a return address in the
+/// caller, as a literal as wide as code addresses are, in the low bytes of a solc function pointer,
+/// or as `n + PC` in Vyper before 0.3.
+fn may_run_next(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    blk: &BasicBlock,
+) -> impl Iterator<Item = usize> {
+    let block = &insns[blk.insn_start..blk.insn_end];
+    let written = written_addresses(block, address_width(insns));
+    let written = written.filter(|pc| cfg.valid_jumpdests.contains(pc));
+    blk.edges.iter().map(|e| e.target_pc).chain(written)
+}
+
+/// The number of bytes that compilers push for an address in this code.
+fn address_width(insns: &[Instruction]) -> usize {
+    1 + usize::from(insns.last().is_some_and(|i| i.pc > 0xff))
+}
+
+/// Constants in `block` that can be the target of a later jump.
+fn written_addresses(
+    block: &[Instruction],
+    address_width: usize,
+) -> impl Iterator<Item = usize> + '_ {
+    let low_bytes = |i: &Instruction| {
+        let low = &i.immediate[i.immediate.len().saturating_sub(4)..];
+        low.iter().fold(0, |n, b| n << 8 | usize::from(*b))
+    };
+    // The next instruction uses these up, as an address in calldata, memory, or storage.
+    let used_up = |next: &Instruction| matches!(next.opcode.byte, 0x35 | 0x50..=0x55);
+    let literals = (0..block.len())
+        .filter(move |&at| block[at].immediate.len() >= address_width)
+        .filter(move |&at| !block.get(at + 1).is_some_and(used_up))
+        .map(move |at| low_bytes(&block[at]));
+    // PUSH n; PC; ADD
+    let relative = block
+        .windows(3)
+        .filter(|w| w[0].opcode.is_push() && w[1].opcode.byte == 0x58 && w[2].opcode.byte == 0x01)
+        .map(move |w| low_bytes(&w[0]) + w[1].pc);
+    literals.chain(relative)
+}
+
+/// Whether exploration ran out of states: it entered a block but none of its successors, although
+/// one of them must run next.
+fn stopped_early(cfg: &ControlFlowGraph, reachable: &BTreeSet<usize>) -> bool {
+    reachable
+        .iter()
+        .filter_map(|pc| cfg.blocks.get(pc))
+        .any(|block| {
+            // A `JUMPI` left with only its fallthrough edge jumps to an invalid destination, which
+            // halts. A dynamic jump is reported as unresolved instead.
+            let must_continue = !block.has_dynamic_jump
+                && (block.edges.iter()).any(|e| e.kind != EdgeKind::ConditionalJumpFalse);
+            must_continue && !(block.edges.iter()).any(|e| reachable.contains(&e.target_pc))
+        })
+}
+
+/// Whether a function body reads a value fixed at deployment. solc and Vyper >=0.4 require `view` for
+/// that. solc exempts immutables declared with a number literal, which look the same here, and older
+/// Vyper accepted `@pure`.
+///
+/// - solc patches immutables into the code. Literals are pushed at their minimal width, so a
+///   `PUSH32` with a leading zero byte is one. An immutable that fills the word is missed.
+/// - Vyper appends immutables to the runtime, behind any metadata, and reads them with `CODECOPY`.
+///   Its function bodies copy nothing else from code, while solc also keeps long constants there.
+fn reads_immutable(block: &[Instruction], code_len: usize, vyper: bool) -> bool {
+    let past_the_code = |src: &Instruction| {
+        let offset = src.imm_as_u64().and_then(|n| usize::try_from(n).ok());
+        src.opcode.is_push() && offset.is_some_and(|n| n >= code_len)
+    };
+    block.iter().any(dispatcher::is_patched_immutable)
+        || vyper && block.iter().any(|i| i.opcode.byte == 0x39)
+        || block.windows(3).any(|w| {
+            // PUSH source; PUSH or DUP destination; CODECOPY
+            w[2].opcode.byte == 0x39
+                && (w[1].opcode.is_push() || w[1].opcode.is_dup())
+                && past_the_code(&w[0])
+        })
+}
+
+/// Vyper tests `selector ^ constant`, unless its optimizer is off; solc uses `EQ` or `SUB`.
+fn compares_selectors_like_vyper(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    dispatcher: &BTreeSet<usize>,
 ) -> bool {
-    let slice = &insns[blk.insn_start..blk.insn_end];
-    let has_callvalue = slice.iter().any(|i| i.opcode.byte == 0x34);
-    if !has_callvalue {
-        return false;
-    }
-    let has_jumpi = slice.last().is_some_and(|i| i.opcode.byte == 0x57);
-    if !has_jumpi {
-        return false;
-    }
-    // Check if either branch goes straight to a reverting block (directly or via 1-hop jump).
-    blk.edges.iter().any(|e| {
-        cfg.blocks.get(&e.target_pc).is_some_and(|t| {
-            t.ends_with_revert
-                || (t.edges.len() == 1
-                    && t.edges[0].kind == EdgeKind::Jump
-                    && cfg
-                        .blocks
-                        .get(&t.edges[0].target_pc)
-                        .is_some_and(|tt| tt.ends_with_revert))
+    dispatcher.iter().any(|pc| {
+        cfg.blocks.get(pc).is_some_and(|blk| {
+            insns[blk.insn_start..blk.insn_end]
+                .iter()
+                .any(|i| i.opcode.byte == 0x18)
         })
     })
-}
-
-/// Extract static 32-byte event topic0 constants feeding `LOG1`..`LOG4`.
-fn extract_event_topics(insns: &[Instruction]) -> Vec<EventTopic> {
-    let mut seen = BTreeSet::new();
-    let mut events = Vec::new();
-
-    for (idx, insn) in insns.iter().enumerate() {
-        let byte = insn.opcode.byte;
-        if !(0xa1..=0xa4).contains(&byte) {
-            continue;
-        }
-        let log_arity = byte - 0xa0;
-        // Scan backward within a small local window for PUSH32 topic0 constants.
-        // In Solidity, topic0 is typically pushed within ~20 instructions before LOGn.
-        let window_start = idx.saturating_sub(24);
-        for prev in insns[window_start..idx].iter().rev() {
-            // Stop at basic-block boundary
-            if prev.opcode.is_terminator || prev.opcode.byte == 0x5b {
-                break;
-            }
-            if prev.opcode.byte == 0x7f && prev.immediate.len() == 32 {
-                // Skip obvious bitmasks (e.g. 0x0000...ffff or 0xffff...0000) and EIP-1967 slots
-                if is_likely_bitmask(&prev.immediate) {
-                    continue;
-                }
-                let topic0 = format!("0x{}", hex::encode(&prev.immediate));
-                if seen.insert(topic0.clone()) {
-                    events.push(EventTopic {
-                        topic0,
-                        log_arity,
-                        pc: insn.pc,
-                    });
-                }
-                break;
-            }
-        }
-    }
-
-    events
-}
-
-fn is_likely_bitmask(bytes: &[u8]) -> bool {
-    let zeros = bytes.iter().filter(|&&b| b == 0x00).count();
-    let ffs = bytes.iter().filter(|&&b| b == 0xff).count();
-    zeros + ffs >= 28
 }
 
 #[cfg(test)]
