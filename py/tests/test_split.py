@@ -25,6 +25,7 @@ from evm_atlas.split import (
     golden_fingerprints,
     interface_fingerprint,
     is_blind,
+    keccak_hex,
     mark_split,
     opcode_skeleton,
     parse_code,
@@ -653,6 +654,36 @@ def test_check_split_cli_exit_code(tmp_path, capsys):
     argv = ["check-split", "--db", str(db), "--against", str(db)]
     assert cli.main(argv) == 1
     assert json.loads(capsys.readouterr().out)["overlaps"]["catalog 1"]["codehash"] == 1
+
+
+def test_check_split_counts_code_that_does_not_have_its_codehash(tmp_path, capsys):
+    db, other = tmp_path / "dev.db", tmp_path / "holdout.db"
+    add_contract(other, 99)
+    codes = [bytes([0x60, n]) + b"\x01" * n for n in range(1, 5)]
+    for n in range(1, 5):
+        add_contract(db, n)
+    conn = sqlite3.connect(db)
+    for n, code in enumerate(codes, 1):
+        conn.execute(
+            "UPDATE bytecodes SET codehash = ? WHERE codehash = ?",
+            (keccak_hex(code), f"0x{n:064x}"),
+        )
+    conn.commit()
+    argv = ["check-split", "--db", str(db), "--against", str(other)]
+    assert cli.main(argv) == 0  # the damaged code of the other catalog is its own problem
+    assert json.loads(capsys.readouterr().out)["damaged"] == 0
+
+    replaced = zstandard.ZstdCompressor().compress(codes[0][:-1] + b"\x02")
+    for codehash, blob in ((codes[0], replaced), (codes[1], b"no zstd frame")):
+        conn.execute(
+            "UPDATE bytecodes SET bytecode_zstd = ? WHERE codehash = ?",
+            (blob, keccak_hex(codehash)),
+        )
+    conn.commit()
+    conn.close()
+    assert cli.main(argv) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert (result["contracts"], result["damaged"], result["disjoint"]) == (4, 2, True)
 
 
 def test_catalog_fingerprints_use_stored_bytecode(tmp_path):

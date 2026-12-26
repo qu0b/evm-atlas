@@ -130,7 +130,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sample.add_argument("--rpc", default=None)
 
     p_check = sub.add_parser(
-        "check-split", help="Exit 1 if a catalog shares contracts or clones with other catalogs"
+        "check-split",
+        help="Exit 1 if a catalog shares contracts or clones with other catalogs, or has damaged code",
     )
     p_check.add_argument("--db", type=Path, required=True)
     p_check.add_argument("--against", type=Path, nargs="+", action="extend", required=True)
@@ -716,7 +717,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "check-split":
         result = check_split(args.db, args.against, args.golden)
         print(json.dumps(result, indent=2))
-        return 0 if result["disjoint"] else 1
+        return 0 if result["disjoint"] and not result["damaged"] else 1
 
     if args.cmd == "compile-rate":
         report = measure_compile_rate(args.db, find_rust_cli(), args.solc, no_sigs=args.no_sigs)

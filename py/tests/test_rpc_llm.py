@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import traceback
 from typing import Any
 
 import httpx
@@ -93,6 +94,67 @@ def test_rpc_retries_exhausted_raises_http_status_error():
 
     assert calls == 3
     assert sleeps == [0.1, 0.2]
+
+
+_KEYED_URL = "https://user:password1@node.example/v2/pathkey123?apikey=querykey1&x=1"
+
+
+@pytest.mark.parametrize("status", [302, 401, 404, 429, 503])
+def test_failed_requests_do_not_show_the_url_of_the_node(status):
+    """The URL usually contains an API key, and error messages end up in logs and issues."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, headers={"location": _KEYED_URL})
+
+    transport = httpx.MockTransport(handler)
+    with ArchiveRpcClient(url=_KEYED_URL, transport=transport, max_retries=0) as client:
+        with pytest.raises(httpx.HTTPStatusError) as excinfo:
+            client.chain_id()
+    assert excinfo.value.response.status_code == status
+    shown = "".join(traceback.format_exception(excinfo.value))
+    assert str(status) in shown and "node.example" not in shown
+
+
+def test_malformed_url_is_not_shown():
+    for url in ("http://node.example:pathkey123/", "http://node.example/pathkey123\n"):
+        with ArchiveRpcClient(url=url, max_retries=0) as client:
+            with pytest.raises(ValueError) as excinfo:
+                client.chain_id()
+        assert "pathkey123" not in "".join(traceback.format_exception(excinfo.value))
+
+
+@pytest.mark.parametrize("answer", ["single", "batch item", "batch refused"])
+def test_errors_from_the_node_do_not_repeat_the_key(answer):
+    text = f"no access to {_KEYED_URL}: pathkey123, querykey1, user:password1, password1 (v2, x)"
+    error = {"code": -32000, "message": text}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = {"jsonrpc": "2.0", "id": 1, "error": error}
+        return httpx.Response(200, json=[body] if answer == "batch item" else body)
+
+    transport = httpx.MockTransport(handler)
+    with ArchiveRpcClient(url=_KEYED_URL, transport=transport) as client:
+        with pytest.raises(RpcError) as excinfo:
+            if answer == "single":
+                client.chain_id()
+            else:
+                client.call_batch([("eth_chainId", [])])
+    hidden = "[REDACTED]"
+    assert excinfo.value.message == (
+        f"no access to {hidden}: {hidden}, {hidden}, {hidden}, {hidden} (v2, x)"
+    )
+    assert excinfo.value.code == -32000
+
+
+def test_urls_without_a_key_hide_nothing_else():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"error": {"code": 3, "message": "v2: execution reverted"}})
+
+    transport = httpx.MockTransport(handler)
+    for url in ("http://127.0.0.1:8545", "http://127.0.0.1:8545/", "http://node.example/v2/"):
+        with ArchiveRpcClient(url=url, transport=transport) as client:
+            with pytest.raises(RpcError, match="v2: execution reverted"):
+                client.chain_id()
 
 
 def test_call_batch_empty_makes_no_request():

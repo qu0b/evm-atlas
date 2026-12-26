@@ -138,6 +138,73 @@ def test_packed_errors_are_chosen_by_the_place_of_the_word(create2):
     assert fronts == {0, 1}
 
 
+def crowded_generator(seed, *, crowded=True, version=(0, 8, 28)):
+    return generated._Generator(
+        random.Random(seed), version, create2=True, rare=True, crowded=crowded
+    )
+
+
+def test_crowded_functions_keep_all_variables_alive():
+    seen = 0
+    for seed in range(40):
+        text = crowded_generator(seed).source()
+        assert "crowd0" not in crowded_generator(seed, crowded=False).source()
+        for line in text.splitlines():
+            if "uint256 crowd0" not in line:
+                continue
+            seen += 1
+            names = re.findall(r"uint256 (crowd\d+) =", line)
+            assert 12 <= len(names) == len(set(names)) <= 24
+            given, used = re.search(
+                r"abi\.encode\((free\d+), 0\).*require\((crowd[^!]*) !=", line
+            ).groups()
+            assert used.split(" ^ ") == names
+            assert line.count(f"abi.encode({given}, ") == len(names)
+            # solc cannot move variables of a function that calls itself.
+            name = re.search(r"function (\w+)\(", line)[1]
+            assert line.count(f"{name}(") == 1
+    assert seen > 10
+
+
+def test_assembly_of_crowded_contracts_keeps_out_of_private_memory():
+    """One block that solc cannot trust is enough for it to keep nothing in memory."""
+    blocks = 0
+    for seed in range(60):
+        text = body_of(crowded_generator(seed).source())
+        for start, code in re.findall(r"assembly ([^{]*)\{(.*?)\} \}", text):
+            if "mstore" not in code:
+                continue
+            blocks += 1
+            assert start == '("memory-safe") '
+            for address in re.findall(r"mstore\((0x\w+),", code):
+                assert int(address, 16) <= 0x24  # so the word ends in front of 0x44, or
+                assert int(address, 16) + 32 <= 0x40 or "revert" in code
+    assert blocks > 50
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        ({"viaIR": True, "optimizer": {"enabled": True}}, True),
+        ({"optimizer": {"enabled": True}}, False),
+        ({"viaIR": True, "optimizer": {"enabled": False}}, False),
+        (
+            {
+                "viaIR": True,
+                "optimizer": {
+                    "enabled": True,
+                    "details": {"yulDetails": {"stackAllocation": False}},
+                },
+            },
+            False,
+        ),
+        ({"viaIR": True, "optimizer": {"enabled": True, "details": {"cse": True}}}, True),
+    ],
+)
+def test_solc_moves_variables_only_with_these_settings(settings, expected):
+    assert generated._moves_variables(settings) is expected
+
+
 def test_packed_errors_need_the_option():
     for seed in range(30):
         assert not generator(seed).packed

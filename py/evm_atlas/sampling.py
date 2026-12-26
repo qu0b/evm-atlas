@@ -319,13 +319,18 @@ def sample_catalog(
 
 
 def check_split(db_path: Path, against: list[Path], golden_dir: Path) -> dict[str, Any]:
-    """Count contracts shared between `db_path` and each other catalog and the golden corpus."""
+    """Count contracts shared between `db_path` and each other catalog and the golden corpus.
+
+    Neither SQLite nor the compressed code has a checksum, so `damaged` counts the contracts in `db_path`
+    whose code does not have their codehash. Scores of such a catalog are about other code.
+    """
     prints = catalog_fingerprints(db_path)
     others: list[tuple[str, Fingerprints]] = [("golden", golden_fingerprints(golden_dir))]
     others += [(f"catalog {n}", catalog_fingerprints(p)) for n, p in enumerate(against, 1)]
     overlaps = {label: prints.overlap(other) for label, other in others}
     return {
         "contracts": len(prints.codehashes),
+        "damaged": prints.damaged,
         "disjoint": not any(any(overlap.values()) for overlap in overlaps.values()),
         "overlaps": overlaps,
     }

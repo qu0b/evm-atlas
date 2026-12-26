@@ -252,7 +252,7 @@ control: `evm-atlas disasm` or `sqlite3` can still open the file, so don't.
 ```bash
 uv run --with duckdb evm-atlas-py sample-catalog --split holdout --db "$HOLDOUT" --exclude-db "$DEV"
 uv run --with duckdb evm-atlas-py sample-catalog --split dev --db "$DEV" --exclude-db "$HOLDOUT"
-uv run evm-atlas-py check-split --db "$HOLDOUT" --against "$DEV"     # exits 1 on any overlap
+uv run evm-atlas-py check-split --db "$HOLDOUT" --against "$DEV"     # exits 1 on any overlap or damaged code
 ```
 
 Draw the splits one after the other. Two runs at the same time cannot exclude what the other one takes: this

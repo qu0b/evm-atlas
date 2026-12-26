@@ -42,6 +42,7 @@ Version = tuple[int, int, int]
 OLDEST_SOLC: Version = (0, 4, 22)
 _SOLC_TIMEOUT_SECONDS = 60
 _MAX_CODE_SIZE = 24_576
+_MEMORY_SAFE = '("memory-safe") '
 _MAX_REJECTED = 200  # in a row. With rare settings, about half of the programs are rejected.
 _LOOSE_MUTABILITY = "can be restricted to"
 _SOURCE, _CONTRACT = "generated.sol", "Generated"
@@ -162,6 +163,13 @@ def rare_settings(rng: random.Random, version: Version) -> dict[str, Any]:
     return settings
 
 
+def _moves_variables(settings: dict[str, Any]) -> bool:
+    """Whether solc can keep variables in memory, instead of failing when the stack is too deep."""
+    optimizer = settings["optimizer"]
+    yul = optimizer.get("details", {}).get("yulDetails", {})
+    return "viaIR" in settings and optimizer["enabled"] and yul.get("stackAllocation", True)
+
+
 def _picks_newer_coder(rng: random.Random, version: Version, settings: dict[str, Any]) -> bool:
     """Choose between the two ABI coders. via-IR and solc 0.9 have only the newer one."""
     is_chosen = rng.random() < (0.8 if version >= (0, 8, 0) else 0.4)
@@ -248,11 +256,14 @@ class _Generator:
         depth: int = 0,
         structured: bool = True,
         rare: bool = False,
+        crowded: bool = False,
     ) -> None:
         self.rng = rng
         self.version = version
         # Whether the ABI coder supports structs and arrays of dynamic types.
         self.structured = structured
+        # Whether some functions have more variables than the stack has room for.
+        self.crowded = crowded
         self.create2 = create2
         self.name = name
         # Contracts that this one deploys, whose creation code it therefore contains.
@@ -266,6 +277,7 @@ class _Generator:
                 depth=depth + 1,
                 structured=structured,
                 rare=rare,
+                crowded=crowded,
             )
             for n in range(rng.choice(_CHILDREN[depth]))
         ]
@@ -583,7 +595,7 @@ class _Generator:
         """Run `code` with the Solidity expressions `words` in `word0`, `word1`, and so on."""
         lines = [f"uint256 word{n} = {word};" for n, word in enumerate(words)]
         is_annotated = self.version >= (0, 8, 13) and self.rng.random() < 0.7
-        dialect = '("memory-safe") ' if is_annotated else ""
+        dialect = _MEMORY_SAFE if is_annotated or self.crowded else ""
         return f"{{ {' '.join(lines)} assembly {dialect}{{ {code} }} }}"
 
     def words(self, signature: _Signature) -> list[str]:
@@ -616,7 +628,8 @@ class _Generator:
             parameters = ", ".join(f"uint256 {name}" for name in names)
             self.loaders[variable.name] = (
                 f"function load_{variable.name}({parameters}) internal view returns (uint256 r) "
-                f"{{ {self.reference(variable)} assembly {{ {code} r := sload({slot}) }} }}"
+                f"{{ {self.reference(variable)} assembly {_MEMORY_SAFE * self.crowded}"
+                f"{{ {code} r := sload({slot}) }} }}"
             )
         keys = [self.convert(self.unknown(key), key, "uint256") for key in variable.keys]
         return f"load_{variable.name}({', '.join(keys)})"
@@ -636,6 +649,8 @@ class _Generator:
         """Revert with an error that starts in the middle of a word, at its start, or on the heap."""
         selector, size = error.hash[:10], f"{4 + 32 * len(error.types):#04x}"
         form = self.rng.choice(("low", "low", "high", "heap"))
+        if self.crowded and len(error.types) > 1:
+            form = "heap"  # behind 0x40, the others would overwrite variables that solc keeps there
         start = {"low": 0x1C, "high": 0, "heap": 0}[form]
         base = "add(pointer, {})" if form == "heap" else "{}"
         code = [f"mstore({base.format('0x00')}, {selector}{'' if form == 'low' else '0' * 56})"]
@@ -792,6 +807,16 @@ class _Generator:
             return f"try {call} returns (uint256) {{ {statement} }} catch {{ {self.check()} }}"
         return statement
 
+    def crowd(self, body: str) -> str:
+        """Run `body` between the first and the last use of many variables."""
+        names = [f"crowd{n}" for n in range(self.rng.randint(12, 24))]
+        given = self.parameter("uint256")
+        values = [
+            f"uint256 {name} = uint256(keccak256(abi.encode({given}, {n})));"
+            for n, name in enumerate(names)
+        ]
+        return f'{" ".join(values)} {body} require({" ^ ".join(names)} != {given}, "crowded");'
+
     def function(
         self,
         level: str,
@@ -828,6 +853,9 @@ class _Generator:
         if self.version >= (0, 8, 0) and rng.random() < 0.2 and not result:
             body = f"unchecked {{ {body} }}"
         form = rng.choice(("", "", "", "", "inner", "inner", "recursive", "pointer"))
+        # solc does not move the variables of a function that calls itself.
+        if self.crowded and not result and form != "recursive" and rng.random() < 0.2:
+            body = self.crowd(body)
         name = f"function{len(self.functions)}_{rng.getrandbits(32):x}"
         located = [k if k in _INTERFACE_TYPES else f"{k} memory" for k in kinds]
         returns = f" returns ({', '.join(located)})" if result else ""
@@ -1066,6 +1094,7 @@ def generate_contract(
         create2=create2,
         structured=_picks_newer_coder(rng, compiler.version, settings),
         rare=rare,
+        crowded=rare and _moves_variables(settings) and rng.random() < 0.5,
     )
     source = generator.source()
     outputs = ["abi", "evm.deployedBytecode"]
