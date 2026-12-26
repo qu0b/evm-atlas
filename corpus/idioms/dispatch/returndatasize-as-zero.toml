@@ -13,11 +13,16 @@ mechanism = """
 
 An analysis for which the size of the return data is always unknown does not see where the selector comes from,
 and finds no function at all. Contracts written by hand, such as minimal proxies, do the same.
+
+An analysis that knows the functions and follows each of them from PC 0 fails in a worse way: no comparison with a
+selector is decided, so it walks through all functions every time, and gives each the result of any other.
 """
 
 rule = """
 `RETURNDATASIZE` is 0 on every path from the start of the code that has no `CALL`, `CALLCODE`, `DELEGATECALL`,
 `STATICCALL`, `CREATE`, or `CREATE2`. Behind one of them it is unknown, also where such a path joins another.
+
+A path from PC 0 belongs to one function only if it read the selector. Without that it proves nothing about any.
 """
 
 counterexamples = [
