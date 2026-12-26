@@ -74,6 +74,10 @@ const ASKED: usize = 3;
 const SELECTOR: usize = 1;
 /// Arguments of a call or an error without a declaration.
 const MAX_ASKED: usize = 5;
+/// Values in one call of `abi.encodePacked`, and words in one of `abi.encode`.
+const MAX_HASHED_AT_ONCE: usize = 5;
+/// Pieces of a word that is put together from several.
+const MAX_PIECES: usize = 6;
 /// Characters in the number of a slot. Hashes that contain others grow quickly.
 const MAX_SLOT: usize = 512;
 /// Characters in something computed. A word that is used twice is written twice.
@@ -99,6 +103,8 @@ pub(super) struct Bodies<'a> {
     loader: String,
     /// The name of the function that fails like a check of solc, which nothing else has either.
     panic: String,
+    /// The names of the functions that divide like the EVM, for the quotient and the remainder.
+    divide: [String; 2],
     /// The names of the functions that ask another contract, in the order of [`Speller::asks`].
     ask: [String; 4],
     /// The signatures that are known, by selector.
@@ -115,6 +121,8 @@ pub(super) struct Body {
     pub(super) loads: bool,
     /// Whether it needs [`Bodies::panic`].
     pub(super) panics: bool,
+    /// Which functions of [`Bodies::dividers`] it needs.
+    pub(super) divides: [bool; 2],
     /// Which functions of [`Bodies::askers`] it needs.
     pub(super) asks: [bool; 4],
     /// The types of the results, if they were not known and the body shows them.
@@ -178,6 +186,7 @@ struct Speller<'a> {
     is_solc: bool,
     loader: &'a str,
     panic: &'a str,
+    divide: &'a [String; 2],
     ask: &'a [String; 4],
     signatures: &'a BTreeMap<String, Vec<String>>,
     sources: Sources,
@@ -185,6 +194,7 @@ struct Speller<'a> {
     uses_arguments: bool,
     uses_loader: bool,
     uses_panic: bool,
+    divides: [bool; 2],
     /// Which functions are used to ask another contract: for one word or for a number of them, and without
     /// or with a check that it has code.
     asks: [bool; 4],
@@ -195,6 +205,8 @@ struct Speller<'a> {
     can_wrap: bool,
     /// How this body treats overflows, tried in this order: with the checks of solc, and without them.
     is_checked: bool,
+    /// Whether [`Bodies::dividers`] may be used, which is the last thing to try.
+    may_divide: bool,
     /// Checks that solc makes for the expression that comes next, which have to be left to it.
     pending: Vec<Check>,
     /// Results that did not overflow where the expression is that is written now.
@@ -241,6 +253,7 @@ impl<'a> Bodies<'a> {
             is_solc: super::returns::is_solc(code, analysis),
             loader: unique("_load"),
             panic: unique("_panic"),
+            divide: ["_div", "_mod"].map(unique),
             ask: ["_ask", "_askMany", "_askContract", "_askContractMany"].map(unique),
             signatures,
             budget: MAX_CONTRACT_WORK,
@@ -263,6 +276,24 @@ impl<'a> Bodies<'a> {
     function {}(uint256 code) private pure {{ assembly {{ mstore(0, shl(224, 0x4e487b71)) mstore(4, code) revert(0, 36) }} }}",
             self.panic
         )
+    }
+
+    /// The functions that bodies divide with where nothing says that the divisor is not zero, as far as they
+    /// are needed.
+    pub(super) fn dividers(&self, divides: [bool; 2]) -> String {
+        let named = self.divide.iter().zip([("div", "/"), ("mod", "%")]);
+        let needed = named
+            .zip(divides)
+            .filter_map(|(named, is_needed)| is_needed.then_some(named));
+        needed
+            .map(|(name, (opcode, operator))| {
+                format!(
+                    "    /// `a {operator} b`, and zero if `b` is zero, where Solidity fails.
+    function {name}(uint256 a, uint256 b) private pure returns (uint256 result) {{ assembly {{ result := {opcode}(a, b) }} }}
+"
+                )
+            })
+            .collect()
     }
 
     /// The functions that bodies ask other contracts with, as far as they are needed.
@@ -309,7 +340,9 @@ impl<'a> Bodies<'a> {
         let errors = std::mem::take(&mut self.errors);
         let names = [&mut self.loader, &mut self.panic].map(std::mem::take);
         let ask = std::mem::take(&mut self.ask);
-        let body = self.body_with(&errors, &names, &ask, function, params, returns);
+        let divide = std::mem::take(&mut self.divide);
+        let body = self.body_with(&errors, &names, (&divide, &ask), function, params, returns);
+        self.divide = divide;
         self.errors = errors;
         [self.loader, self.panic] = names;
         self.ask = ask;
@@ -320,7 +353,7 @@ impl<'a> Bodies<'a> {
         &mut self,
         errors: &BTreeMap<[u8; 4], &ParsedSig>,
         [loader, panic]: &[String; 2],
-        ask: &[String; 4],
+        (divide, ask): (&[String; 2], &[String; 4]),
         function: &FunctionEntry,
         params: Option<&[AbiType]>,
         returns: Option<&[Option<AbiType>]>,
@@ -332,6 +365,7 @@ impl<'a> Bodies<'a> {
             is_solc: self.is_solc,
             loader,
             panic,
+            divide,
             ask,
             signatures: self.signatures,
             sources: Sources::default(),
@@ -339,10 +373,12 @@ impl<'a> Bodies<'a> {
             uses_arguments: false,
             uses_loader: false,
             uses_panic: false,
+            divides: [false; 2],
             asks: [false; 4],
             answers: Vec::new(),
             can_wrap: false,
             is_checked: true,
+            may_divide: false,
             pending: Vec::new(),
             in_range: Vec::new(),
             computed: Vec::new(),
@@ -403,10 +439,13 @@ impl<'a> Bodies<'a> {
         let ending = end.and_then(|end| {
             // Finding out the types has read words as well.
             let state = (speller.uses_state, speller.uses_arguments);
-            [true, false].into_iter().find_map(|is_checked| {
+            // With checks that are left to solc, with none, and with quotients by anything as well.
+            let ways = [(true, false), (false, false), (false, true)];
+            ways.into_iter().find_map(|(is_checked, may_divide)| {
+                speller.may_divide = may_divide;
                 (speller.uses_state, speller.uses_arguments) = state;
                 (speller.uses_loader, speller.uses_panic) = (false, false);
-                speller.asks = [false; 4];
+                (speller.asks, speller.divides) = ([false; 4], [false; 2]);
                 speller.answers.clear();
                 (speller.reach, speller.waiting) = (0, 0);
                 (speller.is_checked, speller.can_wrap) = (is_checked, false);
@@ -439,6 +478,7 @@ impl<'a> Bodies<'a> {
             names_results: returns.len() > MAX_RETURNED_AT_ONCE,
             loads: speller.uses_loader,
             panics: speller.uses_panic,
+            divides: speller.divides,
             asks: speller.asks,
             returns: found,
         })
@@ -1461,7 +1501,157 @@ impl<'a> Speller<'a> {
 
     /// An expression that is encoded as `word`, of whatever type it has.
     fn typed(&mut self, word: &Bytes) -> Option<Typed> {
-        let run = self.sources.run(word)?;
+        let run = self.sources.run(word);
+        let before = self.reach;
+        if let Some(found) = run.and_then(|run| self.typed_run(word, run)) {
+            return Some(found);
+        }
+        // One piece at the low end is no easier to write alone.
+        if run.is_some_and(|run| run.at == 0) {
+            return None;
+        }
+        self.reach = before;
+        Some((self.composed(word)?, "uint256".to_string()))
+    }
+
+    /// `word` as a number that is put together from its pieces.
+    fn composed(&mut self, word: &Bytes) -> Option<String> {
+        let mut literals = [ZERO; 32];
+        let mut pieces = Vec::new();
+        let mut at = 0;
+        while at < 32 {
+            let Byte::Of(source, from) = word[at] else {
+                literals[at] = word[at];
+                at += 1;
+                continue;
+            };
+            let is_next = |(i, byte): (usize, &Byte)| {
+                usize::from(from) + i < 32 && *byte == Byte::Of(source, from + i as u8)
+            };
+            let len = (word[at..].iter().enumerate())
+                .take_while(|&(i, byte)| is_next((i, byte)))
+                .count();
+            let mut piece = [ZERO; 32];
+            piece[..len].copy_from_slice(&word[at..at + len]);
+            pieces.push((at, piece));
+            at += len;
+        }
+        if pieces.len() > MAX_PIECES {
+            return None;
+        }
+        let constant = known(&literals).filter(|&constant| constant != Word::ZERO);
+        // The last one is computed first, and waits for the others.
+        let mut waiting = pieces.len() + usize::from(constant.is_some());
+        let mut parts = Vec::new();
+        for (at, piece) in pieces.into_iter().rev() {
+            waiting -= 1;
+            let shift = CONSTANT * usize::from(at > 0);
+            let (expression, is_wide) = self.inside(RIGHT_SIDE * waiting + shift, |speller| {
+                speller.number(&piece)
+            })?;
+            let expression = match is_wide {
+                true => expression,
+                false => format!("uint256({expression})"),
+            };
+            parts.push(match at {
+                0 => expression,
+                _ => format!("({expression} << {})", 8 * at),
+            });
+        }
+        if let Some(constant) = constant {
+            parts.push(literal_value(constant, "uint256")?);
+        }
+        let expression = parts.join(" | ");
+        (expression.len() <= MAX_EXPRESSION).then_some(expression)
+    }
+
+    /// `keccak256` of the data `data`, which is a `bytes32`.
+    fn hash(&mut self, data: &[Byte]) -> Option<String> {
+        let before = self.reach;
+        let are_words = data.len().is_multiple_of(32);
+        let encoded = are_words.then(|| self.encoded_words(data)).flatten();
+        let encoded = encoded.or_else(|| {
+            self.reach = before;
+            self.encoded_pieces(data)
+        })?;
+        Some(format!("keccak256({encoded})"))
+    }
+
+    /// An expression for the words `data`.
+    fn encoded_words(&mut self, data: &[Byte]) -> Option<String> {
+        let chunks = data.chunks(32 * MAX_HASHED_AT_ONCE).enumerate();
+        let chunks = chunks.map(|(chunk, data)| {
+            let words = (0..data.len() / 32).map(|number| {
+                let word = word_at(data, 32 * number)?;
+                self.inside(chunk + number, |speller| speller.word(&word))
+            });
+            let words: Option<Vec<String>> = words.collect();
+            Some(format!("abi.encode({})", words?.join(", ")))
+        });
+        let mut chunks = chunks.collect::<Option<Vec<String>>>()?;
+        Some(match chunks.len() {
+            1 => chunks.remove(0),
+            _ => format!("abi.encodePacked({})", chunks.join(", ")),
+        })
+    }
+
+    /// An expression for `data`, which is taken apart where one source ends and the next one starts.
+    fn encoded_pieces(&mut self, data: &[Byte]) -> Option<String> {
+        let mut parts = Vec::new();
+        let (mut at, mut values) = (0, 0);
+        while at < data.len() {
+            let Byte::Of(source, last) = data[at] else {
+                let literals = data[at..].iter().map_while(|byte| match byte {
+                    Byte::Literal(byte) => Some(*byte),
+                    Byte::Of(..) => None,
+                });
+                let literals: Vec<u8> = literals.collect();
+                at += literals.len();
+                parts.push(format!("hex\"{}\"", hex::encode(literals)));
+                continue;
+            };
+            let len = (0..=last)
+                .zip(&data[at..])
+                .take_while(|&(i, byte)| *byte == Byte::Of(source, last - i))
+                .count();
+            let expression = self.inside(values, |speller| speller.packed(&data[at..at + len]))?;
+            parts.push(expression);
+            at += len;
+            values += 1;
+        }
+        let encoded = format!("abi.encodePacked({})", parts.join(", "));
+        (parts.len() <= MAX_HASHED_AT_ONCE).then_some(encoded)
+    }
+
+    /// An expression whose type has as many bytes as `piece`, and which is encoded as it without padding.
+    fn packed(&mut self, piece: &[Byte]) -> Option<String> {
+        let len = piece.len();
+        // A number is at the low end of its word, and `bytes4` at the high end.
+        [0, 32 - len].into_iter().find_map(|at| {
+            let mut word = [ZERO; 32];
+            for (out, byte) in word[at..].iter_mut().zip(piece.iter().rev()) {
+                *out = *byte;
+            }
+            let before = self.reach;
+            let (expression, ty) = self.typed(&word)?;
+            let is_left = ty.starts_with("bytes") && len < 32;
+            let size = match ty.as_str() {
+                "bool" => 1,
+                "address" => 20,
+                _ if is_left => width(&ty, "bytes")?,
+                "bytes32" => 32,
+                _ => width_of(&ty)?.0,
+            };
+            if size == len && is_left == (at > 0) {
+                return Some(expression);
+            }
+            self.reach = before;
+            None
+        })
+    }
+
+    /// An expression that is encoded as `word`, which is `run`.
+    fn typed_run(&mut self, word: &Bytes, run: Run) -> Option<Typed> {
         match run.source {
             Source::Argument(number, _) | Source::Signed(number, _) => {
                 let ty = elementary(self.params.get(number as usize)?)?.to_string();
@@ -1550,7 +1740,15 @@ impl<'a> Speller<'a> {
             }
             Source::Gas(_) | Source::CodeSize(_) | Source::FailureSize(_) => None,
             Source::About(..) => None,
-            Source::Hash(..) | Source::Data(_) | Source::Behind(..) => {
+            Source::Extended(low, len) => {
+                let low = self.sources.bytes(low);
+                let (value, ty) = self.with_sign(&low, len)?;
+                match run.len {
+                    32 => Some((value, ty)),
+                    _ => part(run, converted((value, ty), "uint256")?),
+                }
+            }
+            Source::Hash(..) | Source::Data(_) | Source::Behind(..) | Source::Packed(_) => {
                 let whole = self.sources.word(run.source, 32);
                 let word = self.inside(CONSTANT * usize::from(run.from > 0), |speller| {
                     speller.slot(&whole)
@@ -1588,7 +1786,7 @@ impl<'a> Speller<'a> {
         // solc fails here also in `unchecked`, and the code gets zero.
         let is_division = matches!(op, 0x04 | 0x06);
         if is_division && self.can_be_zero(words[1]) && !self.not_zero.contains(&words[1]) {
-            return None;
+            return self.may_divide.then(|| self.divided(op, [a, b]))?;
         }
         if matches!(op, 0x01..=0x03 | 0x0a) {
             if self.is_checked && !self.in_range.contains(&result) {
@@ -1631,6 +1829,20 @@ impl<'a> Speller<'a> {
             true => format!("{left} {operator} {right}"),
             false => format!("uint256({left}) {operator} {right}"),
         };
+        (expression.len() <= MAX_EXPRESSION).then_some(expression)
+    }
+
+    /// The quotient or the remainder of two words, whatever the second one is.
+    fn divided(&mut self, op: u8, words: [Bytes; 2]) -> Option<String> {
+        let function = usize::from(op == 0x06);
+        // The second one is computed while the first one waits.
+        let [a, b] = [0, 1].map(|number| {
+            self.inside(RETURN + number, |speller| {
+                speller.spell(&words[number], "uint256")
+            })
+        });
+        let expression = format!("{}({}, {})", self.divide[function], a?, b?);
+        self.divides[function] = true;
         (expression.len() <= MAX_EXPRESSION).then_some(expression)
     }
 
@@ -1738,6 +1950,34 @@ impl<'a> Speller<'a> {
         is_number.then(|| (format!("{narrow}({path})"), narrow))
     }
 
+    /// The number with a sign that has the `len` bytes `low`, and its type.
+    fn with_sign(&mut self, low: &Bytes, len: u8) -> Option<Typed> {
+        let ty = format!("int{}", 8 * u32::from(len));
+        let before = self.reach;
+        if let Some(run) = self.sources.run(low)
+            && let Source::Load(slot) = run.source
+            && (run.at, run.len) == (0, len)
+        {
+            let slot = self.sources.bytes(slot);
+            let variable = self.variable(&slot, run.from);
+            if let Some((path, StorageType::Value(name, _))) = variable
+                && *name == ty
+            {
+                self.uses_state = true;
+                return Some((path, ty));
+            }
+        }
+        self.reach = before;
+        let number = self.typed(low)?;
+        Some(match number.1 == format!("u{ty}") {
+            true => (format!("{ty}({})", number.0), ty),
+            false => (
+                format!("{ty}(u{ty}({}))", converted(number, "uint256")?),
+                ty,
+            ),
+        })
+    }
+
     /// `run` of the word in `slot`, read by the number of the slot.
     fn loaded(&mut self, slot: &Bytes, run: Run) -> Option<Typed> {
         if run.at != 0 {
@@ -1758,9 +1998,19 @@ impl<'a> Speller<'a> {
         if let Some(slot) = known(slot) {
             return hashed_slot(slot).or_else(|| literal_value(slot, "uint256"));
         }
-        let run = self.sources.run(slot)?;
+        let Some(run) = self.sources.run(slot) else {
+            return self.composed(slot);
+        };
         let hashed = match run.source {
-            Source::Hash(..) | Source::Data(_) | Source::Behind(..) if run.len < 32 => return None,
+            Source::Hash(..) | Source::Data(_) | Source::Behind(..) | Source::Packed(_)
+                if run.len < 32 =>
+            {
+                return None;
+            }
+            Source::Packed(number) => {
+                let data = self.sources.hashed(number).to_vec();
+                format!("uint256({})", self.hash(&data)?)
+            }
             Source::Behind(start, by) => {
                 let start = self.sources.bytes(start);
                 let start = self.inside(CONSTANT, |speller| speller.slot(&start))?;
@@ -1786,7 +2036,7 @@ impl<'a> Speller<'a> {
         let word = self.sources.bytes(term);
         let is_place = matches!(
             self.sources.run(&word).map(|run| run.source),
-            Some(Source::Hash(..) | Source::Data(_) | Source::Behind(..))
+            Some(Source::Hash(..) | Source::Data(_) | Source::Behind(..) | Source::Packed(_))
         );
         if is_place {
             self.slot(&word)
@@ -1925,6 +2175,7 @@ mod tests {
     use super::*;
 
     static NO_ASKERS: [String; 4] = [const { String::new() }; 4];
+    static NO_DIVIDERS: [String; 2] = [const { String::new() }; 2];
     static NO_SIGNATURES: BTreeMap<String, Vec<String>> = BTreeMap::new();
     use crate::analyze_bytecode;
 
@@ -1965,17 +2216,20 @@ mod tests {
             is_solc: true,
             loader: "_load",
             panic: "_panic",
+            divide: &NO_DIVIDERS,
             sources: Sources::default(),
             uses_state: false,
             uses_arguments: false,
             uses_loader: false,
             uses_panic: false,
+            divides: [false; 2],
             ask: &NO_ASKERS,
             asks: [false; 4],
             answers: Vec::new(),
             signatures: &NO_SIGNATURES,
             can_wrap: false,
             is_checked: false,
+            may_divide: false,
             pending: Vec::new(),
             in_range: Vec::new(),
             computed: Vec::new(),

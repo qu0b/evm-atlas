@@ -21,6 +21,8 @@ const MAX_MEMORY: usize = 1 << 14;
 /// Sources nested in one another that are kept apart. Deeper ones are just some word.
 const MAX_DEPTH: u8 = 8;
 const MAX_STACK: usize = 1024;
+/// Bytes that are hashed at once and kept. Nobody could read an expression for more.
+const MAX_HASHED: usize = 512;
 /// Jumps of one call that may depend on something unknown.
 pub(super) const MAX_FORKS: usize = 16;
 
@@ -43,6 +45,10 @@ pub(super) enum Source {
     Data(Term),
     /// A number of words behind a hash.
     Behind(Term, u64),
+    /// `keccak256` of this one of [`Sources::hashed`], which is neither one word nor two.
+    Packed(u32),
+    /// The lowest bytes of a word, so many of them, as a number with a sign: `SIGNEXTEND`.
+    Extended(Term, u8),
     /// Whether a word is zero, or not zero.
     IsZero(Term),
     IsNotZero(Term),
@@ -135,6 +141,9 @@ pub(super) struct Sources {
     numbers: HashMap<Source, u32>,
     /// Calls of other contracts, and how deep their sources are nested.
     calls: Vec<(Request, u8)>,
+    /// Data of other sizes than one or two words that was hashed, and how deep its sources are nested.
+    hashed: Vec<(Vec<Byte>, u8)>,
+    hashes: HashMap<Vec<Byte>, u32>,
     others: u32,
 }
 
@@ -192,6 +201,24 @@ impl Sources {
         &self.calls[call as usize].0
     }
 
+    /// `keccak256` of `data`, which is not known in full.
+    fn packed(&mut self, data: &[Byte]) -> Bytes {
+        if data.len() > MAX_HASHED {
+            return self.other(false);
+        }
+        let next = self.hashed.len() as u32;
+        let number = *self.hashes.entry(data.to_vec()).or_insert(next);
+        if number == next {
+            self.hashed.push((data.to_vec(), self.depth_of(data)));
+        }
+        self.word(Source::Packed(number), 32)
+    }
+
+    /// The data that [`Source::Packed`] with this number is the hash of.
+    pub(super) fn hashed(&self, number: u32) -> &[Byte] {
+        &self.hashed[number as usize].0
+    }
+
     fn depth(&self, term: Term) -> u8 {
         self.depth_of(&self.words[term as usize])
     }
@@ -211,7 +238,9 @@ impl Sources {
             Source::IsZero(a)
             | Source::IsNotZero(a)
             | Source::CodeSize(a)
+            | Source::Extended(a, _)
             | Source::About(_, a) => 1 + self.depth(a),
+            Source::Packed(number) => 1 + self.hashed[number as usize].1,
             Source::Returned(call, _) | Source::FailureSize(call) => {
                 1 + self.calls[call as usize].1
             }
@@ -466,7 +495,8 @@ impl Sources {
             0x04 | 0x06 if x == Some(Word::ZERO) || y == Some(Word::ZERO) => {
                 Some(literal(Word::ZERO))
             }
-            0x0b => (self.is_extended(a, b)).then_some(*b),
+            0x0b if self.is_extended(a, b) => Some(*b),
+            0x0b => (small(a).filter(|&last| last < 31)).map(|last| self.extended(b, last + 1)),
             0x10..=0x13 if a == b => Some(literal(Word::ZERO)),
             0x02 => (x.and_then(byte_shift).map(|by| shifted(b, by as isize)))
                 .or_else(|| y.and_then(byte_shift).map(|by| shifted(a, by as isize))),
@@ -535,9 +565,24 @@ impl Sources {
     fn is_extended(&self, last: &Bytes, word: &Bytes) -> bool {
         let source = (self.run(word).filter(|run| run.len == 32)).map(|run| run.source);
         match (source, small(last)) {
-            (Some(Source::Signed(_, len)), Some(last)) => usize::from(len) <= last + 1,
+            (Some(Source::Signed(_, len) | Source::Extended(_, len)), Some(last)) => {
+                usize::from(len) <= last + 1
+            }
             _ => false,
         }
+    }
+
+    /// The number with a sign in the lowest `len` bytes of `word`, whose other bytes do not matter.
+    fn extended(&mut self, word: &Bytes, len: usize) -> Bytes {
+        let mut low = *word;
+        low[len..].fill(ZERO);
+        if let Byte::Literal(highest) = low[len - 1] {
+            let sign = if highest >= 0x80 { 0xff } else { 0 };
+            low[len..].fill(Byte::Literal(sign));
+            return low;
+        }
+        let low = self.term(&low);
+        self.word(Source::Extended(low, len as u8), 32)
     }
 
     /// Some value of a type of `len` bytes that is filled with zeros, or with its sign.
@@ -937,7 +982,7 @@ impl Program<'_> {
                             sources.word(Source::Hash(key, slot), 32)
                         }
                         (Some(bytes), _) => literal(keccak(&bytes)),
-                        _ => sources.other(false),
+                        _ => sources.packed(data),
                     }
                 }
                 0x34 if call.is_payable => sources.other(false),
