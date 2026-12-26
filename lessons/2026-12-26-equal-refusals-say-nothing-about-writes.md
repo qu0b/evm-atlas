@@ -8,8 +8,9 @@
   changed slot. Ether that comes with the call is neither. Whether a body can write is read from the syntax tree of
   the skeleton. solc warns about functions that could be `view`, which is an independent check of this rule.
 - Tracing why bodies stayed unseen showed three general gaps in how calls are steered:
-  - `require(isOpen)` and `x != 0` compile to a branch on the value itself. There is no comparison, so tracing
-    comparisons does not show the condition. A branch on a plain value counts as a comparison with zero now.
+  - Legacy solc compiles `require(isOpen)` to a branch on the value itself, and older releases do so for `count != 0`.
+    There is no comparison, so tracing comparisons does not show the condition. A branch on a plain value counts as
+    a comparison with zero now. Idiom: `corpus/idioms/control-flow/branch-on-a-plain-value.toml`.
   - An owner that is zero and packed behind a flag. The tracer follows `DIV 256**k` and `SHR 8*k` behind an
     `SLOAD`, so a zero is replaced where the code took it from.
   - Two checks that share their code, such as `isAdmin(msg.sender)` and `isAdmin(newAdmin)`. Each program counter was
