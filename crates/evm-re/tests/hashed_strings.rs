@@ -5,11 +5,13 @@
 //! Every rejection is paired with a near-identical accepted program, so a test cannot pass by recovering
 //! nothing.
 
+mod timing;
+
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::{StorageAccessKind, analyze_symbolic};
 use evm_re::{analyze_bytecode, keccak256_hex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const ADD: u8 = 0x01;
 const SUB: u8 = 0x03;
@@ -309,9 +311,7 @@ fn sums_in_hostile_code_are_bounded() {
     ];
     for block in [&sum[..], &double, &deep] {
         let code: Vec<u8> = block.iter().copied().cycle().take(24_576).collect();
-        let started = Instant::now();
-        storage(&concat(&[&[CALLER], &code]));
-        let elapsed = started.elapsed();
+        let (_, elapsed) = timing::timed(|| storage(&concat(&[&[CALLER], &code])));
         assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
     }
 }

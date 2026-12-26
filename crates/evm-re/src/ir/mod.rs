@@ -9,7 +9,7 @@ pub mod structure;
 pub use expr::SymExpr;
 pub use storage::{StorageAccessKind, StorageSlotSummary};
 
-use crate::cfa::contract_facts;
+use crate::cfa::{ResolvedLogTopic, contract_facts};
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
 use errors::recover_revert_selectors;
@@ -100,6 +100,14 @@ pub struct SymbolicSummary {
 /// Recover storage slots, ERC-7201 namespaces, and revert selectors from whole-contract data flow,
 /// and calldata argument offsets and call counts from each basic block.
 pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> SymbolicSummary {
+    symbolic_and_topics(insns, cfg).0
+}
+
+/// [`analyze_symbolic`], and the constant topic0 of each `LOG` that the exploration for it reached.
+pub(crate) fn symbolic_and_topics(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+) -> (SymbolicSummary, Vec<ResolvedLogTopic>) {
     let mut calldata_offsets: BTreeSet<u64> = BTreeSet::new();
     let mut external_call_count = 0usize;
     let mut staticcall_count = 0usize;
@@ -290,7 +298,7 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
     let facts = contract_facts(insns, cfg);
     let (storage_slots, erc7201_slots) = summarize_storage(insns, &facts);
 
-    SymbolicSummary {
+    let summary = SymbolicSummary {
         storage_slots,
         calldata_offsets: calldata_offsets.into_iter().collect(),
         external_call_count,
@@ -300,7 +308,8 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
         selfdestruct_count,
         revert_selectors: recover_revert_selectors(insns, cfg, &facts.entry_constants),
         erc7201_slots,
-    }
+    };
+    (summary, facts.log_topics)
 }
 
 fn apply_generic_stack(stack: &mut Vec<SymExpr>, next_input: &mut usize, insn: &Instruction) {

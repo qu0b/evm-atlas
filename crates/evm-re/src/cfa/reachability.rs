@@ -1,7 +1,7 @@
 use super::bounds::{always_reverts, assume};
 use super::domain::{
-    AbsState, AbsVal, CfaResult, EntryConstants, Frontier, HashOrder, OrderEvidence, StorageAccess,
-    is_likely_bitmask,
+    AbsState, AbsVal, CfaResult, EntryConstants, Frontier, HashOrder, OrderEvidence,
+    ResolvedLogTopic, StorageAccess, is_likely_bitmask,
 };
 use super::step::{Exit, Facts, Program, step_insn};
 use super::word::Word;
@@ -276,6 +276,8 @@ pub(crate) struct ContractFacts {
     pub(crate) storage: BTreeSet<StorageAccess>,
     /// Literals that are not in a `PUSH`.
     pub(crate) data_words: BTreeSet<Word>,
+    /// Like those of [`run_rc_cfa`], which has a lower limit on states and misses events of large contracts.
+    pub(crate) log_topics: Vec<ResolvedLogTopic>,
 }
 
 pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> ContractFacts {
@@ -334,6 +336,7 @@ fn facts_in_order(
         entry_constants,
         storage: facts.storage,
         data_words: facts.data_words,
+        log_topics: result.resolved_log_topics,
     };
     (known, facts.hash_order)
 }

@@ -63,7 +63,24 @@ pub(super) struct Number(u128);
 pub(super) struct Range {
     low: Number,
     high: Number,
+    /// What it is when the index in it is zero: the slot of the array, if it is the address of an element.
+    /// For `array[index + 1]`, that is less than `low`.
+    start: Number,
     origin: Origin,
+}
+
+/// A number as operand: a [`Range`] or a constant.
+#[derive(Clone, Copy)]
+struct Bounds {
+    low: u128,
+    high: u128,
+    start: u128,
+}
+
+impl Bounds {
+    fn is_constant(self) -> bool {
+        self.low == self.high
+    }
 }
 
 /// Why a number is known to be in a range, from the best evidence for an index to the worst.
@@ -177,8 +194,8 @@ impl StorageAccess {
                 let is_mapping = matches!(r.layout, Layout::KeyThenSlot | Layout::SlotThenKey);
                 (r.root, is_mapping)
             }
-            // An element of an array in place, which starts at the lowest possible address.
-            AbsVal::Range(r) if r.is_element() => (word_from(r.low.0), false),
+            // An element of an array in place.
+            AbsVal::Range(r) if r.is_element() => (word_from(r.start.0), false),
             _ => (address.as_word32()?, false),
         };
         Some(Self {
@@ -194,7 +211,7 @@ impl Range {
     fn is_element(self) -> bool {
         match self.origin {
             Origin::Checked => true,
-            Origin::Masked => self.low.0 > 0,
+            Origin::Masked => self.start.0 > 0,
             Origin::Varying => false,
         }
     }
@@ -243,13 +260,18 @@ impl AbsVal {
             let shows_order = false;
             return AbsVal::Region(Region { shows_order, ..a });
         }
-        if range && let (Some(a), Some(b)) = (self.range(), other.range()) {
+        if range && let (Some(a), Some(b)) = (self.bounds(), other.bounds()) {
             let origin = |v: Self| match v {
                 AbsVal::Range(r) => r.origin,
                 _ => Origin::Varying,
             };
             let origin = origin(self).max(origin(other));
-            return AbsVal::between(a.0.min(b.0), a.1.max(b.1), origin);
+            return AbsVal::between(
+                a.low.min(b.low),
+                a.high.max(b.high),
+                a.start.min(b.start),
+                origin,
+            );
         }
         let was_constant = |v: Self| v.is_varying() || v.as_word32().is_some();
         if was_constant(self) || was_constant(other) {
@@ -290,9 +312,23 @@ impl AbsVal {
         self.as_word32().is_some() && self.range().is_some()
     }
 
-    fn between(low: u128, high: u128, origin: Origin) -> Self {
-        let (low, high) = (Number(low), Number(high));
-        AbsVal::Range(Range { low, high, origin })
+    fn between(low: u128, high: u128, start: u128, origin: Origin) -> Self {
+        AbsVal::Range(Range {
+            low: Number(low),
+            high: Number(high),
+            start: Number(start),
+            origin,
+        })
+    }
+
+    /// [`Self::range`], and what the number is when the index in it is zero.
+    fn bounds(&self) -> Option<Bounds> {
+        let (low, high) = self.range()?;
+        let start = match self {
+            AbsVal::Range(r) => r.start.0,
+            _ => low,
+        };
+        Some(Bounds { low, high, start })
     }
 
     /// The same number when it is known not to exceed `limit`.
@@ -309,7 +345,8 @@ impl AbsVal {
             } else {
                 Origin::Checked
             };
-            AbsVal::between(low, high, origin)
+            // An index is compared before the slot is added to it, so it counts from zero from here on.
+            AbsVal::between(low, high, 0, origin)
         } else {
             // This branch is never taken.
             self
@@ -325,18 +362,35 @@ impl AbsVal {
             _ => Origin::Checked,
         };
         let origin = origin(a).max(origin(b));
-        let (a, b) = (a.range()?, b.range()?);
+        let (a, b) = (a.bounds()?, b.bounds()?);
         let power = |n: u128| 1u128.checked_shl(u32::try_from(n).ok()?);
-        let (low, high) = match op {
-            0x01 => (a.0.checked_add(b.0)?, a.1.checked_add(b.1)?),
-            0x02 => (a.0.checked_mul(b.0)?, a.1.checked_mul(b.1)?),
-            0x1b => (b.0.checked_mul(power(a.0)?)?, b.1.checked_mul(power(a.1)?)?),
-            // A larger divisor or shift distance gives a smaller result.
-            0x04 => (a.0.checked_div(b.1)?, a.1.checked_div(b.0)?),
-            0x1c => (b.0 / power(a.1)?, b.1 / power(a.0)?),
-            _ => return None,
+        let apply = |a: u128, b: u128| match op {
+            0x01 => a.checked_add(b),
+            0x02 => a.checked_mul(b),
+            0x04 => a.checked_div(b),
+            0x1b => b.checked_mul(power(a)?),
+            0x1c => Some(b / power(a)?),
+            _ => None,
         };
-        Some(AbsVal::between(low, high, origin))
+        let (low, high) = match op {
+            // A larger divisor or shift distance gives a smaller result.
+            0x04 => (apply(a.low, b.high)?, apply(a.high, b.low)?),
+            0x1c => (apply(a.high, b.low)?, apply(a.low, b.high)?),
+            _ => (apply(a.low, b.low)?, apply(a.high, b.high)?),
+        };
+        // Addresses of elements are an index times a constant and then plus one. Anything else that is
+        // computed from an index, such as `1 << index`, is another number that counts from zero.
+        let is_linear = match op {
+            0x01 => true,
+            0x02 => a.is_constant() || b.is_constant(),
+            0x04 => b.is_constant(),
+            _ => a.is_constant(),
+        };
+        Some(if is_linear {
+            AbsVal::between(low, high, apply(a.start, b.start)?, origin)
+        } else {
+            AbsVal::between(low, high, 0, origin.max(Origin::Masked))
+        })
     }
 
     /// The remainder of a division by a known number.
@@ -348,7 +402,7 @@ impl AbsVal {
             AbsVal::Range(r) => (last.min(r.high.0), r.origin.max(Origin::Masked)),
             _ => return None,
         };
-        Some(AbsVal::between(0, high, origin))
+        Some(AbsVal::between(0, high, 0, origin))
     }
 
     /// `BYTE(index, self)`: one of the bytes of a known word, which compilers use as a small table.
@@ -370,7 +424,7 @@ impl AbsVal {
                 .chain(zero)
         };
         let origin = r.origin.max(Origin::Masked);
-        Some(AbsVal::between(bytes().min()?, bytes().max()?, origin))
+        Some(AbsVal::between(bytes().min()?, bytes().max()?, 0, origin))
     }
 
     /// The addresses in a table of jumps that this number was computed to choose from. Return addresses
@@ -395,7 +449,7 @@ impl AbsVal {
             AbsVal::Range(r) => (limit.min(r.high.0), r.origin),
             _ => return None,
         };
-        Some(AbsVal::between(0, high, origin))
+        Some(AbsVal::between(0, high, 0, origin))
     }
 
     /// Sum of an index, or the offset of a member, and a slot that is a hash.
@@ -413,7 +467,7 @@ impl AbsVal {
             None => (base(b, a)?, a),
         };
         let offset = match offset {
-            AbsVal::Range(r) => word_from(r.low.0),
+            AbsVal::Range(r) => word_from(r.start.0),
             _ => offset.as_word32()?,
         };
         Some(AbsVal::Region(Region {
@@ -427,8 +481,8 @@ impl AbsVal {
     /// alone, with no slot added to it, may be any number that is hashed next to another one.
     fn element_base(self) -> Self {
         match self {
-            AbsVal::Range(r) if r.origin != Origin::Varying && r.low.0 > 0 => {
-                AbsVal::Const(word_from(r.low.0))
+            AbsVal::Range(r) if r.origin != Origin::Varying && r.start.0 > 0 => {
+                AbsVal::Const(word_from(r.start.0))
             }
             AbsVal::Region(r) if r.layout == Layout::InPlace => AbsVal::Const(r.root),
             _ => self,

@@ -3,12 +3,14 @@
 //! Hand-assembled programs end in a `LOG1` block on the path under test, so "that block is reached"
 //! is exactly "the analysis did not prune or lose that path".
 
+mod timing;
+
 use evm_re::cfa::{CfaResult, run_rc_cfa};
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::{analyze_bytecode, keccak256_hex};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const JUMPDEST: u8 = 0x5b;
 
@@ -1014,9 +1016,7 @@ fn diverging_memory_joins_stay_bounded() {
     code.extend([JUMPDEST, 0x00]);
     let insns = disassemble(&code);
     let cfg = ControlFlowGraph::build(&insns);
-    let started = Instant::now();
-    let cfa = run_rc_cfa(&insns, &cfg, &[]);
-    let elapsed = started.elapsed();
+    let (cfa, elapsed) = timing::timed(|| run_rc_cfa(&insns, &cfg, &[]));
     eprintln!("{} states in {elapsed:?}", cfa.states_explored);
     assert!(!cfa.hit_state_cap, "joins must converge");
     assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");

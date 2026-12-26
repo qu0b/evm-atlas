@@ -8,12 +8,13 @@ pub mod opcode;
 pub mod proxy;
 pub mod selector;
 
+use cfa::ResolvedLogTopic;
 use cfg::ControlFlowGraph;
 use disasm::{Instruction, disassemble};
-use ir::{SymbolicSummary, analyze_symbolic};
+use ir::{SymbolicSummary, symbolic_and_topics};
 use metadata::{ContractMetadata, strip_metadata};
 use proxy::{ProxyInfo, detect_proxy};
-use selector::{DispatchAnalysis, analyze_dispatch_and_events};
+use selector::{DispatchAnalysis, EventTopic, analyze_dispatch_and_events};
 use serde::{Deserialize, Serialize};
 use tiny_keccak::{Hasher, Keccak};
 
@@ -61,8 +62,23 @@ pub fn analyze_bytecode(
     let insns = disassemble(exec_slice);
     let cfg = ControlFlowGraph::build(&insns);
     let proxy = detect_proxy(raw_bytecode, &insns);
-    let dispatch = analyze_dispatch_and_events(&insns, &cfg);
-    let symbolic = analyze_symbolic(&insns, &cfg);
+    let mut dispatch = analyze_dispatch_and_events(&insns, &cfg);
+    let (symbolic, topics) = symbolic_and_topics(&insns, &cfg);
+    // The exploration for `dispatch` has a lower limit, which large contracts reach.
+    for ResolvedLogTopic {
+        topic0,
+        log_arity,
+        pc,
+    } in topics
+    {
+        if dispatch.events.iter().all(|known| known.topic0 != topic0) {
+            dispatch.events.push(EventTopic {
+                topic0,
+                log_arity,
+                pc,
+            });
+        }
+    }
 
     let analysis = ContractAnalysis {
         codehash,
