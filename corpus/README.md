@@ -233,9 +233,20 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     libraries do, the calls are repeated without it: no declaration can match that.
   - Nobody verified most contracts from `sample-created`, so calls to them are made from the types that the
     skeleton declares. A wrong type makes unusual calls, but both codes have to do the same with them.
-  - Calls that only return zeros are repeated with something in the empty slots that the original code read,
-    the same for both codes. Without this, nearly every mapping getter looks right, whatever it reads.
+  - Calls that the original code accepted are repeated with something in the empty slots that it read, the same
+    for both codes. Without this, nearly every mapping getter looks right, whatever it reads, and so does a body
+    that forgot to add a variable that happens to be zero.
     `stored` in `failures` lists the slots that differ from the chain.
+  - What goes into empty slots are ones, which are valid for each type. A body that reads a number as a `bool` looks
+    right then, as both are 1. So functions that are the `same` run again in up to 2 states, with a 2 for each byte
+    that was 1. No `bool` is ever 2, so a difference only counts if the original code does something else with this
+    2 than with the 1, for a single byte: solc cleans a `bool` before it returns, compares, stores, hashes, or logs
+    it. `doubled` counts these functions, and `wrong` ones are also in the total. In `refused`, `only a flag` counts
+    calls in which the skeleton read a real flag as a number, which does no harm.
+    - Not noticed: two numbers that are only compared with each other, and numbers that the original code refuses to
+      be 2. Not tried: solc before 0.4.4, Vyper, Solar, code that
+      does not name its compiler, and traced calls.
+    - False alarm: inline assembly that uses a `bool` from storage as it is, as in `mul(amount, isOpen)`.
   - A condition like `block.timestamp >= slot_4` hardly ever changes its answer with such calls. So each
     function gets up to 8 more rounds: the operands that the **original** code compares are
     traced, and the value on one side is written into the argument or slot where the other side came from, also
@@ -472,6 +483,10 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
   size, such as `odd_exact0(bytes a)`, each next to the same one without the condition, `plain_exact0`. If only the
   plain one has a body, the engine knew what it could not tell. If both have the same body, that is wrong, and
   `behavior-eval` has to say so. The name says which kind of condition it is. Needs solc 0.7 or newer.
+- `--flags` writes contracts for the types of storage: each small number (`uint8`, `uint16`, or an enum) stands next to
+  a flag that is used in the same way, such as `number0_divisor` and `flag0_divisor`. Many functions share code,
+  as in real contracts. `compile-rate` compares the declared types, offline, and `behavior-eval` the bodies.
+  Needs solc 0.5 or newer, and 0.5.13 for the types.
 - After fixing what one seed shows, measure with a new seed.
 - The scores do not say how often a construct occurs on mainnet. Check that on dev before ranking
   causes, and use the holdout, not generated code, to judge whether a change generalizes.

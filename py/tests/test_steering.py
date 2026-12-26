@@ -548,6 +548,25 @@ class Chain:
         return together(*((word(value), {}) for value, _ in results))
 
 
+def test_what_is_read_behind_a_condition_is_filled_as_well():
+    """`require(level != 0); return prices[level];`, where nobody has set either of them."""
+
+    class Reading(Chain):
+        def run(self, message, block, options):
+            found = super().run(message, block, options)
+            if options["tracer"] == "prestateTracer" and int(found[A]["storage"][SLOT], 16) == 0:
+                del found[A]["storage"][SECOND]
+            return found
+
+    def price(first, second, _):
+        return (second if first else 0), [(1, "ISZERO", first, 0, SLOT)]
+
+    calls = [Execution(9, A, OWNER, 0, bytes(4) + bytes(32))]
+    for skeleton, verdict in ((price, "same"), (lambda *_: (0, []), "wrong")):
+        pairs = replay_steered(Reading(price, skeleton), calls, [], ONE_CODE, OTHER_CODE)
+        assert judge(pair for _, pair in pairs) == verdict
+
+
 def ended(first, second, _):
     return int(NOW >= first), [(1, "LT", NOW, first, SLOT)]
 

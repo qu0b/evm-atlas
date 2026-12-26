@@ -40,6 +40,7 @@ from evm_atlas.compile_rate import Compiled
 from evm_atlas.rpc import RpcError
 from evm_atlas.skeleton_abi import keccak256_hex
 from evm_atlas.split import instructions, keccak_hex
+from evm_atlas.steering import stored_length
 
 A, OWNER = "0x" + "aa" * 20, "0x" + "0c" * 20
 WORD = "0x" + "7".zfill(64)
@@ -335,8 +336,9 @@ STORAGE = keccak256_hex("odd(Set.Data storage)")[:10]
 class Getters:
     """Runs codes that return the slots `code -> selector -> slot` of an account."""
 
-    def __init__(self, slots, storage=None, traced=True):
+    def __init__(self, slots, storage=None, traced=True, texts=()):
         self.slots, self.storage, self.traced = slots, storage or {}, traced
+        self.texts = list(texts)
 
     def call_batch(self, requests):
         return [self.run(*params) for _, params in requests]
@@ -351,6 +353,8 @@ class Getters:
             if not self.traced:
                 raise RpcError("debug_traceCall", "tracer timeout")
             return {A: {"storage": {slot: storage.get(slot, ZERO) for slot in read}}}
+        if options["tracer"].startswith("{"):
+            return {"compared": [], "asked": [], "texts": self.texts}
         return together(*((storage.get(slot, ZERO), {}) for slot in read))
 
 
@@ -376,13 +380,46 @@ def test_empty_slots_are_filled_so_that_reading_another_one_shows(
     pairs = replay_together(node, calls, b"\x01", b"\x02")
     assert judge(pair for _, pair in pairs) == verdict
     refusals = [(call, pair.reason) for call, pair in pairs if isinstance(pair, Refusal)]
-    assert refusals == ([] if traced or storage else [(call, "no error code") for call in calls])
+    assert refusals == ([] if traced else [(call, "no error code") for call in calls])
     repeated = [call for call, pair in pairs[2:] if pair]
     fills = traced and not storage
     assert repeated == (
         [call._replace(stored=((ONE, _FILLING),)) for call in calls] if fills else []
     )
     assert int(_FILLING, 16) >> 248 == int(_FILLING, 16) & 0xFF == 1
+
+
+@pytest.mark.parametrize(("accepts", "verdict"), [(False, "same"), (True, "wrong")])
+def test_a_filled_length_that_both_codes_refuse_says_nothing(accepts, verdict):
+    """Old code runs out of gas at a list of 2**248 items, new code panics."""
+
+    class Lists(Getters):
+        def run(self, message, block, options):
+            found = super().run(message, block, options)
+            if "callTracer" in found and options["stateOverrides"][A]["stateDiff"]:
+                is_skeleton = code_at(options["stateOverrides"], A) == "0x02"
+                if not (is_skeleton and accepts):
+                    for made in found["callTracer"]["calls"]:
+                        made.update(error="out of gas", output="0x4e487b71" * is_skeleton or "0x")
+            return found
+
+    selector = "0x11223344"
+    node = Lists({"0x01": {selector: ONE}, "0x02": {selector: ONE}}, {TWO: WORD})
+    node.slots = {code: {selector: ONE, "0x55667788": TWO} for code in ("0x01", "0x02")}
+    calls = [Execution(9, A, OWNER, 0, bytes.fromhex(s[2:])) for s in (selector, "0x55667788")]
+    pairs = replay_together(node, calls, b"\x01", b"\x02")
+    assert judge(pair for _, pair in pairs) == verdict
+    assert len(pairs) == (4 if accepts else 2)
+
+
+def test_an_empty_text_is_filled_with_a_valid_one():
+    """Compilers do not agree on what to do with a slot that no compiler wrote."""
+    selector = "0x11223344"
+    node = Getters({"0x01": {selector: ONE}, "0x02": {selector: ONE}}, texts=["1"])
+    call = Execution(9, A, OWNER, 0, bytes.fromhex(selector[2:]))
+    pairs = replay_together(node, [call], b"\x01", b"\x02")
+    word = int(pairs[-1][0].stored[0][1], 16)
+    assert (len(pairs), stored_length(word), word >> 248 & 0x80) == (2, 31, 0)
 
 
 class Decoders:

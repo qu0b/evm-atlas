@@ -42,6 +42,10 @@ class Node:
             if any(s[2:] in overrides[message["to"]]["code"] for s in self.refuses):
                 raise RpcError(method, "tracer timeout")
             filled = dict(overrides[A].get("stateDiff", {}))
+            if tracer.startswith("{") and tracer != TRACER:  # which slots hold a text
+                assert not filled
+                found.append({"texts": []})
+                continue
             self.tried.append((tracer[:14], bool(filled)))
             call = {"type": "CALL", "from": STRANGER, "to": A, "input": SEL}
             if filled:
@@ -80,7 +84,7 @@ def world(tmp_path, monkeypatch):
         codes = {keccak_hex(code): code for code in (CODE, b"\x02")}
         made = {s: [Execution(5, A, STRANGER, 0, bytes.fromhex(s[2:]))] for s in selectors}
         calls = {keccak_hex(CODE): made, keccak_hex(b"\x02"): {}}
-        made_up = MadeUp(codes, dict.fromkeys(codes, "x"), {}, calls, 5)
+        made_up = MadeUp(codes, dict.fromkeys(codes, "x"), {}, calls, 5, {})
         monkeypatch.setattr(called_activity, "make_up_calls", lambda *_, **__: made_up)
         return db
 

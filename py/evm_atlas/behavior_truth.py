@@ -16,9 +16,10 @@ This needs no local EVM, only a node that replaces code in `debug_traceCall`.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import partial
@@ -51,6 +52,7 @@ from .eval_loop import (
 from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
+from .small_numbers import Place, doubled, places_of_ones, tells_apart
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
 from .stand_ins import PRESENT, Answer, is_contract, new_answers, other_answers, stand_in
 from .steering import (
@@ -72,6 +74,8 @@ _MAX_STATES = 8  # to which calls to a function with conditions are steered
 _MAX_ASKING = 6  # more of them, if the function calls other contracts
 _MAX_CALLED_BACK = 2  # states in which those who are called change the storage
 _MAX_REWRITTEN = 6  # slots
+_MAX_DOUBLED = 2  # states in which each 1 in storage is a 2 as well
+_MAX_PARTS = 16  # of the ones in such a state, to find the one that matters
 _MAX_BODIES = 3  # per verified contract, so that a few large ones do not take all the time
 # What a skeleton does with malformed arguments, compared with the original code.
 _DECODING = ("same", "refuses", "accepts", "differs")
@@ -469,17 +473,25 @@ def _run_together(
     return outcomes if len(outcomes) == len(codes) else Refusal("calls did not finish")
 
 
+def _filled(storage: dict[str, str], texts: Container[str]) -> dict[str, str]:
+    """Return something valid for each empty slot. `texts` are those that hold a `string`."""
+    empty = (slot for slot, word in storage.items() if int(word, 16) == 0)
+    return {slot: _TEXT if slot in texts else _FILLING for slot in empty}
+
+
 def fill(
     rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code
 ) -> list[Execution] | Refusal:
     """Return the calls with the empty slots filled that the code reads in them, if there are any."""
-    traces = trace_together(rpc, calls, [code], {"tracer": "prestateTracer"})
+    account = calls[0].account
+    tracers = ({"tracer": comparison_tracer(account)}, {"tracer": "prestateTracer"})
+    traces = trace_together(rpc, calls, [code], *tracers)
     if not traces:
         return traces
-    account = traces[0].get(calls[0].account, {})
-    slots = (slot for slot, word in account.get("storage", {}).items() if int(word, 16) == 0)
-    stored = tuple((slot, _FILLING) for slot in sorted(slots))
-    return [call._replace(stored=stored) for call in calls] if stored else []
+    found, accounts = traces
+    texts = {f"0x{slot.zfill(64)}" for slot in found["texts"]}
+    stored = _filled(accounts.get(account, {}).get("storage", {}), texts)
+    return [call._replace(stored=tuple(sorted(stored.items()))) for call in calls] if stored else []
 
 
 def _pairs(calls: Sequence[Execution], found: list[list[Outcome]] | Refusal) -> Pairs:
@@ -504,17 +516,22 @@ def replay_together(
 ) -> Pairs:
     """Like `replay` for each of the calls, but the changes that one makes stay for the next.
 
-    Most mappings are empty at made-up keys, and then any body that returns zero looks right. So calls
-    that only returned zeros are repeated with something in the slots that the original code read.
+    Most mappings are empty at made-up keys, and then any body that returns zero looks right, or one
+    that forgot what it should add. So they are repeated with something in the empty slots that the
+    original code read.
     """
     pairs = _compare(rpc, calls, code, other)
-    empty = [call for call, pair in pairs if pair and pair[0].succeeded and pair[0].is_idle]
-    if empty:
-        again = fill(rpc, empty, code)
+    accepted = [call for call, pair in pairs if pair and pair[0].succeeded]
+    if accepted:
+        again = fill(rpc, accepted, code)
         if again:
-            pairs += _compare(rpc, again, code, other)
+            # No code accepts a list of that length, and each compiler says so in its own way.
+            made = _compare(rpc, again, code, other)
+            pairs += [
+                (call, pair) for call, pair in made if not pair or any(o.succeeded for o in pair)
+            ]
         elif isinstance(again, Refusal):
-            pairs += _pairs(empty, again)
+            pairs += _pairs(accepted, again)
     return pairs
 
 
@@ -544,8 +561,10 @@ def replay_steered(
         if not waiting:
             break
         _, depth, _, group = heappop(waiting)
+        made: Pairs = []
         if tried:  # the calls that were given have been replayed
-            pairs += _compare(rpc, group, code, other)
+            made = _compare(rpc, group, code, other)
+            pairs += made
         if tried == limit:
             break
         traces = trace_together(rpc, group, [code], *tracers)
@@ -603,15 +622,13 @@ def replay_steered(
             if is_contract(sender) and sender != first.account
         ]
         texts.update(f"0x{slot.zfill(64)}" for slot in found["texts"])
-        empty = {
-            slot: _TEXT if slot in texts else _FILLING
-            for slot, word in storage.items()
-            if int(word, 16) == 0
-        }
-        if empty and any(int(address, 16) == 0 for address, _ in found["asked"]):
-            # Whom it calls is in a slot that nobody has set.
+        empty = _filled(storage, texts)
+        is_idle = any(pair and pair[0].succeeded and pair[0].is_idle for _, pair in made)
+        asks_nobody = any(int(address, 16) == 0 for address, _ in found["asked"])
+        if empty and (is_idle or asks_nobody):
+            # What it returns is in a slot that nobody has set, or whom it calls.
             filled = tuple(sorted({**empty, **stored}.items()))
-            changes.append((0, [call._replace(stored=filled) for call in group]))
+            changes.append((int(not asks_nobody), [call._replace(stored=filled) for call in group]))
         for rank, slot, word in other_storage(compared, storage, texts):
             # A condition is easy to miss if what is returned then is empty.
             for around in (empty, {}):
@@ -692,6 +709,75 @@ def replay_called_back(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: C
     return found
 
 
+def _double(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code) -> Pairs:
+    """Repeat accepted calls with a 2 for each 1 that they read.
+
+    If that makes a difference, or the original code refuses it, the place that does it alone is
+    searched. Then the others are tried without it, until a number shows that the body is wrong.
+    """
+    first = calls[0]
+    traces = trace_together(rpc, calls, [code], _TRACER, {"tracer": "prestateTracer"})
+    if not traces:
+        return _pairs(calls, traces)
+    before = outcomes_of(traces[0], len(calls))
+    storage = traces[1].get(first.account, {}).get("storage", {})
+    places = places_of_ones(storage, [int(answer.address, 16) for answer in first.answers])
+    found: Pairs = []
+    left = _MAX_PARTS
+
+    def attempt(some: Sequence[Place]) -> tuple[str, Pairs]:
+        nonlocal left
+        left -= 1
+        stored = tuple(sorted({**dict(first.stored), **doubled(storage, some)}.items()))
+        made = _compare(rpc, [call._replace(stored=stored) for call in calls], code, other)
+        if any(pair and pair[0] != pair[1] for _, pair in made):
+            return "differs", made
+        return "refused" if any(p and not p[0].succeeded for _, p in made) else "same", made
+
+    while before and places and left:
+        part = places
+        state, made = attempt(part)
+        while state != "same" and len(part) > 1 and left:
+            half = part[: len(part) // 2]
+            now, halved = attempt(half)
+            if now == "same":  # so it is in the other half
+                part = part[len(half) :]
+                if len(part) == 1 and left:
+                    state, made = attempt(part)
+            else:
+                part, state, made = half, now, halved
+        if state == "same" or len(part) > 1:
+            return found + made if state == "same" else found
+        for one, (call, pair) in zip(before, made, strict=True):
+            if pair and pair[0] != pair[1]:
+                if tells_apart(one, pair[0], first.account, part[0]):
+                    return [*found, (call, pair)]
+                pair = Refusal("only a flag")
+            found.append((call, pair))
+        places = [place for place in places if place != part[0]]
+    return found
+
+
+def replay_doubled(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code) -> Pairs:
+    """Repeat calls that both codes accepted with a 2 wherever the storage held a 1.
+
+    That shows a body that reads a number as a `bool`. See `small_numbers`.
+    """
+    states: dict[tuple[Any, ...], dict[Execution, str]] = {}
+    for call, pair in pairs:
+        if pair and pair[0].succeeded:
+            states.setdefault((call.sender, *call[5:]), {})[call] = repr(pair[0])
+    shown: set[str] = set()
+    found: Pairs = []
+    for _ in range(min(_MAX_DOUBLED, len(states))):
+        # Next the state in which the calls do the most that they did not do in the others.
+        best = max(states, key=lambda state: len({*states[state].values()} - shown))
+        calls = states.pop(best)
+        shown.update(calls.values())
+        found += _double(rpc, list(calls)[:MAX_TOGETHER], code, other)
+    return found
+
+
 def compare_decoding(original: Outcome, skeleton: Outcome) -> str:
     """Return what the skeleton does with malformed arguments, seen from the original code."""
     if original == skeleton:
@@ -729,6 +815,16 @@ def judge_writes(pairs: Iterable[list[Outcome] | Refusal]) -> str:
     if verdict not in ("same", "idle"):
         return verdict
     return "same" if any(pair and pair[0].shows_writes for pair in pairs) else "unseen"
+
+
+def cleans_flags(stratum: str, release: str | None = None) -> bool:
+    """Whether this compiler makes any `bool` that it has read 0 or 1 before it uses it.
+
+    Those before 0.4.4 were not tried, and Vyper and Solar do not. Code that names its own compiler
+    is from 0.5.9 or later.
+    """
+    version = tuple(map(int, re.findall(r"\d+", release or "")[:3]))
+    return stratum.startswith("solidity 0.") and (release is None or version >= (0, 4, 4))
 
 
 def take_turns(functions: list[Function]) -> list[Function]:
@@ -859,6 +955,9 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
         "called_back": {
             name: counts[f"called_back_{name}"] for name in ("same", "wrong", "unseen")
         },
+        # Of those that are the `same`, how many still are with a 2 wherever a 1 was in storage. They
+        # are `not_replayed` if the original code reads each of these as a flag.
+        "doubled": {name: counts[f"doubled_{name}"] for name in names[:4]},
         # Of the functions that are the `same` for good calls: what happens to malformed arguments.
         "malformed": {
             kind: {name: counts[f"{kind}_{name}"] for name in _DECODING}
@@ -896,6 +995,8 @@ class MadeUp(NamedTuple):
     calls: dict[str, dict[str, list[Execution]]]
     """By codehash and selector."""
     block: int
+    releases: dict[str, str]
+    """What the compiler of each verified contract calls itself."""
 
 
 def make_up_calls(
@@ -947,7 +1048,8 @@ def make_up_calls(
         abis = zip(chosen, pool.map(interface, chosen), strict=True)
         known = {c: (addresses[c].lower(), abi, codes[c]) for c, abi in abis}
     calls = calls_from_abi(rpc, known, block)
-    return MadeUp(codes, {c: strata[c] for c in chosen}, known, calls, block)
+    releases = {c: verified[c][1] for c in chosen if c in verified}
+    return MadeUp(codes, {c: strata[c] for c in chosen}, known, calls, block, releases)
 
 
 def evaluate_behavior(
@@ -985,7 +1087,7 @@ def evaluate_behavior(
     # Before #338, processes that look names up at the same time lose them.
     names = nullcontext() if no_sigs else Lock()
     if made_up:
-        codes, strata, known, calls, block = make_up_calls(
+        codes, strata, known, calls, block, releases = make_up_calls(
             db_path,
             cli_bin,
             rpc,
@@ -1060,12 +1162,12 @@ def evaluate_behavior(
 
     def run(
         job: tuple[str, str, Body, list[Execution]],
-    ) -> tuple[Pairs, dict[str, Pairs], Pairs]:
+    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs]:
         codehash, selector, body, seen = job
         code = codes[codehash]
         other = Skeleton(skeletons[codehash].runtime, selector, body.selector, code)
         if not made_up:
-            return [(call, replay(rpc, call, code, other)) for call in seen], {}, []
+            return [(call, replay(rpc, call, code, other)) for call in seen], {}, [], []
         pairs = replay_together(rpc, seen, code, other)
         is_payable = selector in payable_functions(known[codehash][1])
         if any(call.value and pair and pair[0].succeeded for call, pair in pairs):
@@ -1077,9 +1179,11 @@ def evaluate_behavior(
         # Always: a body that lost its condition looks as if there was nothing to steer.
         pairs += replay_steered(rpc, seen, members, code, other, is_payable=is_payable)
         if judge(pair for _, pair in pairs) != "same":
-            return pairs, {}, []
+            return pairs, {}, [], []
         malformed = replay_malformed(rpc, pairs, members, code, other)
-        return pairs, malformed, replay_called_back(rpc, pairs, code, other)
+        is_clean = cleans_flags(strata[codehash], releases.get(codehash))
+        twos = replay_doubled(rpc, pairs, code, other) if is_clean else []
+        return pairs, malformed, replay_called_back(rpc, pairs, code, other), twos
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         results = list(zip(pending, pool.map(run, pending), strict=True))
@@ -1091,8 +1195,13 @@ def evaluate_behavior(
     judged: dict[tuple[str, str], Pairs] = {}
     replayed, refused = 0, Counter[str]()
     misread = []
-    for (codehash, selector, *_), (pairs, malformed, called_back) in results:
+    for (codehash, selector, *_), (pairs, malformed, called_back, twos) in results:
         judged.setdefault((codehash, selector), []).extend(pairs)
+        if twos:
+            verdict = judge(pair for _, pair in twos)
+            if verdict == "wrong":
+                judged[codehash, selector] += twos
+            count(codehash, **{f"doubled_{verdict}": 1})
         if called_back:
             verdict = judge(pair for _, pair in called_back)
             if verdict == "wrong":
@@ -1101,7 +1210,7 @@ def evaluate_behavior(
             elif not any(pair and rewrites_shown(call, pair[0]) for call, pair in called_back):
                 verdict = "unseen"
             count(codehash, **{f"called_back_{verdict}": 1})
-        for _, pair in chain(pairs, called_back, *malformed.values()):
+        for _, pair in chain(pairs, called_back, twos, *malformed.values()):
             if isinstance(pair, Refusal):
                 refused[pair.reason] += 1
             else:
