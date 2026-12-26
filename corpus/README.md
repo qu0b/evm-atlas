@@ -209,6 +209,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   on 500 bytes of code as on 24,000, and hardly shows in a total. `max_peak_mb` is never less than what
   Python itself uses. `EVM_ATLAS_BIN` selects the engine; there is no `--fresh`, because stored analyses
   are not used.
+  - Time limits are in wall time, so on a busy machine a slow contract can count as a timeout. Look at
+    `over_1s`, which counts by CPU time, and measure again before you call it an endless loop.
   - `--command emit` measures the analysis and the skeleton together, without names. Run it, too, when the
     emitter changes: an endless loop there does not show in `analyze`.
 - Scores that need skeletons give up on `emit` after 30 seconds. `compile-rate` counts it as `EmitTimeout`,

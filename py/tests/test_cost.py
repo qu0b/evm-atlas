@@ -80,7 +80,9 @@ def test_summary_keeps_outliers_visible_except_on_a_holdout():
     assert summary["cpu_ms"] == {"p50": 1.0, "p90": 1.0, "p99": 900.0, "max": 900.0}
     assert summary["max_peak_mb"] == 90.0
     assert (summary["crashes"], summary["timeouts"], summary["cpu_s"]) == (0, 1, 1.5)
-    blind = summarize_costs(costs, blind=True)
+    assert summary["over_1s"] == 0
+    blind = summarize_costs([*costs, Cost(1000.1, 9.0), Cost(1000.0, 9.0)], blind=True)
+    assert blind["over_1s"] == 1
     assert set(blind["cpu_ms"]) == {"p50", "p90"}
     assert "max_peak_mb" not in blind
 

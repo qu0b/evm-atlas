@@ -28,6 +28,8 @@ DEFAULT_TIMEOUT_SECONDS = 30.0
 COMMANDS = {"analyze": ("analyze",), "emit": ("emit", "--no-sigs", "--bytecode")}
 _FLOOR_RUNS = 5
 _SLOWEST = 20
+# The slowest contracts of the dev catalogs take about this long.
+_SLOW_MS = 1000.0
 _MILLISECONDS = 1000
 
 
@@ -84,6 +86,7 @@ def summarize_costs(costs: list[Cost], *, blind: bool) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "crashes": sum(cost.failure == "crash" for cost in costs),
         "timeouts": sum(cost.failure == "timeout" for cost in costs),
+        "over_1s": sum(cost.cpu_ms > _SLOW_MS for cost in costs),
         "cpu_s": round(sum(cost.cpu_ms for cost in costs) / _MILLISECONDS, 2),
     }
     if costs:
