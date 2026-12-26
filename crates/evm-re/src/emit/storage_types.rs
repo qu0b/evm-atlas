@@ -48,6 +48,9 @@ const MAX_TARGETS: usize = 64;
 /// Different sets of such literals. None of 1,670 deployed contracts needs more than 240, but merging the
 /// states of a loop that shifts its stack can make 60 new ones for each word on it.
 const MAX_CHOICE_SETS: usize = 4096;
+/// Variables that one word can be a part of, and different sets of them.
+const MAX_SHARED: usize = 64;
+const MAX_SHARED_SETS: usize = 4096;
 /// Different kinds of keys per mapping, most of them literals. With more, nothing is claimed.
 const MAX_KEYS: usize = 64;
 /// Depth of nested mappings, arrays, and structs, words of one struct, and variables in it.
@@ -127,6 +130,8 @@ pub(super) struct StorageTypes {
 
 /// Where a word is stored: a number of words behind a base, see [`Base`].
 type Location = (usize, u64);
+/// The lowest byte and the number of the bytes of a slot that are at the low end of a word.
+type Part = (Location, u8, u8);
 
 /// Start of an area of storage. Every element of a mapping or array has the same one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -184,6 +189,9 @@ enum Source {
     Hash(usize),
     /// One of several literals, see [`Terms::choices`].
     OneOf(u32),
+    /// A part of one of these variables on some of the paths that lead here, and anything on the others, see
+    /// [`Terms::shared`].
+    Shared(u32),
     Operation(u8, Term, Term),
 }
 
@@ -294,6 +302,9 @@ type Places = BTreeMap<(u8, u8), Traits>;
 #[derive(Debug, Default)]
 struct Evidence {
     read: Places,
+    /// Read by code that several functions share, after it was no longer clear which variable the word is. Some of
+    /// that may be meant for another one, so it only counts where nothing else is known.
+    shared: Places,
     /// Written while the rest of the slot was kept, or together with other variables.
     written: Places,
     /// Written, but it may be several variables or only a part of one.
@@ -326,6 +337,7 @@ impl Evidence {
     fn merge(&mut self, other: &Self) {
         for (places, others) in [
             (&mut self.read, &other.read),
+            (&mut self.shared, &other.shared),
             (&mut self.written, &other.written),
             (&mut self.vague, &other.vague),
             (&mut self.packed, &other.packed),
@@ -441,6 +453,14 @@ impl Evidence {
                 }
             }
         }
+        if chosen.is_empty() {
+            for (&place, traits) in &self.shared {
+                if overlaps(&chosen, place) {
+                    return whole;
+                }
+                chosen.insert(place, *traits);
+            }
+        }
         // None of these reaches into two variables.
         for (&(at, size), traits) in &self.parts {
             let around =
@@ -536,6 +556,10 @@ struct Terms {
     results: HashMap<(u8, Term, Term), Term>,
     choices: Vec<BTreeSet<u64>>,
     choice_numbers: HashMap<BTreeSet<u64>, u32>,
+    /// Variables that one word is a part of on some of the paths that lead to a place. Functions share the code
+    /// that cleans and returns a value, and what it does to the word shows the type of all of them.
+    shared: Vec<BTreeSet<Part>>,
+    shared_numbers: HashMap<BTreeSet<Part>, u32>,
     /// Results of [`Self::join`].
     joined: HashMap<(Term, Term), Term>,
     /// Where jumps can go.
@@ -584,6 +608,8 @@ impl Terms {
             results: HashMap::new(),
             choices: Vec::new(),
             choice_numbers: HashMap::new(),
+            shared: Vec::new(),
+            shared_numbers: HashMap::new(),
             joined: HashMap::new(),
             targets,
             evidence: BTreeMap::new(),
@@ -668,7 +694,7 @@ impl Terms {
         if number == next {
             let (is_hashed, is_vague) = match source {
                 Source::Hash(_) => (true, false),
-                Source::Unknown => (false, true),
+                Source::Unknown | Source::Shared(_) => (false, true),
                 Source::Operation(0x01, a, b) => (
                     self.is_hashed(a) || self.is_hashed(b),
                     self.is_vague(a) || self.is_vague(b),
@@ -917,7 +943,7 @@ impl Terms {
         self.word(term).is_none()
             && !runs(&self.words[term as usize]).iter().any(|run| {
                 let source = self.sources[run.source as usize].source;
-                matches!(source, Source::Unknown | Source::Full)
+                matches!(source, Source::Unknown | Source::Shared(_) | Source::Full)
             })
     }
 
@@ -975,7 +1001,7 @@ impl Terms {
         let len = bytes.iter().rposition(|&byte| byte != ZERO)? as u8 + 1 - start;
         let source = |run: &Run| self.sources[run.source as usize].source;
         match (start, len, source(first)) {
-            (0, 32, Source::Unknown | Source::OneOf(_)) => None,
+            (0, 32, Source::Unknown | Source::Shared(_) | Source::OneOf(_)) => None,
             (0, 32, Source::Signed(size)) if first.len == 32 => Some(Key::Value(size, true, false)),
             (0, 32, _) => Some(Key::Full),
             (0, 1, flag) if flag.is_flag() => Some(Key::Bool),
@@ -1012,6 +1038,16 @@ impl Terms {
                     let place = (run.from, run.len);
                     let read = &mut self.evidence(location).read;
                     read.entry(place).or_default().merge(traits);
+                }
+                Source::Shared(set) => {
+                    for (location, from, len) in self.shared[set as usize].clone() {
+                        let len = len.saturating_sub(run.from).min(run.len);
+                        if (1..32).contains(&len) {
+                            let shared = &mut self.evidence(location).shared;
+                            let place = (from + run.from, len);
+                            shared.entry(place).or_default().merge(traits);
+                        }
+                    }
                 }
                 Source::Operation(op, a, b) if run.from == 0 && run.len < 32 => {
                     if let Some(location) = self.indexed_load(op, a, b) {
@@ -1123,7 +1159,7 @@ impl Terms {
         !matches!(self.bases[location.0], Base::OneOf(_))
             && !matches!(
                 self.sources[run.source as usize].source,
-                Source::Unknown | Source::Load(_)
+                Source::Unknown | Source::Load(_) | Source::Shared(_)
             )
     }
 
@@ -1165,7 +1201,9 @@ impl Terms {
                 .map(|run| self.sources[run.source as usize].source);
             let is_known = !matches!(
                 source,
-                None | Some(Source::Unknown | Source::Load(_) | Source::Returned(..))
+                None | Some(
+                    Source::Unknown | Source::Load(_) | Source::Shared(_) | Source::Returned(..)
+                )
             );
             if let Some((size, traits)) = self.packed_store(value, location) {
                 let packed = &mut self.evidence(location).packed;
@@ -1347,6 +1385,9 @@ impl Terms {
             for operand in [a, b] {
                 self.record_use(operand, Use::Number);
             }
+        } else if op == 0x04 && y.is_none() {
+            // Bytes are moved by powers of 256, which are literals or come from `EXP`, and never by a variable.
+            self.record_use(b, Use::Number);
         }
         self.source(Source::Operation(op, a, b), 32)
     }
@@ -1416,7 +1457,7 @@ impl Terms {
     fn is_cleaned(&self, raw: Term, clean: Term) -> bool {
         let is_known = !matches!(
             self.whole(raw),
-            None | Some(Source::Unknown | Source::Full | Source::Returned(..))
+            None | Some(Source::Unknown | Source::Shared(_) | Source::Full | Source::Returned(..))
         );
         let is_masked = |(raw, clean): (&Byte, &Byte)| *clean == ZERO || raw == clean;
         let mut bytes = (self.words[raw as usize].iter()).zip(&self.words[clean as usize]);
@@ -1629,20 +1670,49 @@ impl Terms {
             }
             return self.source(Source::OneOf(choice), 32);
         }
+        let unknown = self.share(a, b);
         let is_zero = |term| self.word(term) == Some(Word::ZERO);
         // Any other literal could be a value of a wider type than what it is joined with.
         if [a, b]
             .iter()
             .any(|&t| self.word(t).is_some() && !is_zero(t))
         {
-            return self.unknown();
+            return unknown;
         }
-        let unknown = self.unknown();
         let unknown = self.words[unknown as usize];
         self.term(std::array::from_fn(|i| match (x[i], y[i]) {
             (ZERO, ZERO) => ZERO,
             _ => unknown[i],
         }))
+    }
+
+    /// The variables that `term` is a part of on some path.
+    fn parts(&self, term: Term) -> BTreeSet<Part> {
+        let runs = runs(&self.words[term as usize]);
+        let run = (runs.first()).filter(|run| runs.len() == 1 && run.at == 0);
+        match run.map(|run| (run, self.sources[run.source as usize].source)) {
+            Some((run, Source::Load(at))) => BTreeSet::from([(at, run.from, run.len)]),
+            Some((run, Source::Shared(set))) if run.from == 0 => (self.shared[set as usize].iter())
+                .map(|&(at, from, len)| (at, from, len.min(run.len)))
+                .collect(),
+            _ => BTreeSet::new(),
+        }
+    }
+
+    /// A word of which nothing is known but the variables that it is a part of on some path.
+    fn share(&mut self, a: Term, b: Term) -> Term {
+        let mut parts = self.parts(a);
+        parts.append(&mut self.parts(b));
+        let next = self.shared.len();
+        let is_new = !self.shared_numbers.contains_key(&parts);
+        if parts.is_empty() || parts.len() > MAX_SHARED || is_new && next == MAX_SHARED_SETS {
+            return self.unknown();
+        }
+        if is_new {
+            self.shared.push(parts.clone());
+        }
+        let number = *(self.shared_numbers.entry(parts)).or_insert(next as u32);
+        self.source(Source::Shared(number), 32)
     }
 
     /// The words of one element that starts at `base`. Elements that are not in an array of structs
@@ -2044,7 +2114,7 @@ impl Machine {
     fn use_memory(&self, terms: &mut Terms, from: Term, len: Term) {
         if let (Some(from), Some(len)) = (terms.small(from), terms.small(len)) {
             for (_, &word) in self.memory.range(from..from + len) {
-                if !matches!(terms.whole(word), Some(Source::Load(_))) {
+                if !matches!(terms.whole(word), Some(Source::Load(_) | Source::Shared(_))) {
                     terms.record_use(word, Use::Number);
                 }
             }

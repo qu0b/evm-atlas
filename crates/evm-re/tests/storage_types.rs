@@ -292,6 +292,24 @@ fn a_write_of_the_whole_word_outweighs_a_mask() {
     assert_eq!(storage(&cleared), "address internal slot_0;");
 }
 
+/// solc only tests a divisor for zero. That looks like a flag, but nobody divides by one.
+#[test]
+fn a_divisor_is_a_number() {
+    let level = "5f54 60ff 16";
+    let tested = format!("{level} 15 @f2 57");
+    // Tested alone, it could be a flag. `f2` stops.
+    let alone = |body: &str| storage(&format!("{tested} {body} 00 f2: 00"));
+    assert_eq!(alone(""), "bool internal slot_0;");
+    // `DIV`, `SDIV`, `MOD`, and `SMOD` of an argument.
+    for op in ["04", "05", "06", "07"] {
+        let found = alone(&format!("{level} 6004 35 {op} 5f 52"));
+        assert_eq!(found, "uint8 internal slot_0;", "{op}");
+    }
+    // Moving a byte: divided by a power of 256 that depends on an index, it is still tested only.
+    let moved = alone(&format!("6004 35 610100 0a {level} 04 5f 52"));
+    assert_eq!(moved, "bool internal slot_0;");
+}
+
 /// An immutable that fills its word looks like a literal here, but another deployment has another value and may
 /// take the other path, so what that one does with the variable counts too.
 #[test]
