@@ -23,6 +23,7 @@ const ISZERO: u8 = 0x15;
 const AND: u8 = 0x16;
 const NOT: u8 = 0x19;
 const SHL: u8 = 0x1b;
+const KECCAK256: u8 = 0x20;
 const CALLVALUE: u8 = 0x34;
 const CALLDATALOAD: u8 = 0x35;
 const POP: u8 = 0x50;
@@ -157,6 +158,16 @@ fn quotients_of_large_words() {
     let piece = [&ones[..], &[PUSH0, NOT], &[DIV; 28], &[POP]].concat();
     let code = deepening_loop(Vec::new(), &piece, MAX_CODE_LEN);
     assert_fast("quotients", &code, 5);
+}
+
+/// The same word, hashed again and again by every function. A hash takes as long as dozens of instructions.
+#[test]
+fn hashes_of_the_same_word() {
+    let stores_one = [JUMPDEST, PUSH1, 1, PUSH0, MSTORE];
+    let hashes = [PUSH1, 0x20, PUSH0, KECCAK256, POP].repeat(24);
+    let piece = [&stores_one[..], &hashes].concat();
+    let code = deepening_loop(dispatcher(20), &piece, MAX_CODE_LEN);
+    assert_fast("hashes", &code, 12);
 }
 
 /// A loop of blocks that are full of `op`, each time with the same operands: a copy of the last of the 17 `words`, and
