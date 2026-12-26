@@ -13,7 +13,7 @@ use crate::segment::{
     Address, Codehash, NO_ADDRESS, Row, collect_segment_files, parse_codehash, read_segment,
 };
 use crate::verify::VerificationTier;
-use crate::{AtlasStore, normalize_address};
+use crate::{AtlasStore, MAINNET, chain_of_addresses, normalize_address};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
@@ -691,7 +691,7 @@ impl AtlasStore {
             );
         }
 
-        Ok(rollup.finish(1))
+        Ok(rollup.finish(chain_of_addresses(&self.conn)?.unwrap_or(MAINNET)))
     }
 }
 

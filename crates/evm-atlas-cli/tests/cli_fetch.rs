@@ -69,6 +69,7 @@ struct MockState {
     eth_call_requests: Vec<(String, String)>,
     requests: Vec<(String, Value)>,
     request_count: usize,
+    chain_id: u64,
     head: u64,
     /// A new block after every request, so that no two requests see the same head.
     head_moves: bool,
@@ -80,9 +81,15 @@ struct MockState {
 impl MockState {
     fn new() -> Self {
         Self {
+            chain_id: 1,
             head: 100,
             ..Self::default()
         }
+    }
+
+    fn on_chain(mut self, chain_id: u64) -> Self {
+        self.chain_id = chain_id;
+        self
     }
 
     fn with_moving_head(mut self) -> Self {
@@ -333,6 +340,7 @@ fn dispatch(state: &Arc<Mutex<MockState>>, method: &str, params: &Value) -> Resu
         return Ok(result.clone());
     }
     match method {
+        "eth_chainId" => Ok(json!(format!("0x{:x}", state.chain_id))),
         "eth_blockNumber" => Ok(json!(format!("0x{:x}", state.head))),
         "eth_getBlockByNumber" => state
             .block_number(&param_str(params, 0))
@@ -910,6 +918,74 @@ fn fetch_of_an_older_block_keeps_the_newer_code_and_says_so() {
         assert_eq!(row.codehash, hash(new_code));
         assert_eq!(row.block_number, Some(200));
     }
+}
+
+/// The same address has other code on another chain, whose blocks can have higher numbers.
+#[test]
+fn fetch_from_another_chain_does_not_touch_a_mainnet_catalog() {
+    let contract = pad_address("c4a1");
+    let mainnet = MockRpc::start(MockState::new().with_code(&contract, "0x600100"));
+    let other = MockRpc::start(
+        MockState::new()
+            .on_chain(8453)
+            .with_code(&contract, STANDARD_CODE),
+    );
+    let dir = TempDir::new("other-chain");
+    let chain_of = |db: &Path| sqlite_query(db, "SELECT address, chain_id FROM addresses");
+
+    let db = dir.db();
+    let output = run_fetch(mainnet.url(), &db, &[&contract, "--block", "100"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = run_fetch(other.url(), &db, &[&contract, "--block", "200"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(
+        err.contains("contracts of chain 1, not of chain 8453"),
+        "{err}"
+    );
+    assert!(other.requests_for("eth_getCode").is_empty());
+    let row = persisted_address(&db, &contract).expect("persisted row");
+    assert_eq!(row.codehash, codehash_of("0x600100"));
+    assert_eq!(chain_of(&db), json!([[contract, 1]]));
+
+    // Each chain has its own catalog, and one for another chain refuses mainnet as well.
+    let db = dir.path.join("8453.db");
+    let output = run_fetch(other.url(), &db, &[&contract]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(chain_of(&db), json!([[contract, 8453]]));
+    let output = run_fetch(mainnet.url(), &db, &[&contract]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(chain_of(&db), json!([[contract, 8453]]));
+}
+
+#[test]
+fn nothing_is_stored_if_the_chain_of_the_node_is_not_known() {
+    let contract = pad_address("c4a2");
+    let dir = TempDir::new("unknown-chain");
+    let db = dir.db();
+    let node = || MockState::new().with_code(&contract, STANDARD_CODE);
+    let mut nodes = vec![node().with_method_error("eth_chainId", "not available")];
+    for result in [
+        json!(null),
+        json!(1),
+        json!(""),
+        json!("0x"),
+        json!("0x0"),
+        json!("0xffffffffffffffff"),
+        json!("0x10000000000000001"),
+    ] {
+        nodes.push(node().with_fixed_result("eth_chainId", result));
+    }
+    for node in nodes {
+        let mock = MockRpc::start(node);
+        let output = run_fetch(mock.url(), &db, &[&contract]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains("chain"), "{}", stderr(&output));
+        assert!(mock.requests_for("eth_getCode").is_empty());
+    }
+    let output = run_fetch(MockRpc::start(node()).url(), &db, &[&contract]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(address_count(&db), 1);
 }
 
 fn codehash_of(code: &str) -> String {

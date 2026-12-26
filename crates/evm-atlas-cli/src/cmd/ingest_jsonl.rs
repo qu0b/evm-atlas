@@ -14,6 +14,9 @@ pub struct Args {
     pub db: PathBuf,
     #[arg(long, default_value = "dataset")]
     pub source: String,
+    /// Chain that the addresses are on. A database holds one chain
+    #[arg(long, default_value_t = 1)]
+    pub chain_id: u64,
 }
 
 #[derive(Deserialize)]
@@ -25,7 +28,7 @@ struct JsonlRow {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let mut store = AtlasStore::open(&args.db)?;
+    let mut store = AtlasStore::open(&args.db)?.on_chain(args.chain_id)?;
     let file = File::open(&args.path)
         .with_context(|| format!("failed to open {}", args.path.display()))?;
     let reader = BufReader::new(file);

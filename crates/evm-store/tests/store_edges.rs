@@ -1,6 +1,7 @@
 use evm_re::ContractAnalysis;
 use evm_re::proxy::ProxyKind;
 use evm_re::selector::{EventTopic, FunctionEntry, Mutability};
+use evm_store::dataset::{ExportIndexedOptions, export_indexed_segment};
 use evm_store::{AtlasStore, StoreStats, normalize_address, normalize_hex_lower};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1033,6 +1034,53 @@ fn rows_that_no_export_could_hold_are_refused_as_a_whole() {
         assert_eq!(store.code_at(good).unwrap().unwrap().1, block);
     }
     assert_eq!(store.stats().unwrap().total_addresses, 1);
+}
+
+#[test]
+fn a_catalog_holds_the_addresses_of_one_chain() {
+    let (one, two) = (
+        "0x00000000000000000000000000000000000000e1",
+        "0x00000000000000000000000000000000000000e2",
+    );
+    let dir = TempStoreDir::new("one-chain");
+    let path = dir.db_path();
+    let open = || AtlasStore::open(&path).unwrap();
+    let add = |store: &mut AtlasStore, code: u8, address: Option<&str>| {
+        store.upsert_bytecode(&[0x60, code, 0x00], address, Some(7), "rpc", None)
+    };
+    for invalid in [0, 1 << 63, u64::MAX] {
+        assert!(open().on_chain(invalid).is_err(), "{invalid}");
+    }
+
+    // Bytecode alone is on no chain, so the catalog is still open to all of them.
+    let mut mainnet = open().on_chain(1).unwrap();
+    add(&mut mainnet, 1, None).unwrap();
+    assert_eq!(mainnet.progress_report().unwrap().chain_id, 1);
+    let mut other = open().on_chain(10).unwrap();
+    add(&mut other, 2, Some(one)).unwrap();
+    add(&mut other, 2, Some(two)).unwrap();
+
+    // This connection was opened before the first address came. Nothing of the row is stored.
+    let err = add(&mut mainnet, 3, Some(one)).unwrap_err().to_string();
+    assert!(err.contains("chain 10, not of chain 1"), "{err}");
+    let err = add(&mut open(), 3, Some(one)).unwrap_err().to_string();
+    assert!(err.contains("chain 10, not of chain 1"), "{err}");
+    assert!(open().on_chain(1).is_err());
+    let stats = open().stats().unwrap();
+    assert_eq!((stats.unique_bytecodes, stats.total_addresses), (2, 2));
+
+    // What the catalog says about its addresses names their chain.
+    let reader = AtlasStore::open_existing(&path).unwrap();
+    assert_eq!(reader.progress_report().unwrap().chain_id, 10);
+    for (chain_id, rows) in [(10, 2), (1, 0)] {
+        let options = ExportIndexedOptions {
+            chain_id,
+            ..Default::default()
+        };
+        let out = dir.path.join(format!("{chain_id}.ndjson"));
+        let entry = export_indexed_segment(&reader, &out, &options).unwrap();
+        assert_eq!(entry.row_count, rows, "chain {chain_id}");
+    }
 }
 
 #[test]

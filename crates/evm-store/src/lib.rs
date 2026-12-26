@@ -6,7 +6,7 @@ mod sha256;
 pub mod sigs;
 pub mod verify;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use evm_re::ContractAnalysis;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS decompilations (
 /// `source`, and with a known block the implementation, describe the stored code, not the address.
 const LINK_ADDRESS_SQL: &str = r#"
 INSERT INTO addresses (address, chain_id, codehash, block_number, source, proxy_impl_addr)
-VALUES (?1, 1, ?2, ?3, ?4, ?5)
+VALUES (?1, ?6, ?2, ?3, ?4, ?5)
 ON CONFLICT(address) DO UPDATE SET
     codehash = excluded.codehash,
     block_number = COALESCE(excluded.block_number, addresses.block_number),
@@ -133,8 +133,13 @@ pub struct StoredContract {
     pub analysis: ContractAnalysis,
 }
 
+/// The chain of a catalog without addresses, and of addresses that nobody named a chain for.
+const MAINNET: u64 = 1;
+
 pub struct AtlasStore {
     conn: Connection,
+    /// The chain of the addresses that this connection adds.
+    chain_id: u64,
 }
 
 impl AtlasStore {
@@ -149,13 +154,32 @@ impl AtlasStore {
             .with_context(|| format!("failed to open sqlite db {}", path.display()))?;
         conn.execute_batch(SCHEMA_SQL)
             .context("failed to initialize evm-atlas schema")?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            chain_id: MAINNET,
+        })
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            chain_id: MAINNET,
+        })
+    }
+
+    /// Add addresses of the chain `chain_id` from now on, instead of mainnet. Fails if the catalog
+    /// has addresses of another chain: the same address can be another contract there, and block
+    /// numbers of two chains do not tell which code is newer.
+    pub fn on_chain(mut self, chain_id: u64) -> Result<Self> {
+        ensure!(
+            chain_id > 0 && i64::try_from(chain_id).is_ok(),
+            "{chain_id} is not a valid chain ID"
+        );
+        ensure_chain(&self.conn, chain_id)?;
+        self.chain_id = chain_id;
+        Ok(self)
     }
 
     /// Analyze and upsert a runtime bytecode (deduplicated by `codehash`), optionally linking an address.
@@ -276,6 +300,8 @@ impl AtlasStore {
         }
 
         if let Some(addr) = address {
+            // Again, because another process may have added the first address since.
+            ensure_chain(&tx, self.chain_id)?;
             let block = block_number
                 .map(i64::try_from)
                 .transpose()
@@ -288,6 +314,7 @@ impl AtlasStore {
                     block,
                     source,
                     proxy_impl_addr.map(checked_address).transpose()?,
+                    self.chain_id as i64,
                 ],
             )?;
         }
@@ -456,6 +483,28 @@ impl AtlasStore {
             compressed_bytecode_bytes: compressed_bytecode_bytes as u64,
         })
     }
+}
+
+/// The chain that the addresses in a catalog are on, `None` if it has no addresses. All of them are
+/// on the same one, so any row tells.
+fn chain_of_addresses(conn: &Connection) -> Result<Option<u64>> {
+    let chain = conn
+        .prepare_cached("SELECT chain_id FROM addresses LIMIT 1")?
+        .query_row([], |r| r.get::<_, i64>(0))
+        .optional()?;
+    chain
+        .map(|id| u64::try_from(id).with_context(|| format!("{id} is not a valid chain ID")))
+        .transpose()
+}
+
+fn ensure_chain(conn: &Connection, chain_id: u64) -> Result<()> {
+    let known = chain_of_addresses(conn)?.unwrap_or(chain_id);
+    ensure!(
+        known == chain_id,
+        "the catalog has contracts of chain {known}, not of chain {chain_id}; \
+         use another database for that chain"
+    );
+    Ok(())
 }
 
 pub fn normalize_address(addr: &str) -> String {

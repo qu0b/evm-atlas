@@ -1,6 +1,6 @@
 //! Opening a catalog without writing to it.
 
-use crate::AtlasStore;
+use crate::{AtlasStore, MAINNET};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, ffi};
 use std::fmt::Write;
@@ -30,7 +30,10 @@ impl AtlasStore {
         let conn = conn.with_context(|| {
             format!("failed to read {} as an evm-atlas database", path.display())
         })?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            chain_id: MAINNET,
+        })
     }
 
     /// Like [`AtlasStore::open_existing`], but a missing catalog is created and has no contracts.
