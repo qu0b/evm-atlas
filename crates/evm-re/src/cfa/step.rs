@@ -540,6 +540,30 @@ mod tests {
         }
     }
 
+    /// The walk of one function collects no facts, but tells its states apart by the addresses they hash.
+    #[test]
+    fn hashed_addresses_are_known_whether_or_not_facts_are_collected() {
+        // mstore(0, caller()) mstore(0x20, 7) keccak256(0, 0x40); keccak256(0x20, 0x20)
+        let code = hex::decode("335f52600760205260405f206020602020").unwrap();
+        let insns = crate::disasm::disassemble(&code);
+        let program = Program::new(&insns, HashOrder::default());
+        for mut facts in [None, Some(Facts::default())] {
+            let mut values = Values::new(return_pcs(&BTreeSet::new()), BTreeSet::new());
+            let (mut state, mut exit) = (AbsState::at_start(), Exit::default());
+            for insn in &insns {
+                let facts = facts.as_mut();
+                step_insn(&mut state, insn, &program, &mut values, &mut exit, facts);
+            }
+            let addresses = [state.pop(), state.pop()].map(|id| match values.get(id) {
+                AbsVal::Region(r) => Some((r.root, r.layout)),
+                _ => None,
+            });
+            let expected =
+                [Layout::Array, Layout::KeyThenSlot].map(|layout| Some((word(7), layout)));
+            assert_eq!(addresses, expected);
+        }
+    }
+
     /// Words of which some can be ERC-7201 bases and some cannot, in a `PUSH32`, behind the code, and cut off.
     #[test]
     fn places_of_structs_are_found_as_a_plain_search_finds_them() {
