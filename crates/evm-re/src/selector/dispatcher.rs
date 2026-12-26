@@ -62,6 +62,8 @@ const STEPS_PER_INSTRUCTION: usize = 128;
 const MAX_LATE_INSTRUCTIONS: usize = 10_000;
 /// Instructions evaluated per contract to run calls with a fixed selector.
 const MAX_CALL_INSTRUCTIONS: usize = 50_000;
+/// Instructions evaluated per contract to follow such calls on every way to the function they get to.
+const MAX_WAYS_INSTRUCTIONS: usize = 100_000;
 /// Work to follow all paths of a function: instructions evaluated, and the size of the state for each
 /// block entered. Every function is tried with the first limit before any is tried again with the next,
 /// so large functions cannot use up what the others need. Of 42,000 functions of verified contracts,
@@ -1495,6 +1497,10 @@ struct Behavior {
     succeeds: bool,
     /// Where the first path to succeed in a new way left the blocks of the unmatched call.
     entry: Option<Entry>,
+    /// What any path has done that got to where it was told to stop, or that succeeded in another new way.
+    done: Effects,
+    /// One of these paths takes a call value.
+    takes_value: bool,
 }
 
 /// One path of a call.
@@ -1518,7 +1524,15 @@ impl Behavior {
         self.observe(pc, path, baseline);
         self.succeeds = true;
         self.entry = path.entry.filter(|_| path.differs);
+        if self.entry.is_some() {
+            self.join(&path.machine);
+        }
         self.entry.is_some()
+    }
+
+    fn join(&mut self, machine: &Machine) {
+        self.done = self.done.or(machine.effects);
+        self.takes_value |= !machine.value_rejected;
     }
 }
 
@@ -1641,7 +1655,8 @@ impl Walker<'_> {
             return;
         };
         let mut budget = MAX_CALL_INSTRUCTIONS;
-        let Some(unmatched) = self.follow_call(Call::Selector(usual), None, &mut budget) else {
+        let Some(unmatched) = self.follow_call(Call::Selector(usual), None, None, &mut budget)
+        else {
             return;
         };
         let candidates: Vec<u32> = (self.candidates.iter().copied())
@@ -1650,13 +1665,13 @@ impl Walker<'_> {
         // The walk also saw what the candidates do. It never misses a success, but may invent one.
         if self.found.accepts_unmatched_calls && !unmatched.succeeds {
             self.found.accepts_unmatched_calls = self
-                .follow_call(Call::Empty, None, &mut budget)
+                .follow_call(Call::Empty, None, None, &mut budget)
                 .is_none_or(|empty| empty.succeeds);
         }
         let mut decided = BTreeMap::new();
         for &selector in &candidates {
             let call = Call::Selector(selector);
-            let Some(behavior) = self.follow_call(call, Some(&unmatched), &mut budget) else {
+            let Some(behavior) = self.follow_call(call, Some(&unmatched), None, &mut budget) else {
                 break;
             };
             decided.insert(selector, behavior.entry);
@@ -1672,32 +1687,48 @@ impl Walker<'_> {
             let baseline = by_half.entry(start).or_insert_with(|| {
                 let mut same = (start..=u32::MAX).take_while(|&s| half(s).unwrap_or(0) == start);
                 let same = Call::Selector(same.find(is_unmatched)?);
-                self.follow_call(same, None, &mut budget)
+                self.follow_call(same, None, None, &mut budget)
             });
             let Some(baseline) = baseline else {
                 continue;
             };
             let call = Call::Selector(selector);
-            let Some(behavior) = self.follow_call(call, Some(baseline), &mut budget) else {
+            let Some(behavior) = self.follow_call(call, Some(baseline), None, &mut budget) else {
                 break;
             };
             decided.insert(selector, behavior.entry);
         }
+        // That was the shortest way to each function. What a call does on the others counts as well.
+        let mut budget = MAX_WAYS_INSTRUCTIONS;
         for (selector, entry) in decided {
-            if let Some(entry) = entry {
-                self.found.entries.insert(selector.to_be_bytes(), entry);
+            let Some(mut entry) = entry else {
+                continue;
+            };
+            let call = Call::Selector(selector);
+            let same_half = by_half.get(&half(selector).unwrap_or(0));
+            let baseline = same_half.and_then(Option::as_ref).unwrap_or(&unmatched);
+            let ways = self.follow_call(call, Some(baseline), Some(entry.pc), &mut budget);
+            if let Some(ways) = ways {
+                entry.before = ways.done;
+                entry.value_rejected = !ways.takes_value;
+            } else {
+                // A way that was not followed may write.
+                entry.before.writes = true;
             }
+            self.found.entries.insert(selector.to_be_bytes(), entry);
         }
     }
 
     /// Follow `call`, taking every branch that its first four bytes do not decide both ways.
     ///
     /// With a `baseline`, stop at the first path that succeeds after doing something the baseline
-    /// never does. Returns `None` when the budget runs out first.
+    /// never does, or follow all other paths up to the block `until`. Returns `None` when the budget runs
+    /// out first.
     fn follow_call(
         &self,
         call: Call,
         baseline: Option<&Behavior>,
+        until: Option<usize>,
         budget: &mut usize,
     ) -> Option<Behavior> {
         let mut behavior = Behavior::default();
@@ -1711,9 +1742,13 @@ impl Walker<'_> {
         let mut seen = [Visits::default(), Visits::default()];
         let mut visits: HashMap<usize, usize> = HashMap::new();
         while let Some(mut path) = paths.pop_front() {
+            if until == Some(path.pc) {
+                behavior.join(&path.machine);
+                continue;
+            }
             let Some(block) = self.cfg.blocks.get(&path.pc) else {
                 // Running off the end of the code is an implicit `STOP`.
-                if behavior.succeed(path.pc, &mut path, baseline) {
+                if behavior.succeed(path.pc, &mut path, baseline) && until.is_none() {
                     return Some(behavior);
                 }
                 continue;
@@ -1759,7 +1794,7 @@ impl Walker<'_> {
                             behavior.observe(insn.pc, &mut path, baseline);
                             continue;
                         }
-                        if behavior.succeed(insn.pc, &mut path, baseline) {
+                        if behavior.succeed(insn.pc, &mut path, baseline) && until.is_none() {
                             return Some(behavior);
                         }
                         next.clear();
@@ -1782,10 +1817,13 @@ impl Walker<'_> {
                                 .map(|pc| (pc, before || value_is_zero)),
                         ),
                         // Real code follows, it just cannot be named. A failed test is static.
-                        None if behavior.succeed(insn.pc, &mut path, baseline) => {
-                            return Some(behavior);
+                        None => {
+                            if behavior.succeed(insn.pc, &mut path, baseline) && until.is_none() {
+                                return Some(behavior);
+                            }
+                            // It may write and still get to `until`.
+                            behavior.done.writes = true;
                         }
-                        None => {}
                     }
                 }
             }
