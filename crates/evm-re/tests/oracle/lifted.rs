@@ -872,6 +872,8 @@ fn free_pointers_are_only_trusted_as_far_as_the_code_allows() {
 /// Code that allocates memory as solc does before 0.8, or almost: the length is never checked, and a copy of as many
 /// bytes, a loop, or a branch may show that it is small. That can come before or after the pointer is stored, on one
 /// path only, for another length, or after the pointer was used again. All of it can run twice.
+///
+/// Some lengths come from a function, as in 0.8, and some copies are made by one. Both may do something else, too.
 fn length_program(rng: &mut Rng) -> Vec<u8> {
     const LOAD: [u8; 3] = [0x60, 0x40, 0x51];
     const SET: [u8; 3] = [0x60, 0x40, 0x52];
@@ -881,18 +883,61 @@ fn length_program(rng: &mut Rng) -> Vec<u8> {
     let only_if = |condition: &[u8], part: &[u8]| {
         [condition, &[0x15], &skip(part.len()), part, &[0x5b]].concat()
     };
-    let mut code = vec![0x60, 0x80, 0x60, 0x40, 0x52];
+    let call = |function: u8, args: &[u8]| {
+        // From `PC` to the last byte.
+        let start = [0x60, args.len() as u8 + 5, 0x58, 0x01];
+        [&start[..], args, &[0x60, function, 0x56, 0x5b]].concat()
+    };
+    let mut code = vec![0x60, 0, 0x56];
+    let slot = rng.below(2) as u8;
+    // [return address, word]: what it returns is at most half of the word, or almost.
+    let decode = code.len() as u8;
+    code.extend([0x5b, 0x80, 0x60, 0x01, 0x1c]);
+    code.extend(match rng.below(18) {
+        // It is all of the word if that is odd.
+        0 => only_if(&[0x81, 0x60, 0x01, 0x16], &[0x50, 0x80]),
+        // It depends on storage, or changes it.
+        1 => vec![0x60, slot, 0x54, 0x01],
+        2 => vec![0x60, 0x01, 0x54, 0x60, slot, 0x55],
+        3 => vec![0x60, 0x20, 0x51, 0x01],
+        4..=6 => only_if(&[0x81, 0x60, 0x01, 0x16, 0x15], &[0x60, 0x7f, 0x16]),
+        _ => Vec::new(),
+    });
+    code.extend([0x90, 0x50, 0x90, 0x56]);
+    // [return address, length, to]
+    let copy = code.len() as u8;
+    code.push(0x5b);
+    code.extend(match rng.below(18) {
+        // It leaves early, copies half of it, or something else.
+        0 => only_if(&[0x81, 0x60, 0x02, 0x16], &[0x50, 0x50, 0x56]),
+        1 => vec![0x90, 0x60, 0x01, 0x1c, 0x90],
+        2 => only_if(&argument(rng), &[0x90, 0x50, 0x60, 0x01, 0x90]),
+        // It calls itself with another address, and may copy nothing after that.
+        3 => {
+            let mut more = call(copy, &[0x82, 0x82, 0x60, 0x20, 0x01]);
+            if rng.below(2) == 0 {
+                more.extend([0x50, 0x50, 0x56]);
+            }
+            only_if(&[0x80, 0x60, 0x20, 0x16, 0x15], &more)
+        }
+        _ => Vec::new(),
+    });
+    code.extend([0x5f, 0x90, 0x37, 0x56]);
+    code[1] = code.len() as u8;
+    code.extend([0x5b, 0x60, 0x80, 0x60, 0x40, 0x52]);
     // How often the rest runs, and one pointer. Both stay on the stack.
     code.extend([0x60, 1 + rng.below(2) as u8]);
     code.extend(LOAD);
     let start = code.len();
     code.push(0x5b);
-    let slot = rng.below(2) as u8;
     let mut lengths = [argument(rng), argument(rng), vec![0x60, slot, 0x54]];
     // Half of a word cannot make a sum exceed 256 bits.
     for length in &mut lengths {
         if rng.below(2) == 0 {
             length.extend([0x60, 0x01, 0x1c]);
+        }
+        if rng.below(3) == 0 {
+            *length = call(decode, length);
         }
     }
     for _ in 0..1 + rng.below(3) {
@@ -916,7 +961,13 @@ fn length_program(rng: &mut Rng) -> Vec<u8> {
         // solc stores the length right after that.
         let store = [&length[..], &[0x81, 0x52]].concat();
         // What can show that it is small. The old pointer is on top of the stack.
-        let copy = [&other[..], &[0x5f, 0x82, 0x60, 0x20, 0x01, 0x37]].concat();
+        let copy = if rng.below(2) == 0 {
+            [&other[..], &[0x5f, 0x82, 0x60, 0x20, 0x01, 0x37]].concat()
+        } else {
+            // Behind the old pointer, or a constant. The return address and the length lie on top of it.
+            let to = rng.pick(&[&[0x82, 0x60, 0x20, 0x01][..], &[0x60, 0x80]]);
+            call(copy, &[&other[..], to].concat())
+        };
         let shows = match rng.below(16) {
             0..=5 => copy,
             // end = p + 32 + length; to = p + 32; do { mstore(to, 1); to += 32 } while (end > to)
@@ -1019,6 +1070,7 @@ fn lengths_are_only_small_where_the_code_shows_it() {
     let total = Tally::sum(results);
     assert_eq!(total.differences, [""; 0]);
     let (all, known, _) = total.reads[&0x20];
+    assert!(total.calls > 5_000, "{total:?}");
     assert!(total.runs > 90_000 && known * 4 > all, "{total:?}");
 }
 

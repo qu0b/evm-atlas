@@ -1481,6 +1481,88 @@ fn a_function_returns_the_same_for_the_same_as_long_as_it_depends_on_nothing_els
     assert_eq!(found(&writes, &[], 7), unknown);
 }
 
+/// What a function does counts as well if it leaves that to another one.
+#[test]
+fn what_a_function_calls_belongs_to_it() {
+    let length = argument(2);
+    let load = |slot: u8| [0x60, slot, 0x54];
+    let (known, unknown) = ("0x = keccak(a0)", "0x = ?");
+    // The first function has `body`, and the second one does `first`, calls it, and does `last`.
+    let found = |body: &[u8], last: &[u8], before: &dyn Fn(usize) -> Vec<u8>| {
+        let outer = [&called(4, &[])[..], last].concat();
+        behind_pointer_with(&[body, &outer], |at| {
+            assert_eq!(at[0], 4);
+            before(at[1])
+        })
+    };
+    // Loads the pointer before anything was copied.
+    let copy = |at: usize| {
+        let call = called(at, &[&length[..], &[0x60, 0x80]].concat());
+        allocated(&length, &[], &call)
+    };
+    let write = |to: &[u8]| [&[0x60, 32][..], to, &[KECCAK256, PUSH0, SSTORE]].concat();
+    assert_eq!(found(&write(&[0x60, 0xa0]), &COPY, &copy), known);
+    assert_eq!(found(&write(&[0x60, 0x40, MLOAD]), &COPY, &copy), unknown);
+    // Changes the slot between two loads.
+    let slot = |at: usize| allocated(&load(7), &called(at, &[]), &copied_behind(&load(7)));
+    assert_eq!(found(&put(0x20, 1), &[], &slot), known);
+    let store = [&argument(1)[..], &[0x60, 7, SSTORE]].concat();
+    assert_eq!(found(&store, &[], &slot), unknown);
+    // Returns another number each time. The outer function gets a word, and has two numbers at the end.
+    let half = |at: usize| {
+        let call = called(at, &load(7));
+        allocated(&call, &put(0x20, 1), &copied_behind(&call))
+    };
+    let sum = [ADD, 0x60, 1, 0x1c, 0x90];
+    assert_eq!(found(&[0x60, 5, 0x90], &sum, &half), known);
+    assert_eq!(found(&[0x60, 0x20, MLOAD, 0x90], &sum, &half), unknown);
+}
+
+/// On one of two ways, storage changed and was loaded again. Which load gave the same number is not known then.
+#[test]
+fn a_slot_that_was_loaded_on_two_ways_needs_the_same_number_on_both() {
+    let load = [0x60, 7, 0x54];
+    let found = |change: &[u8]| {
+        let copy = [&[0x60, 0x80][..], &copied_behind(&load), &[0x50]].concat();
+        let again = skip_if_argument_3(&[change, &load, &[0x50]].concat());
+        behind_pointer_with(&[], |_| {
+            [&copy[..], &again, &allocated(&load, &[], &[])].concat()
+        })
+    };
+    assert_eq!(found(&[]), "0x = keccak(a0)");
+    let store = [&argument(1)[..], &[0x60, 7, SSTORE]].concat();
+    assert_eq!(found(&store), "0x = ?");
+}
+
+/// Which argument was copied and which result was returned matters.
+#[test]
+fn arguments_and_results_of_a_function_are_told_apart() {
+    let (known, unknown) = ("0x = keccak(a0)", "0x = ?");
+    let length = argument(2);
+    // [return address, to, length]: CALLDATACOPY(to, 0, length)
+    let copy = [0x90, PUSH0, 0x90, CALLDATACOPY];
+    let found = |args: [&[u8]; 2]| {
+        let call = |at: usize| called(at, &args.concat());
+        behind_pointer_with(&[&copy], |at| allocated(&length, &[], &call(at[0])))
+    };
+    assert_eq!(found([&[0x60, 0x80], &length]), known);
+    assert_eq!(found([&length, &[0x60, 32]]), unknown);
+    // [return address, word]: return (word >> 1, word >> 2)
+    let halves = [0x80, 0x60, 2, 0x1c, 0x90, 0x60, 1, 0x1c, 0x91];
+    let (first, second) = ([0x50], [0x90, 0x50]);
+    let found = |one: &[u8], other: &[u8]| {
+        behind_pointer_with(&[&halves], |at| {
+            let call = called(at[0], &[0x60, 7, 0x54]);
+            let [one, other] = [one, other].map(|kept| [&call[..], kept].concat());
+            allocated(&one, &[], &copied_behind(&other))
+        })
+    };
+    assert_eq!(found(&first, &first), known);
+    assert_eq!(found(&second, &second), known);
+    assert_eq!(found(&first, &second), unknown);
+    assert_eq!(found(&second, &first), unknown);
+}
+
 /// `MSTORE(old, 1); end = old + length; to = old; do { MSTORE(to, 1); to += 32 } while (end > to)`
 #[test]
 fn a_length_is_small_behind_a_loop_that_writes_as_far() {
