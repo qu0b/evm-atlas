@@ -2,6 +2,7 @@ use super::*;
 use crate::progress::{BytecodeRef, rollup_segments};
 use crate::sha256::{sha256_bytes, sha256_hex};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 struct TempDir(PathBuf);
 
@@ -616,6 +617,50 @@ fn rows_without_an_address_of_their_own_are_refused() {
         bare.max(padded).max(plain) < 5_000 / 2,
         "{bare} {padded} {plain}"
     );
+}
+
+/// Whoever checks a segment before staging it gets the answer of `promote`, near the limits as well.
+#[test]
+fn verification_and_promotion_agree_on_every_form_of_a_file() {
+    let dir = TempDir::new("agree");
+    let dest = dir.0.join("dest");
+    let mut contents = Vec::new();
+    for count in [1, 30, 900, 1_300] {
+        for random in [1, 4, 5, 6, 7, 20] {
+            contents.push(same_code(count, random));
+        }
+    }
+    let rows = same_code(10, 20);
+    // What a file may have beyond the free size depends on what its rows take.
+    let limit = FREE_EXPANSION_BYTES as usize + MAX_EXPANSION as usize * zstd(&rows).len();
+    for blank in [limit - limit / 20, limit + limit / 20] {
+        contents.push([&vec![b'\n'; blank - rows.len()][..], &rows].concat());
+    }
+    let padding = [skippable_header(60_000), vec![0; 60_000]].concat();
+    let mut outcomes = [0; 2];
+    for (i, content) in contents.iter().enumerate() {
+        let packed = zstd(content);
+        let mut accepted = BTreeSet::new();
+        for (name, bytes) in [
+            ("a.ndjson", content),
+            ("a.ndjson.zst", &packed),
+            ("front.ndjson.zst", &[&padding[..], &packed].concat()),
+            ("end.ndjson.zst", &[&packed[..], &padding].concat()),
+            ("blocks.ndjson.zst", &empty_blocks(content)),
+        ] {
+            let path = dir.file(name, bytes);
+            let promoted =
+                promote_segment(&dir.0, &path, SegmentKind::Indexed, &dest, |_| Ok(())).unwrap();
+            accepted.extend([verify(&path).is_ok(), promoted.is_ok()]);
+        }
+        let row_count = content.split(|&b| b == b'\n').filter(|row| !row.is_empty());
+        let compressed = packed.len() as u64;
+        let expected = MIN_ROW_BYTES * row_count.count() as u64 <= compressed
+            && content.len() as u64 <= FREE_EXPANSION_BYTES + MAX_EXPANSION * compressed;
+        outcomes[usize::from(expected)] += 1;
+        assert_eq!(accepted, BTreeSet::from([expected]), "content {i}");
+    }
+    assert!(outcomes.iter().all(|&n| n >= 5), "{outcomes:?}");
 }
 
 #[test]
