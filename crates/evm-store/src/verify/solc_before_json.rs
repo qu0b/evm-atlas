@@ -58,7 +58,13 @@ fn options(submission: &SubmissionBundle) -> Result<Vec<String>> {
         let Some(optimizer) = optimizer else {
             bail!("compiler_settings key {key:?} is not supported for solc before 0.4.11");
         };
-        if optimizer.get("enabled").is_some_and(|on| on == true) {
+        let enabled = match optimizer.get("enabled") {
+            None | Some(Value::Null) => false,
+            Some(enabled) => enabled
+                .as_bool()
+                .context("optimizer enabled is neither true nor false")?,
+        };
+        if enabled {
             options.push("--optimize".into());
             if let Some(runs) = optimizer.get("runs") {
                 let runs = runs.as_u64().context("optimizer runs is not a number")?;

@@ -98,6 +98,11 @@ fn a_release_is_recognized_in_every_spelling() {
             "0.3.5-48238c9f/Release-Linux/g++",
             "0.3.5-nightly.2016.7.1+commit.",
         ),
+        // Too short to tell two commits apart.
+        (
+            "0.3.5-48238c9f/Release-Linux/g++",
+            "0.3.5-nightly.2016.7.1+commit.48238c",
+        ),
         // Two compilers that are compatible, and two versions of one of them.
         (
             "0.8.39+commit.12345678",

@@ -200,6 +200,10 @@ fn settings_become_options_or_are_refused() {
         json!({"libraries": {"a.sol": {"A": "0x00"}}}),
         json!({"metadata": {"bytecodeHash": "none"}}),
         json!({"optimizer": true}),
+        // Another setting with the keys of this one.
+        json!({"debug": {"enabled": true}}),
+        json!({"optimizer": {"enabled": "true"}}),
+        json!({"optimizer": {"enabled": 1, "runs": 200}}),
         json!({"optimizer": {"enabled": true, "details": {"yul": true}}}),
         json!({"optimizer": {"enabled": true, "runs": "1 --add-std"}}),
         json!({"optimizer": {"enabled": true, "runs": -1}}),
@@ -242,6 +246,8 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
         "60__".into(),
         format!("6{name}0"),
         format!("60{}", &name[1..]),
+        // Everything behind the first character could be code.
+        format!("60_{}", "0".repeat(39)),
         // The placeholder would end inside a character.
         format!("60{}é", &name[1..].replacen('D', "_D", 1)[..39]),
         format!("60{}", "é".repeat(20)),
