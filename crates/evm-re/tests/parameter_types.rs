@@ -13,6 +13,7 @@ const MATRIX: &str = include_str!("fixtures/parameters/matrix.txt");
 
 const STOP: u8 = 0x00;
 const ADD: u8 = 0x01;
+const SUB: u8 = 0x03;
 const MUL: u8 = 0x02;
 const DIV: u8 = 0x04;
 const EXP: u8 = 0x0a;
@@ -23,6 +24,7 @@ const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
 const AND: u8 = 0x16;
 const NOT: u8 = 0x19;
+const SHL: u8 = 0x1b;
 const SHR: u8 = 0x1c;
 const CALLER: u8 = 0x33;
 const CALLDATALOAD: u8 = 0x35;
@@ -45,6 +47,7 @@ const PUSH20: u8 = 0x73;
 const DUP1: u8 = 0x80;
 const SWAP1: u8 = 0x90;
 const REVERT: u8 = 0xfd;
+const INVALID: u8 = 0xfe;
 
 /// The functions of the probes and what is known about them. `bytes32` cannot be told from `uint256`,
 /// nor `string` from `bytes`, and a struct without offsets is a list of words.
@@ -492,6 +495,155 @@ fn distances_that_leave_the_number_range_are_unknown() {
             types(&solc(&[&copy_list()[..], &body].concat()));
         }
     }
+}
+
+/// `if (parameter > last) fail`, or `if (!(parameter < count)) fail`, then `storage[0] = parameter`.
+fn member_check(start: u8, limit: u8, is_last: bool, fail: &[u8]) -> Vec<u8> {
+    let op = if is_last { GT } else { LT };
+    let mut body = [&first_parameter()[..], &[PUSH1, limit, DUP1 + 1, op]].concat();
+    if is_last {
+        body.push(ISZERO);
+    }
+    let end = start + 16 + body.len() as u8 + 3 + fail.len() as u8;
+    body.extend([PUSH1, end, JUMPI]);
+    body.extend(fail);
+    body.push(JUMPDEST);
+    body.extend(KEEP);
+    body
+}
+
+/// `mstore(0, selector << 224); mstore(4, code); revert(0, 36)`
+fn panic_with(selector: [u8; 4], code: u8) -> Vec<u8> {
+    let [a, b, c, d] = selector;
+    let mut out = vec![PUSH4, a, b, c, d, PUSH1, 0xe0, SHL, PUSH0, MSTORE];
+    out.extend([PUSH1, code, PUSH1, 4, MSTORE, PUSH1, 36, PUSH0, REVERT]);
+    out
+}
+
+const PANIC: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
+
+#[test]
+fn an_enum_is_told_by_what_happens_to_other_numbers() {
+    let with = |limit, is_last, fail: &[u8]| types(&solc(&member_check(5, limit, is_last, fail)));
+    // solc 0.8, and before.
+    assert_eq!(with(2, true, &panic_with(PANIC, 0x21)), "uint8");
+    assert_eq!(with(3, false, &panic_with(PANIC, 0x21)), "uint8");
+    assert_eq!(with(2, true, &[INVALID]), "uint8");
+    // An index into three elements fails in another way, and is compared with their count.
+    assert_eq!(with(3, false, &panic_with(PANIC, 0x32)), "uint256");
+    assert_eq!(with(3, false, &[INVALID]), "uint256");
+    // `require(x <= 2)`, with and without an error of the source.
+    assert_eq!(with(2, true, &[PUSH0, DUP1, REVERT]), "uint256");
+    assert_eq!(with(2, true, &panic_with([0xaa; 4], 0x21)), "uint256");
+    // One member is no choice, and none has more than 256.
+    assert_eq!(with(0, true, &panic_with(PANIC, 0x21)), "uint256");
+}
+
+/// A second parameter of type `address`, which the decoder checks: `if (y != address(y)) revert`.
+fn checked_address(start: u8) -> Vec<u8> {
+    let mut body = [&[PUSH1, 36, CALLDATALOAD, DUP1][..], &address_mask()].concat();
+    body.extend([DUP1 + 1, AND, EQ]);
+    let end = start + 16 + body.len() as u8 + 6;
+    body.extend([PUSH1, end, JUMPI, PUSH0, DUP1, REVERT, JUMPDEST, POP]);
+    body
+}
+
+#[test]
+fn where_the_decoder_checks_only_what_it_rejects_is_an_enum() {
+    let program = |fails: &[&[u8]]| {
+        let mut body = checked_address(5);
+        for fail in fails {
+            let start = 5 + body.len() as u8;
+            body.extend(member_check(start, 2, true, fail));
+        }
+        types(&solc(&body))
+    };
+    let (panic, reject) = (panic_with(PANIC, 0x21), [PUSH0, DUP1, REVERT]);
+    assert_eq!(program(&[&reject, &panic]), "uint8 address");
+    // `Choice(x)` with a `uint256`.
+    assert_eq!(program(&[&panic]), "uint256 address");
+    // An enum that is never used, or `require(x <= 2)`.
+    assert_eq!(program(&[&reject]), "? address");
+    // The decoder rejects every enum.
+    assert_eq!(program(&[&panic_with([0xaa; 4], 1)]), "uint256 address");
+}
+
+#[test]
+fn a_check_after_the_value_was_used_is_not_the_decoders() {
+    // storage[0] = x and `if (x != address(x)) revert`, in both orders.
+    let check = |start: u8| {
+        let mut body = [&first_parameter()[..], &[DUP1], &address_mask()].concat();
+        body.extend([DUP1 + 1, AND, EQ]);
+        let end = start + 16 + body.len() as u8 + 6;
+        body.extend([PUSH1, end, JUMPI, PUSH0, DUP1, REVERT, JUMPDEST, POP]);
+        body
+    };
+    let second = checked_address(5);
+    let store = [&first_parameter()[..], &KEEP].concat();
+    let at = 5 + second.len() as u8;
+    let first = [&second[..], &check(at), &store].concat();
+    assert_eq!(types(&solc(&first)), "address address");
+    let late = [&second[..], &store, &check(at + store.len() as u8)].concat();
+    assert_eq!(types(&solc(&late)), "uint256 address");
+}
+
+#[test]
+fn a_difference_that_decides_a_jump_is_a_comparison() {
+    // `if (x == 1)` becomes `if (x - 1)`. An enum is compared, but nobody calculates with it.
+    let program = |uses: &[u8]| {
+        let mut body = member_check(5, 2, true, &[PUSH0, DUP1, REVERT]);
+        body.extend(checked_address(5 + body.len() as u8));
+        body.extend([PUSH1, 1, PUSH1, 4, CALLDATALOAD, SUB]);
+        let end = 5 + 16 + body.len() as u8 + uses.len() as u8;
+        body.extend(uses.iter().map(|&b| if b == 0xee { end } else { b }));
+        body.push(JUMPDEST);
+        types(&solc(&body))
+    };
+    assert_eq!(program(&[PUSH1, 0xee, JUMPI, STOP]), "? address");
+    assert_eq!(program(&[PUSH0, SSTORE, STOP]), "uint256 address");
+}
+
+#[test]
+fn the_free_memory_pointer_can_be_stored_in_any_order() {
+    // Whether solc compiled it decides what a check with a shift means.
+    let program = |head: &[u8]| {
+        let check = shift_check(head.len() as u8, 160);
+        types(&[head, &dispatch(head.len() as u8, &check)].concat())
+    };
+    for head in [
+        &[PUSH1, 0x80, PUSH1, 0x40, MSTORE][..],
+        &[PUSH1, 0x80, DUP1, PUSH1, 0x40, MSTORE, POP],
+        // solc with --via-ir.
+        &[PUSH1, 0x40, PUSH1, 0x80, DUP1 + 1, MSTORE, POP],
+        &[PUSH1, 0x40, PUSH1, 0x80, SWAP1, MSTORE],
+    ] {
+        assert_eq!(program(head), "uint256", "{head:x?}");
+    }
+    for head in [
+        &[PUSH1, 0x40, PUSH1, 0x80, MSTORE][..],
+        &[PUSH1, 0x80, PUSH1, 0x20, MSTORE],
+        &[PUSH1, 0x40, PUSH1, 0x80, DUP1, MSTORE, POP],
+    ] {
+        assert_eq!(program(head), "address", "{head:x?}");
+    }
+    for head in [&[MSTORE][..], &[DUP1], &[SWAP1], &[PUSH1, 0x40, ADD]] {
+        types(head);
+    }
+}
+
+#[test]
+fn a_copied_array_of_constant_size_is_not_cleaned() {
+    // calldatacopy(target, 4, 64), storage[0] = memory[target] + memory[target + 32]
+    let program = |target: &[u8], op: u8| {
+        let copy = [&[PUSH1, 64, PUSH1, 4][..], target, &[CALLDATACOPY]].concat();
+        let sum = [PUSH1, LIST, MLOAD, PUSH1, LIST + 32, MLOAD, op];
+        types(&solc(&[&copy[..], &sum, &KEEP].concat()))
+    };
+    // solc cleans the sum. A quotient needs clean operands.
+    assert_eq!(program(&[PUSH1, LIST], ADD), "? ?");
+    assert_eq!(program(&[PUSH1, LIST], DIV), "uint256 uint256");
+    // It is a parameter wherever it is copied to.
+    assert_eq!(program(&[CALLER], ADD), "? ?");
 }
 
 #[test]

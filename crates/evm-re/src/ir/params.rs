@@ -210,6 +210,9 @@ struct Evidence {
     /// It does so by shifting the bits out that the type has, as only the decoder of Vyper does. In code
     /// from solc, the source looks at a part of a packed word.
     is_shift_check: bool,
+    /// It does so after something used all bits. The decoder of solc checks a value first, so this is a check in
+    /// the source, as in `require(x == uint8(x))`.
+    is_late_check: bool,
     /// The code clears the bits that this type does not have.
     cleaned: Option<Cleanup>,
     /// Cleaned in different ways, or in a way that several types share.
@@ -263,6 +266,7 @@ impl Evidence {
         }
         out.checked = self.checked.or(other.checked);
         out.is_shift_check |= self.checked.is_none() && other.is_shift_check;
+        out.is_late_check |= self.checked.is_none() && other.is_late_check;
         out.below = self.below.or(other.below);
         out.ambiguous |= other.ambiguous;
         out.is_member |= other.is_member;
@@ -274,6 +278,11 @@ impl Evidence {
         out.is_offset |= other.is_offset;
         out.is_bounded |= other.is_bounded;
         out
+    }
+
+    fn check(&mut self, cleanup: Cleanup) {
+        self.is_late_check |= self.checked.is_none() && self.used;
+        self.checked.get_or_insert(cleanup);
     }
 
     fn check_shift(&mut self, cleanup: Cleanup) {
@@ -300,7 +309,7 @@ impl Evidence {
     fn type_name(self, compiler: Compiler) -> String {
         // An index into two elements is checked like a `bool`, but only a number is calculated with.
         let below = (self.below).filter(|&c| !self.is_number || c != Cleanup::Uint(1));
-        let by_decoder = !(compiler.is_solc && self.is_shift_check);
+        let by_decoder = !(compiler.is_solc && (self.is_shift_check || self.is_late_check));
         let checked = (self.checked.filter(|_| by_decoder)).or(below.filter(|_| compiler.compares));
         let cleanup = match (checked, self.cleaned) {
             (Some(checked), _) if compiler.checks => Some(checked),
@@ -755,7 +764,7 @@ impl Calldata {
             if let (Value::Raw(word), Value::Cleaned(same, cleanup)) = (a, b)
                 && word == same
             {
-                self.evidence(word).checked.get_or_insert(cleanup);
+                self.evidence(word).check(cleanup);
                 return true;
             }
             // All bits above the sign are equal to it.
@@ -763,7 +772,7 @@ impl Calldata {
                 && (word, bits + 1) == (same, more)
                 && Cleanup::Int(more).is_type()
             {
-                (self.evidence(word).checked).get_or_insert(Cleanup::Int(more));
+                self.evidence(word).check(Cleanup::Int(more));
                 return true;
             }
         }
