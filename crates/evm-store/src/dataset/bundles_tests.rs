@@ -97,7 +97,11 @@ impl Setup {
         for path in collect_segment_files(&[self.segments(out)]).unwrap() {
             read_segment(&path, crate::progress::SegmentKind::Submissions, |row| {
                 if let Row::Submission { record, .. } = row {
-                    named.insert(format!("{}.json", record.artifact_sha256.unwrap()));
+                    named.extend(
+                        record
+                            .artifact_sha256
+                            .map(|digest| format!("{digest}.json")),
+                    );
                 }
             })
             .unwrap();
@@ -676,18 +680,19 @@ fn the_bundle_of_an_old_record_is_checked_before_it_is_published() {
     setup.stage("0-good", &targets[0], &targets[0], json!({}));
     let license = json!({"note": "SPDX-License-Identifier: BUSL-1.1"});
     setup.stage("1-license", &targets[1], &targets[1], license);
-    let records: Vec<_> = ["0-good", "1-license"]
+    let digest = sha256_hex(&fs::read(setup.bundle("0-good")).unwrap());
+    // The digest of a record is optional.
+    let records = [("0-good", Some(digest)), ("1-license", None)]
         .iter()
         .zip(&targets)
-        .map(|(name, code)| {
+        .map(|((name, digest), code)| {
             json!({
                 "codehash": keccak256_hex(code), "tier": "bytecode_exact", "submitter": name,
-                "license": "MIT",
-                "artifact_sha256": sha256_hex(&fs::read(setup.bundle(name)).unwrap()),
+                "license": "MIT", "artifact_sha256": digest,
             })
             .to_string()
         })
-        .collect();
+        .collect::<Vec<_>>();
     let submissions = setup.segments("out").join("submissions");
     fs::create_dir_all(&submissions).unwrap();
     fs::write(submissions.join("old.ndjson"), records.join("\n")).unwrap();
