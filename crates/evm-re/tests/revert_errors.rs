@@ -315,13 +315,22 @@ fn variables_in_memory_are_out_of_reach_of_computed_addresses() {
     let mut longer_than = heap_at(0x60);
     longer_than[9] = GT;
     let mut other_word = heap_at(0x60);
-    other_word[8] = 0x34;
+    other_word[8] = 0x5f;
     let mut other_slot = heap_at(0x60);
     other_slot[4] = 0x60;
     let rejected = [
         store_heap(0x60).to_vec(),
         concat(&[&store_heap(0x60), &array, &check(10)]),
         concat(&[&array, &store_heap(0x60), &check(10)]),
+        concat(&[
+            &[0x60, 0x80, 0x60, 0x40, MSTORE],
+            &store_heap(0x60),
+            &check(11),
+        ]),
+        concat(&[
+            &store_heap(0x60),
+            &[CALLDATASIZE, 0x60, 10, JUMPI, JUMPDEST],
+        ]),
         other_limit,
         longer_than,
         other_word,
