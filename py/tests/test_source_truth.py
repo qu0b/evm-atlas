@@ -252,6 +252,7 @@ PLACED = Sources(
         // a slot in a comment: sstore(0x77, 1), "commented.slot"
         bytes32 constant VAULT = {VAULT:#x};
         uint256 private constant SLOT_BASE = 1000000;
+        uint256 constant _OWNER_SLOT_NOT = 0x8b78c6d8; uint256 constant PLAIN_SLOT = 0x9b78c6d9;
         bytes32 constant ROLE = keccak256("OPERATOR");
         bytes4 constant ACTION = bytes4(keccak256("Action"));
         string constant NAME = "example.main"; string constant OWNER = "owner";
@@ -261,7 +262,7 @@ PLACED = Sources(
             uint256 location = 400;
             assembly {{
                 sstore(0x52, xor(sload(80), 1)) mstore(0x40, 0x60) let at := 0x61
-                store.slot := 9 let x := tload(at) old_slot := 0x62 self.slot := location r := sload(where)
+                sstore(not(_OWNER_SLOT_NOT), 1) mstore(0, not(0x1f)) store.slot := 9 let x := tload(at) old_slot := 0x62 self.slot := location r := sload(where)
             }}
         }}
         """
@@ -294,6 +295,11 @@ NAMESPACE = hashed(word(hashed(b"example.main") - 1)) & ~0xFF
         (1_000_255, "constant"),
         (1_000_256, "absent"),
         (999_999, "absent"),
+        (0x8B78C6D8, "constant"),
+        (2**256 - 1 - 0x8B78C6D8, "constant"),
+        (2**256 - 1 - 0x9B78C6D9, "absent"),
+        (2**256 - 1 - 1_000_000, "absent"),
+        (2**256 - 1 - 0x1F, "absent"),
         (VAULT, "constant"),
         (VAULT + 255, "constant"),
         (VAULT + 256, "absent"),

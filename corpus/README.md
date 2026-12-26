@@ -264,7 +264,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     those of proxies, of diamond storage, and of ERC-7201 namespaces. Right are a `constant` that is a hash or is
     used as a slot, a `text` that hashes to it (EIP-1967 and ERC-7201 included), and an `element` of a mapping
     whose key is in the sources, such as `config["owner"]`, which solc hashes in advance. A member of a struct is
-    up to 255 slots behind. Without a layout, only slots that must be hashes are judged.
+    up to 255 slots behind. Without a layout, only slots that must be hashes are judged. An element behind two such
+    keys, `allowance[address(0)][address(0)]`, is not recognized and counts as `absent`.
   - Measured on generated contracts, whose layouts list all: every one of 559 right slots was found, and 452 of
     502 wrong ones were `absent`. The other 50 were near a real hash, so **a wrong member of a struct passes.**
   - Right: `declared`, `text` (the signature is spelled out, as in `keccak256("E(uint256)")`), and `constant`.

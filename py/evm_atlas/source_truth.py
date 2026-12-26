@@ -82,6 +82,7 @@ _USED_AS_SLOT = re.compile(r"(?:\b[st](?:load|store)\s*\(|[._]slot\s*:=)\s*([\w$
 _ASSIGNED_NUMBER = re.compile(
     r"([\w$]+)\s*:?=\s*(?:(?:bytes32|uint(?:256)?)\s*\(\s*)*(0x[\da-fA-F]+|\d+)\b"
 )
+_INVERTED = re.compile(r"(?:\bnot\s*\(|~)\s*([\w$]+)")
 _NUMBER = re.compile(r"\b(?:0x[\da-fA-F]+|\d+)\b")
 _PARAMETER = re.compile(r"([\w$.]+)\s*((?:\[[^\]]*\]\s*)*)")
 _ELEMENTARY = re.compile(r"address|bool|string|function|bytes\d*|u?int\d*|u?fixed(?:\d+x\d+)?")
@@ -140,9 +141,13 @@ class Sources:
         used = set(_USED_AS_SLOT.findall(code))
         for number in filter(_NUMBER.fullmatch, used):
             yield int(number, 0) if number.startswith("0x") else int(number), "constant"
+        inverted = set(_INVERTED.findall(code))
         for name, number in _ASSIGNED_NUMBER.findall(code):
             if name in used or "slot" in name.lower():
-                yield int(number, 0) if number.startswith("0x") else int(number), "constant"
+                value = int(number, 0) if number.startswith("0x") else int(number)
+                yield value, "constant"
+                if name in inverted:  # `not(0x8b78c6d8)` takes less code than a hash
+                    yield (1 << 256) - 1 - value, "constant"
         for digits in _CONSTANT.findall(code):
             if (value := int(digits.replace("_", "") or "0", 16)) >= FIRST_HASHED_SLOT:
                 yield value, "constant"
