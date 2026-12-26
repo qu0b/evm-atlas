@@ -7,7 +7,7 @@ use super::EventTopic;
 use super::dispatcher;
 use crate::cfg::{BasicBlock, ControlFlowGraph};
 use crate::disasm::Instruction;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn body<'a>(insns: &'a [Instruction], block: &BasicBlock) -> &'a [Instruction] {
     &insns[block.insn_start..block.insn_end]
@@ -57,8 +57,11 @@ fn data_start(
     let blocks = || running.iter().filter_map(|pc| cfg.blocks.get(pc));
     let sources: Option<Vec<(usize, usize)>> = blocks()
         .flat_map(|block| {
-            let copied = dispatcher::copied_code(body(insns, block));
-            (copied.into_iter()).map(|source| Some((block.start_pc, source?)))
+            let tables = table_starts(body(insns, block));
+            (dispatcher::copied_code(body(insns, block)).into_iter()).map(move |(at, source)| {
+                let source = source.or_else(|| tables.get(&at).copied());
+                Some((block.start_pc, source?))
+            })
         })
         .collect();
     let sources = sources.unwrap_or_else(|| {
@@ -74,6 +77,75 @@ fn data_start(
         .filter(|&(named_at, pc)| pc > named_at && nothing_runs_at(pc))
         .map(|(_, pc)| pc)
         .min()
+}
+
+/// What a block shows about a value: an address, and whether something is added to it that the call
+/// decides, such as an index.
+#[derive(Clone, Copy)]
+struct Sum {
+    base: usize,
+    is_moved: bool,
+}
+
+/// For each `CODECOPY` in `block` that reads an entry of a table, where the table starts. Vyper computes
+/// `table + 2 * index` from the selector. A value from before the block or from memory can be an address
+/// itself, so a sum with one says nothing.
+fn table_starts(block: &[Instruction]) -> BTreeMap<usize, usize> {
+    let mut starts = BTreeMap::new();
+    let mut stack: Vec<Option<Sum>> = Vec::new();
+    for insn in block {
+        let op = insn.opcode;
+        let depth = op.dup_depth().or(op.swap_depth().map(|depth| depth + 1));
+        let needed = depth.unwrap_or(op.inputs).into();
+        if stack.len() < needed {
+            stack.splice(0..0, vec![None; needed - stack.len()]);
+        }
+        let top = stack.len();
+        if op.dup_depth().is_some() {
+            stack.push(stack[top - needed]);
+            continue;
+        }
+        if op.swap_depth().is_some() {
+            stack.swap(top - 1, top - needed);
+            continue;
+        }
+        let inputs = stack.split_off(top - needed);
+        let known: Option<Vec<Sum>> = inputs.iter().rev().copied().collect();
+        let index = Sum {
+            base: 0,
+            is_moved: true,
+        };
+        let result = match (op.byte, known.as_deref()) {
+            _ if op.is_push() => (insn.imm_as_u64())
+                .and_then(|n| usize::try_from(n).ok())
+                .map(|base| Sum {
+                    base,
+                    is_moved: false,
+                }),
+            (0x39, _) => {
+                // Operands: destination, source, size.
+                if let Some(source) = inputs[1] {
+                    starts.insert(insn.pc, source.base);
+                }
+                None
+            }
+            (0x35 | 0x36, _) => Some(index),
+            (0x01, Some(&[a, b])) => a.base.checked_add(b.base).map(|base| Sum {
+                base,
+                is_moved: a.is_moved || b.is_moved,
+            }),
+            // What is computed from an index and constants is an index as well.
+            (0x02 | 0x04 | 0x06 | 0x16 | 0x1b | 0x1c, Some(&[a, b]))
+                if (a.is_moved || b.is_moved)
+                    && [a, b].iter().all(|sum| !sum.is_moved || sum.base == 0) =>
+            {
+                Some(index)
+            }
+            _ => None,
+        };
+        stack.extend(std::iter::repeat_n(result, op.outputs.into()));
+    }
+    starts
 }
 
 /// Blocks that the contract can get to through addresses written in its code.
@@ -173,5 +245,32 @@ mod tests {
             let found = runnable_blocks(&insns, cfg, &[]);
             assert_eq!(found, [0, 11, 13].into());
         }
+    }
+
+    /// `PUSH2 0x0400; <index>; ADD; PUSH0; CODECOPY`, with the size below.
+    #[test]
+    fn a_table_starts_at_the_constant_that_an_index_is_added_to() {
+        let start = |index: &[u8]| {
+            let mut code = vec![0x60, 2, 0x61, 4, 0];
+            code.extend(index);
+            code.extend([0x01, 0x5f, 0x39]);
+            let starts = table_starts(&disassemble(&code));
+            assert!(starts.len() < 2);
+            starts.into_values().next()
+        };
+        // 2 * ((calldata[0] >> 224) % 5)
+        let selector = [0x5f, 0x35, 0x60, 0xe0, 0x1c];
+        let index = [&[0x60, 5][..], &selector, &[0x06, 0x60, 1, 0x1b]].concat();
+        assert_eq!(start(&index), Some(0x400));
+        // Two constants
+        assert_eq!(start(&[&index[..], &[0x60, 6, 0x01]].concat()), Some(0x406));
+        // A value from below the size, from memory, from storage, and their sums with an index
+        for unknown in [&[0x8f][..], &[0x5f, 0x51], &[0x5f, 0x54]] {
+            assert_eq!(start(unknown), None);
+            assert_eq!(start(&[&index[..], unknown, &[0x01]].concat()), None);
+        }
+        // An address with an index is no index.
+        let masked = [&index[..], &[0x60, 6, 0x01, 0x60, 0xff, 0x16]].concat();
+        assert_eq!(start(&masked), None);
     }
 }
