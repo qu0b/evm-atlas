@@ -359,23 +359,46 @@ fn a_report_names_the_compiler_of_the_target_if_it_is_another() {
     let compiled = compiled(&fixture.unwrap(), "Child");
     let end = parse_metadata(&compiled.runtime).unwrap().offset;
     for (version, named) in [
-        (vec![0x43, 0, 8, 30], Some("(the target names solc 0.8.30)")),
+        (vec![0x43, 0, 8, 30], Some("solc 0.8.30")),
         // The same version with other settings, and text that is not a version number.
         (vec![0x43, 0, 8, 28], None),
         (text("0.8.30-\u{1b}[31m a terminal obeys this"), None),
+        (b"\x680.8\x1b[31m".to_vec(), None),
         (text("0.8.30000000000000000000000000"), None),
     ] {
         let tail = metadata(&[("bzzr1", &digest), ("solc", &version)]);
-        let report = verify_recompiled(&[&compiled.runtime[..end], &tail].concat(), &compiled);
-        assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
-        assert_eq!(
-            report
-                .reason
-                .split_once("settings ")
-                .map(|(_, named)| named),
-            named
-        );
+        let reason = |code: &[u8]| {
+            let report = verify_recompiled(&[code, &tail].concat(), &compiled);
+            assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+            report.reason
+        };
+        // Another version can also change the code, or only its length.
+        let mut changed = compiled.runtime[..end].to_vec();
+        changed[1] ^= 0x40;
+        let longer = [&compiled.runtime[..end], &[0x5b; 40]].concat();
+        for (code, same_code) in [
+            (&compiled.runtime[..end], true),
+            (&changed, false),
+            (&longer, false),
+        ] {
+            let reason = reason(code);
+            assert_eq!(reason.contains("matches up to its metadata"), same_code);
+            assert_eq!(
+                reason.split_once("the target names ").map(|(_, name)| name),
+                named,
+                "{reason}"
+            );
+        }
     }
+
+    // A prerelease of solc writes its whole version, so this is the release.
+    let nightly = CompiledRuntime {
+        compiler_version: "0.8.30-nightly.2025.4.9+commit.0c3888ab".into(),
+        ..compiled.clone()
+    };
+    let tail = metadata(&[("ipfs", &digest), ("solc", &[0x43, 0, 8, 30])]);
+    let report = verify_recompiled(&[&compiled.runtime[..end], &tail].concat(), &nightly);
+    assert!(report.reason.ends_with("; the target names solc 0.8.30"));
 }
 
 #[test]

@@ -75,6 +75,33 @@ fn is_bytecode_match(report: &VerificationReport) -> bool {
 }
 
 #[test]
+fn a_report_names_the_compiler_of_the_target_if_it_is_another() {
+    // Only 0.3.5 to 0.3.9 write their version into the deployed code.
+    let fixture = fixtures().find(|f| f["compiler_version"] == "0.3.7");
+    let fixture = fixture.unwrap();
+    let mut target = deploy(&fixture);
+    let name = target
+        .windows(9)
+        .rposition(|w| w == b"\x65vyper\x83\x00\x03");
+    target[name.unwrap() + 9] = 9;
+    for (version, named) in [
+        ("0.3.7+commit.6020b8bb", true),
+        ("0.3.8b1", true),
+        // A prerelease only writes these three numbers, too.
+        ("0.3.9b1", false),
+        ("0.3.9", false),
+    ] {
+        let compiled = CompiledRuntime {
+            compiler_version: version.into(),
+            ..compiled(&fixture)
+        };
+        let reason = verify_recompiled(&target, &compiled).reason;
+        let hint = reason.ends_with("; the target names vyper 0.3.9");
+        assert_eq!(hint, named, "{version}: {reason}");
+    }
+}
+
+#[test]
 fn deployed_contracts_match_and_their_immutables_are_reported() {
     for fixture in fixtures_with_immutables() {
         let compiled = compiled(&fixture);
