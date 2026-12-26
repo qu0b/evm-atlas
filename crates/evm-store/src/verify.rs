@@ -297,16 +297,69 @@ fn is_permissive_expression(expression: &str) -> bool {
     })
 }
 
-/// The license that a source file states about itself, if it is not a permissive one.
-fn contradicting_license(source: &str) -> Option<&str> {
-    source
-        .split("SPDX-License-Identifier:")
-        .skip(1)
-        .map(|rest| {
+const SPDX_LINE: &str = "SPDX-License-Identifier:";
+/// Vyper's documentation tag. Most Vyper contracts state their license here and have no SPDX line.
+const LICENSE_TAG: &str = "@license";
+/// Licenses that files without either usually name in a notice of several lines.
+const NOTICES: &[&str] = &[
+    "GNU General Public License",
+    "GNU Affero General Public License",
+    "GNU Lesser General Public License",
+    "Business Source License",
+];
+
+/// The words of `text` in lower case with one space between them, without comment signs.
+fn plain_words(text: &str) -> String {
+    let words = text.split(|c: char| !c.is_alphanumeric());
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ").to_lowercase()
+}
+
+/// Whether the free text after a [`LICENSE_TAG`] names a permissive license: as an SPDX expression,
+/// or as people write it, such as `Apache 2.0` or `The MIT License`.
+fn is_permissive_name(text: &str) -> bool {
+    let name = |text: &str| -> String {
+        let words = plain_words(text);
+        let words = words.split(' ');
+        words
+            .filter(|word| !matches!(*word, "the" | "license" | "version"))
+            .collect()
+    };
+    is_permissive_expression(text)
+        || ALLOWED_SUBMISSION_LICENSES
+            .iter()
+            .any(|allowed| name(allowed) == name(text))
+}
+
+/// The license that a source file states about itself, if it is not a permissive one, after the mark
+/// that introduces it.
+///
+/// This finds mistakes, such as a verified contract of somebody else among the sources. Whoever wants
+/// to hide a license can delete it.
+fn contradicting_license(source: &str) -> Option<(&'static str, &str)> {
+    let after = |mark: &'static str| {
+        source.split(mark).skip(1).map(|rest| {
             let line = rest.lines().next().unwrap_or_default();
-            line.split("*/").next().unwrap_or_default().trim()
+            line.split("*/").next().unwrap_or_default()
         })
-        .find(|expression| !is_permissive_expression(expression))
+    };
+    let mut spdx = after(SPDX_LINE).map(str::trim).peekable();
+    let mut tags = after(LICENSE_TAG)
+        .filter(|rest| rest.is_empty() || rest.starts_with([' ', '\t', ':']))
+        .map(|rest| rest.trim_start_matches([' ', '\t', ':']).trim_end())
+        .peekable();
+    if spdx.peek().is_none() && tags.peek().is_none() {
+        let words = plain_words(source);
+        let mut notices = NOTICES.iter();
+        return notices
+            .find(|notice| words.contains(&notice.to_lowercase()))
+            .map(|notice| ("", *notice));
+    }
+    if let Some(license) = spdx.find(|expression| !is_permissive_expression(expression)) {
+        return Some((SPDX_LINE, license));
+    }
+    tags.find(|text| !is_permissive_name(text))
+        .map(|license| (LICENSE_TAG, license))
 }
 
 /// Decode `0x`-prefixed or bare hex bytecode string.
@@ -706,11 +759,11 @@ fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Re
     }
     // Accepted sources are published, which the license of the bundle has to allow for each file.
     for (name, source) in &submission.sources {
-        if let Some(license) = contradicting_license(source) {
+        if let Some((mark, license)) = contradicting_license(source) {
             bail!(
-                "source {name:?} says \"SPDX-License-Identifier: {}\", but the submission says {:?}; \
+                "source {name:?} says \"{}\", but the submission says {:?}; \
                  if you may license it that way, correct the line in the source",
-                compiler::shorten(license),
+                compiler::shorten(&format!("{mark} {license}")),
                 submission.license
             );
         }
@@ -1006,7 +1059,7 @@ mod tests {
 
     #[test]
     fn a_source_must_not_contradict_the_license_of_the_submission() {
-        let refused = |source: &str| contradicting_license(source).map(str::to_string);
+        let refused = |source: &str| contradicting_license(source).map(|(_, l)| l.to_string());
         for good in [
             "contract A {}",
             "// SPDX-License-Identifier: MIT\ncontract A {}",
@@ -1043,6 +1096,87 @@ mod tests {
             ),
         ] {
             assert_eq!(refused(bad).as_deref(), Some(license), "{bad}");
+        }
+    }
+
+    /// The forms are those of real contracts on mainnet.
+    #[test]
+    fn a_license_without_an_spdx_line_counts_as_well() {
+        for good in [
+            "\"\"\"\n@title A\n@license MIT\n\"\"\"",
+            "# @license: MIT",
+            "\"\"\"@license MIT\"\"\"\nx: uint256",
+            "@license Apache 2.0\r\n@author B",
+            "@license Apache License, Version 2.0",
+            "@license The MIT License",
+            "@license BSD 3-Clause",
+            "@license GPL-3.0 OR MIT",
+            "/* @license Unlicense */",
+            // No tag.
+            "# write to legal@license.example or @licensee",
+            // The line for machines decides, not the text that explains it.
+            "// SPDX-License-Identifier: GPL-3.0 OR MIT\n// GNU General Public License",
+            "# @license MIT\n# not the GNU General Public License",
+            "// a public license of the GNU project in general",
+            "contract BusinessSource { string license; }",
+        ] {
+            assert_eq!(contradicting_license(good), None, "{good}");
+        }
+        for (bad, mark, license) in [
+            ("@license GNU AGPLv3\n", "@license", "GNU AGPLv3"),
+            (
+                "\"\"\"\n@license Copyright (c) A, 2020-2023 - all rights reserved\n\"\"\"",
+                "@license",
+                "Copyright (c) A, 2020-2023 - all rights reserved",
+            ),
+            ("# @license:\tUNLICENSED", "@license", "UNLICENSED"),
+            ("# @license", "@license", ""),
+            ("# @license not MIT", "@license", "not MIT"),
+            ("# @license MIT-0", "@license", "MIT-0"),
+            ("# @license MIT\n# @license GPL", "@license", "GPL"),
+            (
+                "# SPDX-License-Identifier: MIT\n# @license GPL",
+                "@license",
+                "GPL",
+            ),
+            (
+                "# @license MIT\n# SPDX-License-Identifier: GPL-3.0",
+                "SPDX-License-Identifier:",
+                "GPL-3.0",
+            ),
+            (
+                "/*\n * under the terms of the GNU General\n * Public License as published",
+                "",
+                "GNU General Public License",
+            ),
+            (
+                "// the GNU Affero General Public License,\n",
+                "",
+                "GNU Affero General Public License",
+            ),
+            (
+                "// gnu lesser general public license",
+                "",
+                "GNU Lesser General Public License",
+            ),
+            (
+                "// Business Source License 1.1",
+                "",
+                "Business Source License",
+            ),
+        ] {
+            assert_eq!(contradicting_license(bad), Some((mark, license)), "{bad}");
+        }
+    }
+
+    /// Cutting a source anywhere, also inside of the marks, must not panic.
+    #[test]
+    fn a_license_statement_can_be_cut_off_anywhere() {
+        let source =
+            "/* \u{e9} @license: \u{e9} */ // SPDX-License-Identifier: \u{e9}\n\"\"\"@license";
+        for (at, _) in source.char_indices() {
+            contradicting_license(&source[..at]);
+            contradicting_license(&source[at..]);
         }
     }
 }
