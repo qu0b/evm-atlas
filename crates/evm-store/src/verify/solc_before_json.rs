@@ -159,7 +159,10 @@ pub(super) fn compile(
 ) -> Result<CompiledRuntime> {
     let mut sources = submission.sources.iter();
     let (Some((file, content)), None) = (sources.next(), sources.next()) else {
-        bail!("solc before 0.4.11 can only verify a submission with exactly one source file");
+        bail!(
+            "solc before 0.4.11 can only verify a submission with exactly one source file: \
+             join those that the contract needs, each after the ones it imports, without `import`"
+        );
     };
     validate_source_path(file)?;
     let options = options(submission)?;

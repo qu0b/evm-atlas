@@ -18,5 +18,5 @@
   - A contract in a file with a URL as its name, for the 7 releases from 0.4.11 to 0.4.19. They split `https://example.org/File.sol:Name` at the first colon.
 - Retry of: no
 - Killed by: -
-- Worth retrying: yes, for solc before 0.4.11 with several files. None of the 5 such contracts seen here had more than one.
+- Worth retrying: no. Two contracts of solc before 0.4.11 with several files were found later (2026-12-26, 838 more inputs of the dev catalog). One reaches T1 with its files joined into one, without the `import` lines, the other T0 without the second copy of its only file. The error says so now.
 - Evidence: branch `work/store-cli-vyper-verify`; tests in `crates/evm-store/src/verify/solc_before_json_tests.rs`.
