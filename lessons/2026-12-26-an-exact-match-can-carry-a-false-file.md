@@ -7,6 +7,8 @@
 - Why not refuse such bundles: 5 of 66 dev contracts with several files have some that they do not use, up to 246. These are honest copies of a whole repository.
 - Why not just drop them: with `viaIR`, the code can depend on a file that nothing imports, because functions are named after numbers that count all declarations. Such a file stays, and the report says that it was not checked.
 - Retry of: no
-- Killed by: nothing. What is left: a Vyper contract with a real import and a false file next to it. Its compiler does not say which is which, so both are published and the report says so. So do T3 submissions, whose functions nobody compared either.
-- Worth retrying: for Vyper 0.4.1 and later, yes. The digest at the end of the creation code covers exactly the files that were used.
-- Evidence: `files_that_the_contract_does_not_use_are_found` for both languages, and `only_what_was_checked_is_published`.
+- A false file next to a real import: without both, nothing compiles, so trying all at once does not tell which is which. If the compiler names no files (Vyper, and solc before 0.4.14), they are left out one at a time, and the ones that the code needs stay. The largest of the 75 dev contracts of Vyper with several files has 22, so this takes seconds. Reading the `import` lines instead would mean to repeat how each release looks for files.
+- Three traps in that search. A file is only needed for sure if nothing compiles without it: Vyper 0.3.4 to 0.3.7 do not always give the same code, so other code without a file proves nothing, and the report keeps the doubt. The bar is the best result so far: with solc 0.4.11 to 0.4.13, one file less can turn T1 into T0, and the next one back into T1. And the digest of these versions covers files that nothing uses, so leaving one out can take away the proof of the text at the same tier.
+- Killed by: nothing. What is left: with `viaIR`, a file that is not imported can be needed, and any other with as many declarations would do as well. The report says so. T3 submissions are not looked at, because nobody compared what their functions do either.
+- Worth retrying: no.
+- Evidence: `files_that_the_contract_does_not_use_are_found` for both languages, `each_file_that_the_contract_does_not_import_is_found`, and `only_what_was_checked_is_published`.
