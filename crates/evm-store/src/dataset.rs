@@ -163,21 +163,24 @@ fn path_in_bucket(segment: &Path, segments_dir: &Path) -> Option<String> {
 
 /// List the segments that are in `segments/` next to the directory of `manifest_path` by their path
 /// in the bucket, however the caller named them. A published manifest shows nothing of the machine
-/// that wrote it, and `promote` finds the files again.
-pub fn use_bucket_paths(manifest: &mut SegmentManifest, manifest_path: &Path) {
-    let index_dir = parent_dir(manifest_path).canonicalize();
-    let Some(segments_dir) = index_dir
-        .ok()
-        .and_then(|dir| Some(dir.parent()?.join("segments")))
-    else {
-        return;
+/// that wrote it, and `promote` finds the files again. Creates the directory, because only one that
+/// exists has a place next to it.
+pub fn use_bucket_paths(manifest: &mut SegmentManifest, manifest_path: &Path) -> Result<()> {
+    let index_dir = parent_dir(manifest_path);
+    let index_dir = fs::create_dir_all(index_dir)
+        .and_then(|()| index_dir.canonicalize())
+        .with_context(|| format!("failed to create {}", index_dir.display()))?;
+    let Some(bucket) = index_dir.parent() else {
+        return Ok(());
     };
+    let segments_dir = bucket.join("segments");
     for entry in &mut manifest.segments {
         let segment = Path::new(&entry.path).canonicalize().ok();
         if let Some(path) = segment.and_then(|path| path_in_bucket(&path, &segments_dir)) {
             entry.path = path;
         }
     }
+    Ok(())
 }
 
 /// Every promotion locks this file in its index directory.

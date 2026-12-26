@@ -185,9 +185,14 @@ fn a_rollup_lists_the_paths_in_the_bucket() {
         ("segments/", "segments/../segments/".to_string()),
         ("index/", format!("{root}/index/")),
     ] {
-        fs::remove_dir_all(bucket.0.join("index")).unwrap();
-        bucket.succeeds(&rollup.replace(from, &to));
-        assert_eq!(bucket.index()[0], manifest, "{to}");
+        // Alone, the manifest is the first file in its directory.
+        for outputs in ["--out index/progress.json ", ""] {
+            let rollup = rollup.replace("--out index/progress.json ", outputs);
+            fs::remove_dir_all(bucket.0.join("index")).unwrap();
+            bucket.succeeds(&rollup.replace(from, &to));
+            let written = fs::read_to_string(bucket.0.join("index/manifest.json")).unwrap();
+            assert_eq!(written, manifest, "{outputs}{to}");
+        }
     }
 
     // What is not in `segments/` next to the index has no path in the bucket.

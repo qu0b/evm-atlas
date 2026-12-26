@@ -100,7 +100,7 @@ fn run_rollup(args: RollupArgs) -> Result<()> {
         write_json_atomic(out_path, &report)?;
     }
     if let Some(manifest_path) = &args.manifest_out {
-        use_bucket_paths(&mut manifest, manifest_path);
+        use_bucket_paths(&mut manifest, manifest_path)?;
         write_json_atomic(manifest_path, &manifest)?;
     }
 
