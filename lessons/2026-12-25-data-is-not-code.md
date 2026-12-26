@@ -32,6 +32,15 @@
     an entry say where a table ends, and an address that only a copy uses says where the data before it
     ends. Before keeping a guess because its removal costs something, look at what the cases have in
     common.
+  - Taking any number in the code for the length of data if it leads to an end. It was meant for lengths
+    that another block pushes, and hid code that runs in 70 of 10,500 small programs that do this. The
+    review found it by reading, one version after the stricter rules for ends. Following the operands of
+    the copy back, along static paths and over calls, finds the same lengths in all 13,735 contracts
+    compared, so the guess is gone. The number of results of a call stays open, and only there the length
+    has to lead to an end. The search has to go nearest blocks first: depth first, it used up 10,000 steps
+    on wrong numbers of results and found less than the guess.
+  - Writing such rules into tests as `PUSH length; POP`. Those programs copy nothing, so all their bytes
+    could run, and the tests demanded a wrong answer.
   - Asking only code that something mentions where data is. solc keeps internal functions that nothing
     calls, and one of them was the only place that named the second of two embedded contracts.
   - Trusting the catalogs alone. Both mistakes changed at most 4 of 6,085 real contracts. Small

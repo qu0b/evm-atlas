@@ -17,7 +17,7 @@ use proxy::{ProxyInfo, detect_proxy};
 use selector::{DispatchAnalysis, analyze_dispatch_and_events};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tiny_keccak::{Hasher, Keccak};
 
 /// Complete Stage 1+2 static & symbolic reverse-engineering report for a single runtime bytecode.
@@ -351,7 +351,7 @@ fn mentioned_addresses(
 
 /// For each `CODECOPY` in `block`, the positions of the instructions that computed its length, offset, and
 /// destination.
-fn code_copies(block: &[Instruction]) -> Vec<[Option<usize>; 3]> {
+fn code_copies(block: &[Instruction]) -> Vec<[Source; 3]> {
     let mut copies = Vec::new();
     if !block.iter().any(|insn| insn.opcode.byte == 0x39) {
         return copies;
@@ -374,11 +374,12 @@ fn table_copies(block: &[Instruction]) -> Vec<(usize, usize)> {
     }
     // The largest value that each instruction can compute, and the terms of each sum.
     let mut largest: Vec<Option<usize>> = vec![None; block.len()];
-    let mut sums = vec![[None; 2]; block.len()];
+    let mut sums = vec![[Err(0); 2]; block.len()];
     trace_operands(block, |at, operands| {
-        let of = |operand: Option<usize>| largest[operand?];
-        let constant =
-            |operand: Option<usize>| of(operand.filter(|&at| block[at].opcode.is_push()));
+        let of = |operand: Source| largest[operand.ok()?];
+        let constant = |operand: Source| {
+            (operand.ok().filter(|&at| block[at].opcode.is_push())).and_then(|at| largest[at])
+        };
         let both = |a, b| of(a).zip(of(b));
         let value = match (block[at].opcode.byte, operands) {
             (0x01, &[a, b]) => {
@@ -391,7 +392,7 @@ fn table_copies(block: &[Instruction]) -> Vec<(usize, usize)> {
             (0x1b, &[value, shift]) => both(value, shift).and_then(|(value, shift)| {
                 value.checked_mul(1usize.checked_shl(shift.try_into().ok()?)?)
             }),
-            (0x39, &[length, Some(offset), _]) => {
+            (0x39, &[length, Ok(offset), _]) => {
                 if let Some((length, last)) = constant(length).zip(largest[offset]) {
                     let starts = sums[offset].into_iter().filter_map(constant);
                     tables.extend(starts.map(|start| (start, last.saturating_add(length))));
@@ -426,7 +427,7 @@ fn data_uses(block: &[Instruction]) -> Vec<DataUse> {
     let mut copied = vec![false; block.len()];
     let mut used_otherwise = copied.clone();
     let mut sums = Vec::new();
-    let left = trace_operands(block, |at, operands| {
+    let (left, _) = trace_operands(block, |at, operands| {
         let mut others = operands;
         match (block[at].opcode.byte, operands) {
             (0x39, &[length, offset, to]) => {
@@ -466,19 +467,26 @@ fn data_uses(block: &[Instruction]) -> Vec<DataUse> {
         .collect()
 }
 
+/// Where a value on the stack comes from: the position of the instruction in the block that computed it, or
+/// its depth on the stack before the block.
+type Source = Result<usize, usize>;
+
 /// Calls `visit` for each instruction of `block` that is no `DUP` or `SWAP`, with its position and those
 /// of the instructions that computed its operands, the top of the stack last. Returns the same for the
-/// stack at the end. `None` stands for what was on the stack before.
+/// stack at the end, and how many values from before the block it used.
 fn trace_operands(
     block: &[Instruction],
-    mut visit: impl FnMut(usize, &[Option<usize>]),
-) -> Vec<Option<usize>> {
-    let mut stack: Vec<Option<usize>> = Vec::new();
+    mut visit: impl FnMut(usize, &[Source]),
+) -> (Vec<Source>, usize) {
+    let mut stack: Vec<Source> = Vec::new();
+    let mut taken = 0;
     for (at, insn) in block.iter().enumerate() {
         let op = insn.opcode;
         let inputs = usize::from(op.inputs);
         if stack.len() < inputs {
-            stack.splice(0..0, vec![None; inputs - stack.len()]);
+            let missing = inputs - stack.len();
+            stack.splice(0..0, (taken..taken + missing).rev().map(Err));
+            taken += missing;
         }
         let first = stack.len() - inputs;
         if op.is_dup() {
@@ -489,20 +497,122 @@ fn trace_operands(
         } else {
             visit(at, &stack[first..]);
             stack.truncate(first);
-            stack.resize(first + usize::from(op.outputs), Some(at));
+            stack.resize(first + usize::from(op.outputs), Ok(at));
         }
     }
-    stack
+    (stack, taken)
 }
 
-/// Sorted `(start, end)` of the data for which the `code` blocks state both start and length: as
-/// operands of one `CODECOPY`, or, if these come from several blocks, as a number that is the distance
-/// from the start to where other data starts or to the end of the code. If several numbers fit a start,
-/// the largest covers the others. A number can fit by chance, so none is searched for a start of which a
-/// copy states the length, takes a length that an instruction next to it computes, or reads one entry of
-/// a table.
+/// `(start, end)` of what the `CODECOPY`s in the `code` blocks read, if start and length are constants. solc
+/// often pushes them in an earlier block, so this follows them back along static paths and over calls of
+/// internal functions.
 ///
-/// With `tables`, also the tables. An index can be bounded by more than the
+/// A function leaves what is below its return address alone. How many results it puts there instead is not
+/// known here, so a range that was found over a call is only a guess, which has to end at one of `ends`.
+fn copied_ranges(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    code: &[bool],
+    starts: &BTreeSet<usize>,
+    following: &BTreeSet<usize>,
+    ends: &BTreeSet<usize>,
+) -> Vec<(usize, usize)> {
+    let blocks = || cfg.blocks.values().filter(|b| code[b.start_pc]);
+    // A constant, or its depth on the stack before the block. `None` if the block computes it.
+    let resolve = |block: &[Instruction], source: Source| match source {
+        Ok(at) => usize::try_from(block[at].imm_as_u64()?).ok().map(Ok),
+        Err(depth) => Some(Err(depth)),
+    };
+    let mut work = VecDeque::new();
+    for block in blocks() {
+        let insns = block_insns(insns, block);
+        for [length, start, _] in code_copies(insns) {
+            if let Some((start, length)) = resolve(insns, start).zip(resolve(insns, length)) {
+                work.push_back((block.start_pc, start, length, false));
+            }
+        }
+    }
+    // The stacks at the end of the blocks in front of each block. For a call, only what is below the
+    // return address.
+    let mut before: BTreeMap<usize, Vec<(usize, usize, bool)>> = BTreeMap::new();
+    let mut stacks = BTreeMap::new();
+    if work
+        .iter()
+        .any(|(_, start, length, _)| start.is_err() || length.is_err())
+    {
+        for block in blocks() {
+            let insns_of = block_insns(insns, block);
+            let mut target = None;
+            let (stack, taken) = trace_operands(insns_of, |at, operands| {
+                if insns_of[at].opcode.is_jump() {
+                    target = operands.last().copied();
+                }
+            });
+            // Where solc inlines a function, its jump back has a target that the block pushes.
+            let computed = target.filter(|_| block.has_dynamic_jump);
+            let computed = computed.and_then(|to| resolve(insns_of, to)?.ok());
+            for next in successors(insns, block).chain(computed) {
+                (before.entry(next).or_default()).push((block.start_pc, stack.len(), false));
+            }
+            for (below, &value) in stack.iter().enumerate() {
+                if let Some(Ok(pc)) = resolve(insns_of, value)
+                    && cfg.valid_jumpdests.contains(&pc)
+                {
+                    (before.entry(pc).or_default()).push((block.start_pc, below, true));
+                }
+            }
+            stacks.insert(block.start_pc, (insns_of, stack, taken));
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut steps = 0..MAX_COPY_STEPS;
+    while let Some((pc, start, length, guess)) = work.pop_front() {
+        if let (Ok(start), Ok(length)) = (start, length) {
+            let end = start.saturating_add(length);
+            if !guess || ends.contains(&end) {
+                ranges.push((start, end));
+            }
+            continue;
+        }
+        for &(from, height, call) in before.get(&pc).into_iter().flatten() {
+            let (block, stack, taken) = &stacks[&from];
+            let most_results = [start, length].into_iter().filter_map(Result::err).min();
+            for results in 0..=most_results.filter(|_| call).unwrap_or(0) {
+                if steps.next().is_none() {
+                    return ranges;
+                }
+                let back = |value: Source| match value {
+                    Err(depth) if depth - results < height => {
+                        resolve(block, stack[height - 1 - (depth - results)])
+                    }
+                    Err(depth) => Some(Err(taken + depth - results - height)),
+                    known => Some(known),
+                };
+                if let Some((start, length)) = back(start).zip(back(length))
+                    && start != length
+                    && start.map_or(true, |start| {
+                        starts.contains(&start) || following.contains(&start)
+                    })
+                {
+                    let state = (from, start, length, guess || call);
+                    if seen.insert(state) {
+                        work.push_back(state);
+                    }
+                }
+            }
+        }
+    }
+    ranges
+}
+
+/// Limits the work for code in which many paths lead to many copies. What is not found hides nothing.
+const MAX_COPY_STEPS: usize = 16_384;
+
+/// Sorted `(start, end)` of the data for which the `code` blocks state both start and length: as the
+/// operands of a `CODECOPY`, see [`copied_ranges`].
+///
+/// With `tables`, also those of which a copy reads one entry. An index can be bounded by more than the
 /// table has entries, so this is no reason to ignore an address in there.
 fn stated_ranges(
     insns: &[Instruction],
@@ -511,26 +621,18 @@ fn stated_ranges(
     starts: &BTreeSet<usize>,
     tables: bool,
 ) -> BTreeSet<(usize, usize)> {
-    let Some(last) = insns.last() else {
+    let (Some(last), false) = (insns.last(), starts.is_empty()) else {
         return BTreeSet::new();
     };
     // The operand of a truncated last `PUSH` is longer than the code.
     let code_ends = last.pc + 1..=last.pc + last.byte_len();
-    let mut is_stated = vec![false; code_ends.end() + 1];
     let mut ends: BTreeSet<usize> = starts.iter().copied().chain(code_ends.clone()).collect();
     // Data that follows directly on other data. What comes before it is no code, but was read as such: as
     // instructions that run into it, or as a `PUSH` that reaches into it, so that no block starts there.
     let mut following = BTreeSet::new();
     let mut copies = Vec::new();
-    let mut computed = BTreeSet::new();
     for block in cfg.blocks.values().filter(|b| code[b.start_pc]) {
         let block = block_insns(insns, block);
-        let value = |at: Option<usize>| usize::try_from(block[at?].imm_as_u64()?).ok();
-        for number in (0..block.len()).filter_map(|at| value(Some(at))) {
-            if let Some(stated) = is_stated.get_mut(number) {
-                *stated = true;
-            }
-        }
         // Nothing asks for ends before the first data.
         let mut behind = mentioned_addresses(block, Instruction::imm_as_u64)
             .filter(|(_, pc)| {
@@ -550,33 +652,12 @@ fn stated_ranges(
                     .map(|(_, pc)| pc),
             );
         }
-        for [length, start, _] in code_copies(block) {
-            if let Some(start) = value(start) {
-                match value(length) {
-                    Some(length) => copies.push((start, start.saturating_add(length))),
-                    None if length.is_some() => _ = computed.insert(start),
-                    None => {} // It was on the stack before, so another block may push it.
-                }
-            }
-        }
-        for table in table_copies(block) {
-            computed.insert(table.0);
-            if tables {
-                copies.push(table);
-            }
+        if tables {
+            copies.extend(table_copies(block));
         }
     }
     ends.extend(&following);
-    let ends: Vec<usize> = ends.into_iter().collect();
-    computed.extend(copies.iter().map(|&(start, _)| start));
-    for &start in starts
-        .union(&following)
-        .filter(|start| !computed.contains(start))
-    {
-        let later = &ends[ends.partition_point(|&end| end <= start)..];
-        let end = later.iter().rfind(|&&end| is_stated[end - start]);
-        copies.extend(end.map(|&end| (start, end)));
-    }
+    copies.extend(copied_ranges(insns, cfg, code, starts, &following, &ends));
     copies.sort_unstable();
     let mut ranges = BTreeSet::new();
     let mut data_end = 0;
