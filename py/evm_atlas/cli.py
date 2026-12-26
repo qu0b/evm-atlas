@@ -13,25 +13,38 @@ from pathlib import Path
 from typing import Any
 
 from .activity_truth import DEFAULT_BLOCKS, evaluate_activity, sample_active
+from .behavior_truth import evaluate_behavior
+from .call_truth import evaluate_calls, trace_calls
+from .code_truth import OPERATIONS
 from .compile_rate import measure_compile_rate
+from .cost import COMMANDS, DEFAULT_TIMEOUT_SECONDS, measure_costs
+from .dispatch_truth import evaluate_dispatch
 from .eval_loop import evaluate_store, fresh_catalog
+from .flow_truth import evaluate_flow, find_scorer, trace_flow
+from .generated import generate_catalog, load_compiler
+from .layout_truth import refine_layouts
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
+from .mutability_truth import evaluate_mutability, load_releases
 from .proxy_truth import evaluate_proxies
+from .recompiled import recompile_catalog
+from .regression_suite import write_suite
 from .rpc import ArchiveRpcClient
 from .sampling import (
     DEFAULT_QUOTAS,
-    DEFAULT_RANGES,
     PROXY_QUOTAS,
     SourcifyExport,
     check_split,
     sample_catalog,
 )
+from .source_truth import evaluate_sources
 from .sourcify import bootstrap_from_sourcify, find_rust_cli
 from .split import SPLITS, BlindCatalogError
 from .storage_truth import KINDS
 
 MAX_BLOCK_RANGE = 100_000
-GOLDEN_DIR = Path(__file__).resolve().parents[2] / "corpus" / "golden"
+_CORPUS_DIR = Path(__file__).resolve().parents[2] / "corpus"
+GOLDEN_DIR = _CORPUS_DIR / "golden"
+GENERATED_DIR = _CORPUS_DIR / "generated"
 
 
 def parse_quota(raw: str) -> tuple[str, int]:
@@ -112,13 +125,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_sample.add_argument(
         "--ranges",
         type=int,
-        default=DEFAULT_RANGES,
-        help="Random 1M-row ranges of the Sourcify export to draw from",
+        default=None,
+        help="Draw from this many random 1M-row ranges of the Sourcify export instead of all",
     )
     p_sample.add_argument("--rpc", default=None)
 
     p_check = sub.add_parser(
-        "check-split", help="Exit 1 if a catalog shares contracts or clones with other catalogs"
+        "check-split",
+        help="Exit 1 if a catalog shares contracts or clones with other catalogs, or has damaged code",
     )
     p_check.add_argument("--db", type=Path, required=True)
     p_check.add_argument("--against", type=Path, nargs="+", action="extend", required=True)
@@ -154,7 +168,182 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_activity.add_argument("--db", type=Path, required=True)
 
-    for p_measure in (p_eval, p_compile, p_proxy, p_activity):
+    p_trace_flow = sub.add_parser(
+        "trace-flow", help="Add the jumps that calls took to a catalog made by sample-active"
+    )
+    p_trace_flow.add_argument("--db", type=Path, required=True)
+    p_trace_flow.add_argument("--rpc", default=None, help="Needs debug_traceBlockByNumber")
+
+    p_flow = sub.add_parser(
+        "flow-eval",
+        help="Score the code that the engine reaches against the jumps stored by trace-flow",
+    )
+    p_flow.add_argument("--db", type=Path, required=True)
+    p_flow.add_argument("--jobs", type=int, default=4)
+
+    p_trace_calls = sub.add_parser(
+        "trace-calls", help="Add the data of calls to a catalog made by sample-active"
+    )
+    p_trace_calls.add_argument("--db", type=Path, required=True)
+    p_trace_calls.add_argument("--rpc", default=None, help="Needs debug_traceBlockByNumber")
+
+    p_calls = sub.add_parser(
+        "call-eval",
+        help="Check the types that skeletons declare against the data stored by trace-calls",
+    )
+    p_calls.add_argument("--db", type=Path, required=True)
+    p_calls.add_argument("--solc", default="solc")
+    p_calls.add_argument("--no-sigs", action="store_true")
+    p_calls.add_argument("--jobs", type=int, default=4)
+    p_calls.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Re-analyze a private copy with this checkout's evm-atlas binary first",
+    )
+
+    p_behavior = sub.add_parser(
+        "behavior-eval",
+        help="Run the function bodies in skeletons next to the original code, on mainnet state",
+    )
+    p_behavior.add_argument(
+        "--db",
+        type=Path,
+        required=True,
+        help="From sample-active (repeats real calls) or sample-catalog (calls made from the ABI)",
+    )
+    p_behavior.add_argument(
+        "--contracts", type=int, default=240, help="How many verified ones, spread over compilers"
+    )
+    p_behavior.add_argument(
+        "--block", type=int, default=None, help="For verified ones; the report names the one used"
+    )
+    p_behavior.add_argument("--rpc", default=None, help="Needs debug_traceCall with overrides")
+    p_behavior.add_argument("--solc", default="solc")
+    p_behavior.add_argument("--no-sigs", action="store_true")
+    p_behavior.add_argument("--jobs", type=int, default=4)
+    p_behavior.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Re-analyze a private copy with this checkout's evm-atlas binary first",
+    )
+
+    p_dispatch = sub.add_parser(
+        "dispatch-eval",
+        help="Call the functions that an ABI does not list, or that were missed, to see if they exist",
+    )
+    p_dispatch.add_argument("--db", type=Path, required=True)
+    p_dispatch.add_argument(
+        "--contracts",
+        type=int,
+        default=240,
+        help="How many of those without an ABI, spread over compilers; others are all judged",
+    )
+    p_dispatch.add_argument("--block", type=int, default=None)
+    p_dispatch.add_argument("--rpc", default=None, help="Needs debug_traceCall with overrides")
+    p_dispatch.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Re-analyze a private copy with this checkout's evm-atlas binary first",
+    )
+
+    p_sources = sub.add_parser(
+        "source-eval",
+        help="Look for events, errors, and slots that solc does not list in the contract's sources",
+    )
+    p_sources.add_argument("--db", type=Path, required=True)
+
+    p_mutability = sub.add_parser(
+        "mutability-eval",
+        help="Compare `view` and `pure` to the strictest labels that solc accepts for the sources",
+    )
+    p_mutability.add_argument("--db", type=Path, required=True)
+    p_mutability.add_argument(
+        "--solc", nargs="+", required=True, help="Binaries, one for each release to judge"
+    )
+    p_mutability.add_argument("--contracts", type=int, default=300, help="Size of the sample")
+    p_mutability.add_argument("--jobs", type=int, default=4)
+
+    p_cost = sub.add_parser(
+        "cost-eval", help="Measure CPU time and memory per contract, and count crashes"
+    )
+    p_cost.add_argument("--db", type=Path, required=True)
+    p_cost.add_argument(
+        "--baseline", type=Path, help="evm-atlas binary of another build to measure alongside"
+    )
+    p_cost.add_argument("--jobs", type=int, default=4)
+    p_cost.add_argument(
+        "--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS, help="Seconds per contract"
+    )
+    p_cost.add_argument(
+        "--command", choices=COMMANDS, default="analyze", help="`emit` also writes the skeleton"
+    )
+
+    p_generate = sub.add_parser(
+        "generate-catalog",
+        help="Fill a dev catalog with random Solidity and Vyper compiled with random settings",
+    )
+    p_generate.add_argument("--db", type=Path, required=True)
+    p_generate.add_argument("--count", type=int, default=300)
+    p_generate.add_argument(
+        "--rare-settings",
+        action="store_true",
+        help="Also draw solc settings that hardly any contract uses, such as the SSA code generator",
+    )
+
+    p_recompile = sub.add_parser(
+        "recompile-catalog",
+        help="Fill a dev catalog with real contracts, compiled again with random settings",
+    )
+    p_recompile.add_argument("--db", type=Path, required=True)
+    p_recompile.add_argument("--origin", type=Path, required=True, help="Dev catalog to draw from")
+    p_recompile.add_argument("--count", type=int, default=300)
+    p_recompile.add_argument("--rare-settings", action="store_true", help="As in generate-catalog")
+    p_recompile.add_argument(
+        "--no-metadata",
+        action="store_true",
+        help="Leave out what names the compiler (solc 0.8.18, Solar), with the same other settings",
+    )
+
+    p_refine = sub.add_parser(
+        "refine-layouts",
+        help="Complete the storage layouts of a catalog: structs in diamond storage, unused variables",
+    )
+    p_refine.add_argument("--db", type=Path, required=True)
+    p_refine.add_argument(
+        "--solc",
+        dest="compilers",
+        nargs="+",
+        required=True,
+        help="Compilers. Each contract gets its own release, or else the next one of its line",
+    )
+    p_refine.add_argument("--jobs", type=int, default=4)
+
+    p_suite = sub.add_parser(
+        "generate-suite",
+        help="Rewrite the generated contracts that `evm-eval known-errors` checks in CI",
+    )
+    p_suite.add_argument("--out", type=Path, default=GENERATED_DIR)
+    p_suite.add_argument(
+        "--add", action="store_true", help="Keep the contracts that are there, for a new compiler"
+    )
+
+    for p_generator, use in (
+        (p_generate, "Binaries to spread over"),
+        (p_suite, "One per contract"),
+        (p_recompile, "One is drawn for each contract; Vyper is not used"),
+    ):
+        p_generator.add_argument(
+            *("--solc", "--vyper"),
+            dest="compilers",
+            nargs="+",
+            action="extend",
+            required=True,
+            help=f"Compilers. {use}",
+        )
+        p_generator.add_argument("--seed", type=int, required=True, help="Use a new one to retest")
+        p_generator.add_argument("--jobs", type=int, default=4)
+
+    for p_measure in (p_eval, p_compile, p_proxy, p_activity, p_sources, p_mutability):
         p_measure.add_argument(
             "--fresh",
             action="store_true",
@@ -219,12 +408,30 @@ def format_eval_summary(report: dict[str, Any]) -> str:
             f"  {label:<10}: P={k['precision']:.4f}  R={k['recall']:.4f}  F1={k['f1']:.4f} "
             f"(tp={k['tp']} pred={k['pred']} gt={k['gt']}){ceiling}"
         )
+        if k.get("unlistable"):
+            lines.append(
+                f"              P={k['listable_precision']:.4f} without {k['unlistable']} from "
+                "compilers whose ABI cannot list errors"
+            )
     m = report["mutability"]
     lines.append(f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})")
+    f = report["fallback"]
+    lines.append(
+        f"  Fallback  : P={f['precision']:.4f}  R={f['recall']:.4f}  F1={f['f1']:.4f} "
+        f"(tp={f['tp']} pred={f['pred']} gt={f['gt']})"
+    )
+    if "compiler" in report:
+        c, v = report["compiler"], report["version"]
+        lines.append(
+            f"  Compiler  : P={c['precision']:.4f}  R={c['recall']:.4f} (right={c['tp']} "
+            f"named={c['pred']} of {c['gt']}), version right={v['tp']} named={v['pred']} of {v['gt']}"
+        )
     if "storage" in report:
         lines.append(f"  Storage, {report['storage']['contracts']} contracts with a known layout:")
-        for kind in KINDS:
-            k = report["storage"][kind]
+        for kind in (*KINDS, "namespaces"):
+            k = report["storage"].get(kind)
+            if k is None:  # only layouts of generated contracts list namespaces
+                continue
             ceiling = (
                 f"  attainable R={k['attainable_recall']:.4f} of {k['attainable']}"
                 if "attainable" in k
@@ -234,6 +441,26 @@ def format_eval_summary(report: dict[str, Any]) -> str:
                 f"    {kind:<8}: P={k['precision']:.4f}  R={k['recall']:.4f}  F1={k['f1']:.4f} "
                 f"(correct={k['correct']}/{k['pred']} found={k['found']}/{k['gt']}){ceiling}"
             )
+        if w := report["storage"].get("writes"):
+            lines.append(
+                f"    writes  : {w['missed']} missed and {w['extra']} extra of {w['checked']}"
+            )
+    if c := report.get("code"):
+        lines.append(f"  Operations, {c['contracts']} contracts whose own code is known:")
+        for operation in OPERATIONS:
+            k = c[operation]
+            if not k["gt"] and not k["pred"]:
+                continue
+            lines.append(
+                f"    {operation:<12}: P={k['precision']:.4f}  R={k['recall']:.4f}  "
+                f"F1={k['f1']:.4f} (tp={k['tp']} pred={k['pred']} gt={k['gt']})"
+            )
+        if c["undecided"]:
+            lines.append(f"    undecided   : {c['undecided']}, in functions that no code names")
+        lines.append(
+            f"    placed in data: {c['misplaced_functions']} functions and "
+            f"{c['misplaced_events']} events"
+        )
     if report.get("blind"):
         lines.append("  Blind holdout: aggregates only")
     for stratum, b in report.get("by_stratum", {}).items():
@@ -396,6 +623,44 @@ def _dispatch(args: argparse.Namespace) -> int:
         print(format_eval_summary(report))
         return 0
 
+    if args.cmd == "generate-catalog":
+        compilers = [load_compiler(path) for path in args.compilers]
+        stats = generate_catalog(
+            args.db,
+            compilers,
+            args.count,
+            seed=args.seed,
+            jobs=args.jobs,
+            rare=args.rare_settings,
+        )
+        print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.cmd == "recompile-catalog":
+        stats = recompile_catalog(
+            args.origin,
+            args.db,
+            [load_compiler(path) for path in args.compilers],
+            args.count,
+            seed=args.seed,
+            jobs=args.jobs,
+            rare=args.rare_settings,
+            metadata=not args.no_metadata,
+        )
+        print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.cmd == "refine-layouts":
+        compilers = [load_compiler(path) for path in args.compilers]
+        print(json.dumps(refine_layouts(args.db, compilers, jobs=args.jobs), indent=2))
+        return 0
+
+    if args.cmd == "generate-suite":
+        compilers = [load_compiler(path) for path in args.compilers]
+        stats = write_suite(args.out, compilers, seed=args.seed, jobs=args.jobs, add=args.add)
+        print(json.dumps(stats, indent=2))
+        return 0
+
     if args.cmd == "sample-catalog":
         with ArchiveRpcClient(url=args.rpc) as rpc:
             result = sample_catalog(
@@ -430,10 +695,88 @@ def _dispatch(args: argparse.Namespace) -> int:
         print(json.dumps(evaluate_activity(args.db), indent=2))
         return 0
 
+    if args.cmd == "trace-flow":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            stats = trace_flow(
+                args.db, rpc, progress=lambda line: print(line, file=sys.stderr, flush=True)
+            )
+        print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.cmd == "flow-eval":
+        print(json.dumps(evaluate_flow(args.db, find_scorer(), args.jobs), indent=2))
+        return 0
+
+    if args.cmd == "trace-calls":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            stats = trace_calls(
+                args.db, rpc, progress=lambda line: print(line, file=sys.stderr, flush=True)
+            )
+        print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.cmd == "call-eval":
+        report = evaluate_calls(
+            args.db, find_rust_cli(), args.solc, no_sigs=args.no_sigs, jobs=args.jobs
+        )
+        print(json.dumps(report, indent=2))
+        return 0
+
+    if args.cmd == "behavior-eval":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            report = evaluate_behavior(
+                args.db,
+                find_rust_cli(),
+                rpc,
+                args.solc,
+                no_sigs=args.no_sigs,
+                jobs=args.jobs,
+                contracts=args.contracts,
+                block=args.block,
+                progress=lambda line: print(line, file=sys.stderr, flush=True),
+            )
+        print(json.dumps(report, indent=2))
+        return 0
+
+    if args.cmd == "source-eval":
+        print(json.dumps(evaluate_sources(args.db), indent=2))
+        return 0
+
+    if args.cmd == "mutability-eval":
+        report = evaluate_mutability(
+            args.db, load_releases(args.solc), contracts=args.contracts, jobs=args.jobs
+        )
+        print(json.dumps(report, indent=2))
+        return 0
+
+    if args.cmd == "dispatch-eval":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            report = evaluate_dispatch(
+                args.db,
+                rpc,
+                contracts=args.contracts,
+                block=args.block,
+                progress=lambda line: print(line, file=sys.stderr, flush=True),
+            )
+        print(json.dumps(report, indent=2))
+        return 0
+
+    if args.cmd == "cost-eval":
+        report = measure_costs(
+            args.db,
+            find_rust_cli(),
+            args.baseline,
+            jobs=args.jobs,
+            timeout=args.timeout,
+            command=args.command,
+        )
+        print(json.dumps(report, indent=2))
+        return 0
+
     if args.cmd == "check-split":
         result = check_split(args.db, args.against, args.golden)
         print(json.dumps(result, indent=2))
-        return 0 if result["disjoint"] else 1
+        return 0 if result["disjoint"] and not result["damaged"] else 1
 
     if args.cmd == "compile-rate":
         report = measure_compile_rate(args.db, find_rust_cli(), args.solc, no_sigs=args.no_sigs)

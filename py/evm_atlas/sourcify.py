@@ -17,9 +17,11 @@ from typing import Any
 
 import httpx
 
+from .code_truth import count_instructions
+from .limits import LIMITS, AnswerError
 from .rpc import ArchiveRpcClient
 
-SOURCIFY_V2_URL = "https://sourcify.dev/server/v2/contract/{chain_id}/{address}?fields=all"
+SOURCIFY_V2_URL = "https://sourcify.dev/server/v2/contract/{chain_id}/{address}?fields={fields}"
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 MAX_RETRY_AFTER_SECONDS = 30.0
 _ADDRESS_RE = re.compile(r"0x[0-9a-f]{40}")
@@ -102,6 +104,7 @@ def fetch_sourcify_contract(
     max_retries: int = 3,
     backoff_base: float = 0.25,
     sleep_fn: Callable[[float], None] | None = None,
+    fields: str = "all",
 ) -> dict[str, Any] | None:
     """Fetch a Sourcify v2 contract payload with retries/backoff for transient failures."""
     _validate_chain_id(chain_id)
@@ -109,7 +112,7 @@ def fetch_sourcify_contract(
     if normalized is None:
         return None
 
-    url = SOURCIFY_V2_URL.format(chain_id=chain_id, address=normalized)
+    url = SOURCIFY_V2_URL.format(chain_id=chain_id, address=normalized, fields=fields)
     sleeper = time.sleep if sleep_fn is None else sleep_fn
     retries = max(0, max_retries)
     if not math.isfinite(backoff_base) or backoff_base < 0:
@@ -127,7 +130,10 @@ def fetch_sourcify_contract(
                 return None
             if resp.status_code not in RETRYABLE_STATUS_CODES:
                 resp.raise_for_status()
-                return resp.json()
+                try:
+                    return resp.json()
+                except (ValueError, RecursionError):
+                    raise AnswerError("Sourcify did not answer with JSON") from None
             if attempt >= retries:
                 resp.raise_for_status()
 
@@ -188,6 +194,10 @@ def extract_sourcify_record(
         "storageLayout": data.get("storageLayout"),
         "compilerSettings": comp.get("compilerSettings"),
     }
+    if isinstance(runtime, dict) and comp.get("compiler") == "solc":
+        own_instructions = count_instructions(runtime.get("sourceMap"))
+        if own_instructions is not None:
+            sources_payload["ownInstructions"] = own_instructions
     try:
         abi_json = json.dumps(abi)
         sources_json = json.dumps(sources_payload)
@@ -236,7 +246,9 @@ def bootstrap_from_sourcify(
             rpc = None
 
     try:
-        with httpx.Client(timeout=30.0, follow_redirects=True, transport=http_transport) as http:
+        with httpx.Client(
+            timeout=30.0, follow_redirects=True, transport=http_transport, **LIMITS
+        ) as http:
             for raw_addr in addresses:
                 addr = normalize_address(raw_addr)
                 if addr is None:
@@ -319,6 +331,7 @@ def ingest_verified_contracts(
                 source,
             ],
             check=True,
+            stdout=2,  # to stderr: stdout is for the report of the command that ingests
         )
     finally:
         if tmp_path is not None:

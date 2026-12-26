@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from evm_atlas.slot_trace import fold_precomputed, used_variables
+from evm_atlas.slot_trace import can_declare, fold_precomputed, is_library, used_variables
 from evm_atlas.split import keccak_hex
 
 SOLC = b"\x64solc\x43\x00\x08\x1c\x00\x33"
@@ -78,6 +78,39 @@ def test_mapping_in_a_namespace_and_with_a_string_key():
     assert used(code, [keccak(named)], [named]) == {("mappings", 5)}
 
 
+@pytest.mark.parametrize("length", [45, 64, 96])
+def test_text_that_is_hashed_into_a_position_is_no_mapping(length):
+    text = (b"org.example.contract.storage.position.of.the.owner" * 2)[:length]
+    code = push(5) + b"\xfe" + text + SOLC
+    assert used(code, [keccak(text)], [text]) == set()
+    assert used(code, [keccak(text + word(5))], [text + word(5)]) == {("mappings", 5)}
+
+
+def test_members_of_a_struct_at_a_constant():
+    code = push(5, NAMESPACE) + SOLC
+    assert used(code, [NAMESPACE + 2, NAMESPACE + 255]) == {
+        ("values", NAMESPACE + 2),
+        ("values", NAMESPACE + 255),
+    }
+    member = word(KEY) + word(NAMESPACE + 3)
+    assert used(code, [keccak(member)], [member]) == {("mappings", NAMESPACE + 3)}
+    # A small key is not taken for the slot.
+    small = word(5) + word(NAMESPACE + 3)
+    assert used(code, [keccak(small)], [small]) == {("mappings", NAMESPACE + 3)}
+    # Neither before the base nor beyond its reserve, and small constants are no bases.
+    assert used(code, [NAMESPACE - 1, NAMESPACE + 256, 6]) == set()
+    passed = "0x11223344" + word(NAMESPACE + 2).hex()
+    assert used(code, [NAMESPACE + 2], calldata=passed) == set()
+
+
+def test_elements_of_an_array_whose_hash_the_compiler_evaluated():
+    data = keccak(word(4))
+    code = push(data, 4) + SOLC
+    found = used(code, [data + 15])
+    assert found == {("values", data + 15)}
+    assert fold(code, values=[slot for _, slot in found]) == {"mappings": set(), "values": {4}}
+
+
 def test_word_order_of_a_mapping_depends_on_the_compiler():
     solc, vyper, unknown = (push(5, 7) + tail for tail in (SOLC, VYPER, b""))
     both_small = word(5) + word(7)  # either could be the slot
@@ -88,6 +121,29 @@ def test_word_order_of_a_mapping_depends_on_the_compiler():
     # One word that cannot be a slot settles it.
     clear = word(5) + word(KEY)
     assert used(unknown, [keccak(clear)], [clear]) == {("mappings", 5)}
+
+
+def test_only_the_word_that_the_compiler_puts_there_can_be_the_slot():
+    solc, vyper, unknown = (push(5) + tail for tail in (SOLC, VYPER, b""))
+    text = int.from_bytes(b"a key of thirty-two ASCII bytes.", "big")
+    # Each compiler with its own word order, and a key that looks like the end of a name.
+    for code, raw in ((solc, word(text) + word(5)), (vyper, word(5) + word(text))):
+        assert used(code, [keccak(raw)], [raw]) == {("mappings", 5)}
+        assert used(unknown, [keccak(raw)], [raw]) == {("mappings", 5)}
+    # A slot that nothing explains: the small key next to it is not taken instead.
+    for code, raw in ((solc, word(5) + word(KEY)), (vyper, word(KEY) + word(5))):
+        assert used(code, [keccak(raw)], [raw]) == set()
+
+
+def test_a_library_declares_no_small_slots():
+    library = b"\x73" + bytes(range(20)) + b"\x30\x14" + push(5, NAMESPACE) + SOLC
+    contract = push(5, NAMESPACE) + SOLC
+    # Only the check of the own address at the very start tells: other code compares addresses too.
+    similar = [b"\x5b" + library, library[:22] + b"\x18" + library[23:], library[:22], b"\x73", b""]
+    assert is_library(library)
+    assert not any(map(is_library, [contract, *similar]))
+    assert [can_declare(slot, library) for slot in (0, 5, NAMESPACE)] == [False, False, True]
+    assert [can_declare(slot, contract) for slot in (0, 5, NAMESPACE)] == [True, True, True]
 
 
 def test_unrelated_hashes_explain_nothing():
@@ -116,6 +172,28 @@ def test_hashes_evaluated_by_the_compiler():
     assert fold(code, values=[first, role, listed, 9]) == {"mappings": {0, 2}, "values": {4, 9}}
     # `m[0][key]`: the constant is the slot of an inner mapping.
     assert fold(code, mappings=[first]) == {"mappings": {0}, "values": set()}
+
+
+@pytest.mark.parametrize("base", [NAMESPACE, NAMESPACE + 0x1F])
+def test_hashes_of_a_large_base(base):
+    entry = keccak(word(KEY), word(base))
+    code = push(KEY, base, entry, 2, 4) + SOLC
+    assert fold(code, values=[entry]) == {"mappings": {base}, "values": set()}
+    # `roles[KEY].members[..]`: the constant is the slot of an inner mapping.
+    assert fold(code, mappings=[entry]) == {"mappings": {base}, "values": set()}
+
+
+def test_hashes_of_a_large_base_behind_the_code():
+    entry = keccak(word(KEY), word(NAMESPACE))
+
+    def code(offset):
+        body = push(KEY, entry) + b"\x60" + bytes([offset]) + b"\xfe"
+        return body + word(NAMESPACE) + SOLC
+
+    at = len(push(KEY, entry)) + 3
+    assert fold(code(at), values=[entry]) == {"mappings": {NAMESPACE}, "values": set()}
+    # A word that no pushed offset points to is not tried.
+    assert fold(code(at + 1), values=[entry]) == {"mappings": set(), "values": {entry}}
 
 
 def test_constants_that_are_not_such_a_hash_stay_as_they_are():

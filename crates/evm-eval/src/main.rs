@@ -1,16 +1,21 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use evm_eval::flow::score_lines;
 use evm_eval::gate::{GateOutcome, Regression, record_baseline, render_markdown_summary, run_gate};
+use evm_eval::known_errors::{SuiteErrors, check_suite};
 use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "evm-eval",
-    about = "Offline golden-corpus ABI scorer and baseline regression gate"
+    about = "Offline golden-corpus ABI scorer and baseline regression gate",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Directory containing manifest.toml, baseline.json, and contract files.
     #[arg(long, default_value = "corpus/golden")]
     corpus: PathBuf,
@@ -26,6 +31,67 @@ struct Cli {
     /// Raise the baseline file to the current scores first. Fails if a score is below its threshold.
     #[arg(long)]
     record: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Compare recovered control flow with traced calls: one JSON contract per line on stdin, one JSON
+    /// report per line on stdout, ordered by codehash.
+    Flow {
+        #[arg(long, default_value_t = 4)]
+        jobs: usize,
+    },
+    /// Compare what the engine gets wrong on the generated contracts with the list of known errors.
+    KnownErrors {
+        /// Directory containing known-errors.json and contract files.
+        #[arg(long, default_value = "corpus/generated")]
+        corpus: PathBuf,
+        /// Drop fixed errors from the list and add new contracts first. Fails if there is a new error.
+        #[arg(long)]
+        record: bool,
+    },
+}
+
+fn run_flow(jobs: usize) -> Result<(), String> {
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|err| err.to_string())?;
+    let mut out = std::io::stdout().lock();
+    for report in score_lines(&input, jobs)? {
+        let line = serde_json::to_string(&report).map_err(|err| err.to_string())?;
+        writeln!(out, "{line}").map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+fn print_errors(label: &str, errors: &SuiteErrors) {
+    for (contract, errors) in errors {
+        for (item, problem) in errors {
+            println!("{label}: {contract}: {item}: {problem}");
+        }
+    }
+}
+
+/// Returns whether the gate passed.
+fn run_known_errors(corpus: &Path, record: bool) -> anyhow::Result<bool> {
+    let comparison = check_suite(corpus, record)?;
+    print_errors("fixed", &comparison.fixed);
+    print_errors("new error", &comparison.new);
+    for name in &comparison.unrecorded {
+        println!("not recorded: {name}");
+    }
+    for name in &comparison.stale {
+        println!("recorded, but gone: {name}");
+    }
+    let count = |errors: &SuiteErrors| errors.values().map(|e| e.len()).sum::<usize>();
+    println!(
+        "known-errors: {} ({} new, {} fixed)",
+        if comparison.passed() { "PASS" } else { "FAIL" },
+        count(&comparison.new),
+        count(&comparison.fixed)
+    );
+    Ok(comparison.passed())
 }
 
 fn print_report(outcome: &GateOutcome, verbose: bool) {
@@ -114,6 +180,28 @@ fn write_summary(outcome: &GateOutcome, summary_file: Option<PathBuf>) -> Result
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    match cli.command {
+        Some(Command::Flow { jobs }) => {
+            return match run_flow(jobs) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("evm-eval flow: error: {err}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        Some(Command::KnownErrors { corpus, record }) => {
+            return match run_known_errors(&corpus, record) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::from(1),
+                Err(err) => {
+                    eprintln!("known-errors: error: {err:#}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        None => {}
+    }
     if cli.record {
         match record_baseline(&cli.corpus, &cli.baseline) {
             Ok(regressions) if regressions.is_empty() => {}

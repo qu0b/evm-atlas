@@ -1,0 +1,53 @@
+# An argument that was checked is used as it is. Its type shows in the check, and in no mask.
+id = "checked-argument-without-mask"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+solc masks an address before it hashes or stores it, even if it checked the argument before. Solar does not:
+
+    if or(shr(160, a), lt(calldatasize(), 36)) { revert(0, 0) }     a := calldataload(4)
+    mstore(0, a)  mstore(32, 1)  sload(keccak256(0, 64))            balances[a]
+    sstore(0, or(a, and(sload(0), shl(160, not(0)))))               owner = a
+
+Values from storage are cleaned, but in other ways than with a literal mask:
+
+    address at byte 0     shr(96, shl(96, w)), or and(w, shr(96, not(0))) without the optimizer
+    bool at byte 20       lt(0, byte(11, w))
+    bool in a check       if gt(b, 1) { revert(0, 0) }
+
+The metadata has the key `solar` with Solar's own version, and none of solc.
+"""
+
+rule = """
+On the path where `shr(n, x)` was zero, or `x > 2**n - 1` was false, `x` has n bits, as if it had been masked. What is
+stored or hashed there has the type of the argument. `lt(0, x)` and `gt(x, 0)` test for zero like `iszero`, and
+`byte(i, x)` cuts out one byte like a shift and a mask. A word without any mask is no evidence for `uint256`,
+unless the compiler is known to mask everything that is narrower. That holds for solc's encoder before 0.8.2, not for Solar.
+"""
+
+counterexamples = [
+  "The path where the check failed says nothing about the type. It mostly reverts.",
+  "`x > 1` may be a limit that the authors wrote, for a number. Only a check of an argument that reverts without data is one of the decoder.",
+  "Metadata without a version of solc is not always old: Solar has its own key.",
+]
+
+[reproduction]
+solar = "0.3.1"
+evm = "shanghai"
+optimizer_runs = 200
+types = { "0.0" = "address", "0.20" = "bool", "1.0" = "mapping(address => uint256)" }
+returns = { owner = "address", open = "bool", balances = "uint256" }
+selectors = { owner = "0x8da5cb5b", open = "0xfcfff16f", balances = "0x27e235e3", setOwner = "0x13af4035", setOpen = "0x6fdca5e0" }
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract Cleaned {
+    address public owner;
+    bool public open;
+    mapping(address => uint256) public balances;
+    function setOwner(address to) external { owner = to; }
+    function setOpen(bool to) external { open = to; }
+}
+"""
+runtime = "0x34603b575f3560e01c806313af403514608057806327e235e314605c5780636fdca5e014609e5780638da5cb5b14603f578063fcfff16f14604e575b5f5ffd5b5f5460601b60601c5f5260205ff35b5f54600b1a5f105f5260205ff35b60043560a01c6024361017603b576004355f52600160205260405f20545f5260205ff35b60043560a01c6024361017603b575f545f1960a01b16600435175f55005b6024361060016004351117603b575f5460ff60a01b191660043560a01b175f5500fea264697066735822122021b33d4d0024d01bba0e5c61731f078f78802b15fba2cde4bf28794f7ec7680b65736f6c6172430003010034"

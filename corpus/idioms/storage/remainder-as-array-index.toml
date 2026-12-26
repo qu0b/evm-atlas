@@ -1,0 +1,45 @@
+# `array[x % n]` needs no bound check, so nothing compares the index with the length.
+id = "remainder-as-array-index"
+license = "MIT"
+compilers = ["solar", "assembly"]
+
+mechanism = """
+An element of an array in place is at `slot + index`, see `fixed-array-index`. solc checks the index first, also here.
+Solar knows that `x % 5` is below 5 and leaves the check out. Assembly written by hand has none either:
+
+    sstore(add(1, mod(x, 5)), value)          one element per slot
+    sload(add(6, shr(2, mod(x, 6))))          four elements per slot
+
+An analysis that takes an index only from a comparison, or from a mask such as `and(x, 3)`, misses the variable. With
+a length that is a power of two, Solar writes a mask, so tests with four elements do not show it.
+"""
+
+rule = """
+`x % n` with a constant n is below n and not above x. Like a masked number, it is an index if a slot is added to it.
+"""
+
+counterexamples = [
+  "`n % x` is no index of an array with n elements.",
+  "`x % n` alone, without a slot, can be a key. An array at slot 0 looks the same, because `+ 0` is left out.",
+  "`x / n` has no useful bound.",
+  "If x counts the turns of a loop that starts at a constant, the first access is not at the start of the array.",
+]
+
+# Compiled by Solar 0.3.1 with 200 runs for Shanghai, without metadata. `entries` is [1, 5], `packed` is [6, 7].
+[reproduction]
+solar = "0.3.1"
+optimizer_runs = 200
+mappings = []
+values = [0, 1, 6]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0 <0.9.0;
+contract Ring {
+    uint256 last;
+    uint256[5] entries;
+    uint64[6] packed;
+    function put(uint256 at, uint256 value) external { entries[at % 5] = value; last = value; }
+    function get(uint256 at) external view returns (uint64) { return packed[at % 6]; }
+}
+"""
+runtime = "0x34601d575f3560e01c8063541aea0f14604f5780639507d39a146021575b5f5ffd5b60243610601d576006600435068060021c600601549060031660061b1c67ffffffffffffffff165f5260205ff35b60443610601d5760243580600560043506600101555f55"

@@ -82,6 +82,9 @@ def make_eval_report() -> dict:
             "attainable_recall": 0.5,
         },
         "mutability": {"exact": 2, "checked": 3, "accuracy": 0.6667},
+        "fallback": {"tp": 1, "pred": 2, "gt": 1, "precision": 0.5, "recall": 1.0, "f1": 0.6667},
+        "compiler": {"tp": 1, "pred": 2, "gt": 4, "precision": 0.5, "recall": 0.25, "f1": 0.3333},
+        "version": {"tp": 1, "pred": 1, "gt": 3, "precision": 1.0, "recall": 0.3333, "f1": 0.5},
         "per_contract": [
             {
                 "codehash": "0x1111111111111111111111111111111111111111111111111111111111111111",
@@ -539,6 +542,8 @@ def test_format_eval_summary():
         "  Events    : P=1.0000  R=0.5000  F1=0.6667 (tp=1 pred=1 gt=2)",
         "  Errors    : P=0.5000  R=0.2500  F1=0.3333 (tp=1 pred=2 gt=4)  attainable R=0.5000 of 2",
         "  Mutability: acc=0.6667 (2/3)",
+        "  Fallback  : P=0.5000  R=1.0000  F1=0.6667 (tp=1 pred=2 gt=1)",
+        "  Compiler  : P=0.5000  R=0.2500 (right=1 named=2 of 4), version right=1 named=1 of 3",
         "",
         "  [Bad | 0.8.19 | 0xabcdef012345] tp=2/4",
         "    missed (2): 0xaaaaaaaa (foo()), 0xbbbbbbbb (bar())",
@@ -574,6 +579,7 @@ def test_format_eval_summary_empty_db():
             "f1": 1.0,
         },
         "mutability": {"exact": 0, "checked": 0, "accuracy": 0.0},
+        "fallback": {"tp": 0, "pred": 0, "gt": 0, "precision": 0.0, "recall": 0.0, "f1": 0.0},
         "per_contract": [],
     }
     assert cli.format_eval_summary(report).splitlines() == [
@@ -582,6 +588,7 @@ def test_format_eval_summary_empty_db():
         "  Events    : P=1.0000  R=1.0000  F1=1.0000 (tp=0 pred=0 gt=0)",
         "  Errors    : P=1.0000  R=1.0000  F1=1.0000 (tp=0 pred=0 gt=0)",
         "  Mutability: acc=0.0000 (0/0)",
+        "  Fallback  : P=0.0000  R=0.0000  F1=0.0000 (tp=0 pred=0 gt=0)",
     ]
 
 

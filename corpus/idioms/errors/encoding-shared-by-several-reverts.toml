@@ -1,0 +1,67 @@
+# One copy of the code that encodes an error serves functions that each revert in a place of their own.
+id = "encoding-shared-by-several-reverts"
+license = "MIT"
+compilers = ["solc via-ir"]
+
+mechanism = """
+solc merges equal blocks. If two functions encode the same error, the block that pushes the selector and stores the
+arguments may be kept once, while the blocks with `REVERT` differ. The shared block then ends with a jump to a return
+address that each function has pushed before:
+
+    JUMPDEST PUSH4 <selector> PUSH1 e0 SHL DUP6 MSTORE .. PUSH1 44 DUP3 ADD SWAP1 JUMP
+
+The default optimizer mostly inlines this code. It stays when the pipeline of the Yul optimizer is cut down, as in
+`"optimizerSteps": "u"`, which projects use to compile faster with via-IR.
+"""
+
+rule = """
+A trace that begins where the selector is pushed does not know the return address, and one that begins earlier has no
+selector to follow yet. If the block with the return can only run after the one with the selector, continue at every
+target of that jump that the control-flow analysis found over all paths: each of them has run both blocks.
+
+A block can only run after another one if its address is pushed once in the whole code, there or in a block for which
+the same holds, and nothing falls through to it. Without this condition, a target may belong to a path that
+never pushed the selector.
+"""
+
+counterexamples = [
+  "solc merges the ends of functions, such as `JUMPDEST SWAP1 JUMP`, even if they have nothing else in common. If one function builds the data of a call and another that of an error, the targets of the shared end include the `REVERT` of the other one, and the selector of the call looks like an error.",
+  "The arguments of an external call are encoded by shared code in the same way. Its selector is stored where the call reads it, and a revert behind the call has other data.",
+]
+
+# 18 of 3,700 verified dev contracts set `optimizerSteps`, 6 of them to `u`. With this rule, the merge of 2026-12-26 finds one
+# more error on dev and two on blind, all listed in the ABIs. Without its condition, three selectors of functions on blind
+# looked like errors.
+[reproduction]
+solc = "0.8.28"
+evm = "london"
+optimizer_runs = 200
+optimizer_steps = "u"
+errors = ["0x3e1d75a6"]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+contract Shared {
+    struct Place { string text; }
+    bool paused;
+    uint256 immutable LIMIT = uint256(9);
+    error Refused(uint128, bool);
+    function place() private pure returns (Place storage s) {
+        bytes32 at = keccak256("a.place");
+        assembly { s.slot := at }
+    }
+    function check(uint256 c, uint256 d, uint256 e) public view { if (d > 9) second(); else first(c, d, e); }
+    function first(uint256 c, uint256 d, uint256 e) internal view {
+        uint256 i = 0;
+        while (i < c) {
+            i++;
+            if (d > 90) continue;
+            if (bytes(place().text).length > 7) revert Refused(uint128(uint256(paused ? 1 : 0)), LIMIT > 7);
+            if (e == 0) break;
+        }
+    }
+    function second() internal view { if (paused) revert Refused(uint128(LIMIT), bytes(place().text).length > 7); }
+}
+"""
+runtime = "0x6080604052600436101561001257600080fd5b634feb571460003560e01c14610062575b600080fd5b905035905b565b90916060828403126100235761005f6100488484610028565b9360406100588260208701610028565b9401610028565b90565b346100235761007b61007536600461002f565b9161008d565b604051005b61005f61005f61005f9290565b91906100996009610080565b8111156100ab5750505061002d6102b7565b61002d9261018f565b634e487b7160e01b600052601160045260246000fd5b60001981146100d95760010190565b6100b4565b634e487b7160e01b600052602260045260246000fd5b9060016002830492168015610114575b602083101461010f57565b6100de565b91607f1691610104565b61005f90546100f4565b61005f905b60ff1690565b61005f9054610128565b61012d61005f61005f9290565b61005f61005f61005f9260ff1690565b61016761005f61005f9290565b6001600160801b031690565b6001600160801b03919091168152901515602082015260400190565b9060009161019c83610080565b815b81101561021f576101ae906100ca565b906101b9605a610080565b83116102ae576101ea7fd8b67377b8b731b8add0c7503bb24ed816c9089416b48cfd697a9dbdbb230a1a850161011e565b6007906101fd6101f983610080565b9190565b11610226575061020c84610080565b851461021f5761019e905b91905061019c565b5050505050565b8461029b819261023583610133565b6000901561029f575061025861025361024e600161013d565b61014a565b61015a565b906102866101f97f000000000000000000000000000000000000000000000000000000000000000092610080565b631f0ebad360e11b8552119060048401610173565b0390fd5b61025361024e6102589261013d565b61019e90610217565b6102c16000610133565b6102c757565b600061032d6102f57f000000000000000000000000000000000000000000000000000000000000000061015a565b6103207fd8b67377b8b731b8add0c7503bb24ed816c9089416b48cfd697a9dbdbb230a1a840161011e565b6102866101f96007610080565b036000fdfea264697066735822122010fe8dafef7dd78e7387b8df56fd0cf91763d62e6aeaab0a47282041f8141aa764736f6c634300081c0033"
+runtime_default_steps = "0x6080604052600436101561001257600080fd5b60003560e01c634feb57141461002757600080fd5b346101a05760603660031901126101a05760043560243560098111156100cc57505060ff6000541661005557005b60076100817fd8b67377b8b731b8add0c7503bb24ed816c9089416b48cfd697a9dbdbb230a1a546101a5565b11631f0ebad360e11b6000526fffffffffffffffffffffffffffffffff7f00000000000000000000000000000000000000000000000000000000000000001660045260245260446000fd5b605a600091117fd8b67377b8b731b8add0c7503bb24ed816c9089416b48cfd697a9dbdbb230a1a549160443515935b80821061010457005b600019821461018a57600183920191610185576007610122856101a5565b1161012f5784156100fb57005b6000805460ff161561017d575060ff60015b631f0ebad360e11b6000521660045260077f00000000000000000000000000000000000000000000000000000000000000001160245260446000fd5b60ff90610141565b6100fb565b634e487b7160e01b600052601160045260246000fd5b600080fd5b90600182811c921680156101d5575b60208310146101bf57565b634e487b7160e01b600052602260045260246000fd5b91607f16916101b456fea26469706673582212205805552473139db741773fe235b1b7895ee24ba4aa3c4d390307a0cab2e011e764736f6c634300081c0033"

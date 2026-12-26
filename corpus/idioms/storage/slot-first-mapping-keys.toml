@@ -1,0 +1,71 @@
+# Vyper hashes `slot . key`, solc hashes `key . slot`. With a small constant key, both look the same.
+id = "slot-first-mapping-keys"
+license = "MIT"
+compilers = ["vyper"]
+
+mechanism = """
+An element of a mapping is at the hash of two words, which the compilers order differently:
+
+    solc     MSTORE(p, key)   MSTORE(p + 32, slot)   KECCAK256(p, 64)
+    vyper    MSTORE(p, slot)  MSTORE(p + 32, key)    KECCAK256(p, 64)
+
+If the key is unknown or a long constant, the other word must be the slot. If both words are small
+constants, as in `fees[1]` or `open[False]`, the hash alone does not tell which one is the slot. The
+key is often constant only on some path: a `bool`, or a comparison with a default argument.
+"""
+
+rule = """
+One compiler uses one order for the whole contract. Take it from the hashes with an unknown key, such
+as `balances[msg.sender]`, and apply it to the ambiguous ones. The metadata cannot decide this:
+Vyper before 0.3.4 and from 0.3.10 on has none in its runtime code.
+"""
+
+counterexamples = [
+  "`source_solc` below declares the same variables, and without the optimizer hashes `1 . 2` for `fees[1]`. Always preferring the first word breaks it.",
+  "In `m[a][1]` the first word (solc: the second) is a hash, so nothing is ambiguous.",
+]
+
+# From the compiler's storage layout, for both sources. Slots 0 and 1 are not mappings.
+[reproduction]
+vyper = ["0.2.8", "0.4.3"]
+solc = "0.8.28"
+mappings = [2, 3, 4]
+values = [0]
+source = """
+# SPDX-License-Identifier: MIT
+round: uint256
+total: uint256
+fees: HashMap[uint256, uint256]
+open: HashMap[bool, uint256]
+balances: HashMap[address, uint256]
+
+@external
+def set_fee(x: uint256):
+    self.fees[1] = x
+
+@external
+def close(x: uint256):
+    self.open[False] = x
+
+@external
+def credit(x: uint256):
+    self.balances[msg.sender] = x
+    self.round += 1
+"""
+runtime_028 = "0x341561000a57600080fd5b6004361015610018576100a6565b600035601c52631aa02d596000511415610041576004356002600160e05260c052604060c02055005b630aebeb4e6000511415610064576004356003600060e05260c052604060c02055005b6378da744b60005114156100a55760043560043360e05260c052604060c0205560008054600181818301101561009957600080fd5b80820190509050815550005b5b60006000fd"
+runtime_043 = "0x5f3560e01c60026003820660011b6100a701601e395f51565b631aa02d59811861009f576024361034176100a357600435600260016020525f5260405f2055005b630aebeb4e811861009f576024361034176100a35760043560035f6020525f5260405f2055005b6378da744b811861009f576024361034176100a3576004356004336020525f5260405f20555f54600181018181106100a35790505f55005b5f5ffd5b5f80fd004000670018"
+source_solc = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract Fees {
+    uint256 round;
+    uint256 total;
+    mapping(uint256 => uint256) fees;
+    mapping(bool => uint256) open;
+    mapping(address => uint256) balances;
+    function setFee(uint256 x) external { fees[1] = x; }
+    function close(uint256 x) external { open[false] = x; }
+    function credit(uint256 x) external { balances[msg.sender] = x; round += 1; }
+}
+"""
+runtime_solc_unoptimized = "0x608060405234801561000f575f5ffd5b506004361061003f575f3560e01c80630aebeb4e1461004357806369fe0e2d1461005f57806378da744b1461007b575b5f5ffd5b61005d60048036038101906100589190610162565b610097565b005b61007960048036038101906100749190610162565b6100b4565b005b61009560048036038101906100909190610162565b6100ce565b005b8060035f5f1515151581526020019081526020015f208190555050565b8060025f600181526020019081526020015f208190555050565b8060045f3373ffffffffffffffffffffffffffffffffffffffff1673ffffffffffffffffffffffffffffffffffffffff1681526020019081526020015f208190555060015f5f82825461012191906101ba565b9250508190555050565b5f5ffd5b5f819050919050565b6101418161012f565b811461014b575f5ffd5b50565b5f8135905061015c81610138565b92915050565b5f602082840312156101775761017661012b565b5b5f6101848482850161014e565b91505092915050565b7f4e487b71000000000000000000000000000000000000000000000000000000005f52601160045260245ffd5b5f6101c48261012f565b91506101cf8361012f565b92508282019050808211156101e7576101e661018d565b5b9291505056fea26469706673582212202cde48f61574a6868754603ac99d0fd63addeaaade90de41ad04312f7564216e64736f6c634300081c0033"

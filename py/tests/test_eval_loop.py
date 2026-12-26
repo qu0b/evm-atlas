@@ -9,13 +9,17 @@ from pathlib import Path
 import pytest
 import zstandard
 
+from evm_atlas.cli import format_eval_summary
 from evm_atlas.eval_loop import (
     abi_signature,
     canonical_abi_type,
+    compiler_stratum,
     evaluate_contract,
     evaluate_store,
     keccak256_hex,
     normalize_abi_mutability,
+    true_compiler,
+    with_implied_payable,
 )
 from evm_atlas.split import instructions, parse_code
 
@@ -872,6 +876,97 @@ def _selector(signature):
     return keccak256_hex(signature)[:10]
 
 
+@pytest.mark.parametrize("declared", ["fallback", "receive", None])
+@pytest.mark.parametrize(("flag", "predicted"), [(True, 1), (False, 0), (None, 0), ("yes", 0)])
+def test_fallback_is_scored_per_contract(declared, flag, predicted):
+    abi = [{"type": "constructor", "inputs": []}]
+    if declared:
+        abi += [{"type": declared, "stateMutability": "payable"}] * 2
+    result, _ = evaluate_contract(abi, {"dispatch": {"has_fallback_or_receive": flag}})
+    expected = (int(bool(declared)), predicted, int(bool(declared) and predicted))
+    assert (result.gt_fallback, result.pred_fallback, result.tp_fallback) == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "family", "expected"),
+    [
+        ("0.8.20+commit.a1b79de6", "solc", ("solc", "0.8.20")),
+        ("0.8.20-nightly.2023.5.1+commit.a1b79de6", None, ("solc", "0.8.20")),
+        ("v0.4.24+commit.e67f0147", "solc", ("solc", "0.4.24")),
+        ("0.3.10+commit.91361694", "vyper", ("vyper", "0.3.10")),
+        ("vyper:0.2.15", None, ("vyper", "0.2.15")),
+        ("26.1.0", "fe", ("fe", "26.1.0")),
+        # The first number is the solc version that Solar is compatible with.
+        ("0.8.39+commit.a849fe3d.solar.0.3.1", "solar", ("solar", "0.3.1")),
+        ("0.8.38+commit.a2b44354.solar.0.3.0-dev", "solar", ("solar", "0.3.0")),
+        ("0.8.39+commit.a849fe3d", "solar", ("solar", None)),
+        ("0.8", "solc", ("solc", None)),
+        # Yul code has no metadata, and an unknown compiler proves nothing.
+        ("0.8.20", "yul", (None, None)),
+        (None, None, (None, None)),
+    ],
+)
+def test_true_compiler_is_spelled_like_the_metadata(version, family, expected):
+    assert true_compiler(version, family) == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "family", "metadata", "found", "found_version"),
+    [
+        ("0.8.20+commit.a1b79de6", "solc", ("solc", "0.8.20"), (1, 1, 1), (1, 1, 1)),
+        # The metadata of an embedded contract: right family, other version.
+        ("0.8.20+commit.a1b79de6", "solc", ("solc", "0.8.24"), (1, 1, 1), (1, 1, 0)),
+        ("0.8.20+commit.a1b79de6", "solc", ("solc", "nightly"), (1, 1, 1), (1, 1, 0)),
+        ("0.8.20+commit.a1b79de6", "solc", ("solc", None), (1, 1, 1), (1, 0, 0)),
+        ("0.8.39+commit.a849fe3d.solar.0.3.1", "solar", ("solc", None), (1, 1, 0), (1, 0, 0)),
+        # The right number of the wrong compiler is no version.
+        ("0.8.39+commit.a849fe3d.solar.0.3.1", "solar", ("solc", "0.3.1"), (1, 1, 0), (1, 1, 0)),
+        ("0.3.10", "vyper", (None, None), (1, 0, 0), (1, 0, 0)),
+        # The version of Solar is not known, only the one of solc that it is compatible with.
+        ("0.8.39+commit.a849fe3d", "solar", ("solar", "0.3.1"), (1, 1, 1), (0, 0, 0)),
+        # Nothing is known about this contract, so naming a compiler is not judged.
+        ("", "", ("solc", "0.8.20"), (0, 0, 0), (0, 0, 0)),
+    ],
+)
+def test_compiler_is_scored_by_family_and_version(version, family, metadata, found, found_version):
+    analysis = {"metadata": dict(zip(("compiler", "compiler_version"), metadata, strict=True))}
+    result, _ = evaluate_contract([], analysis, compiler_version=version, compiler=family)
+    assert (result.gt_compiler, result.pred_compiler, result.tp_compiler) == found
+    assert (result.gt_version, result.pred_version, result.tp_version) == found_version
+
+
+@pytest.mark.parametrize("analysis", [{}, None, {"metadata": None}, {"metadata": ["solc"]}])
+def test_a_missing_name_is_a_missed_compiler(analysis):
+    result, _ = evaluate_contract([], analysis, compiler_version="0.8.20", compiler="solc")
+    assert (result.gt_compiler, result.pred_compiler, result.tp_compiler) == (1, 0, 0)
+    assert (result.gt_version, result.pred_version) == (1, 0)
+
+
+def test_store_reports_the_compiler_per_stratum(tmp_path):
+    solar = "0.8.39+commit.a849fe3d.solar.0.3.1"
+    contracts = [
+        ("solc", "0.8.20+commit.a1b79de6", {"compiler": "solc", "compiler_version": "0.8.20"}),
+        ("solc", "0.8.21+commit.d9974bed", {"compiler": "solc", "compiler_version": "0.8.20"}),
+        ("solar", solar, {"compiler": "solc", "compiler_version": None}),
+        ("solar", solar, None),
+    ]
+    rows = [
+        (f"0x{i:064x}", "C", compiler, version, [], {"metadata": metadata})
+        for i, (compiler, version, metadata) in enumerate(contracts)
+    ]
+    _create_eval_db_with_compiler(tmp_path / "c.db", rows)
+    report = evaluate_store(tmp_path / "c.db")
+
+    def counts(scores):
+        return [tuple(scores[kind][n] for n in ("tp", "pred", "gt")) for kind in kinds]
+
+    kinds = ("compiler", "version")
+    assert counts(report) == [(2, 3, 4), (1, 2, 4)]
+    strata = report["by_stratum"]
+    assert counts(strata["solidity 0.8"]) == [(2, 2, 2), (1, 2, 2)]
+    assert counts(strata["solar 0.8"]) == [(0, 1, 2), (0, 0, 2)]
+
+
 def test_custom_errors_scored_without_builtins():
     abi = [_error("Paused"), _error("NotOwner", "address"), {"type": "error", "name": ""}]
     analysis = {
@@ -934,10 +1029,82 @@ def test_data_section_idiom_is_attainable_without_a_push():
     assert (result.tp_events, result.attainable_events) == (0, 1)
 
 
+PAUSED = "9e87fac8"
+OWN_CODE = "5f355f5500"  # five instructions: PUSH0 CALLDATALOAD PUSH0 SSTORE STOP
+
+
+@pytest.mark.parametrize(
+    ("own", "data", "attainable"),
+    [
+        ("", "fe63" + PAUSED + "60e01b", 0),  # a deployed contract has it as PUSH4
+        ("", "fe7f" + PAUSED + "00" * 28, 0),  # or left-aligned as PUSH32
+        ("", "fe6313d0ff5960e31b", 0),  # or without its trailing zero bits
+        ("", "fe" + PAUSED + "00" * 28, 1),  # a constant for CODECOPY
+        ("", PAUSED + "00" * 28, 1),  # the same without a separator, as Solar writes it
+        ("", "fe63" + PAUSED + "00" + PAUSED + "00" * 28, 1),  # both, the constant last
+        ("63" + PAUSED + "50", "fe", 1),  # the own code has it
+        ("63" + PAUSED + "50", "fe63" + PAUSED, 1),
+    ],
+)
+def test_code_of_deployed_contracts_makes_nothing_attainable(own, data, attainable):
+    code = bytes.fromhex(own + OWN_CODE + data)
+    known = {"code": code, "own_instructions": 5 + (2 if own else 0)}
+    result, _ = evaluate_contract([_error("Paused")], {}, **known)
+    assert result.attainable_errors == attainable
+    # Where the own code ends is not always known. Then nothing is ruled out.
+    result, _ = evaluate_contract([_error("Paused")], {}, code=code)
+    assert result.attainable_errors == 1
+
+
 def test_attainable_never_falls_below_what_was_found():
     analysis = {"symbolic": {"revert_selectors": [_selector("Paused()")]}}
     result, _ = evaluate_contract([_error("Paused")], analysis, code=b"\x00")
     assert result.tp_errors == result.attainable_errors == 1
+
+
+@pytest.mark.parametrize(
+    ("compiler", "version", "declared", "unlistable"),
+    [
+        ("solc", "0.5.17+commit.d19bba13", False, 1),
+        ("solc", "0.8.3+commit.8d00100c", False, 1),
+        ("solc", "v0.8.3", False, 1),
+        ("", "0.8.3", False, 1),
+        # `error` exists from here on, so the ABI would list it.
+        ("solc", "0.8.4+commit.c7e474f2", False, 0),
+        ("solc", "0.8.28", False, 0),
+        ("solc", "0.10.0", False, 0),
+        ("solc", "0.8", False, 0),
+        # An ABI that lists errors can list this one too, whatever the version says.
+        ("solc", "0.8.3", True, 0),
+        ("vyper", "0.3.10", False, 0),
+        ("solc", "unknown", False, 0),
+        ("solc", None, False, 0),
+    ],
+)
+def test_errors_that_an_old_abi_cannot_list(compiler, version, declared, unlistable):
+    analysis = {"symbolic": {"revert_selectors": [_selector("Paused()"), _selector("Extra()")]}}
+    abi = [_error("Paused")] if declared else []
+    if not declared:
+        analysis["symbolic"]["revert_selectors"].pop()
+    result, _ = evaluate_contract(abi, analysis, compiler=compiler, compiler_version=version)
+    assert result.unlistable_errors == unlistable
+    assert len(result.extra_errors) == 1  # still reported as extra
+
+
+def test_store_reports_precision_with_and_without_unlistable_errors(tmp_path):
+    found = {"symbolic": {"revert_selectors": [_selector("Paused()")]}}
+    wrong = {"symbolic": {"revert_selectors": [_selector("Paused()"), _selector("Wrong()")]}}
+    db = tmp_path / "eval.db"
+    rows = [
+        ("0x01", "Old", "0.5.17", [], found),
+        ("0x02", "New", "0.8.20", [_error("Paused")], wrong),
+    ]
+    _create_eval_db(db, rows)
+    report = evaluate_store(db)
+    errors = report["errors"]
+    assert (errors["tp"], errors["pred"], errors["precision"]) == (1, 3, 0.3333)
+    assert (errors["unlistable"], errors["listable_precision"]) == (1, 0.5)
+    assert "P=0.5000 without 1 from" in format_eval_summary(report)
 
 
 def test_store_reports_attainable_recall_only_with_all_bytecode(tmp_path):
@@ -1002,3 +1169,65 @@ def test_llm_config_defaults(monkeypatch):
     assert cfg["base_url"] == DEFAULT_OPENAI_BASE_URL
     assert cfg["model"] is None
     assert cfg["api_key"] is None
+
+
+@pytest.mark.parametrize(
+    ("compiler", "version", "stratum"),
+    [
+        ("solar", "0.8.39+commit.a849fe3d.solar.0.3.1", "solar 0.8"),
+        ("", "0.8.39+commit.a849fe3d.solar.0.3.1", "solar 0.8"),
+        ("fe", "26.1.0", "fe 26.1"),
+        ("solc", "0.1.6+commit.d41f8b7c", "solidity 0.1"),
+        # "fe" in a commit hash does not make it Fe.
+        ("solc", "0.8.20+commit.fe1dfe1d", "solidity 0.8"),
+        ("", "0.8.20+commit.fe1dfe1d", "solidity 0.8"),
+        ("vyper", "0.5.0b1+commit.577d2534", "vyper 0.5"),
+    ],
+)
+def test_compilers_are_not_mixed_up(compiler, version, stratum):
+    assert compiler_stratum(version, compiler) == stratum
+    # Solar has a pipeline of its own, whatever the setting for solc says.
+    via_ir = f"{stratum} via-ir" if stratum.startswith("solidity") else stratum
+    assert compiler_stratum(version, compiler, True) == via_ir
+
+
+@pytest.mark.parametrize(
+    ("compiler", "version", "implied"),
+    [
+        ("solc", "0.1.6+commit.d41f8b7c", True),
+        ("solc", "0.3.6-nightly.2016.8.15+commit.868a167", True),
+        ("", "0.2.2", True),
+        ("solc", "0.4.0+commit.acd334c9", False),
+        ("solc", "0.10.0", False),
+        ("solc", "unknown", False),
+        ("solc", None, False),
+        ("vyper", "0.1.0-beta.16+commit.5e4a94a", False),
+        ("solar", "0.3.0", False),
+    ],
+)
+def test_solc_before_0_4_accepted_ether_everywhere(compiler, version, implied):
+    old = {"type": "function", "name": "get", "inputs": [], "outputs": [], "constant": True}
+    said = {**old, "name": "refuse", "payable": False}
+    event = {"type": "event", "name": "E", "inputs": []}
+    abi = [old, said, event]
+    analysis = {
+        "dispatch": {
+            "has_fallback_or_receive": True,
+            "functions": [
+                {"selector": _selector("get()"), "mutability": "payable"},
+                {"selector": _selector("refuse()"), "mutability": "view"},
+            ],
+        }
+    }
+    result, confusion = evaluate_contract(
+        abi, analysis, compiler=compiler, compiler_version=version
+    )
+    assert confusion["view"] == ({"view": 1} if implied else {"payable": 1, "view": 1})
+    assert result.mut_exact == 1 + implied
+    # Its ABI cannot list a fallback, so a reported one is neither right nor wrong.
+    assert (result.gt_fallback, result.pred_fallback) == (0, int(not implied))
+    assert "payable" not in old
+    assert with_implied_payable(abi, version, compiler)[2] is event
+    assert [with_implied_payable(abi, version, compiler) is abi] == [not implied]
+    assert with_implied_payable(None, version, compiler) is None
+    assert with_implied_payable([None, old], version, compiler)[0] is None

@@ -1,0 +1,44 @@
+# Solar checks a `bytesN` argument by shifting its N bytes out of the word.
+id = "check-of-fixed-bytes-by-a-shift"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+An argument that is narrower than a word must have zeros in the rest of it. solc cleans the value and compares it with the
+original. Solar shifts the value out and tests what is left, for numbers and addresses to the right and for `bytesN` to
+the left:
+
+    if shr(160, x) { revert(0, 0) }      address
+    if shl(32, x) { revert(0, 0) }       bytes4
+
+Afterwards it uses the argument as it is, without a mask. The check is the only sign of the type.
+An analysis that knows only the first form declares `mapping(uint256 => ..)` for every key of type `bytesN`.
+"""
+
+rule = """
+If a branch is only taken when `shl(8 * n, x)` is zero, then only the highest `n` bytes of `x` can be set: a `bytesN`.
+Solar 0.3.0 and 0.3.1 write this for every N from 1 to 31, with and without the optimizer (744 of 744 builds).
+"""
+
+counterexamples = [
+  "The branch where the result is not zero proves nothing.",
+  "`shl(31, x)` is not a check of whole bytes.",
+  "`shl(64, shr(32, x))` says nothing about the lowest four bytes, which are lost before.",
+  "In code of solc, a condition like this comes from the source and is a condition, not a type.",
+]
+
+[reproduction]
+solar = "0.3.1"
+evm = "shanghai"
+optimizer_runs = 200
+metadata = "none"
+selectors = { setSource = "0xb0cc123e" }
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0 <0.9.0;
+contract Sources {
+    mapping(bytes4 => address) sourceOf;
+    function setSource(bytes4 id, address source) external { sourceOf[id] = source; }
+}
+"""
+runtime = "0x34603a575f3560e01c8063b0cc123e03603a5760043560201b604436101760243560a01c17603a576004355f525f60205260243560405f2055005b5f5ffd"

@@ -1,0 +1,52 @@
+# via-IR can keep the number 0 in memory and write errors "to the address stored at 0x140".
+id = "scratch-pointer-in-spilled-memory"
+license = "MIT"
+compilers = ["solc via-ir"]
+
+mechanism = """
+If the stack has no room for all variables, solc via-IR moves some of them to memory in front of the heap:
+
+    mstore(0x40, 0x160)     the heap begins at 0x160 instead of 0x80
+    mstore(0x140, 0)        a variable that is always 0
+
+Expressions that need a 0 may then load this variable, also as the address of the scratch memory:
+
+    mstore(mload(0x140), 0xaabbccdd << 224)
+    mstore(4, argument)
+    revert(mload(0x140), 0x24)
+
+An analysis that forgets all memory after a write to an unknown address loses the 0 at the first copy of an
+array. Every write through the variable then goes to an unknown address as well, so nothing gets it back:
+the contract seems to have a few errors, and to only read mappings that it also writes.
+"""
+
+rule = """
+solc moves variables to memory only if it knows that inline assembly keeps to memory that it allocated
+(`memoryguard`), and it reaches them by literal addresses. So a write to an address that was computed leaves
+the memory from 0x80 to the start of the heap alone. In a contract with functions, the heap begins at the
+constant that is stored at 0x40 right before the dispatcher asks if the call data has 4 bytes.
+"""
+
+counterexamples = [
+  "Without functions there is no such question, and the first constant at 0x40 can lie behind an array that the fallback function allocates. An index reaches that array.",
+  "If the heap begins at 0x80, as in most contracts, there is no such memory.",
+  "Memory below 0x80 is scratch space, which computed addresses may reach.",
+  "A literal address reaches the variable, and so does a copy of unknown length that begins in front of it.",
+  "Vyper uses 0x40 like any other address. Before 0.3 it stores a limit there first, which is no address.",
+]
+
+# Assembled by hand, to be short. `generate-catalog --rare-settings` makes solc write it: a function needs 12
+# to 24 variables that are alive at the same time, and all inline assembly must be marked `memory-safe`.
+# 26 of 2,369 verified dev contracts have such variables, and in 4 of them this hid findings.
+[reproduction]
+errors = ["0xaabbccdd"]
+runtime = "0x61016060405260043610156011575f5ffd5b600061014052366000600435377faabbccdd00000000000000000000000000000000000000000000000000000000610140515236600452602461014051fd"
+source = """
+mstore(0x40, 0x160)
+if lt(calldatasize(), 4) { revert(0, 0) }
+mstore(0x140, 0)
+calldatacopy(calldataload(4), 0, calldatasize())
+mstore(mload(0x140), shl(224, 0xaabbccdd))
+mstore(4, calldatasize())
+revert(mload(0x140), 0x24)
+"""

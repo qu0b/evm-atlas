@@ -1,0 +1,52 @@
+# The only code that copies an embedded contract can be a function that nothing in the runtime code calls.
+id = "creation-code-of-a-constructor-only-function"
+license = "MIT"
+compilers = ["solc 0.4.6-0.4.21"]
+
+mechanism = """
+Early token sales deploy their token in the constructor, through an internal function that derived contracts
+can replace: `token = createTokenContract()`. solc before 0.4.22 keeps that function in the runtime code,
+and with it the creation code of the token. Nothing in the runtime code calls the function or mentions its
+address.
+
+An analysis that learns only from reachable code where data begins does not see the `CODECOPY`. Then the
+token looks like code that a computed jump may reach, and its events, errors, and storage are reported
+for the sale.
+"""
+
+rule = """
+What code says about data counts even if nothing leads to that code, as long as it lies before all data that is
+known. It may move the start of the data forward. The copy can also be behind a branch of the function.
+"""
+
+counterexamples = [
+  "Creation code names data relative to its own start, so blocks behind the start of the data say nothing about it.",
+  "Code that nothing mentions does not add a second region of data that does not follow the first one.",
+  "Without a constant length the copy does not say where the data ends, and code behind it may run.",
+]
+
+# solc 0.4.21 --optimize. `Crowdsale` has the event `Bought` only, `Minted` belongs to `Token`.
+[reproduction]
+events = ["Bought(uint256)"]
+not_events = ["Minted(uint256)"]
+runtime = "0x60606040526004361061004b5763ffffffff7c0100000000000000000000000000000000000000000000000000000000600035041663a6f2ae3a8114610050578063fc0c546a1461005a575b600080fd5b610058610096565b005b341561006557600080fd5b61006d6100cb565b60405173ffffffffffffffffffffffffffffffffffffffff909116815260200160405180910390f35b7f4e08ba899977cf7d4c2964bce71c6b9a7ef76ee5166a4c1249a1e08016e33ef13460405190815260200160405180910390a1565b60005473ffffffffffffffffffffffffffffffffffffffff1681565b600073ffffffffffffffffffffffffffffffffffffffff8216156101265761010d61012b565b604051809103906000f080151561012357600080fd5b90505b919050565b6040516101538061013c8339019056006060604052341561000f57600080fd5b6101358061001e6000396000f30060606040526004361061004b5763ffffffff7c01000000000000000000000000000000000000000000000000000000006000350416631249c58b81146100505780635955036814610065575b600080fd5b341561005b57600080fd5b610063610078565b005b341561007057600080fd5b6100636100ae565b7f176b02bb2d12439ff7a20b59f402cca16c76f50508b13ef3166a600eb719354a600160405190815260200160405180910390a1565b6000543373ffffffffffffffffffffffffffffffffffffffff90811691161415610107577f176b02bb2d12439ff7a20b59f402cca16c76f50508b13ef3166a600eb719354a600260405190815260200160405180910390a15b5600a165627a7a72305820a8b1b7013335d25f5238d53f63e20ac8f88f053b2ef8e94fe57307d7a9e60fa90029a165627a7a723058208e8d4ee00ec8c1d76c6446e4f05f6d42132e624a3f0d0fb878319608e4d3bb940029"
+source = """
+contract Token {
+    event Minted(uint256 amount);
+    address owner;
+
+    function mint() { Minted(1); }
+    function mintMore() { if (owner == msg.sender) Minted(2); }
+}
+
+contract Crowdsale {
+    event Bought(uint256 amount);
+    Token public token;
+
+    function Crowdsale() { token = deploy(msg.sender); }
+    function deploy(address owner) internal returns (Token created) {
+        if (owner != 0) created = new Token();
+    }
+    function buy() payable { Bought(msg.value); }
+}
+"""

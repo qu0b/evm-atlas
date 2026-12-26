@@ -1,0 +1,46 @@
+# A returned text and a returned array start alike. Where the length is rounded tells them apart, and that depends on the compiler.
+id = "text-length-rounded-before-the-offset"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+Both results are an offset of 0x20, a length, and data. Only a text has a length in bytes, which the encoder rounds up
+to whole words. solc writes the offset first:
+
+    mstore(p, 0x20)   mstore(add(p, 0x20), len)   ...   end := add(p, and(add(len, 31), not(31)))
+
+Solar's optimizer builds the text right where it is returned from, and writes the offset last:
+
+    end := add(q, and(add(len, 31), not(31)))   ...   mstore(sub(q, 0x20), 0x20)   return(sub(q, 0x20), sub(end, q))
+
+An analysis that looks for the rounding behind the offset finds none, and takes the text for a `uint256[]`.
+"""
+
+rule = """
+A rounding behind the offset proves a text for both compilers. For solc, no rounding there proves an array: it rounds
+the size of each allocation, so one before the offset says nothing. Solar's code for arrays, from storage, calldata, or
+memory, does not round. So a rounding before the offset leaves the type open, and only a path without any proves an array.
+"""
+
+counterexamples = [
+  "solc: a function that reads a text and returns an array rounds before the offset. It must stay an array.",
+  "Solar without the optimizer copies the text once more to return it, and rounds behind the offset like solc.",
+  "Solar: a function that decodes a text and returns an array rounds as well. A rounding is no proof of a text there.",
+]
+
+[reproduction]
+solar = "0.3.1"
+evm = "shanghai"
+optimizer_runs = 1
+returns = { name = "string", all = "uint256[]" }
+selectors = { name = "0x06fdde03", all = "0x10c4e8b0" }
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract Lists {
+    string public name;
+    uint256[] numbers;
+    function all() external view returns (uint256[] memory) { return numbers; }
+}
+"""
+runtime = "0x34601d575f3560e01c806306fdde0314603457806310c4e8b01460e0575b5f5ffd5b60415b602052634e487b715f526024601cfd5b60a06040525f546001811660018114905f03607f178260011c1660208110821461013857601f8181018060051c911916602001607c5b60408051928301838110911c17602157565b9182529160b3579160ff19166020830152505b8051601f8101601f19169060208301015f90525b6020909103602081529060400190f35b5f5f5f5260205f20919293505b83811060cb5791608f565b808201548160051b84016020015260010160c0565b60a06040526001610101815480603b1c6021576001810160051b61010a606a565b805160051b60a3565b818152925f5260205f205f5b82811061012257505050565b808201548160051b860160200152600101610116565b6022602456fea2646970667358221220e2f9eb489dddbafa4b141aa5bbefaf722cb6473e0f530f2d3e6629e11d08d62665736f6c6172430003010034"

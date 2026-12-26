@@ -1,0 +1,31 @@
+# The address of dead code can equal a number that the contract uses for something else.
+id = "dead-code-at-a-common-number"
+license = "MIT"
+compilers = ["vyper"]
+
+mechanism = """
+Compilers append data to the code, and an analysis has to tell where it begins. Data starts at an address
+that nothing jumps to or continues at, and the code mentions that address to copy the data.
+
+Dead code looks the same if its address is a common number. Vyper ends a function with `RETURN` or `STOP`,
+followed by `PUSH2 <fallback> JUMP` that never runs. If that lands at 0xe0, the `PUSH1 0xe0 SHR` that
+extracts the selector seems to mention it. The functions behind it are lost if only a jump table,
+which is data as well, has their addresses.
+"""
+
+rule = """
+A constant mentions data only if it may be an address: it is copied from, added to, stored in memory,
+or handed to another block. A shift amount, a memory offset, a storage slot, or an operand of a
+comparison is not one.
+"""
+
+counterexamples = [
+  "Via-IR often states the offset of data in another block than the `CODECOPY`. A constant that is left on the stack or stored in memory still counts.",
+  "A constant that is dropped with `POP` shows no use at all, so it cannot be ruled out.",
+]
+
+# Written by hand in the layout of Vyper. Executed: both selectors succeed, 0xdeadbeef and 0x00000001 revert.
+[reproduction]
+selectors = ["0x11223344", "0x55667789"]
+dead_code_at = "0xe0"
+runtime = "0x5f3560e01c60026001821660011b6100f901601e395f51565b631122334481186100f55760018055000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000006100f5565b635566778981186100f55760018055005b5f5ffd001800e4"
