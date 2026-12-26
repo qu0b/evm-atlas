@@ -55,6 +55,15 @@
 - Checked by running: an interpreter with storage, arguments, and results of calls drawn from likely
   values ran 4,379 real contracts 4.0 million times. It got to 60 to 66% of their instructions, and
   none of these is hidden. Traces only show what somebody did; this also covers what nobody did yet.
+- Ignoring every constant that points into copied data. It was meant for lengths that equal an address by
+  chance, but it ignored the target of a jump too: a copy of 5 bytes and `PUSH1 to; PUSH0; POP; JUMP` hid a
+  selfdestruct that anyone can call. Nothing had shown it. No compiler writes this, the generated programs
+  never copied code that runs, and 23 tests demanded it: their computed jump took its target from the
+  calldata, so a caller could land in the "data". Now the targets of all running jumps are followed back,
+  and if one may land in data, none of it counts as data. No report of 11,814 mainnet contracts changes.
+  Before a rule relies on "this never happens", check for each contract that it does not.
+- Still open: a target that is read from a table in the code, as Vyper does it. In 39 of 2,400 generated
+  programs that copy code that runs, such a table leads to a function that is hidden.
 - Where the rule fails: bytes changed at random, in 7 of 36,000 programs. Of six that were checked,
   five had dead bytes in the middle of the code, and a constant that happens to name them looked like
   the start of data. One jumped into the data itself. Real contracts showed neither. So tests change

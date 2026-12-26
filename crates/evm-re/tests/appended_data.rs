@@ -277,7 +277,8 @@ fn jump_to_copied_code_is_reported(jump: impl Fn(u8) -> String, off: u8) -> bool
 /// takes all copied bytes for data. Each of these programs selfdestructs for some call.
 #[test]
 fn copied_code_that_a_jump_may_land_in_is_kept() {
-    let jumps: [(&str, fn(u8) -> String); 12] = [
+    type Jump = fn(u8) -> String;
+    let jumps: [(&str, Jump); 12] = [
         ("PUSH1 to; PUSH0; POP; JUMP", |to| {
             format!("60{to:02x}5f5056")
         }),
