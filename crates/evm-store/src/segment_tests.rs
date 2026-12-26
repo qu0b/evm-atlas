@@ -65,7 +65,7 @@ fn zstd(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn verify(path: &Path) -> Result<SegmentManifestEntry> {
-    read_segment(path, SegmentKind::Indexed, |_| {})
+    verify_segment(path, SegmentKind::Indexed)
 }
 
 fn valid_row(kind: SegmentKind) -> Value {
@@ -200,7 +200,7 @@ fn verification_promotion_and_rollup_refuse_the_same_rows() {
         );
         let before = dest.names();
 
-        let verified = read_segment(&path, kind, |_| {});
+        let verified = verify_segment(&path, kind);
         let promoted = promote_segment(&dir.0, &path, kind, &dest.0, |_| Ok(())).unwrap();
         let mut inputs = [vec![], vec![], vec![]];
         inputs[kind as usize] = vec![path];
@@ -515,6 +515,19 @@ fn same_code(count: u32, random: usize) -> Vec<u8> {
     rows
 }
 
+/// Compress `content` into a frame with many empty blocks at its start, which are zeros.
+fn empty_blocks(content: &[u8]) -> Vec<u8> {
+    // Magic number, no checksum and no size, window of 8 MiB.
+    let mut frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0, 0x68];
+    frame.extend(vec![0; 3 * 20_000]);
+    let packed = zstd(content);
+    // The blocks of the original follow its header: magic number, descriptor, window.
+    assert_eq!(packed[4], 0, "neither a size nor a checksum");
+    frame.extend(&packed[6..]);
+    assert_eq!(zstd::stream::decode_all(&frame[..]).unwrap(), content);
+    frame
+}
+
 #[test]
 fn rows_without_an_address_of_their_own_are_refused() {
     let dir = TempDir::new("invented");
@@ -530,27 +543,49 @@ fn rows_without_an_address_of_their_own_are_refused() {
         counting.push(b'\n');
     }
     let few_random_bytes = same_code(5_000, 4);
-    for (name, rows) in [("counting", &counting), ("few", &few_random_bytes)] {
+    // So few that this only shows at the end of the file.
+    let some = counting.split_inclusive(|&b| b == b'\n').take(900);
+    let some = some.collect::<Vec<_>>().concat();
+    for (name, rows) in [
+        ("counting", &counting),
+        ("few", &few_random_bytes),
+        ("some", &some),
+    ] {
         let packed = dir.file(&format!("{name}.ndjson.zst"), &zstd(rows));
-        let err = verify(&packed).unwrap_err().to_string();
-        assert!(err.contains("take less than 8 compressed bytes"), "{err}");
+        // Bytes without content do not pay for rows, wherever they are.
+        let padding = [skippable_header(40_000), vec![0; 40_000]].concat();
+        let padded = [&padding[..], &zstd(rows)].concat();
+        assert!(padded.len() as u64 >= MIN_ROW_BYTES * 5_000);
+        let padded = dir.file(&format!("{name}_padded.ndjson.zst"), &padded);
+        let blocks = dir.file(&format!("{name}_blocks.ndjson.zst"), &empty_blocks(rows));
+        for file in [&packed, &padded, &blocks] {
+            let err = format!("{:#}", verify(file).unwrap_err());
+            assert!(err.contains("take less than 8 compressed bytes"), "{err}");
+        }
         // A plain file is as large as its rows, but it would be published compressed.
         let plain = dir.file(&format!("{name}.ndjson"), rows);
         verify(&plain).unwrap();
         let dest = dir.0.join("dest");
-        for staged in [packed, plain] {
+        for staged in [packed, padded, blocks, plain] {
             promote_segment(&dir.0, &staged, SegmentKind::Indexed, &dest, |_| Ok(()))
                 .unwrap()
                 .unwrap_err();
+            // Only the plain file has to be copied before this shows.
+            assert_eq!(dest.exists(), !is_compressed(&staged));
         }
-        assert!(!dest.exists() || fs::read_dir(&dest).unwrap().next().is_none());
+        fs::remove_dir(&dest).expect("no file is left");
     }
 
     // It is refused as soon as this shows, not after all rows were collected.
-    let mut seen = 0;
-    let packed = dir.0.join("counting.ndjson.zst");
-    read_segment(&packed, SegmentKind::Indexed, |_| seen += 1).unwrap_err();
-    assert!(seen < 5_000 / 2, "{seen}");
+    let seen = |name: &str, origin| {
+        let mut seen = 0;
+        let path = dir.0.join(name);
+        read_named_segment(&path, SegmentKind::Indexed, origin, |_| seen += 1).unwrap_err();
+        seen
+    };
+    let bare = seen("counting.ndjson.zst", Origin::Trusted);
+    let padded = seen("counting_padded.ndjson.zst", Origin::Unverified);
+    assert!(bare.max(padded) < 5_000 / 2, "{bare} {padded}");
 }
 
 #[test]
@@ -564,6 +599,20 @@ fn honest_rows_are_far_from_the_fewest_bytes() {
         let entry = verify(&dir.file("a.ndjson.zst", &packed)).unwrap();
         assert_eq!(entry.row_count, u64::from(count));
     }
+    // The shortest rows there are, in more than one block of zstd: most of them are read before the
+    // encoder returns the bytes that they take.
+    let mut rows = Vec::new();
+    for i in 0..2_000 {
+        let (address, codehash) = (&row(i).address[2..], &row(0).codehash[2..]);
+        writeln!(
+            rows,
+            r#"{{"chain_id":1,"address":"{address}","codehash":"{codehash}","bytecode_ref":{{"kind":"rpc"}}}}"#
+        )
+        .unwrap();
+    }
+    assert!(rows.len() / 2_000 >= 160 && rows.len() > 2 << 17);
+    let entry = verify(&dir.file("short.ndjson.zst", &zstd(&rows))).unwrap();
+    assert_eq!(entry.row_count, 2_000);
 }
 
 #[test]

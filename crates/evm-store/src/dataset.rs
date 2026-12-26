@@ -11,7 +11,7 @@ use crate::progress::{
 };
 use crate::segment::{
     Codehash, NO_ADDRESS, Row, TempFile, check_name, collect_segment_files, parent_dir,
-    promote_segment, read_segment, remove_abandoned, write_segment,
+    promote_segment, read_segment, remove_abandoned, verify_segment, write_segment,
 };
 use crate::verify::{
     Compilers, VerificationTier, sha256_hex, shorten, verify_submission_with_compiler,
@@ -322,7 +322,7 @@ pub fn export_sourcify_refs_segment(
 
 /// Deterministically verify a `.ndjson` or `.ndjson.zst` segment file and return its manifest entry.
 pub fn verify_segment_file(path: &Path, kind: SegmentKind) -> Result<SegmentManifestEntry> {
-    read_segment(path, kind, |_| {})
+    verify_segment(path, kind)
 }
 
 /// Run the full deterministic promoter pipeline:
