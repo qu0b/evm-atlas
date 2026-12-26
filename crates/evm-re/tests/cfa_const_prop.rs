@@ -382,6 +382,32 @@ fn unknown_length_or_offset_is_treated_as_possible_overwrite() {
     assert!(branch_after_writer(&[0x37]));
 }
 
+/// The start of a via-IR contract with one variable in memory, at 0x80: `mstore(64, 160)` and a test of the length of
+/// the call data. Then like `branch_after_writer`, with the zero at `slot` and a write to an unknown address.
+fn branch_after_unknown_write_beside_variable(slot: u8) -> bool {
+    let mut prefix = vec![0x60, 0xa0, 0x60, 0x40, 0x52, 0x60, 4, 0x36, 0x10];
+    let too_short = prefix.len() as u8 + 6;
+    prefix.extend([0x60, too_short, 0x57, 0x60, too_short + 2, 0x56]);
+    prefix.extend([JUMPDEST, 0x00, JUMPDEST]);
+    // mstore(slot, 0); mstore(calldatasize(), 7)
+    prefix.extend([0x60, 0, 0x60, slot, 0x52, 0x60, 7, 0x36, 0x52]);
+    prefix.extend([0x60, slot, 0x51]);
+    let (code, pc) = with_target(&prefix, &[0x57]);
+    reaches(&code, pc)
+}
+
+#[test]
+fn an_unknown_write_spares_only_variables_in_memory() {
+    assert!(!branch_after_unknown_write_beside_variable(0x80));
+    // Scratch space, words that begin or end in front of the heap, and the heap.
+    for slot in [0, 0x20, 0x60, 0x70, 0x7f, 0x81, 0x90, 0xa0, 0xc0] {
+        assert!(
+            branch_after_unknown_write_beside_variable(slot),
+            "{slot:#x}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Constants in a data section
 // ---------------------------------------------------------------------------------------------
@@ -798,12 +824,14 @@ fn a_checked_index_writes_only_within_its_array() {
     for base in [0x21, 0x40, 0x60, 0x80, 0x9f] {
         assert!(!survives(&BELOW_3, base), "array at {base:#x}");
     }
-    // No check, the opposite one, one that allows one more element, and one of another number.
+    // No check, the opposite one, one that allows one more element, one of another number, and one that allows one more
+    // and is followed by one of another number whose result is dropped.
     for check in [
         &[][..],
         &[0x60, 3, 0x81, 0x11],
         &[0x60, 4, 0x81, 0x10],
         &[0x60, 3, 0x36, 0x10],
+        &[0x60, 4, 0x81, 0x10, 0x60, 3, 0x36, 0x10, 0x50],
     ] {
         assert!(!survives(check, 0x20), "check {check:x?}");
     }

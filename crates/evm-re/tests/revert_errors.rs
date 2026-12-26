@@ -429,6 +429,22 @@ fn a_comparison_keeps_its_result_after_a_branch() {
 }
 
 #[test]
+fn a_branch_that_is_never_taken_reverts_with_nothing() {
+    // The error is reverted behind the jump, or in front of its target.
+    for condition in [0, 1] {
+        let revert = [&[0x60, 4, SWAP1, REVERT][..], &[JUMPDEST]].concat();
+        let error = concat(&[&build_error(), &[0x60, condition]]);
+        let target = (error.len() + 3 + revert.len() - 1) as u8;
+        let behind = concat(&[&error, &[0x60, target, JUMPI], &revert]);
+        assert_eq!(errors(&behind).len(), usize::from(condition == 0));
+
+        let target = (error.len() + 4) as u8;
+        let at_target = concat(&[&error, &[0x60, target, JUMPI, 0x00, JUMPDEST], &revert]);
+        assert_eq!(errors(&at_target).len(), usize::from(condition == 1));
+    }
+}
+
+#[test]
 fn arguments_of_unknown_length_follow_the_first_allocation() {
     // mstore(0x40, 0x80), so the free pointer is a known number in the next block, which builds an
     // error there and stores an argument at ptr + `offset` + calldataload(0).

@@ -1,0 +1,347 @@
+//! Differential test of the trace of custom errors: random programs build an error in memory through pointers that may
+//! or may not alias, and an interpreter runs them on many inputs.
+//!
+//! The programs have one block, so nothing but that block can be meant by a reported selector: every run that reverts
+//! has to return it. If the program computes with comparisons, some run has to.
+
+mod oracle;
+
+use evm_re::cfg::ControlFlowGraph;
+use evm_re::disasm::disassemble;
+use evm_re::ir::analyze_symbolic;
+use oracle::generate::{Rng, interesting_words};
+use oracle::{Halt, Input, Machine, U256};
+use std::collections::BTreeSet;
+
+const ADD: u8 = 0x01;
+const SUB: u8 = 0x03;
+const LT: u8 = 0x10;
+const AND: u8 = 0x16;
+const SHL: u8 = 0x1b;
+const CALLDATALOAD: u8 = 0x35;
+const CALLDATACOPY: u8 = 0x37;
+const MLOAD: u8 = 0x51;
+const MSTORE: u8 = 0x52;
+const MSTORE8: u8 = 0x53;
+const MCOPY: u8 = 0x5e;
+const DUP1: u8 = 0x80;
+const REVERT: u8 = 0xfd;
+
+const RUNS: usize = 24;
+
+/// What is known about a word on the stack when the program is written.
+#[derive(Clone, Copy, PartialEq)]
+enum Word {
+    /// The free pointer, or a place at a constant distance behind it.
+    Heap,
+    /// An address below 1024 that may be anywhere, also in front of the heap.
+    Anywhere,
+    /// Less than 256.
+    Small,
+}
+
+#[derive(Default)]
+struct Program {
+    code: Vec<u8>,
+    /// Bottom to top.
+    stack: Vec<Word>,
+    /// Whether some value depends on a comparison.
+    compares: bool,
+}
+
+impl Program {
+    fn push(&mut self, value: i64) {
+        let mut word = [if value < 0 { 0xff } else { 0 }; 32];
+        word[24..].copy_from_slice(&value.to_be_bytes());
+        let len = if value < 0 { 32 } else { 2 };
+        self.code.push(0x5f + len as u8);
+        self.code.extend(&word[32 - len..]);
+    }
+
+    fn ops(&mut self, ops: &[u8]) {
+        self.code.extend(ops);
+    }
+
+    /// Copy the item `at` this index, with `extra` items on top of those that `stack` lists.
+    fn copy(&mut self, at: usize, extra: usize) {
+        self.code
+            .push(DUP1 + (self.stack.len() + extra - 1 - at) as u8);
+    }
+
+    fn find(&self, rng: &mut Rng, wanted: impl Fn(Word) -> bool) -> Option<usize> {
+        let found = (0..self.stack.len()).filter(|&i| wanted(self.stack[i]));
+        let found: Vec<usize> = found.collect();
+        (!found.is_empty()).then(|| rng.pick(&found))
+    }
+
+    /// Push an address: a literal, or a copy of a pointer plus a constant.
+    fn address(&mut self, rng: &mut Rng, extra: usize) {
+        let offset = rng.pick(&[0, 0, 0, 1, 4, 0x1c, 0x1f, 0x20, 0x21, 0x24, 0x40, -4, -0x20]);
+        match self.find(rng, |w| w != Word::Small) {
+            Some(at) if rng.below(5) > 0 => {
+                self.copy(at, extra);
+                if offset != 0 {
+                    self.push(offset);
+                    self.ops(&[ADD]);
+                }
+            }
+            _ => self.push(rng.pick(&[0, 4, 0x1c, 0x20, 0x40, 0x60, 0x7c, 0x80, 0xa0])),
+        }
+    }
+
+    /// Push one of four selectors, at the left or right end of its word, a zero, or something else.
+    fn value(&mut self, rng: &mut Rng, extra: usize) {
+        let selector = [0xaa, 0xbb, 0xcc, rng.below(4) as u8];
+        match rng.below(8) {
+            0..=3 => {
+                self.ops(&[0x7f]);
+                self.ops(&selector);
+                self.ops(&[0; 28]);
+            }
+            4 => {
+                self.ops(&[0x63]);
+                self.ops(&selector);
+            }
+            5 => self.push(0),
+            6 if !self.stack.is_empty() => self.copy(rng.below(self.stack.len()), extra),
+            _ => self.ops(&[0x60, 0x60, CALLDATALOAD]),
+        }
+    }
+
+    fn statement(&mut self, rng: &mut Rng) {
+        let may_grow = self.stack.len() < 10;
+        match rng.below(17) {
+            0..=6 => {
+                self.value(rng, 0);
+                self.address(rng, 1);
+                self.ops(&[MSTORE]);
+            }
+            7 => {
+                self.push(rng.below(256) as i64);
+                self.address(rng, 1);
+                self.ops(&[MSTORE8]);
+            }
+            8 => {
+                // `calldatacopy(address, 64, len)` or `mcopy(address, 128, len)`
+                match self.find(rng, |w| w == Word::Small) {
+                    Some(at) if rng.below(2) == 0 => self.copy(at, 0),
+                    _ => self.push(rng.pick(&[0, 1, 4, 0x20, 0x21, 0x40])),
+                }
+                let (from, op) = rng.pick(&[(64, CALLDATACOPY), (128, MCOPY)]);
+                self.push(from);
+                self.address(rng, 2);
+                self.ops(&[op]);
+            }
+            9 => {
+                // The free pointer moves behind something that was allocated.
+                if let Some(at) = self.find(rng, |w| w == Word::Heap) {
+                    self.copy(at, 0);
+                    match self.find(rng, |w| w == Word::Small) {
+                        Some(at) if rng.below(2) == 0 => self.copy(at, 1),
+                        _ => self.push(rng.pick(&[4, 0x20, 0x24, 0x40])),
+                    }
+                    self.ops(&[ADD]);
+                    self.push(0x40);
+                    self.ops(&[MSTORE]);
+                }
+            }
+            10 | 11 if may_grow => {
+                self.push(0x40);
+                self.ops(&[MLOAD]);
+                self.stack.push(Word::Heap);
+            }
+            12 if may_grow => {
+                // `calldataload(32 * i) & mask`
+                let (mask, word) = rng.pick(&[(0x3ff, Word::Anywhere), (0xff, Word::Small)]);
+                self.push(32 * rng.below(4) as i64);
+                self.ops(&[CALLDATALOAD]);
+                self.push(mask);
+                self.ops(&[AND]);
+                self.stack.push(word);
+            }
+            13..=16 if may_grow => {
+                let heap = self.find(rng, |w| w == Word::Heap);
+                let Some(index) = self.find(rng, |w| w == Word::Small) else {
+                    return;
+                };
+                // An index, or `(index < 128) << 5`
+                self.copy(index, 0);
+                if rng.below(3) == 0 {
+                    self.push(0x80);
+                    self.ops(&[LT]);
+                    self.push(5);
+                    self.ops(&[SHL]);
+                    self.compares = true;
+                }
+                match heap {
+                    Some(heap) => {
+                        self.copy(heap, 1);
+                        self.ops(&[ADD]);
+                        self.stack.push(Word::Heap);
+                    }
+                    None => self.stack.push(Word::Small),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Store an error, do something else, and `revert(address, len)` with a constant length or the distance to another
+    /// pointer. The address is a pointer or a literal, and sometimes not the one of the error.
+    fn finish(mut self, rng: &mut Rng) -> (Vec<u8>, bool) {
+        let start = self.find(rng, |w| w != Word::Small);
+        let start = start.filter(|_| rng.below(5) > 0);
+        let literal = rng.pick(&[0, 4, 0x20, 0x60, 0x80]);
+        let push_start = |program: &mut Self| match start {
+            Some(at) => program.copy(at, 1),
+            None => program.push(literal),
+        };
+        self.ops(&[0x7f, 0xaa, 0xbb, 0xcc, rng.below(4) as u8]);
+        self.ops(&[0; 28]);
+        push_start(&mut self);
+        self.ops(&[MSTORE]);
+        for _ in 0..rng.below(5) {
+            self.statement(rng);
+        }
+        let end = self.find(rng, |w| w != Word::Small);
+        match (start, end) {
+            (Some(start), Some(end)) if rng.below(3) == 0 => {
+                self.copy(start, 0);
+                self.copy(end, 1);
+                self.push(rng.pick(&[0, 3, 4, 0x24]));
+                self.ops(&[ADD, SUB]);
+                push_start(&mut self);
+            }
+            _ if rng.below(4) > 0 => {
+                self.push(rng.pick(&[3, 4, 4, 0x24, 0x44]));
+                push_start(&mut self);
+            }
+            _ => {
+                self.push(rng.pick(&[4, 0x24]));
+                self.address(rng, 1);
+            }
+        }
+        self.ops(&[REVERT]);
+        (self.code, self.compares)
+    }
+}
+
+/// A program, and whether it computes with comparisons.
+fn program(rng: &mut Rng) -> (Vec<u8>, bool) {
+    let mut program = Program::default();
+    // mstore(64, 128 + (calldataload(0) & 511)), so the trace does not know the heap's address.
+    program.push(0x1ff);
+    program.ops(&[0x5f, CALLDATALOAD, AND]);
+    program.push(0x80);
+    program.ops(&[ADD]);
+    program.push(0x40);
+    program.ops(&[MSTORE]);
+    for _ in 0..3 + rng.below(8) {
+        program.statement(rng);
+    }
+    program.finish(rng)
+}
+
+/// First four bytes that a run returned, or nothing if it returned less.
+type Returned = Option<[u8; 4]>;
+
+/// What each reverting run returns, and whether it destroyed the free pointer before: contracts keep it at or above
+/// 0x80, which the trace relies on.
+fn returned(code: &[u8], rng: &mut Rng) -> Vec<(Returned, bool)> {
+    let pool = interesting_words();
+    let run = |rng: &mut Rng| {
+        // Small distances make pointers meet.
+        let word = |rng: &mut Rng| {
+            let small = 4 * rng.below(256);
+            U256::from(rng.pick(&[0, 0x20, 0x40, 0x7f, 0x80, 0xa0, 0xff, small as u64]))
+        };
+        let calldata = (0..6).flat_map(|_| word(rng).to_be()).collect();
+        let mut input = Input::random(rng, &[], &pool);
+        input.calldata = calldata;
+        let mut machine = Machine::new(code, &input);
+        let mut is_destroyed = false;
+        loop {
+            let is_free_pointer =
+                machine.opcode() == MLOAD && machine.peek(0) == Some(U256::from(0x40));
+            match machine.step() {
+                None => {
+                    is_destroyed |= is_free_pointer && machine.peek(0) < Some(U256::from(0x80));
+                }
+                Some(Halt::Revert(data)) => {
+                    return Some((data.first_chunk().copied(), is_destroyed));
+                }
+                Some(_) => return None,
+            }
+        }
+    };
+    (0..RUNS).filter_map(|_| run(rng)).collect()
+}
+
+/// Check one program. Returns whether it reports an error, and whether it misses one that all runs return.
+fn check(seed: u64) -> (bool, bool) {
+    let mut rng = Rng(seed);
+    let (code, compares) = program(&mut rng);
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    assert_eq!(cfg.blocks.len(), 1, "seed {seed}");
+    let claims = analyze_symbolic(&insns, &cfg).revert_selectors;
+    let runs = returned(&code, &mut rng);
+    let hex = |s: &[u8; 4]| format!("0x{}", hex::encode(s));
+    let sound = runs.iter().filter(|(_, is_destroyed)| !is_destroyed);
+    let seen: BTreeSet<Option<String>> = sound.map(|(s, _)| s.as_ref().map(hex)).collect();
+    if seen.is_empty() {
+        return (false, false);
+    }
+    for claim in &claims {
+        // One result of a comparison may only be possible if the free pointer is destroyed.
+        let is_seen = |(s, _): &(Returned, bool)| s.as_ref().map(hex).as_ref() == Some(claim);
+        let holds = match compares {
+            true => runs.iter().any(is_seen),
+            false => seen.len() == 1 && seen.contains(&Some(claim.clone())),
+        };
+        let code = hex::encode(&code);
+        assert!(holds, "seed {seed}: {claims:?}, but {seen:?}\n{code}");
+    }
+    let is_error = matches!(seen.first(), Some(Some(s)) if s.starts_with("0xaabbcc"));
+    let misses = claims.is_empty() && seen.len() == 1 && is_error;
+    (!claims.is_empty(), misses)
+}
+
+fn check_all(seeds: std::ops::Range<u64>) {
+    const THREADS: usize = 4;
+    let programs = seeds.end - seeds.start;
+    let count = &|shard: usize| {
+        let results = seeds.clone().skip(shard).step_by(THREADS).map(check);
+        results.fold((0, 0), |(reported, missed), (is_reported, is_missed)| {
+            (
+                reported + u64::from(is_reported),
+                missed + u64::from(is_missed),
+            )
+        })
+    };
+    let (reported, missed) = std::thread::scope(|scope| {
+        let shards: Vec<_> = (0..THREADS)
+            .map(|shard| scope.spawn(move || count(shard)))
+            .collect();
+        let shards = shards.into_iter().map(|shard| shard.join().unwrap());
+        shards.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    });
+    println!("{programs} programs, {reported} errors reported, {missed} missed");
+    // A trace that gives up reports nothing false. It knows 2 of 5 programs, and misses one error in 13.
+    assert!(reported * 3 > programs, "{reported} of {programs}");
+    assert!(missed * 9 < reported, "{missed} missed, {reported} found");
+}
+
+/// Each rule about memory that overlaps was broken once, and these programs are enough to notice all of them.
+#[test]
+fn reported_errors_are_what_every_run_returns() {
+    check_all(4_000..8_000);
+}
+
+/// `ERROR_SEEDS=200000 cargo test --release -p evm-re --test error_execution -- --ignored --nocapture`
+#[test]
+#[ignore = "takes as long as it is asked to"]
+fn more_programs() {
+    let seeds = std::env::var("ERROR_SEEDS").map_or(100_000, |n| n.parse().unwrap());
+    check_all(8_000..8_000 + seeds);
+}
