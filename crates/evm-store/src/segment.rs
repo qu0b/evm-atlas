@@ -353,7 +353,9 @@ fn write_rows<T: Serialize>(out: impl Write, rows: impl Iterator<Item = Result<T
         serde_json::to_writer(&mut out, &row?)?;
         out.write_all(b"\n")?;
     }
-    out.flush()?;
+    // Flushing `out` would also flush the encoder below it, which ends a block of zstd too early. The
+    // same rows would then have another hash than after `promote_segment`.
+    out.into_inner().map_err(|err| err.into_error())?;
     Ok(())
 }
 
@@ -379,8 +381,30 @@ pub(crate) fn write_segment<T: Serialize>(
     finish_segment(temp, compressed, path, kind, by_hash_in, |_| Ok(()))
 }
 
+/// Remembers an error of the reader and ends there, so that a copy only fails if writing does.
+struct Source<R> {
+    reader: R,
+    error: Option<io::Error>,
+}
+
+impl<R: Read> Read for Source<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.reader.read(buf) {
+            Err(err) if err.kind() != io::ErrorKind::Interrupted => {
+                self.error = Some(err);
+                Ok(0)
+            }
+            result => result,
+        }
+    }
+}
+
 /// Copy an untrusted segment into `dest_dir`, compressed and named after its hash, if it passes
 /// every check, `confirm` included.
+///
+/// Only the content is copied, and compressed again. A compressed file can hold any other data where
+/// decoders skip it, such as source code that must not be published. The same content also gets the
+/// same name, however it was compressed.
 ///
 /// It is checked twice. The first check comes before anything is written, because a sparse file of
 /// any size costs its owner nothing, but its copy would fill our disk. The second one reads the
@@ -396,21 +420,29 @@ pub(crate) fn promote_segment(
     let checked = open_staged(staged).and_then(|file| {
         let same_file = file.try_clone()?;
         let entry = read_open_segment(same_file, is_compressed(staged), staged, kind, |_| Ok(()))?;
-        Ok((file, entry.compressed_bytes))
+        Ok((file, entry))
     });
-    let (mut source, size) = match checked {
+    let (mut file, entry) = match checked {
         Ok(checked) => checked,
         Err(err) => return Ok(Err(err)),
     };
-    source.rewind()?;
-    let mut source = source.take(size);
-    let (temp, mut file) = TempFile::create(dest_dir)?;
-    if is_compressed(staged) {
-        io::copy(&mut source, &mut file)
+    file.rewind()?;
+    let file = file.take(entry.compressed_bytes);
+    let reader: Box<dyn Read> = if is_compressed(staged) {
+        Box::new(zstd::stream::read::Decoder::new(file)?)
     } else {
-        zstd::stream::copy_encode(&mut source, &mut file, 3).map(|()| 0)
+        Box::new(file)
+    };
+    let mut source = Source {
+        reader: reader.take(entry.uncompressed_bytes),
+        error: None,
+    };
+    let (temp, mut copy) = TempFile::create(dest_dir)?;
+    zstd::stream::copy_encode(&mut source, &mut copy, 3)
+        .with_context(|| format!("failed to copy {}", staged.display()))?;
+    if let Some(err) = source.error {
+        return Ok(Err(err).with_context(|| format!("failed to read {}", staged.display())));
     }
-    .with_context(|| format!("failed to copy {}", staged.display()))?;
     let dest_dir = Some(dest_dir);
     Ok(finish_segment(temp, true, staged, kind, dest_dir, confirm))
 }

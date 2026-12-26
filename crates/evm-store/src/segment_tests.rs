@@ -575,7 +575,72 @@ fn unusual_but_honest_compression_is_accepted() {
         .unwrap()
         .unwrap();
     assert_eq!(entry.content_sha256, sha256_hex(&ndjson(500)));
-    assert_eq!(fs::read(&entry.path).unwrap(), packed);
+    assert_eq!(fs::read(&entry.path).unwrap(), zstd(&ndjson(500)));
+}
+
+#[test]
+fn only_the_content_of_a_staged_segment_is_published() {
+    let staging = TempDir::new("content_staging");
+    let dest = TempDir::new("content_dest");
+    // More than one block of zstd.
+    let rows = ndjson(3000);
+    let secret = b"contract Licensed {}";
+    let hidden = [&skippable_header(secret.len() as u32), &secret[..]].concat();
+    let (first, second) = rows.split_at(rows.len() / 2);
+    let level = |level| zstd::stream::encode_all(&rows[..], level).unwrap();
+    let files = [
+        ("plain.ndjson", rows.clone()),
+        ("fast.ndjson.zst", level(1)),
+        ("small.ndjson.zst", level(19)),
+        ("before.ndjson.zst", [&hidden[..], &level(3)].concat()),
+        ("behind.ndjson.zst", [&level(3)[..], &hidden].concat()),
+        (
+            "between.ndjson.zst",
+            [&zstd(first)[..], &hidden, &zstd(second)].concat(),
+        ),
+    ];
+    // What `dataset export-indexed` writes keeps its name.
+    let exported = staging.0.join("exported.ndjson.zst");
+    let entries = (0..3000).map(|i| Ok(row(i)));
+    let exported = write_segment(&exported, SegmentKind::Indexed, entries).unwrap();
+    assert_eq!(exported.content_sha256, sha256_hex(&rows));
+    let staged = files.map(|(name, bytes)| staging.file(name, &bytes));
+    for staged in staged.iter().chain([&PathBuf::from(&exported.path)]) {
+        let entry = promote_segment(staged, SegmentKind::Indexed, &dest.0, |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.sha256, exported.sha256, "{}", staged.display());
+    }
+    let name = format!("{}.ndjson.zst", exported.sha256);
+    assert_eq!(dest.names(), std::slice::from_ref(&name));
+    let published = fs::read(dest.0.join(&name)).unwrap();
+    assert_eq!(published, zstd(&rows));
+}
+
+#[test]
+fn a_source_that_cannot_be_read_is_not_an_error_of_the_copy() {
+    struct Failing(u8);
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => Err(io::ErrorKind::Interrupted.into()),
+                2 => {
+                    buf[0] = b'x';
+                    Ok(1)
+                }
+                _ => Err(io::Error::other("damaged")),
+            }
+        }
+    }
+    let mut source = Source {
+        reader: Failing(0),
+        error: None,
+    };
+    let mut copy = Vec::new();
+    zstd::stream::copy_encode(&mut source, &mut copy, 3).unwrap();
+    assert_eq!(zstd::stream::decode_all(&copy[..]).unwrap(), b"x");
+    assert_eq!(source.error.unwrap().to_string(), "damaged");
 }
 
 #[test]
