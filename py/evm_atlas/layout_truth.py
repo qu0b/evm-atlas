@@ -98,6 +98,8 @@ def _assigned(function: Any) -> set[int]:
         if _is(node, "Assignment"):
             targets = [node["leftHandSide"], *(node["leftHandSide"].get("components") or ())]
             found |= {t.get("referencedDeclaration") for t in targets if t}
+        elif _is(node, "UnaryOperation") and node["operator"] in ("++", "--", "delete"):
+            found.add(node["subExpression"].get("referencedDeclaration"))
         elif _is(node, "InlineAssembly"):
             names = {r["src"]: r["declaration"] for r in node.get("externalReferences") or ()}
             for part in _nodes(node.get("AST")):

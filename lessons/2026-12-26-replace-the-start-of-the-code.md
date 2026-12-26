@@ -1,7 +1,7 @@
 # 2026-12-26: Replace the start of the code to find what an analysis loses on the way
 
 - Tried: trace the storage differences that nobody had read among 1,341 dev contracts with completed layouts.
-- Scope: nine dev contracts, and small programs in Solidity with controls.
+- Scope: ten dev contracts, and small programs in Solidity with controls.
 - Yield: two real gaps of the merged engine. The other differences are the engine's credit or no fault:
   - Slots that assembly picks (`sload(0x52)`, `sstore(7, 5)`) are real, no layout lists them.
   - Variables behind a condition that is always false, once because all five callers pass `false`, are never read. A
@@ -19,7 +19,7 @@
   two minutes, and reading the walk would have taken much longer.
 - Mistakes on the way:
   - The first programs for the full memory passed, because a member that gets an unknown value makes room again.
-  - The first explanation of the lost index was half right. A patch for the join changed nothing in 143 programs, as the
+  - The first explanation of the lost index was half right. A patch for the join changed nothing in 140 programs, as the
     index arrives by a jump backwards, where the engine gives up ranges on purpose. It was dropped.
   - `behavior-eval` reported "0 wrong" for an engine that wrote no bodies. It refuses to do that now.
 - Retry of: no

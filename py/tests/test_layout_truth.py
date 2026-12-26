@@ -130,6 +130,29 @@ def real():
 
 
 @needs_solc
+@pytest.mark.parametrize(
+    ("change", "slots"),
+    [
+        ("slot++;", []),
+        ("--slot;", []),
+        ("delete slot;", []),
+        ("other++; delete other; slot + other;", [7]),
+        ("other = -int(slot);", [7]),
+    ],
+)
+def test_a_slot_that_an_operator_changes_has_no_constant_place(change, slots):
+    source = f"""pragma solidity >=0.8.0; struct Flag {{ bool on; }}
+contract Main {{ function f() external returns (int other) {{
+    int slot = 7; {change} Flag storage o; assembly {{ o.slot := slot }} o.on = true;
+}} }}"""
+    compiler = load_compiler(shutil.which("solc"))
+    payload = given(version=compiler.full_version, source=source)
+    layout, counts = refine_layout(payload, PLAIN, [compiler])
+    assert [int(entry["slot"]) for entry in layout["storage"]] == slots
+    assert counts["slots_not_constant"] == 1 - len(slots)
+
+
+@needs_solc
 def test_only_what_the_contract_itself_can_run_counts(real):
     layout, counts = real
     placed = [entry for entry in layout["storage"] if entry.get(PLACED)]
