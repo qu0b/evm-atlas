@@ -65,6 +65,39 @@ def test_unknown_boundaries_are_not_judged(code, instructions):
     assert score_code(analysis(calls=1), code, instructions) is None
 
 
+# CALLVALUE; PUSH1 6; JUMPI; PUSH0; STOP; JUMPDEST; CALL; RETURN, and then data without a separator:
+# PUSH1 1; JUMPDEST; SELFDESTRUCT.
+CLOSED = bytes.fromhex("346006575f005bf1f3" + "60015bff")
+
+
+def test_code_that_execution_cannot_leave_needs_no_separator():
+    own = own_code(CLOSED, 8)
+    assert own is not None
+    opcodes, end = own
+    assert end == 9 and opcodes[0xF1] == 1 and not opcodes[0xFF]
+    judged = score_code(analysis(calls=1, selfdestructs=1), CLOSED, 8)
+    assert judged is not None and judged["extra_operations"] == ["selfdestruct"]
+
+
+@pytest.mark.parametrize(
+    ("change", "instructions"),
+    [
+        ({}, 7),  # runs on behind CALL
+        ({}, 9),  # runs on into the data
+        ({2: 11}, 8),  # jumps to the JUMPDEST in the data
+        ({2: 5}, 8),  # jumps to no JUMPDEST
+        ({3: 0x56, 2: 11}, 8),  # the same with JUMP
+        ({6: 0x5F}, 8),  # its JUMPDEST is gone
+    ],
+)
+def test_open_code_without_a_separator_is_not_judged(change, instructions):
+    code = bytes(change.get(at, byte) for at, byte in enumerate(CLOSED))
+    assert own_code(code, instructions) is None
+    # A separator still counts more: solc's own code can contain such jumps.
+    if instructions == 8:
+        assert own_code(code[:9] + b"\xfe" + code[9:], instructions) is not None
+
+
 def test_truncated_push_at_the_end():
     own = own_code(bytes.fromhex("0061ff"), 2)
     assert own is not None and own[1] == 3

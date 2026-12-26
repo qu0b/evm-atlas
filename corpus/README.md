@@ -70,7 +70,9 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
 - `code` scores what a contract can do: whether its own code has a `CALL`, `STATICCALL`, `DELEGATECALL`,
   `CREATE` or `CREATE2`, and `SELFDESTRUCT`, against the counters in `symbolic`. Bytecode also holds
   constants and the creation code of deployed contracts, whose bytes are no instructions of this contract.
-  solc's source map has one entry per instruction, so its length tells where the contract's own code ends.
+  The source maps of solc and Solar have one entry per instruction, so their length tells where the contract's own
+  code ends. Without a separator behind it, that code must be closed: it ends in a halt or a jump, and all static
+  jumps stay inside.
   This covers every solc version, but not Vyper. Both precision and recall can reach 1.0. A contract
   counts once per operation. `misplaced_functions` and `misplaced_events` were reported at an address
   in the data, and must be 0.
@@ -342,7 +344,7 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
 
 ### Known errors
 
-`corpus/generated/` holds 20 of these contracts, with their sources, for CI: `cargo test` compares what the
+`corpus/generated/` holds 28 of these contracts, with their sources, for CI: `cargo test` compares what the
 engine reports about them with `known-errors.json`, which lists every error that it still makes. Any other
 error fails, whatever else improves. See the list, or shorten it after an improvement, from the root:
 
@@ -358,12 +360,16 @@ cargo run --release -p evm-eval -- known-errors --record
 - Do not aim changes at these contracts. They catch what breaks; whether a change generalizes shows on the
   holdout and on a new seed.
 - To replace them all, with one contract per compiler given, run `generate-suite` from `py/`, then `--record`.
-  Do so for new compilers or constructs, never because of what an engine gets wrong. The current ones
-  are the first draw of seed 20261225, with the compilers that the file names show:
+  Do so for new constructs, never because of what an engine gets wrong. The first 20 are the first draw of seed
+  20261225, with the compilers that the file names show:
 
 ```bash
 uv run evm-atlas-py generate-suite --seed 20261225 --solc /path/to/solc-0.4.26 .. --vyper /path/to/vyper-0.2.8 ..
 ```
+
+- For a new compiler, `--add` keeps the contracts that are there. The eight of Solar are the first draw of seed
+  20261226, with 0.3.1 and 0.3.0 in turns. Look at the bytecode, not at an engine's report, to decide how many are
+  needed: these have both ways to write a zero, both kinds of jump tables, and contracts that deploy others.
 
 Totals weight strata by quota, not by mainnet frequency; compare strata, or the same catalog across
 engine versions.

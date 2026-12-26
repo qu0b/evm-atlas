@@ -293,6 +293,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rewrite the generated contracts that `evm-eval known-errors` checks in CI",
     )
     p_suite.add_argument("--out", type=Path, default=GENERATED_DIR)
+    p_suite.add_argument(
+        "--add", action="store_true", help="Keep the contracts that are there, for a new compiler"
+    )
 
     for p_generator, use in (
         (p_generate, "Binaries to spread over"),
@@ -596,9 +599,8 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.cmd == "generate-suite":
         compilers = [load_compiler(path) for path in args.compilers]
-        print(
-            json.dumps(write_suite(args.out, compilers, seed=args.seed, jobs=args.jobs), indent=2)
-        )
+        stats = write_suite(args.out, compilers, seed=args.seed, jobs=args.jobs, add=args.add)
+        print(json.dumps(stats, indent=2))
         return 0
 
     if args.cmd == "sample-catalog":

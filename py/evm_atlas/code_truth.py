@@ -1,4 +1,4 @@
-"""Score claims about what code can do against the instructions that solc generated for it.
+"""Score claims about what code can do against the instructions that solc or Solar generated for it.
 
 Runtime bytecode also holds data: constants, and the creation code of contracts it deploys, which
 disassembles just as well. Counting instructions there reports calls and self-destructs that
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
+from itertools import accumulate, pairwise
 from typing import Any
 
 from .split import instructions
@@ -25,8 +26,12 @@ OPERATIONS: dict[str, tuple[str, frozenset[int]]] = {
     "create": ("create_count", frozenset({0xF0, 0xF5})),
     "selfdestruct": ("selfdestruct_count", frozenset({0xFF})),
 }
-# solc writes one of these between code and data: INVALID, or STOP before 0.5.
+# solc writes one of these between code and data: INVALID, or STOP before 0.5. Solar writes nothing.
 _SEPARATORS = (0xFE, 0x00)
+_JUMPS = (0x56, 0x57)
+_JUMPDEST = 0x5B
+# STOP, JUMP, RETURN, REVERT, INVALID, SELFDESTRUCT: execution does not go on behind these.
+_ENDS = (0x00, 0x56, 0xF3, 0xFD, 0xFE, 0xFF)
 
 
 def count_instructions(source_map: Any) -> int | None:
@@ -41,19 +46,31 @@ def own_code(code: bytes, own_instructions: Any) -> tuple[Counter[int], int] | N
 
     None if the number of instructions is unknown or does not lead to the end of the code. It would
     not if one entry stood for several instructions, as for Yul's `verbatim`, or in some maps of solc
-    before 0.4.17.
+    before 0.4.17. The end is where a separator follows, or else where the code before it is closed.
     """
     if type(own_instructions) is not int or own_instructions <= 0:
         return None
-    opcodes: Counter[int] = Counter()
+    own: list[tuple[int, bytes]] = []
     end = 0
-    for (opcode, immediate), _ in zip(instructions(code), range(own_instructions), strict=False):
-        opcodes[opcode] += 1
-        end += 1 + len(immediate)
-    complete = opcodes.total() == own_instructions
-    if not complete or (end < len(code) and code[end] not in _SEPARATORS):
+    for instruction, _ in zip(instructions(code), range(own_instructions), strict=False):
+        own.append(instruction)
+        end += 1 + len(instruction[1])
+    if len(own) != own_instructions:
         return None
-    return opcodes, end
+    if end < len(code) and code[end] not in _SEPARATORS and not _is_closed(own):
+        return None
+    return Counter(opcode for opcode, _ in own), end
+
+
+def _is_closed(own: list[tuple[int, bytes]]) -> bool:
+    """Whether execution cannot leave `own` by running on or by a jump to a pushed address."""
+    addresses = accumulate((1 + len(immediate) for _, immediate in own), initial=0)
+    targets = {at for at, (opcode, _) in zip(addresses, own, strict=False) if opcode == _JUMPDEST}
+    return own[-1][0] in _ENDS and all(
+        int.from_bytes(pushed) in targets
+        for (_, pushed), (opcode, _) in pairwise(own)
+        if pushed and opcode in _JUMPS
+    )
 
 
 def _entries(analysis: Any, section: str, name: str) -> list[dict[str, Any]]:

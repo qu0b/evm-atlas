@@ -89,18 +89,20 @@ def fixture(contract: Generated) -> dict[str, Any]:
 
 
 def write_suite(
-    directory: Path, compilers: list[Compiler], *, seed: int, jobs: int = 4
+    directory: Path, compilers: list[Compiler], *, seed: int, jobs: int = 4, add: bool = False
 ) -> dict[str, Any]:
-    """Replace the contracts in `directory` with one new contract per compiler.
+    """Replace the contracts in `directory` with one new contract per compiler, or `add` them.
 
     List a compiler twice for two contracts. Names contain the code hash, so that no contract
     inherits the known errors of the one it replaces. `evm-eval known-errors --record` adds its own.
     """
     contracts, rejected = generate_contracts(compilers, len(compilers), seed=seed, jobs=jobs)
     for name in ("contracts", "sources"):
-        shutil.rmtree(directory / name, ignore_errors=True)
-        (directory / name).mkdir(parents=True)
-    for index, contract in enumerate(contracts):
+        if not add:
+            shutil.rmtree(directory / name, ignore_errors=True)
+        (directory / name).mkdir(parents=True, exist_ok=True)
+    numbers = [int(path.name.split("-")[0]) for path in (directory / "contracts").glob("*.json")]
+    for index, contract in enumerate(contracts, start=max(numbers, default=-1) + 1):
         version = ".".join(map(str, contract.compiler.version))
         codehash = keccak_hex(contract.code).removeprefix("0x")
         name = f"{index:02}-{contract.compiler.name}-{version}-{codehash[:8]}"

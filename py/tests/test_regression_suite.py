@@ -117,6 +117,31 @@ def test_write_suite_replaces_contracts_but_not_the_known_errors(tmp_path, monke
     }
 
 
+def test_added_contracts_follow_those_that_are_there(tmp_path, monkeypatch, capsys):
+    def files():
+        return {str(p.relative_to(tmp_path)): p.read_text() for p in tmp_path.rglob("*.*")}
+
+    drawn = [contract(code=b"\x01"), contract("solar", "0.8.39", code=b"\x02")]
+    monkeypatch.setattr(
+        regression_suite, "generate_contracts", lambda compilers, *_, **__: ([compilers.pop()], {})
+    )
+    monkeypatch.setattr(cli, "load_compiler", lambda path: drawn[int(path)])
+    arguments = ["generate-suite", "--out", str(tmp_path), "--seed", "7", "--solc"]
+    # There is nothing to keep yet.
+    assert cli.main([*arguments, "0", "--add"]) == 0
+    before = files()
+    assert [name.split("-")[0] for name in sorted(before)] == ["contracts/00", "sources/00"]
+    assert cli.main([*arguments, "1", "--add"]) == 0
+    after = files()
+    assert before.items() < after.items()
+    name = f"01-solar-0.8.39-{keccak_hex(bytes([2]))[2:10]}"
+    assert after.keys() - before.keys() == {f"contracts/{name}.json", f"sources/{name}.sol"}
+    # Without the option, only the new one is left, and counts from zero.
+    assert cli.main([*arguments, "1"]) == 0
+    assert sorted(files()) == [n.replace("/01-", "/00-") for n in sorted(after.keys() - before)]
+    capsys.readouterr()
+
+
 def test_same_contracts_give_the_same_files(tmp_path, monkeypatch):
     monkeypatch.setattr(
         regression_suite, "generate_contracts", lambda *_args, **_options: ([contract()], {})
@@ -134,5 +159,5 @@ def test_the_names_in_git_match_the_code():
     for file in files:
         entry = json.loads(file.read_text())
         codehash = keccak_hex(bytes.fromhex(entry["bytecode"][2:]))
-        assert re.fullmatch(rf"\d\d-(solc|vyper)-[\d.]+-{codehash[2:10]}", file.stem)
+        assert re.fullmatch(rf"\d\d-(solc|solar|vyper)-[\d.]+-{codehash[2:10]}", file.stem)
         assert entry["compiler"].split("+")[0] == " ".join(file.stem.split("-")[1:3])
