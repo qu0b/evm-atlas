@@ -693,7 +693,7 @@ def test_all_workers_stop_once_a_compiler_gave_up(monkeypatch):
     assert len(runs) <= 4 * 200
 
 
-@pytest.mark.parametrize("version", [*VERSIONS, (0, 8, 35)])
+@pytest.mark.parametrize("version", [*VERSIONS, (0, 6, 6), (0, 8, 35)])
 def test_rare_settings_are_those_that_the_version_supports(version):
     drawn = [rare_settings(random.Random(seed), version) for seed in range(200)]
     assert any("debug" in s for s in drawn) == (version >= (0, 6, 3))
@@ -723,10 +723,13 @@ def _depth_of_brackets(pipeline):
     ("version", "newest_step", "missing_steps", "depth"),
     [
         ((0, 6, 7), "V", "pFES", 1),
+        ((0, 7, 1), "V", "pFES", 1),
         ((0, 7, 2), "p", "FES", 1),
+        ((0, 8, 3), "p", "FES", 1),
         ((0, 8, 4), "F", "ES", 1),
         ((0, 8, 9), "F", "ES", 1),
         ((0, 8, 10), "F", "ES", 2),
+        ((0, 8, 11), "F", "ES", 2),
         ((0, 8, 12), "E", "S", 2),
         ((0, 8, 13), "S", "", 2),
         ((0, 8, 17), "S", "", 2),
