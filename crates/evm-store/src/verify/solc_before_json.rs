@@ -18,9 +18,10 @@ use std::path::Path;
 const FIRST_WITH_JSON: [u64; 3] = [0, 4, 11];
 /// The first version that puts a digest of the source at the end of the code.
 const FIRST_WITH_DIGEST: [u64; 3] = [0, 4, 7];
-/// The first version that only compiles the contracts that are asked for, by their name in any file.
-/// Before, this form gives no output at all. 0.5.9 has it, too, but not each of its nightlies.
-const FIRST_WITH_SELECTION: [u64; 3] = [0, 5, 10];
+/// The first version that can compile single contracts, by their name in any file. Before 0.5.9, asking
+/// for one gives no output at all. Up to 0.8.3, solc fails with "Compiled contract not found" if the
+/// contract creates another one in a function of a library, or outside of all contracts.
+const FIRST_WITH_SELECTION: [u64; 3] = [0, 8, 4];
 
 /// How these versions name the source they read from stdin.
 const STDIN: &str = "<stdin>";
@@ -38,8 +39,9 @@ pub(super) fn lacks_standard_json(version: &str) -> bool {
     is_before(version, FIRST_WITH_JSON)
 }
 
+/// Not for prereleases, because one of 0.8.4 may be older than the change.
 pub(super) fn compiles_selected(version: &str) -> bool {
-    !is_before(version, FIRST_WITH_SELECTION)
+    !is_before(version, FIRST_WITH_SELECTION) && !release(version).contains('-')
 }
 
 /// The options for the settings of the bundle. A setting without an option is refused unless it is

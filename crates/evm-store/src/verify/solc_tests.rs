@@ -553,7 +553,13 @@ fn only_the_submitted_contract_is_compiled() {
         let contracts: Vec<String> = files["*"].as_object().unwrap().keys().cloned().collect();
         contracts.join(",")
     };
-    for version in ["0.5.10", "v0.8.28+commit.7893614a", "0.10.0", "1.0.0"] {
+    for version in [
+        "0.8.4",
+        "v0.8.28+commit.7893614a",
+        "0.8.38+commit.a2b44354.solar.0.3.0-dev",
+        "0.10.0",
+        "1.0.0",
+    ] {
         for contract in [
             "Vault",
             ":Vault",
@@ -564,13 +570,14 @@ fn only_the_submitted_contract_is_compiled() {
         }
         assert_eq!(selected(version, None), "*");
     }
-    // These print nothing if a name is asked for.
+    // These print nothing if a name is asked for, or fail for some contracts.
     for version in [
         "0.4.11",
-        "0.4.26",
-        "0.5.0",
-        "0.5.9-nightly.2019.5.20",
         "0.5.8",
+        "0.5.9",
+        "0.7.1",
+        "0.8.3",
+        "0.8.4-nightly.2021.4.8+commit.1a2b3c4d",
     ] {
         assert_eq!(selected(version, Some("Vault")), "*", "{version}");
     }
