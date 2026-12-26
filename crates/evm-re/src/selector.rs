@@ -316,10 +316,14 @@ fn may_run_next(
     cfg: &ControlFlowGraph,
     blk: &BasicBlock,
 ) -> impl Iterator<Item = usize> {
-    let block = &insns[blk.insn_start..blk.insn_end];
-    let written = written_addresses(block, address_width(insns));
-    let written = written.filter(|pc| cfg.valid_jumpdests.contains(pc));
+    let written = written_in(insns, blk).filter(|pc| cfg.valid_jumpdests.contains(pc));
     blk.edges.iter().map(|e| e.target_pc).chain(written)
+}
+
+/// Constants in `blk` that can be the target of a later jump.
+fn written_in(insns: &[Instruction], blk: &BasicBlock) -> impl Iterator<Item = usize> {
+    let block = &insns[blk.insn_start..blk.insn_end];
+    written_addresses(block, address_width(insns))
 }
 
 /// The number of bytes that compilers push for an address in this code.
@@ -332,22 +336,29 @@ fn written_addresses(
     block: &[Instruction],
     address_width: usize,
 ) -> impl Iterator<Item = usize> + '_ {
-    let low_bytes = |i: &Instruction| {
-        let low = &i.immediate[i.immediate.len().saturating_sub(4)..];
-        low.iter().fold(0, |n, b| n << 8 | usize::from(*b))
-    };
     // The next instruction uses these up, as an address in calldata, memory, or storage.
     let used_up = |next: &Instruction| matches!(next.opcode.byte, 0x35 | 0x50..=0x55);
     let literals = (0..block.len())
         .filter(move |&at| block[at].immediate.len() >= address_width)
         .filter(move |&at| !block.get(at + 1).is_some_and(used_up))
         .map(move |at| low_bytes(&block[at]));
-    // PUSH n; PC; ADD
-    let relative = block
-        .windows(3)
-        .filter(|w| w[0].opcode.is_push() && w[1].opcode.byte == 0x58 && w[2].opcode.byte == 0x01)
-        .map(move |w| low_bytes(&w[0]) + w[1].pc);
-    literals.chain(relative)
+    literals.chain(relative_addresses(block))
+}
+
+/// The results of `PUSH n; PC; ADD`, which is how Vyper before 0.3 writes a return address.
+fn relative_addresses(insns: &[Instruction]) -> impl Iterator<Item = usize> + '_ {
+    let is_sum = |w: &&[Instruction]| {
+        w[0].opcode.is_push() && w[1].opcode.byte == 0x58 && w[2].opcode.byte == 0x01
+    };
+    (insns.windows(3))
+        .filter(is_sum)
+        .map(|w| low_bytes(&w[0]) + w[1].pc)
+}
+
+/// The low 32 bits of the word that `insn` pushes.
+fn low_bytes(insn: &Instruction) -> usize {
+    let low = &insn.immediate[insn.immediate.len().saturating_sub(4)..];
+    low.iter().fold(0, |n, b| n << 8 | usize::from(*b))
 }
 
 /// Whether exploration ran out of states: it entered a block but none of its successors, although

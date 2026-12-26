@@ -654,6 +654,23 @@ fn an_offset_among_the_results_leads_to_a_text() {
         // Two bytes or an array of two words, and one byte or an array of one word.
         (&[flag, "6040", "6002", word, word], None),
         (&[flag, "6040", "6001", word], None),
+        // What lies behind the ten bytes is zero in a text. Nobody knows that of a stored word, but a
+        // cleanup shows it.
+        (&[flag, "6040", "600a", word], None),
+        (
+            &[flag, "6040", "600a", "5f54 6001 6001 60b0 1b 03 19 16"],
+            Some("bool,string"),
+        ),
+        (
+            &[flag, "6040", "600a", "5f54 6001 6001 60a8 1b 03 19 16"],
+            None,
+        ),
+        (&[flag, "6040", "600a", "5f54 60ff 16"], None),
+        (&["6040", word, "600a", word], None),
+        // The last word of a text that is copied.
+        (&[flag, "6040", "600a", "6060 51"], Some("bool,string")),
+        // All 32 bytes are used.
+        (&[flag, "6040", "6020", word], Some("bool,string")),
         // Nothing at the offset: no length, a length that does not fit, or an offset that is none.
         (&["6040", word], Some("?,uint256")),
         (&[flag, "6040", word, word], Some("bool,?,uint256,uint256")),

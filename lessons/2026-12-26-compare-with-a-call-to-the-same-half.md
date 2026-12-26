@@ -44,3 +44,18 @@ each function they may get to has what they did.
 - The first version did the same after every jump that it could not follow, starting at the beginning of the code. All
   tests passed, and 10 functions of a verified Vyper contract went from `view` to `nonpayable`: a memory offset was
   also the address of a selector test. Compare whole reports before believing that a cautious rule costs nothing.
+
+## The rough part of such a walk needs its own test
+
+The review bot asked about return addresses of the form `n + PC`, which Vyper wrote before 0.3. The answer was worse
+than the question: the walk did not know what `PC` gives, so such a detour was dropped without any limit. The first
+test for it also failed with a literal address, if the write came after the address was pushed: an address on the
+stack only got what had happened when the walk stopped, not what happens until something jumps to it.
+
+- The random dispatchers had no code in front of them, so they could not find either. With it, 16 of 160 programs had
+  a `view` or `pure` function that writes, and now none has.
+- They also showed that a contract could lose its fallback where the walk stops, although a comment promised that no
+  success is missed.
+- The second question of the bot was about data that begins with the byte of a `JUMPDEST`. I took that for too rare to
+  matter. A contract that solc 0.8.35 compiled with experimental settings creates a contract whose code starts with
+  one, and three events of the created contract were reported as its own.
