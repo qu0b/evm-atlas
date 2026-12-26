@@ -4,6 +4,9 @@
 //! behind the key: the range ends where that word ends. A string that is hashed on its own may be followed
 //! by a stored zero, its terminator, and then the range ends where that word starts. Neither address nor
 //! length are known, but their difference is, because all of them are sums of the same few values.
+//!
+//! solc computes such a length from the address where the last word ends. If it is a literal, somebody wrote a few
+//! words and their hash in assembly, and the last one can be anything.
 
 use super::bounds::Names;
 use crate::disasm::Instruction;
@@ -58,7 +61,8 @@ impl Sum {
 }
 
 /// Bytes from the start of the word stored last to the end of the hashed range, by the PC of the
-/// `KECCAK256`. Negative if the range ends before that word. Left out if it is not known, or if memory was written in another way since.
+/// `KECCAK256`. Negative if the range ends before that word. Left out if it is not known, if memory was written in
+/// another way since, or if the length is a literal number of whole words.
 ///
 /// Takes time linear in the code size.
 pub(super) fn hash_ends(insns: &[Instruction]) -> BTreeMap<usize, i64> {
@@ -90,7 +94,10 @@ pub(super) fn hash_ends(insns: &[Instruction]) -> BTreeMap<usize, i64> {
                 KECCAK256 => {
                     let end = operand(0).plus(1, &operand(1));
                     let distance = last_store.as_ref().map(|at| end.plus(MINUS_ONE, at));
-                    if let Some(distance) = distance.filter(|d| d.terms.is_empty()) {
+                    let length = block.get(operands[1]).filter(|by| by.opcode.is_push());
+                    let is_literal = length.is_some() && operand(1).constant.is_multiple_of(0x20);
+                    let distance = distance.filter(|d| d.terms.is_empty() && !is_literal);
+                    if let Some(distance) = distance {
                         ends.insert(insn.pc, distance.constant.cast_signed());
                     }
                 }

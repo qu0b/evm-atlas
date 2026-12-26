@@ -42,3 +42,35 @@ contract EncodedAddressProbe {
         plain = a;
     }
 }
+
+// Lists in one hash table: the address of an entry is the hash of the account, a prefix, and the previous entry. The
+// first one follows a sentinel, 1, which is no slot. The length is a literal, while solc computes that of a key.
+contract LinkedListProbe {
+    uint256 private plain; // 0
+
+    function entry(address account, bytes32 previous) private pure returns (bytes32 at) {
+        assembly {
+            let p := mload(0x40)
+            mstore(0x40, add(p, 0x80))
+            mstore(p, account)
+            mstore(add(p, 0x20), shl(224, 0x01020304))
+            mstore(add(p, 0x40), 0)
+            mstore(add(p, 0x60), previous)
+            at := keccak256(p, 0x80)
+        }
+    }
+    function push(address account, bytes32 value) external {
+        bytes32 first = entry(account, bytes32(uint256(1)));
+        plain = block.number;
+        assembly { sstore(first, value) }
+    }
+    function pop() external {
+        assembly {
+            let p := mload(0x40)
+            mstore(p, caller())
+            mstore(add(p, 0x20), 7)
+            mstore(add(p, 0x40), 1)
+            sstore(keccak256(p, 0x60), 0)
+        }
+    }
+}
