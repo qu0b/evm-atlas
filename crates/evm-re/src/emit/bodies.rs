@@ -61,6 +61,8 @@ const CONSTANT: usize = 1;
 const RETURN: usize = 1;
 /// Characters in the number of a slot. Hashes that contain others grow quickly.
 const MAX_SLOT: usize = 512;
+/// Characters in something computed. A word that is used twice is written twice.
+const MAX_EXPRESSION: usize = 512;
 
 /// Parameters and results of a function are called this, with their number.
 pub(super) const ARGUMENT: &str = "arg";
@@ -78,6 +80,8 @@ pub(super) struct Bodies<'a> {
     is_solc: bool,
     /// The name of the function that reads a slot, which nothing else in the contract has.
     loader: String,
+    /// The name of the function that fails like a check of solc, which nothing else has either.
+    panic: String,
     budget: usize,
 }
 
@@ -88,6 +92,8 @@ pub(super) struct Body {
     pub(super) names_results: bool,
     /// Whether it needs [`Bodies::loader`].
     pub(super) loads: bool,
+    /// Whether it needs [`Bodies::panic`].
+    pub(super) panics: bool,
     /// The types of the results, if they were not known and the body shows them.
     pub(super) returns: Option<Vec<AbiType>>,
 }
@@ -99,8 +105,8 @@ enum Ending {
     Flag(String),
     /// `revert` with this text, or with nothing.
     Revert(String),
-    /// `revert` with this custom error.
-    Error(String),
+    /// This statement, which always fails.
+    Failure(String),
     Other(String),
 }
 
@@ -109,7 +115,7 @@ impl Ending {
         match self {
             Self::Flag(value) => format!("return {value};"),
             Self::Revert(reason) => format!("revert({reason});"),
-            Self::Error(error) => format!("revert {error};"),
+            Self::Failure(statement) => statement.clone(),
             Self::Other(text) => text.clone(),
         }
     }
@@ -139,10 +145,16 @@ struct Speller<'a> {
     params: &'a [AbiType],
     is_solc: bool,
     loader: &'a str,
+    panic: &'a str,
     sources: Sources,
     uses_state: bool,
     uses_arguments: bool,
     uses_loader: bool,
+    uses_panic: bool,
+    /// Whether something is computed that solc would check for an overflow.
+    can_wrap: bool,
+    /// Words that are not zero where the expression is that is written now.
+    not_zero: Vec<u32>,
     /// Number of results that the function has.
     results: usize,
     /// Words that wait on the stack for the expression that is written now.
@@ -159,10 +171,13 @@ impl<'a> Bodies<'a> {
         errors: impl Iterator<Item = &'a ParsedSig>,
         taken: &BTreeSet<String>,
     ) -> Self {
-        let mut loader = "_load".to_string();
-        while taken.contains(&loader) || variables.iter().any(|variable| variable.name == loader) {
-            loader.insert(0, '_');
-        }
+        let unique = |name: &str| {
+            let mut name = name.to_string();
+            while taken.contains(&name) || variables.iter().any(|variable| variable.name == name) {
+                name.insert(0, '_');
+            }
+            name
+        };
         let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
         Self {
             code,
@@ -171,7 +186,8 @@ impl<'a> Bodies<'a> {
             variables,
             errors: errors.map(|sig| (selector(&sig.canonical), sig)).collect(),
             is_solc: super::returns::is_solc(code, analysis),
-            loader,
+            loader: unique("_load"),
+            panic: unique("_panic"),
             budget: MAX_CONTRACT_WORK,
         }
     }
@@ -185,6 +201,15 @@ impl<'a> Bodies<'a> {
         )
     }
 
+    /// The function that bodies fail with where solc has a check.
+    pub(super) fn panic(&self) -> String {
+        format!(
+            "    /// Fails like a check of solc: 0x11 is an overflow, and 0x12 a division by zero.
+    function {}(uint256 code) private pure {{ assembly {{ mstore(0, shl(224, 0x4e487b71)) mstore(4, code) revert(0, 36) }} }}",
+            self.panic
+        )
+    }
+
     /// The body of `function`, if it is understood. `params` are its parameters if its signature is
     /// known, and `returns` the types of its results, as far as they are known.
     pub(super) fn body(
@@ -194,16 +219,17 @@ impl<'a> Bodies<'a> {
         returns: Option<&[Option<AbiType>]>,
     ) -> Option<Body> {
         let errors = std::mem::take(&mut self.errors);
-        let loader = std::mem::take(&mut self.loader);
-        let body = self.body_with(&errors, &loader, function, params, returns);
-        (self.errors, self.loader) = (errors, loader);
+        let names = [&mut self.loader, &mut self.panic].map(std::mem::take);
+        let body = self.body_with(&errors, &names, function, params, returns);
+        self.errors = errors;
+        [self.loader, self.panic] = names;
         body
     }
 
     fn body_with(
         &mut self,
         errors: &BTreeMap<[u8; 4], &ParsedSig>,
-        loader: &str,
+        [loader, panic]: &[String; 2],
         function: &FunctionEntry,
         params: Option<&[AbiType]>,
         returns: Option<&[Option<AbiType>]>,
@@ -214,10 +240,14 @@ impl<'a> Bodies<'a> {
             params: params.unwrap_or_default(),
             is_solc: self.is_solc,
             loader,
+            panic,
             sources: Sources::default(),
             uses_state: false,
             uses_arguments: false,
             uses_loader: false,
+            uses_panic: false,
+            can_wrap: false,
+            not_zero: Vec::new(),
             results: 0,
             waiting: 0,
             reach: 0,
@@ -259,6 +289,7 @@ impl<'a> Bodies<'a> {
         }
         // Finding out the types has read words as well.
         speller.reach = 0;
+        speller.can_wrap = false;
         let ending = end.and_then(|end| speller.ending(&end, params.is_some(), &results));
         let text = match ending {
             Some(ending) => ending.text(),
@@ -274,11 +305,16 @@ impl<'a> Bodies<'a> {
         if speller.uses_state && function.mutability == Mutability::Pure {
             return None;
         }
+        let text = match speller.can_wrap {
+            true => format!("unchecked {{ {text} }}"),
+            false => text,
+        };
         Some(Body {
             text,
             names_arguments: speller.uses_arguments,
             names_results: returns.len() > MAX_RETURNED_AT_ONCE,
             loads: speller.uses_loader,
+            panics: speller.uses_panic,
             returns: found,
         })
     }
@@ -506,6 +542,38 @@ fn has_operator(expression: &str) -> bool {
     })
 }
 
+/// `expression` as an operand of any operator.
+fn in_brackets(expression: String) -> String {
+    match has_operator(&expression) {
+        true => format!("({expression})"),
+        false => expression,
+    }
+}
+
+/// `expression` as an operand of `&&`.
+fn operand_of_and(expression: String) -> String {
+    match expression.contains(" || ") {
+        true => format!("({expression})"),
+        false => expression,
+    }
+}
+
+/// `run` of `word`, which is an expression of type `uint256`, if it is at the low end.
+fn part(run: Run, word: String) -> Option<Typed> {
+    if run.at != 0 {
+        return None;
+    }
+    let ty = format!("uint{}", 8 * u32::from(run.len));
+    if run.len == 32 {
+        return Some((word, ty));
+    }
+    let shift = match run.from {
+        0 => word,
+        from => format!("{} >> {}", in_brackets(word), 8 * u32::from(from)),
+    };
+    Some((format!("{ty}({shift})"), ty))
+}
+
 /// `expression` of type `from` as one of type `to` with the same word.
 fn converted((expression, from): Typed, to: &str) -> Option<String> {
     if from == to {
@@ -573,15 +641,18 @@ impl<'a> Speller<'a> {
             End::Revert(_) => None,
             End::Either(either) => {
                 let (question, ends) = &**either;
-                let yes = self.ending(&ends[0], has_signature, returns)?;
-                let no = self.ending(&ends[1], has_signature, returns)?;
+                let [yes, no] = [true, false].map(|answer| {
+                    self.given(question, answer, |speller| {
+                        speller.ending(&ends[usize::from(!answer)], has_signature, returns)
+                    })
+                });
+                let (yes, no) = (yes?, no?);
                 if yes == no {
                     return Some(yes);
                 }
                 let mut is = |answer| self.answered(question, answer);
-                let all = |condition: String, rest: String| match rest.contains(" || ") {
-                    true => format!("{condition} && ({rest})"),
-                    false => format!("{condition} && {rest}"),
+                let all = |condition: String, rest: String| {
+                    format!("{} && {}", operand_of_and(condition), operand_of_and(rest))
                 };
                 Some(match (yes, no) {
                     (Ending::Flag(yes), Ending::Flag(no)) => {
@@ -611,13 +682,13 @@ impl<'a> Speller<'a> {
                     (other, Ending::Revert(reason)) => {
                         Ending::Other(required(&is(true)?, &reason, &other))
                     }
-                    (Ending::Error(error), other) => Ending::Other(format!(
-                        "if ({}) {{ revert {error}; }} {}",
+                    (Ending::Failure(failure), other) => Ending::Other(format!(
+                        "if ({}) {{ {failure} }} {}",
                         is(true)?,
                         other.text()
                     )),
-                    (other, Ending::Error(error)) => Ending::Other(format!(
-                        "if ({}) {{ revert {error}; }} {}",
+                    (other, Ending::Failure(failure)) => Ending::Other(format!(
+                        "if ({}) {{ {failure} }} {}",
                         is(false)?,
                         other.text()
                     )),
@@ -655,10 +726,19 @@ impl<'a> Speller<'a> {
         if selector == [0x08, 0xc3, 0x79, 0xa0] {
             return Some(Ending::Revert(literal_text(values)?));
         }
+        if selector == [0x4e, 0x48, 0x7b, 0x71] {
+            let code = known(&word_at(values, 0).filter(|_| values.len() == 32)?)?;
+            self.uses_panic = true;
+            return Some(Ending::Failure(format!(
+                "{}({code:#x});",
+                self.panic,
+                code = code.as_u128()?
+            )));
+        }
         let error = *self.errors.get(&selector)?;
         let values = self.values(values, &error.params, false)?;
-        Some(Ending::Error(format!(
-            "{}({})",
+        Some(Ending::Failure(format!(
+            "revert {}({});",
             error.name,
             values.join(", ")
         )))
@@ -886,7 +966,134 @@ impl<'a> Speller<'a> {
                     .then(|| (expression.to_string(), ty.to_string()))
             }
             Source::Hash(..) | Source::Data(_) | Source::Behind(..) => None,
-            Source::Difference(..) | Source::Other(..) => None,
+            Source::Computed(op @ (0x16 | 0x17), a, b) => (run.at == 0)
+                .then(|| self.both(op, [a, b], true))?
+                .map(|expression| (expression, "bool".to_string())),
+            Source::Difference(op, a, b) | Source::Computed(op, a, b) => {
+                let word = self.inside(CONSTANT * usize::from(run.from > 0), |speller| {
+                    speller.computed(op, [a, b])
+                })?;
+                part(run, word)
+            }
+            Source::Other(..) => None,
+        }
+    }
+
+    /// `op` of two words, as a `uint256`. solc checks some of these, and the code may not.
+    fn computed(&mut self, op: u8, words: [u32; 2]) -> Option<String> {
+        let [a, b] = words.map(|word| self.sources.bytes(word));
+        let operator = match op {
+            0x01 => "+",
+            0x02 => "*",
+            0x03 => "-",
+            0x04 => "/",
+            0x06 => "%",
+            0x0a => "**",
+            0x18 => "^",
+            _ => return None,
+        };
+        // solc fails here also in `unchecked`, and the code gets zero.
+        let is_division = matches!(op, 0x04 | 0x06);
+        let can_be_zero = || self.sources.smallest(&b) == Word::ZERO;
+        if is_division && can_be_zero() && !self.not_zero.contains(&words[1]) {
+            return None;
+        }
+        self.can_wrap |= matches!(op, 0x01..=0x03 | 0x0a);
+        let is_turned = matches!(op, 0x01 | 0x02 | 0x18) && known(&a).is_some();
+        let (a, b) = if is_turned { (b, a) } else { (a, b) };
+        // solc adds the complement to subtract a constant.
+        let negative = known(&b)
+            .filter(|b| op == 0x01 && b.to_be_bytes()[0] >= 0x80)
+            .and_then(|b| Word::apply(0x03, Word::ZERO, b));
+        let (operator, b) = match negative {
+            Some(b) => ("-", literal(b)),
+            None => (operator, b),
+        };
+        let (left, is_wide) = self.inside(RIGHT_SIDE, |speller| speller.number(&a))?;
+        if op == 0x18 && b == [Byte::Literal(0xff); 32] {
+            return Some(match is_wide {
+                true => format!("~{left}"),
+                false => format!("~uint256({left})"),
+            });
+        }
+        let (right, is_right_wide) = self.number(&b)?;
+        // The type of a power is the one of its base, and otherwise the wider one.
+        let is_wide = is_wide || is_right_wide && op != 0x0a;
+        let expression = match is_wide {
+            true => format!("{left} {operator} {right}"),
+            false => format!("uint256({left}) {operator} {right}"),
+        };
+        (expression.len() <= MAX_EXPRESSION).then_some(expression)
+    }
+
+    /// `word` as an operand, and whether its type is `uint256`. It is a number of a smaller type otherwise.
+    fn number(&mut self, word: &Bytes) -> Option<(String, bool)> {
+        if let Some(word) = known(word) {
+            return Some((literal_value(word, "uint256")?, false));
+        }
+        let (expression, ty) = self.typed(word)?;
+        let is_wide = matches!(ty.as_str(), "uint256" | "int256" | "bytes32");
+        Some((
+            in_brackets(converted((expression, ty), "uint256")?),
+            is_wide,
+        ))
+    }
+
+    /// Whether both of two flags are one, or one of them for `OR`, if `holds`. The code computes both, but
+    /// here the second may only have a value because of what the first is.
+    fn both(&mut self, op: u8, words: [u32; 2], holds: bool) -> Option<String> {
+        let [a, b] = words.map(|word| self.sources.bytes(word));
+        let is_and = op == 0x16;
+        let mut in_order = |first: &Bytes, second: &Bytes| {
+            let left = self.answered(first, holds)?;
+            let right = self.given(first, is_and, |speller| speller.answered(second, holds))?;
+            Some(match is_and == holds {
+                true => format!("{} && {}", operand_of_and(left), operand_of_and(right)),
+                false => format!("{left} || {right}"),
+            })
+        };
+        let expression = in_order(&a, &b).or_else(|| in_order(&b, &a))?;
+        (expression.len() <= MAX_EXPRESSION).then_some(expression)
+    }
+
+    /// What `write` gives where the word `flag`, which is zero or one, is one if `answer`.
+    fn given<T>(
+        &mut self,
+        flag: &Bytes,
+        answer: bool,
+        write: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let before = self.not_zero.len();
+        self.learn(flag, answer);
+        let written = write(self);
+        self.not_zero.truncate(before);
+        written
+    }
+
+    /// Remembers which words are not zero if `flag` is one or not.
+    fn learn(&mut self, flag: &Bytes, answer: bool) {
+        let Some(run) = self.sources.run(flag) else {
+            return;
+        };
+        match run.source {
+            Source::IsZero(inner) | Source::IsNotZero(inner) => {
+                let is_zero = matches!(run.source, Source::IsZero(_)) == answer;
+                if !is_zero {
+                    self.not_zero.push(inner);
+                }
+                let inner = self.sources.bytes(inner);
+                if self.sources.is_bool(&inner) {
+                    self.learn(&inner, !is_zero);
+                }
+            }
+            // Nothing is less than zero.
+            Source::Compared(0x10, _, b) if answer => self.not_zero.push(b),
+            Source::Computed(op @ (0x16 | 0x17), a, b) if (op == 0x16) == answer => {
+                for word in [a, b].map(|word| self.sources.bytes(word)) {
+                    self.learn(&word, answer);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -924,16 +1131,7 @@ impl<'a> Speller<'a> {
         };
         let slot = self.inside(waiting, |speller| speller.slot(slot))?;
         self.uses_loader = true;
-        let word = format!("{}({slot})", self.loader);
-        if run.len == 32 {
-            return Some((word, "uint256".to_string()));
-        }
-        let ty = format!("uint{}", 8 * u32::from(run.len));
-        let shift = match run.from {
-            0 => String::new(),
-            from => format!(" >> {}", 8 * u32::from(from)),
-        };
-        Some((format!("{ty}({word}{shift})"), ty))
+        part(run, format!("{}({slot})", self.loader))
     }
 
     /// The number `slot`, of type `uint256`.
@@ -989,8 +1187,10 @@ impl<'a> Speller<'a> {
 
     /// Whether `word` is zero if `is_zero`, and whether it is not otherwise.
     fn is_zero(&mut self, word: &Bytes, is_zero: bool) -> Option<String> {
-        if let Source::Compared(op, a, b) = self.sources.run(word)?.source {
-            return self.compared(op, [a, b], !is_zero);
+        match self.sources.run(word)?.source {
+            Source::Compared(op, a, b) => return self.compared(op, [a, b], !is_zero),
+            Source::Computed(op @ (0x16 | 0x17), a, b) => return self.both(op, [a, b], !is_zero),
+            _ => {}
         }
         let before = std::mem::take(&mut self.reach);
         let (expression, ty) = self.typed(word)?;
@@ -1040,11 +1240,11 @@ impl<'a> Speller<'a> {
             (_, true, true) => ">",
             (_, true, false) => "<=",
         };
-        let operand = |side: String| match has_operator(&side) {
-            true => format!("({side})"),
-            false => side,
-        };
-        Some(format!("{} {operator} {}", operand(left), operand(right)))
+        Some(format!(
+            "{} {operator} {}",
+            in_brackets(left),
+            in_brackets(right)
+        ))
     }
 
     /// The variable that starts at `byte` of `slot`.
@@ -1127,10 +1327,14 @@ mod tests {
             params,
             is_solc: true,
             loader: "_load",
+            panic: "_panic",
             sources: Sources::default(),
             uses_state: false,
             uses_arguments: false,
             uses_loader: false,
+            uses_panic: false,
+            can_wrap: false,
+            not_zero: Vec::new(),
             results: 0,
             waiting: 0,
             reach: 0,

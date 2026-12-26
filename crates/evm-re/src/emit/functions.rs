@@ -156,7 +156,7 @@ pub(crate) fn write_functions(
     // empty one was not recovered. `assembly` returns a word whose type the code does not show."
         );
     }
-    let mut loads = false;
+    let (mut loads, mut panics) = (false, false);
     for row in rows {
         let func = row.func;
         let mut params: Vec<String> = row.sig.as_ref().map_or_else(Vec::new, |sig| {
@@ -199,6 +199,7 @@ pub(crate) fn write_functions(
             }
         }
         loads |= body.as_ref().is_some_and(|body| body.loads);
+        panics |= body.as_ref().is_some_and(|body| body.panics);
         let text = body.map_or_else(String::new, |body| format!(" {}", body.text));
         let alts = if row.alts.is_empty() {
             String::new()
@@ -217,8 +218,13 @@ pub(crate) fn write_functions(
             func.reachable_blocks,
         );
     }
-    if let Some(bodies) = bodies.filter(|_| loads) {
-        let _ = writeln!(out, "{}", bodies.loader());
+    if let Some(bodies) = bodies {
+        if loads {
+            let _ = writeln!(out, "{}", bodies.loader());
+        }
+        if panics {
+            let _ = writeln!(out, "{}", bodies.panic());
+        }
     }
 }
 

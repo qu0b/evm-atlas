@@ -43,6 +43,8 @@ pub(super) enum Source {
     Compared(u8, Term, Term),
     /// `SUB` or `XOR` of two words, which is zero if they are equal. solc jumps on it instead of `EQ ISZERO`.
     Difference(u8, Term, Term),
+    /// `ADD`, `MUL`, `DIV`, `MOD`, or `EXP` of two words, or `AND` or `OR` of two words that are zero or one.
+    Computed(u8, Term, Term),
     /// What an instruction without operands gives, the same during the whole call.
     Environment(u8),
     /// Anything else, with a number of its own, and whether it is zero or one.
@@ -142,9 +144,10 @@ impl Sources {
         let depth = match source {
             Source::Load(a) | Source::Data(a) | Source::Behind(a, _) => 1 + self.depth(a),
             Source::IsZero(a) | Source::IsNotZero(a) => 1 + self.depth(a),
-            Source::Hash(a, b) | Source::Compared(_, a, b) | Source::Difference(_, a, b) => {
-                1 + self.depth(a).max(self.depth(b))
-            }
+            Source::Hash(a, b)
+            | Source::Compared(_, a, b)
+            | Source::Difference(_, a, b)
+            | Source::Computed(_, a, b) => 1 + self.depth(a).max(self.depth(b)),
             _ => 0,
         };
         if depth > MAX_DEPTH {
@@ -207,7 +210,7 @@ impl Sources {
         })
     }
 
-    fn is_bool(&self, bytes: &Bytes) -> bool {
+    pub(super) fn is_bool(&self, bytes: &Bytes) -> bool {
         self.largest(bytes) <= Word::ONE
     }
 
@@ -222,6 +225,7 @@ impl Sources {
                     | Source::IsZero(_)
                     | Source::IsNotZero(_)
                     | Source::Compared(..)
+                    | Source::Computed(0x16 | 0x17, ..)
                     | Source::Other(_, true) => 1,
                     _ => 0xff,
                 },
@@ -231,7 +235,8 @@ impl Sources {
         Word::from_be_bytes(word)
     }
 
-    fn smallest(&self, bytes: &Bytes) -> Word {
+    /// The smallest number that `bytes` can be.
+    pub(super) fn smallest(&self, bytes: &Bytes) -> Word {
         let is_literal = |byte: Byte| matches!(byte, Byte::Literal(_));
         known(&bytes.map(|byte| if is_literal(byte) { byte } else { ZERO })).unwrap_or(Word::ZERO)
     }
@@ -304,7 +309,9 @@ impl Sources {
     pub(super) fn binary(&mut self, op: u8, a: &Bytes, b: &Bytes) -> Bytes {
         let (x, y) = (known(a), known(b));
         if let (Some(x), Some(y)) = (x, y)
-            && let Some(result) = Word::apply(op, x, y).or_else(|| signed(op, x, y))
+            && let Some(result) = (Word::apply(op, x, y))
+                .or_else(|| signed(op, x, y))
+                .or_else(|| wide(op, x, y))
         {
             return literal(result);
         }
@@ -322,12 +329,19 @@ impl Sources {
             0x01 => (small(b).map(|by| (a, by)))
                 .or_else(|| small(a).map(|by| (b, by)))
                 .and_then(|(hash, by)| self.behind(hash, by as u64)),
+            0x02 if x == Some(Word::ZERO) || y == Some(Word::ZERO) => Some(literal(Word::ZERO)),
+            0x04 | 0x06 if y == Some(Word::ZERO) => Some(literal(Word::ZERO)),
             0x02 => (x.and_then(byte_shift).map(|by| shifted(b, by as isize)))
                 .or_else(|| y.and_then(byte_shift).map(|by| shifted(a, by as isize))),
             // solc halves the lowest byte of a text's slot to get its length.
-            0x04 if y == Some(Word::new(2)) => Some(self.halved(a)),
-            0x1c if x == Some(Word::ONE) => Some(self.halved(b)),
+            0x04 if y == Some(Word::new(2)) => self.halved(a),
+            0x1c if x == Some(Word::ONE) => self.halved(b),
             0x04 => (y.and_then(byte_shift)).map(|by| shifted(a, -(by as isize))),
+            0x06 => (y.and_then(byte_shift)).map(|len| {
+                let mut low = *a;
+                low[len..].fill(ZERO);
+                low
+            }),
             0x1b | 0x1c => (small(a).filter(|bits| bits % 8 == 0)).map(|bits| {
                 let by = (bits / 8).min(32) as isize;
                 shifted(b, if op == 0x1b { by } else { -by })
@@ -349,6 +363,8 @@ impl Sources {
                 let differs = |(a, b): (&Byte, &Byte)| matches!((a, b), (Byte::Literal(a), Byte::Literal(b)) if a != b);
                 (a.iter().zip(b).any(differs)).then(|| literal(Word::ZERO))
             }
+            0x16 if x == Some(Word::ONE) && self.is_bool(b) => Some(*b),
+            0x16 if y == Some(Word::ONE) && self.is_bool(a) => Some(*a),
             0x16 => by_bytes(|a, b| match (a, b) {
                 (Byte::Literal(a), Byte::Literal(b)) => Some(Byte::Literal(a & b)),
                 (Byte::Literal(0), _) => Some(ZERO),
@@ -374,19 +390,45 @@ impl Sources {
                 let (a, b) = (self.term(a), self.term(b));
                 self.word(Source::Difference(op, a, b), 32)
             }),
-            _ => found.unwrap_or_else(|| self.other(false)),
+            _ => found.unwrap_or_else(|| self.computed(op, a, b)),
         }
     }
 
-    /// Half of the number `bytes`. Bytes that are not known in full are just some bytes.
-    fn halved(&mut self, bytes: &Bytes) -> Bytes {
+    /// The result of `op`, which depends on what `a` and `b` are.
+    fn computed(&mut self, op: u8, a: &Bytes, b: &Bytes) -> Bytes {
+        let power = |bits: &Bytes| {
+            let bits = known(bits).filter(|bits| *bits < Word::new(256))?;
+            Some(literal(Word::apply(0x1b, bits, Word::ONE)?))
+        };
+        let (op, a, b, len) = match op {
+            0x01 | 0x02 | 0x04 | 0x06 | 0x0a => (op, *a, *b, 32),
+            0x16 | 0x17 if self.is_bool(a) && self.is_bool(b) => (op, *a, *b, 1),
+            0x1b | 0x1c => match power(a) {
+                Some(power) => (if op == 0x1b { 0x02 } else { 0x04 }, *b, power, 32),
+                None => return self.other(false),
+            },
+            _ => return self.other(false),
+        };
+        let (mut a, mut b) = (self.term(&a), self.term(&b));
+        if matches!(op, 0x01 | 0x02 | 0x16 | 0x17) && a > b {
+            (a, b) = (b, a);
+        }
+        self.word(Source::Computed(op, a, b), len)
+    }
+
+    /// Half of the number `bytes`, if some of it is known to be something else than zero. Bytes that are not
+    /// known in full are just some bytes then.
+    fn halved(&mut self, bytes: &Bytes) -> Option<Bytes> {
+        if self.smallest(bytes) == Word::ZERO {
+            return None;
+        }
         let other = self.other(false);
-        std::array::from_fn(
-            |i| match (bytes[i], bytes.get(i + 1).copied().unwrap_or(ZERO)) {
+        Some(std::array::from_fn(|i| {
+            match (bytes[i], bytes.get(i + 1).copied().unwrap_or(ZERO)) {
                 (Byte::Literal(low), Byte::Literal(high)) => Byte::Literal(low >> 1 | high << 7),
                 _ => other[i],
-            },
-        )
+            }
+        }))
     }
 
     /// The word `by` slots behind `hash`.
@@ -430,6 +472,55 @@ fn signed(op: u8, a: Word, b: Word) -> Option<Word> {
         0x13 => Some(Word::from_bool(is_less(b, a))),
         _ => None,
     }
+}
+
+/// `MUL` and `EXP` of numbers of any size, except for exponents that solc writes no constant with.
+fn wide(op: u8, a: Word, b: Word) -> Option<Word> {
+    match op {
+        0x02 => Some(product(a, b)),
+        0x0a => {
+            let mut exponent = b.as_usize().filter(|&n| n < 256)?;
+            let (mut power, mut square) = (Word::ONE, a);
+            while exponent > 0 {
+                if exponent % 2 == 1 {
+                    power = product(power, square);
+                }
+                square = product(square, square);
+                exponent /= 2;
+            }
+            Some(power)
+        }
+        _ => None,
+    }
+}
+
+/// The lowest 256 bits of `a * b`.
+fn product(a: Word, b: Word) -> Word {
+    // Digits of 64 bits, the lowest first.
+    let digits = |word: Word| -> [u128; 4] {
+        let bytes = word.to_be_bytes();
+        std::array::from_fn(|i| {
+            let digit = &bytes[24 - 8 * i..32 - 8 * i];
+            digit
+                .iter()
+                .fold(0, |digit, &byte| digit << 8 | u128::from(byte))
+        })
+    };
+    let (a, b) = (digits(a), digits(b));
+    let mut sum = [0u128; 4];
+    for i in 0..4 {
+        let mut carry = 0;
+        for j in 0..4 - i {
+            let digit = a[i] * b[j] + sum[i + j] + carry;
+            sum[i + j] = digit & u128::from(u64::MAX);
+            carry = digit >> 64;
+        }
+    }
+    let mut bytes = [0; 32];
+    for (out, digit) in bytes.rchunks_exact_mut(8).zip(sum) {
+        out.copy_from_slice(&digit.to_be_bytes()[8..]);
+    }
+    Word::from_be_bytes(bytes)
 }
 
 /// `2**(8 * n)` as `n`.
@@ -589,10 +680,7 @@ impl Program<'_> {
                     sources.binary(op.byte, a, b)
                 }
                 0x15 => sources.is_zero(a),
-                0x19 => match known(a).and_then(|word| Word::apply_unary(0x19, word)) {
-                    Some(word) => literal(word),
-                    None => sources.other(false),
-                },
+                0x19 => sources.binary(0x18, a, &[Byte::Literal(0xff); 32]),
                 0x20 => {
                     let len = small(b)?;
                     let from = room(a, len)?;
