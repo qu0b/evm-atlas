@@ -67,7 +67,7 @@
   table, from copied memory, or from a function all hid a selfdestruct. Now it is the other way round: a jump
   whose target is not known may land anywhere. Counting first showed that this is cheap: 439 of 11,814 mainnet
   contracts have code in data to hide. Of 13,703, 4 reports change, by one operation each.
-- Two exceptions are needed for compiled code. solc keeps function pointers in storage, so a target from
+- Two exceptions were needed for compiled code, the second one until the next change. solc keeps function pointers in storage, so a target from
   there is one of the constants that the code stores. And after a legacy `try`, some static paths cannot run
   and have another stack height, so one constant is enough to know a target. Without the second exception,
   89 of 1,921 generated contracts got false findings.
@@ -78,11 +78,20 @@
   such jumps, run by an interpreter: 0 hidden; 286 of 60,000 if `MSTORE8` is not taken for a write. Not read:
   the table of `--optimize codesize`, whose entries are found through a second table, and jumps to
   `BYTE(31, GAS) << 6`. One dev contract each, with no false finding.
-- One of 1,921 generated contracts still reports its embedded contracts. The number of results of a call is a
-  guess, and a wrong one goes down the stack without end: 3,000,000 steps are not enough either. More steps are
-  no answer. It needs the number of results of each function, as #352 has it.
-- Still open, because of the second exception: a jump that takes a constant on one path and calldata on
-  another, and a target from calldata below an argument that is a constant. Also a word that the caller stored.
+- Following jump targets back was the wrong direction. It has to guess how many results a function returns, and
+  it sees paths that cannot run, which needed the exception that one constant is enough. That exception hid a
+  jump that takes a constant on one path and calldata on another. Now the stack is followed forward from PC 0,
+  with what each branch says about the value that it tests. A target that is not known on any such path counts
+  as doubt. All 201 dev contracts that get to this check keep their report, and the generated contract that
+  reported its embedded contracts no longer does.
+- The representation of the stacks decided whether this works, tried on 199 dev contracts. A copy of the stack
+  per state: 184 finish. Stacks that share their lower part: all, but recursion fills the stack up to its limit
+  of 1,024 in 5 of 772 generated ones. One graph with a node for each value that a block leaves: small, but the
+  results of a function lose their caller, because solc puts them below the return address, and 157 get false
+  doubt. A node for each row of values that a block leaves: all finish, none gets false doubt.
+- Arithmetic on the low 64 bits of constants was wrong for `SHR`, `DIV`, `MOD`, and for the amount of a shift or
+  exponent: the bits above count there. `PUSH9 to << 64; PUSH1 64; SHR; JUMP` hid a selfdestruct.
+- Still open: a target from storage counts as a constant that the code stores, also if the caller stored it.
 - Where the rule fails: bytes changed at random, in 7 of 36,000 programs. Of six that were checked,
   five had dead bytes in the middle of the code, and a constant that happens to name them looked like
   the start of data. One jumped into the data itself. Real contracts showed neither. So tests change

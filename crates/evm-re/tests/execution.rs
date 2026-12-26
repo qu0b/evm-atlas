@@ -657,3 +657,96 @@ fn a_table_of_bytes_does_not_hold_addresses_of_two() {
         assert_eq!(found.selfdestruct_count, 1, "{long}");
     }
 }
+
+/// Random blocks that move addresses, arguments, and flags over the stack, call each other, and jump to
+/// what they find there. The last ones are behind a `STOP`, and a `CODECOPY` states them as data.
+fn stack_program(rng: &mut Rng) -> (Vec<u8>, usize) {
+    const BLOCKS: usize = 9;
+    let copied = BLOCKS - 1 - rng.below(3);
+    // `Err` is the address of a block.
+    let mut blocks: Vec<Vec<Result<u8, usize>>> = Vec::new();
+    for at in 0..BLOCKS {
+        let mut block = vec![Ok(0x5b)];
+        for _ in 0..1 + rng.below(7) {
+            let deep = rng.below(3) as u8;
+            match rng.below(12) {
+                0..=2 => block.push(Err(rng.below(BLOCKS))),
+                3 => block.push(Ok(0x34)),               // CALLVALUE
+                4 => block.extend([Ok(0x5f), Ok(0x35)]), // the argument
+                5 | 6 => block.push(Ok(0x80 + deep)),
+                7 | 8 => block.push(Ok(0x90 + deep)),
+                9 => block.push(Ok(0x50)),
+                10 => block.push(Ok(0x15)),
+                _ => block.push(Ok(0x5f)),
+            }
+        }
+        // Only computed jumps lead to the copied blocks.
+        match rng.below(8) {
+            0..=2 => block.push(Ok(0x56)),
+            3 => block.push(Ok(0x57)),
+            4 | 5 if at < copied => block.extend([Err(rng.below(copied)), Ok(0x57)]),
+            6 if at < copied => block.extend([Err(rng.below(copied)), Ok(0x56)]),
+            _ => {}
+        }
+        if at + 1 == copied {
+            block.push(Ok(0x00));
+        }
+        blocks.push(block);
+    }
+    let size = |block: &[Result<u8, usize>]| {
+        let sizes = block.iter().map(|part| if part.is_ok() { 1 } else { 3 });
+        sizes.sum::<usize>()
+    };
+    // PUSH1 length; PUSH2 start; PUSH0; CODECOPY
+    let mut starts = vec![7];
+    for block in &blocks {
+        starts.push(starts.last().unwrap() + size(block));
+    }
+    let start = starts[copied];
+    let mut code = vec![0x60, (starts[BLOCKS] - start) as u8, 0x61];
+    code.extend([(start >> 8) as u8, start as u8, 0x5f, 0x39]);
+    for part in blocks.concat() {
+        match part {
+            Ok(byte) => code.push(byte),
+            Err(block) => code.extend([0x61, (starts[block] >> 8) as u8, starts[block] as u8]),
+        }
+    }
+    (code, start)
+}
+
+#[test]
+fn copied_code_that_random_jumps_get_to_is_kept() {
+    let mut rng = Rng::new(30);
+    let (mut runs, mut left_out) = (0, 0);
+    for _ in 0..5_000 {
+        let (code, start) = stack_program(&mut rng);
+        let insns = disassemble(&code);
+        let kept = runnable_cfg(&insns, &ControlFlowGraph::build(&insns));
+        let jumpdests = insns.iter().filter(|insn| insn.opcode.byte == 0x5b);
+        let words = jumpdests.map(|insn| insn.pc as u64).chain([0, 1]);
+        let mut ran = BTreeSet::new();
+        for word in words {
+            for value in [0, 1] {
+                let call = Call {
+                    code: &code,
+                    input: &Word::from(word).bytes(),
+                    value: Word::from(value),
+                    caller: Word::MAX,
+                    pool: &[],
+                };
+                ran.extend(run(&call, &mut Rng::new(0), 200));
+            }
+        }
+        for &pc in &ran {
+            assert!(
+                pc >= code.len() || kept.block_containing_pc(pc).is_some(),
+                "{pc} runs in {}",
+                hex::encode(&code)
+            );
+        }
+        runs += usize::from(ran.iter().any(|&pc| pc >= start && pc < code.len()));
+        left_out += usize::from(kept.block_containing_pc(start).is_none());
+    }
+    // Both happen often enough for this to mean something.
+    assert!(runs > 200 && left_out > 2_000, "{runs} {left_out}");
+}

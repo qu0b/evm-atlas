@@ -324,6 +324,39 @@ fn copied_code_is_kept_if_the_target_of_a_jump_is_unknown() {
         ("over a call and a constant", "5f5f35600e6010565b565b56"),
         // PUSH1 11; PUSH1 13; JUMP; JUMPDEST; JUMP; JUMPDEST; PUSH0; CALLDATALOAD; SWAP1; JUMP
         ("the result of a function", "600b600d565b565b5f359056"),
+        // `ARG` is PUSH0; CALLDATALOAD, and `&x` pushes the address of the JUMPDEST `x:`.
+        // ARG; CALLVALUE; &x; JUMPI; POP; &end; x: JUMP; end: STOP
+        (
+            "on one path, and a constant on the other",
+            "5f3534600f575060115b565b00",
+        ),
+        // ARG; &end; CALLVALUE; &x; JUMPI; POP; DUP1; x: JUMP; end: STOP
+        ("the other way round", "5f3560123460105750805b565b00"),
+        // ARG; &back; &end; &f; JUMP; f: POP; JUMP; back: JUMP; end: STOP
+        (
+            "below an argument that is a constant",
+            "5f3560126014600f565b50565b565b00",
+        ),
+        // ARG; &end; CALLVALUE; DUP1; &x; JUMPI; STOP; x: &y; JUMPI; STOP; y: POP; JUMP; end: STOP
+        (
+            "behind a test that holds",
+            "5f3560183480601057005b601557005b50565b00",
+        ),
+        // ARG; &end; &f; JUMP; f: CALLVALUE; &r; JUMPI; &r; &f; JUMP; r: JUMP; end: JUMP
+        (
+            "below a function that calls itself",
+            "5f356019600d565b346017576017600d565b565b56",
+        ),
+        // ARG; &end; CALLVALUE; ISZERO; DUP1; &x; JUMPI; STOP; x: &y; JUMPI; STOP; y: POP; JUMP; end: STOP
+        (
+            "behind a test that holds, negated",
+            "5f356019341580601157005b601657005b50565b00",
+        ),
+        // ARG; PUSH9 2^64; n: &y; JUMPI; STOP; y: JUMP
+        (
+            "behind a number with 64 zero bits",
+            "5f35680100000000000000005b601757005b56",
+        ),
         ("CALLDATACOPY; MLOAD", "60205f5f375f5156"),
         ("MSTORE; MLOAD", "5f355f525f5156"),
         ("MSTORE; MCOPY; MLOAD", "5f35602052602060205f5e5f5156"),
@@ -334,7 +367,7 @@ fn copied_code_is_kept_if_the_target_of_a_jump_is_unknown() {
         );
     }
     type Jump = fn(u8) -> String;
-    let jumps: [(&str, Jump); 6] = [
+    let jumps: [(&str, Jump); 11] = [
         ("MSTORE; MLOAD", |to| format!("60{to:02x}60205260205156")),
         ("MSTORE8; MLOAD", |to| {
             format!("5f5f5260{to:02x}601f535f5156")
@@ -348,6 +381,25 @@ fn copied_code_is_kept_if_the_target_of_a_jump_is_unknown() {
         }),
         ("ADD in the next block", |to| {
             format!("60{:02x}5b60070156", to.wrapping_sub(7))
+        }),
+        // The low bits of these results depend on the high bits of an operand: (2^64 * to) >> 64, ...
+        ("SHR of a large number", |to| {
+            format!("68{to:02x}{:016x}60401c56", 0)
+        }),
+        ("DIV by a large number", |to| {
+            format!("6801{:016x}68{to:02x}{:016x}0456", 0, 0)
+        }),
+        // (2^64 + n) % 251, where 2^64 % 251 is 20
+        ("MOD of a large number", |to| {
+            format!("60fb6801{:016x}0656", to + 231)
+        }),
+        // to + (1 << 2^64)
+        ("SHL by a large number", |to| {
+            format!("60{to:02x}60016801{:016x}1b0156", 0)
+        }),
+        // to + 2 ** 2^64
+        ("EXP by a large number", |to| {
+            format!("60{to:02x}6801{:016x}60020a0156", 0)
         }),
         // CODECOPY(30, 21, 2); MLOAD(0); AND; JUMP; INVALID; and the table with one entry, as in Vyper
         ("from a table", |to| {
@@ -437,6 +489,50 @@ fn compiled_forms_of_jumps_do_not_land_in_copied_data() {
     }
     for (name, jump) in known {
         assert!(!jump_to_copied_code_is_reported(stored(jump), 0), "{name}");
+    }
+    // PUSH5 0x7700000000 | to; [JUMPDEST;] PUSH0; SSTORE; PUSH0; SLOAD; PUSH2 0xffff; AND; JUMP. In a pointer,
+    // solc puts the address in the creation code above the one in the runtime code.
+    for next in ["", "5b"] {
+        let jump = |to: u8| format!("6477000000{to:02x}{next}5f555f5461ffff1656");
+        assert!(jump_to_copied_code_is_reported(jump, 0));
+        assert!(!jump_to_copied_code_is_reported(jump, 1));
+    }
+    // CALLVALUE; PUSH1 15; JUMPI; PUSH1 to; PUSH0; SSTORE; STOP; JUMPDEST; PUSH0; SLOAD; JUMP. One call stores it, and
+    // another one jumps there.
+    let jump = |to: u8| format!("34600f5760{to:02x}5f55005b5f5456");
+    assert!(jump_to_copied_code_is_reported(jump, 0));
+    assert!(!jump_to_copied_code_is_reported(jump, 1));
+}
+
+/// Here the caller's word lies below the target of each jump, and only paths that cannot run get to it.
+#[test]
+fn paths_that_cannot_run_do_not_land_in_copied_data() {
+    for (name, program) in [
+        // ARG; &end; CALLVALUE; DUP1; &x; JUMPI; DUP1; x: ISZERO; &y; JUMPI; JUMP; y: POP; JUMP; end: STOP
+        (
+            "a value is tested twice, as after a `try`",
+            "5f3560193480601057805b15601657565b50565b00",
+        ),
+        // ARG; &end; CALLVALUE; ISZERO; DUP1; &x; JUMPI; DUP1; x: ISZERO; &y; JUMPI; JUMP; y: POP; JUMP; end: STOP
+        (
+            "the value is negated before both tests",
+            "5f35601a341580601157805b15601757565b50565b00",
+        ),
+        // ARG; &end; CALLVALUE; DUP1; ISZERO; &x; JUMPI; PUSH0; SWAP1; x: &y; JUMPI; JUMP; y: POP; JUMP; end: STOP
+        (
+            "the first test negates it",
+            "5f35601a3480156012575f905b601757565b50565b00",
+        ),
+        // ARG; &end; &f; JUMP; f: CALLVALUE; &r; JUMPI; &r; &f; JUMP; r: JUMP; end: STOP
+        (
+            "a function calls itself",
+            "5f356019600d565b346017576017600d565b565b00",
+        ),
+    ] {
+        assert!(
+            !jump_to_copied_code_is_reported(|_| program.into(), 0),
+            "{name}"
+        );
     }
 }
 
@@ -1084,6 +1180,22 @@ fn hostile_code_of_maximum_size_is_fast() {
             &[0x00; 24_576 - 7 - 500 * 22 - 14],
             &[0x60, 0x00, 0x5b, 0x33, 0xff],
             &[0x00; 9],
+        ]
+        .concat(),
+        // CODECOPY(0, 0x5ff0, 5). 1500 times a loop that pushes its own address, and one that pops:
+        // a: JUMPDEST; PUSH2 a; CALLVALUE; PUSH2 a; JUMPI; b: JUMPDEST; POP; CALLVALUE; PUSH2 b; JUMPI
+        [
+            hex::decode("6005615ff05f39").unwrap(),
+            (0..1500)
+                .flat_map(|i| {
+                    let (a, b) = (7 + 16 * i, 16 + 16 * i);
+                    let loops = format!("5b61{a:04x}3461{a:04x}575b503461{b:04x}57");
+                    hex::decode(loops).unwrap()
+                })
+                .collect(),
+            vec![0x00; 0x5ff0 - 7 - 1500 * 16],
+            vec![0x60, 0x00, 0x5b, 0x33, 0xff],
+            vec![0x00; 11],
         ]
         .concat(),
     ];
