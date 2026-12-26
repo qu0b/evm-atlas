@@ -1950,14 +1950,17 @@ impl Program<'_> {
         work.insert((0, (0, Vec::new(), 0)));
         let mut reached = HashSet::from([0]);
         let mut entries = self.entries.iter();
+        let mut is_dispatcher = true;
+        let mut called = false;
         loop {
             let Some((_, context)) = work.pop_first() else {
                 let Some(&pc) = entries.find(|pc| !reached.contains(*pc)) else {
                     return;
                 };
-                // Calls before the jump table are not known here.
+                // This is behind one of the jumps that could not be followed from the start.
+                is_dispatcher = false;
                 let machine = Machine {
-                    called: true,
+                    called,
                     ..Machine::default()
                 };
                 states.insert((pc, Vec::new(), 0), (machine, 0));
@@ -2004,7 +2007,9 @@ impl Program<'_> {
                             narrowed = terms.narrowed_if_zero(condition);
                         }
                         if holds != Some(false) {
-                            let targets = terms.one_of(target).unwrap_or_default();
+                            let targets = terms.one_of(target);
+                            called |= is_dispatcher && targets.is_none() && machine.called;
+                            let targets = targets.unwrap_or_default();
                             let targets = targets.intersection(&terms.targets);
                             next.extend(targets.map(|&pc| pc as usize));
                         }
@@ -2491,6 +2496,57 @@ mod tests {
 
     fn terms() -> Terms {
         Terms::new(0..4, BTreeSet::new(), false)
+    }
+
+    /// Behind a jump table that is not followed, a call was made if one was made in front of the table.
+    #[test]
+    fn functions_that_are_not_reached_run_after_the_dispatcher() {
+        // Seven zeros, `op`, and POP. Jumps to an address in the calldata, or behind the next `len` bytes.
+        let act = |op: u8| [&[0x5f; 7][..], &[op, 0x50]].concat();
+        let table = || vec![0x5f, 0x35, 0x56];
+        // JUMPDEST, RETURNDATASIZE, SLOAD, POP, STOP
+        let entry = [0x5b, 0x3d, 0x54, 0x50, 0x00];
+        let reads_slot = |code: &[&[u8]], entries: &[usize]| {
+            let start = |part: usize| 5 + code[..part].iter().map(|part| part.len()).sum::<usize>();
+            let bytes = contract(&code.concat());
+            let insns = disassemble(&bytes);
+            let cfg = ControlFlowGraph::build(&insns);
+            let program = Program {
+                code: &bytes,
+                insns: &insns,
+                cfg: &cfg,
+                checks: HashSet::new(),
+                entries: entries.iter().map(|&part| start(part)).collect(),
+            };
+            let targets = cfg.valid_jumpdests.iter().map(|&pc| pc as u64).collect();
+            let mut terms = Terms::new(0..4, targets, false);
+            program.run(&mut terms, &mut { MAX_WORK });
+            !terms.evidence.is_empty()
+        };
+        for (op, is_call) in [(0xf1, true), (0xf0, true), (0x14, false)] {
+            assert_eq!(
+                reads_slot(&[&act(op), &table(), &entry], &[2]),
+                !is_call,
+                "{op:x}"
+            );
+            // One of two ways to the table has the call: CALLER PUSH1 PC JUMPI, then a JUMPDEST.
+            let past = [0x33, 0x60, 5 + 4 + 9, 0x57];
+            let table_there = [&[0x5b][..], &table()].concat();
+            assert_eq!(
+                reads_slot(&[&past, &act(op), &table_there, &entry], &[3]),
+                !is_call,
+                "{op:x}"
+            );
+            // Another function that has the call, reached from the start or by its entry.
+            let function = [&[0x5b][..], &act(op), &[0x00]].concat();
+            let past = [0x33, 0x60, 5 + 4 + 3, 0x57];
+            assert!(reads_slot(&[&past, &table(), &function, &entry], &[3]));
+            // The same with a jump that is followed, to a JUMPDEST and STOP.
+            let function = [&[0x5b][..], &act(op), &[0x60, 25, 0x56, 0x5b, 0x00]].concat();
+            assert!(reads_slot(&[&past, &table(), &function, &entry], &[3]));
+            let function = [&[0x5b][..], &act(op), &table()].concat();
+            assert!(reads_slot(&[&table(), &function, &entry], &[1, 2]));
+        }
     }
 
     /// Looking for the old value of a slot in a new one stops at a limit, and then assumes the worst.

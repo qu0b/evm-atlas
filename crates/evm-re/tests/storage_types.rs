@@ -728,13 +728,14 @@ fn the_size_of_returned_data_can_be_a_slot() {
     }
 }
 
-/// A function that is only known from the report can have a call before it.
+/// A function that is only known from the report runs after the code in front of the jump table, so
+/// `RETURNDATASIZE` is zero there unless that code makes a call.
 #[test]
-fn what_ran_before_a_jump_table_is_not_known() {
-    let found = |zero: &str| {
+fn a_call_before_a_jump_table_counts_for_the_functions_behind_it() {
+    let found = |before: &str, zero: &str| {
         let code = |test: &str| {
             asm(&format!(
-                "6080 6040 52 5f54 50 5f35 60e0 1c 63aabbccdd {test} 5f5ffd f: {zero} 54 {ADDRESS} 16 {USE} 00"
+                "6080 6040 52 5f54 50 {before} 5f35 60e0 1c 63aabbccdd {test} 5f5ffd f: {zero} 54 {ADDRESS} 16 {USE} 00"
             ))
         };
         let analysis = analyze_bytecode(&code("14 @f 57")).0;
@@ -747,8 +748,18 @@ fn what_ran_before_a_jump_table_is_not_known() {
         ))
         .join(" ")
     };
-    assert_eq!(found("5f"), "address internal slot_0;");
-    assert_eq!(found("3d"), "uint256 internal slot_0;");
+    let call = "5f 5f 5f 5f 5f 33 5a f1 50";
+    let no_call = "5f 5f 5f 5f 5f 33 5a 50 50 50 50 50 50 50";
+    for (before, zero, expected) in [
+        ("", "5f", "address"),
+        ("", "3d", "address"),
+        (no_call, "3d", "address"),
+        (call, "5f", "address"),
+        (call, "3d", "uint256"),
+    ] {
+        let expected = format!("{expected} internal slot_0;");
+        assert_eq!(found(before, zero), expected, "{before} | {zero}");
+    }
 }
 
 /// `lt(0, x)` is how Solar loads a `bool`. For solc it compares a number. `byte(11, w)` is byte 20 from the
