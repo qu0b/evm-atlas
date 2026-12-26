@@ -36,9 +36,10 @@ impl Effort {
         self.steps += instructions;
     }
 
-    /// Entering a block that is known already takes about as long as this many instructions.
+    /// One of the many blocks that a jump through a table enters. Each may make a state of its own, which
+    /// stays in memory, so it counts as one here already.
     fn add_successor(&mut self) {
-        self.steps += 16;
+        self.steps += MAX_STEPS_PER_STATE;
     }
 
     /// In states. One with more instructions than allowed counts as several.
