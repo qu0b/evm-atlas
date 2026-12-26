@@ -162,8 +162,8 @@ enum Source {
     Address,
     /// Zero or one.
     Bool,
-    /// Whether this word of the calldata, or of what a call returned, is above the largest value of this many bytes, or of a `bool` if
-    /// it is none.
+    /// Whether this word of the calldata, or of what a call returned, is above the largest value of this many
+    /// bytes, or of a `bool` if it is none.
     Above(Term, u8),
     /// A number that was sign-extended from this many bytes.
     Signed(u8),
