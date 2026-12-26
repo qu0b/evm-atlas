@@ -157,7 +157,7 @@ pub(crate) fn write_functions(
         );
     }
     let (mut loads, mut panics) = (false, false);
-    let (mut asks, mut asks_contract) = (false, false);
+    let mut asks = [false; 4];
     for row in rows {
         let func = row.func;
         let mut params: Vec<String> = row.sig.as_ref().map_or_else(Vec::new, |sig| {
@@ -201,8 +201,12 @@ pub(crate) fn write_functions(
         }
         loads |= body.as_ref().is_some_and(|body| body.loads);
         panics |= body.as_ref().is_some_and(|body| body.panics);
-        asks |= body.as_ref().is_some_and(|body| body.asks);
-        asks_contract |= body.as_ref().is_some_and(|body| body.asks_contract);
+        for (asks, needed) in asks
+            .iter_mut()
+            .zip(body.as_ref().map_or([false; 4], |body| body.asks))
+        {
+            *asks |= needed;
+        }
         let text = body.map_or_else(String::new, |body| format!(" {}", body.text));
         let alts = if row.alts.is_empty() {
             String::new()
@@ -228,9 +232,7 @@ pub(crate) fn write_functions(
         if panics {
             let _ = writeln!(out, "{}", bodies.panic());
         }
-        if asks {
-            let _ = writeln!(out, "{}", bodies.asker(asks_contract));
-        }
+        out.push_str(&bodies.askers(asks));
     }
 }
 

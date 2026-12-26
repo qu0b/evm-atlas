@@ -54,8 +54,8 @@ pub(super) enum Source {
     Gas(u32),
     /// The size of the code at an address.
     CodeSize(Term),
-    /// The word that this one of [`Sources::calls`] returns, and the size of the data that it fails with.
-    Returned(u32),
+    /// A word that this one of [`Sources::calls`] returns, and the size of the data that it fails with.
+    Returned(u32, u32),
     FailureSize(u32),
     /// Anything else, with a number of its own, and whether it is zero or one.
     Other(u32, bool),
@@ -83,12 +83,13 @@ pub(super) struct Run {
     pub(super) source: Source,
 }
 
-/// A `STATICCALL` that returns one word. No state changes while a function runs that has no effect, so the
+/// A `STATICCALL` that has to return some words. No state changes while a function runs that has no effect, so the
 /// same call always gives the same.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Request {
     pub(super) target: Bytes,
     pub(super) data: Vec<Byte>,
+    pub(super) words: usize,
 }
 
 pub(super) fn literal(word: Word) -> Bytes {
@@ -159,6 +160,26 @@ impl Sources {
         }) as u32
     }
 
+    /// The first `len` bytes that a call returns. Those behind the words that it has to return are not known.
+    fn returned(&mut self, outcome: &Outcome, len: usize) -> Vec<Byte> {
+        let words = match outcome {
+            Outcome::Words(call, _) => self.called(*call).words,
+            _ => 0,
+        };
+        let mut data = Vec::new();
+        for word in 0..len.div_ceil(32) {
+            let word = match outcome {
+                Outcome::Words(call, _) if word < words => {
+                    self.word(Source::Returned(*call, word as u32), 32)
+                }
+                _ => self.other(false),
+            };
+            data.extend(word.iter().rev());
+        }
+        data.truncate(len);
+        data
+    }
+
     pub(super) fn called(&self, call: u32) -> &Request {
         &self.calls[call as usize]
     }
@@ -180,8 +201,8 @@ impl Sources {
         let depth = match source {
             Source::Load(a) | Source::Data(a) | Source::Behind(a, _) => 1 + self.depth(a),
             Source::IsZero(a) | Source::IsNotZero(a) | Source::CodeSize(a) => 1 + self.depth(a),
-            Source::Returned(call) | Source::FailureSize(call) => {
-                let Request { target, data } = self.called(call);
+            Source::Returned(call, _) | Source::FailureSize(call) => {
+                let Request { target, data, .. } = self.called(call);
                 1 + self.depth_of(target).max(self.depth_of(data))
             }
             Source::Hash(a, b)
@@ -636,8 +657,8 @@ pub(super) enum End {
     Revert(Vec<Byte>),
     /// A word that is zero or one, the end if it is one, and the end if it is zero.
     Either(Box<(Bytes, [End; 2])>),
-    /// This one of [`Sources::calls`] is made. If it fails, its data is passed on, and without a whole word
-    /// the end is a `REVERT` without data. Otherwise this is the end.
+    /// This one of [`Sources::calls`] is made. If it fails, its data is passed on, and if it returns fewer
+    /// words the end is a `REVERT` without data. Otherwise this is the end.
     Called(u32, Box<End>),
     /// `REVERT` with the data that a call failed with.
     Forwarded(u32),
@@ -648,8 +669,8 @@ pub(super) enum End {
 enum Outcome {
     #[default]
     Nothing,
-    /// So many bytes, of which the first word is [`Source::Returned`].
-    Word(u32, usize),
+    /// So many bytes, which start with the words that the call has to return.
+    Words(u32, usize),
     /// So many bytes that are not known.
     Short(usize),
     Failed(u32),
@@ -875,7 +896,7 @@ impl Program<'_> {
                 }
                 0x3d => match *outcome {
                     Outcome::Nothing => literal(Word::ZERO),
-                    Outcome::Word(_, len) | Outcome::Short(len) => literal(Word::new(len as u128)),
+                    Outcome::Words(_, len) | Outcome::Short(len) => literal(Word::new(len as u128)),
                     Outcome::Failed(call) | Outcome::Copied(call, _) => {
                         sources.word(Source::FailureSize(call), 32)
                     }
@@ -888,22 +909,13 @@ impl Program<'_> {
                             }
                             *outcome = Outcome::Copied(call, small(a)?);
                         }
-                        Outcome::Word(_, len) | Outcome::Short(len) => {
+                        Outcome::Words(_, len) | Outcome::Short(len) => {
                             let (from, count) = (small(b)?, small(c)?);
                             // Reading more than there is fails, and all gas is lost.
-                            if from.checked_add(count)? > len {
-                                return None;
-                            }
+                            let end = from.checked_add(count).filter(|&end| end <= len)?;
                             let to = room(a, count)?;
-                            let word = match *outcome {
-                                Outcome::Word(call, _) => sources.word(Source::Returned(call), 32),
-                                _ => sources.other(false),
-                            };
-                            let rest = sources.other(false);
-                            for i in 0..count {
-                                let byte = word.iter().rev().nth(from + i);
-                                memory[to + i] = *byte.unwrap_or(&rest[0]);
-                            }
+                            let data = sources.returned(outcome, end);
+                            memory[to..to + count].copy_from_slice(&data[from..]);
                         }
                         _ => return None,
                     }
@@ -916,48 +928,46 @@ impl Program<'_> {
                 0xfa => {
                     let is_all_gas = (sources.run(a))
                         .is_some_and(|run| run.len == 32 && matches!(run.source, Source::Gas(_)));
-                    if !is_all_gas || small(f)? != 32 {
+                    let size = small(f)?;
+                    if !is_all_gas || !size.is_multiple_of(32) {
                         return None;
                     }
                     let len = small(d)?;
                     let from = room(c, len)?;
-                    let to = room(e, 32)?;
-                    let data = memory[from..from + len].to_vec();
-                    let target = address(b);
-                    let call_number = sources.call(Request { target, data });
+                    let to = room(e, size)?;
+                    let request = Request {
+                        target: address(b),
+                        data: memory[from..from + len].to_vec(),
+                        words: size / 32,
+                    };
+                    let asked = sources.call(request);
                     *forks = forks.checked_sub(1)?;
                     *budget =
-                        budget.checked_sub(4 * (path.stack.len() + path.memory.len() / 32))?;
-                    // The bytes that come back are in memory also if the call fails.
+                        budget.checked_sub(5 * (path.stack.len() + path.memory.len() / 32))?;
                     let mut after = |sources: &mut Sources, outcome, flag, written: usize| {
                         let mut path = path.clone();
-                        let word = match outcome {
-                            Outcome::Word(call, _) => sources.word(Source::Returned(call), 32),
-                            _ => sources.other(false),
-                        };
-                        for (to, byte) in path.memory[to..]
-                            .iter_mut()
-                            .zip(word.iter().rev().take(written))
-                        {
-                            *to = *byte;
-                        }
+                        let data = sources.returned(&outcome, written);
+                        path.memory[to..to + written].copy_from_slice(&data);
                         path.outcome = outcome;
                         path.stack.push(literal(flag));
                         self.go_on(path, call, sources, budget, forks)
                     };
-                    let failed = after(sources, Outcome::Failed(call_number), Word::ZERO, 32)?;
-                    if failed != End::Forwarded(call_number) {
+                    // The data is in memory also if the call fails.
+                    let failed = after(sources, Outcome::Failed(asked), Word::ZERO, size)?;
+                    if failed != End::Forwarded(asked) {
                         return None;
                     }
-                    for len in [0, 31] {
+                    let mut short = vec![0, size.saturating_sub(32), size.saturating_sub(1)];
+                    short.dedup();
+                    for len in short.into_iter().filter(|&len| len < size) {
                         let short = after(sources, Outcome::Short(len), Word::ONE, len)?;
                         if short != End::Revert(Vec::new()) {
                             return None;
                         }
                     }
-                    let len = 32 + call.behind;
-                    let end = after(sources, Outcome::Word(call_number, len), Word::ONE, 32)?;
-                    return Some(End::Called(call_number, Box::new(end)));
+                    let outcome = Outcome::Words(asked, size + call.behind);
+                    let end = after(sources, outcome, Word::ONE, size)?;
+                    return Some(End::Called(asked, Box::new(end)));
                 }
                 0x30 | 0x33 => sources.word(Source::Environment(op.byte), 20),
                 0x42 | 0x43 | 0x46 => sources.word(Source::Environment(op.byte), 32),

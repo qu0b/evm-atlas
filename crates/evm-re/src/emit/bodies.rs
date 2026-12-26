@@ -92,9 +92,8 @@ pub(super) struct Bodies<'a> {
     loader: String,
     /// The name of the function that fails like a check of solc, which nothing else has either.
     panic: String,
-    /// The names of the functions that ask another contract, without and with a check that it has code.
-    ask: String,
-    ask_contract: String,
+    /// The names of the functions that ask another contract, in the order of [`Speller::asks`].
+    ask: [String; 4],
     /// The signatures that are known, by selector.
     signatures: &'a BTreeMap<String, Vec<String>>,
     budget: usize,
@@ -109,9 +108,8 @@ pub(super) struct Body {
     pub(super) loads: bool,
     /// Whether it needs [`Bodies::panic`].
     pub(super) panics: bool,
-    /// Whether it needs [`Bodies::asker`], and the check for code.
-    pub(super) asks: bool,
-    pub(super) asks_contract: bool,
+    /// Which functions of [`Bodies::askers`] it needs.
+    pub(super) asks: [bool; 4],
     /// The types of the results, if they were not known and the body shows them.
     pub(super) returns: Option<Vec<AbiType>>,
 }
@@ -173,16 +171,16 @@ struct Speller<'a> {
     is_solc: bool,
     loader: &'a str,
     panic: &'a str,
-    ask: &'a str,
-    ask_contract: &'a str,
+    ask: &'a [String; 4],
     signatures: &'a BTreeMap<String, Vec<String>>,
     sources: Sources,
     uses_state: bool,
     uses_arguments: bool,
     uses_loader: bool,
     uses_panic: bool,
-    uses_ask: bool,
-    uses_ask_contract: bool,
+    /// Which functions are used to ask another contract: for one word or for a number of them, and without
+    /// or with a check that it has code.
+    asks: [bool; 4],
     /// Calls whose results have a name where the expression is that is written now, and the number of words
     /// that waited on the stack before each.
     answers: Vec<(u32, usize)>,
@@ -236,8 +234,7 @@ impl<'a> Bodies<'a> {
             is_solc: super::returns::is_solc(code, analysis),
             loader: unique("_load"),
             panic: unique("_panic"),
-            ask: unique("_ask"),
-            ask_contract: unique("_askContract"),
+            ask: ["_ask", "_askMany", "_askContract", "_askContractMany"].map(unique),
             signatures,
             budget: MAX_CONTRACT_WORK,
         }
@@ -261,22 +258,37 @@ impl<'a> Bodies<'a> {
         )
     }
 
-    /// The functions that bodies ask other contracts with. The second one is only there if it is needed.
-    pub(super) fn asker(&self, checks_code: bool) -> String {
-        let ask = format!(
-            "    /// The word that `target` answers `data` with. Fails as the call does, or without data if the answer is shorter.
-    function {}(address target, bytes memory data) private view returns (uint256 word) {{ assembly {{ if iszero(staticcall(gas(), target, add(data, 32), mload(data), 0, 32)) {{ returndatacopy(0, 0, returndatasize()) revert(0, returndatasize()) }} if lt(returndatasize(), 32) {{ revert(0, 0) }} word := mload(0) }} }}",
-            self.ask
-        );
-        if !checks_code {
-            return ask;
-        }
-        format!(
-            "{ask}
-    /// The same, but fails if `target` has no code.
-    function {}(address target, bytes memory data) private view returns (uint256) {{ assembly {{ if iszero(extcodesize(target)) {{ revert(0, 0) }} }} return {}(target, data); }}",
-            self.ask_contract, self.ask
-        )
+    /// The functions that bodies ask other contracts with, as far as they are needed.
+    pub(super) fn askers(&self, asks: [bool; 4]) -> String {
+        let [ask, ask_many, ask_contract, ask_contract_many] = &self.ask;
+        let bubble = "{ returndatacopy(0, 0, returndatasize()) revert(0, returndatasize()) }";
+        let parts = [
+            format!(
+                "    /// The word that `target` answers `data` with. Fails as the call does, or without data if the answer is shorter.
+    function {ask}(address target, bytes memory data) private view returns (uint256 word) {{ assembly {{ if iszero(staticcall(gas(), target, add(data, 32), mload(data), 0, 32)) {bubble} if lt(returndatasize(), 32) {{ revert(0, 0) }} word := mload(0) }} }}
+"
+            ),
+            format!(
+                "    /// The first `count` words that `target` answers `data` with. Fails like `{ask}`.
+    function {ask_many}(address target, bytes memory data, uint256 count) private view returns (uint256[] memory words) {{ words = new uint256[](count); assembly {{ if iszero(staticcall(gas(), target, add(data, 32), mload(data), 0, 0)) {bubble} if lt(returndatasize(), mul(count, 32)) {{ revert(0, 0) }} returndatacopy(add(words, 32), 0, mul(count, 32)) }} }}
+"
+            ),
+            format!(
+                "    /// The same as `{ask}`, but fails if `target` has no code.
+    function {ask_contract}(address target, bytes memory data) private view returns (uint256) {{ assembly {{ if iszero(extcodesize(target)) {{ revert(0, 0) }} }} return {ask}(target, data); }}
+"
+            ),
+            format!(
+                "    /// The same as `{ask_many}`, but fails if `target` has no code.
+    function {ask_contract_many}(address target, bytes memory data, uint256 count) private view returns (uint256[] memory) {{ assembly {{ if iszero(extcodesize(target)) {{ revert(0, 0) }} }} return {ask_many}(target, data, count); }}
+"
+            ),
+        ];
+        let is_needed = [asks[0] || asks[2], asks[1] || asks[3], asks[2], asks[3]];
+        let needed = parts.into_iter().zip(is_needed);
+        needed
+            .filter_map(|(part, is_needed)| is_needed.then_some(part))
+            .collect()
     }
 
     /// The body of `function`, if it is understood. `params` are its parameters if its signature is
@@ -288,23 +300,20 @@ impl<'a> Bodies<'a> {
         returns: Option<&[Option<AbiType>]>,
     ) -> Option<Body> {
         let errors = std::mem::take(&mut self.errors);
-        let names = [
-            &mut self.loader,
-            &mut self.panic,
-            &mut self.ask,
-            &mut self.ask_contract,
-        ]
-        .map(std::mem::take);
-        let body = self.body_with(&errors, &names, function, params, returns);
+        let names = [&mut self.loader, &mut self.panic].map(std::mem::take);
+        let ask = std::mem::take(&mut self.ask);
+        let body = self.body_with(&errors, &names, &ask, function, params, returns);
         self.errors = errors;
-        [self.loader, self.panic, self.ask, self.ask_contract] = names;
+        [self.loader, self.panic] = names;
+        self.ask = ask;
         body
     }
 
     fn body_with(
         &mut self,
         errors: &BTreeMap<[u8; 4], &ParsedSig>,
-        [loader, panic, ask, ask_contract]: &[String; 4],
+        [loader, panic]: &[String; 2],
+        ask: &[String; 4],
         function: &FunctionEntry,
         params: Option<&[AbiType]>,
         returns: Option<&[Option<AbiType>]>,
@@ -317,15 +326,13 @@ impl<'a> Bodies<'a> {
             loader,
             panic,
             ask,
-            ask_contract,
             signatures: self.signatures,
             sources: Sources::default(),
             uses_state: false,
             uses_arguments: false,
             uses_loader: false,
             uses_panic: false,
-            uses_ask: false,
-            uses_ask_contract: false,
+            asks: [false; 4],
             answers: Vec::new(),
             can_wrap: false,
             is_checked: true,
@@ -380,7 +387,7 @@ impl<'a> Bodies<'a> {
             [true, false].into_iter().find_map(|is_checked| {
                 (speller.uses_state, speller.uses_arguments) = state;
                 (speller.uses_loader, speller.uses_panic) = (false, false);
-                (speller.uses_ask, speller.uses_ask_contract) = (false, false);
+                speller.asks = [false; 4];
                 speller.answers.clear();
                 (speller.reach, speller.waiting) = (0, 0);
                 (speller.is_checked, speller.can_wrap) = (is_checked, false);
@@ -413,8 +420,7 @@ impl<'a> Bodies<'a> {
             names_results: returns.len() > MAX_RETURNED_AT_ONCE,
             loads: speller.uses_loader,
             panics: speller.uses_panic,
-            asks: speller.uses_ask,
-            asks_contract: speller.uses_ask_contract,
+            asks: speller.asks,
             returns: found,
         })
     }
@@ -862,23 +868,25 @@ impl<'a> Speller<'a> {
         if self.answers.iter().any(|(known, _)| *known == call) {
             return self.pending.is_empty().then(|| rest(self))?;
         }
-        let Request { target, data } = self.sources.called(call).clone();
+        let Request {
+            target,
+            data,
+            words,
+        } = self.sources.called(call).clone();
+        let function = 2 * usize::from(checks_code) + usize::from(words != 1);
         let statement = self.checked(|speller| {
-            let ask = if checks_code {
-                speller.ask_contract
-            } else {
-                speller.ask
-            };
-            let data = speller.asked_data(&data)?;
             let target = speller.inside(RETURN, |speller| speller.spell(&target, "address"))?;
-            let number = speller.answers.len();
-            Some(format!(
-                "uint256 {ANSWER}{number} = {ask}({target}, {data});"
-            ))
+            let data = speller.asked_data(&data)?;
+            let answer = format!("{ANSWER}{}", speller.answers.len());
+            let ask = &speller.ask[function];
+            Some(match words {
+                1 => format!("uint256 {answer} = {ask}({target}, {data});"),
+                0 => format!("{ask}({target}, {data}, 0);"),
+                _ => format!("uint256[] memory {answer} = {ask}({target}, {data}, {words});"),
+            })
         })?;
         self.uses_state = true;
-        self.uses_ask = true;
-        self.uses_ask_contract |= checks_code;
+        self.asks[function] = true;
         self.answers.push((call, self.waiting));
         let ending = self.inside(1, rest);
         self.answers.pop();
@@ -1359,12 +1367,18 @@ impl<'a> Speller<'a> {
                 (run.at == 0 && run.from == 0 && run.len == if ty == "address" { 20 } else { 32 })
                     .then(|| (expression.to_string(), ty.to_string()))
             }
-            Source::Returned(call) => {
+            Source::Returned(call, word) => {
                 let number = (self.answers.iter()).position(|(known, _)| *known == call)?;
                 self.reach = self.reach.max(self.waiting - self.answers[number].1);
                 let waiting = CONSTANT * usize::from(run.from > 0);
                 self.reach += waiting;
-                part(run, format!("{ANSWER}{number}"))
+                part(
+                    run,
+                    match self.sources.called(call).words {
+                        1 => format!("{ANSWER}{number}"),
+                        _ => format!("{ANSWER}{number}[{word}]"),
+                    },
+                )
             }
             Source::Gas(_) | Source::CodeSize(_) | Source::FailureSize(_) => None,
             Source::Hash(..) | Source::Data(_) | Source::Behind(..) => None,
