@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+
 import pytest
 from test_abi_calls import (
     ENTRIES,
@@ -43,8 +47,8 @@ def word(value):
     return f"0x{value:064x}"
 
 
-def changed(name, left, right, storage):
-    found = other_storage([(7, name, f"{left:x}", f"{right:x}")], storage)
+def changed(name, left, right, storage, *read):
+    found = other_storage([(7, name, f"{left:x}", f"{right:x}", 1, *read)], storage)
     assert [rank for rank, *_ in found] == list(range(len(found)))
     assert {slot for _, slot, _ in found} <= {SLOT}
     words = {int(value, 16) for *_, value in found}
@@ -85,7 +89,7 @@ def test_an_equality_gets_the_other_side_and_values_that_fit_each_type():
     ],
 )
 def test_a_change_to_the_other_answer_is_the_best(name, left, right, best):
-    found = other_storage([(7, name, f"{left:x}", f"{right:x}", "4")], {SLOT: word(left)})
+    found = other_storage([(7, name, f"{left:x}", f"{right:x}", 1, ["4", 0])], {SLOT: word(left)})
     assert found[0] == (0, SLOT, word(best))
 
 
@@ -99,15 +103,35 @@ def test_only_the_bytes_of_the_value_change_in_a_shared_slot():
     assert changed("EQ", 0x99, 0x55, {SLOT: word(0x1234)}) == set()
     # A slot that is not empty does not hold a zero, whatever its upper bytes are.
     assert changed("EQ", 0, 0x55, {SLOT: word(0x1234)}) == set()
+    assert changed("EQ", 0, 0x55, {SLOT: word(0x1200)}) == set()
+
+
+def test_a_zero_is_replaced_where_the_code_took_it_from():
+    owner = int(OWNER, 16)
+
+    def taken(start, value, new, stored):
+        return changed("EQ", value, new, {SLOT: word(stored)}, ["4", start])
+
+    assert taken(1, 0, owner, 0) == {owner << 8}
+    assert taken(1, 0, owner, 0x01) == {owner << 8 | 0x01}
+    assert taken(0, 0, 0x55, 0x1200) == {0x1255}
+    assert taken(20, 0, 1, owner) == {1 << 160 | owner}
+    # Something else is there, or the value does not fit above.
+    assert taken(1, 0, 0x55, 0x1234) == set()
+    assert taken(1, 0, owner, 1 << 160) == set()
+    assert taken(13, 0, owner, 0) == set()
+    assert taken(12, 0, owner, 0) == {owner << 96}
+    # A value that is not zero shows itself where it is, whatever the code did before.
+    assert taken(3, 0x99, 0x55, 0x9900) == {0x5500}
 
 
 def test_slots_that_were_read_just_before_come_first():
     storage = {SLOT: ZERO, SECOND: ZERO}
     comparisons = [
-        (1, "ISZERO", "0", "0", "5"),
-        (2, "EQ", "0", "9", "4", "7"),
-        (3, "ISZERO", "0", "0"),
-        (2, "EQ", "0", "8"),
+        (1, "ISZERO", "0", "0", 1, ["5", 0]),
+        (2, "EQ", "0", "9", 1, ["4", 0], ["7", 0]),
+        (3, "ISZERO", "0", "0", 1),
+        (2, "EQ", "0", "8", 1),
     ]
     assert other_storage(comparisons, storage) == [
         (0, SECOND, word(1)),
@@ -119,9 +143,15 @@ def test_slots_that_were_read_just_before_come_first():
     ]
 
 
+def test_each_time_at_a_place_has_a_best_change():
+    same_code = [(6, "ISZERO", "0", "0", time, [slot, 0]) for time, slot in ((1, "4"), (2, "5"))]
+    found = other_storage(same_code, {SLOT: ZERO, SECOND: ZERO})
+    assert found == [(0, SLOT, word(1)), (0, SECOND, word(1))]
+
+
 def test_changes_are_limited():
     storage = {word(at): ZERO for at in range(99)}
-    assert len(other_storage([(7, "EQ", "0", "7")], storage)) == _MAX_CHANGES
+    assert len(other_storage([(7, "EQ", "0", "7", 1)], storage)) == _MAX_CHANGES
 
 
 def test_arguments_only_get_values_of_their_type():
@@ -132,7 +162,7 @@ def test_arguments_only_get_values_of_their_type():
 
     def found(name, left, right):
         results = []
-        for other in other_arguments([(7, name, f"{left:x}", f"{right:x}")], members, [data]):
+        for other in other_arguments([(7, name, f"{left:x}", f"{right:x}", 1)], members, [data]):
             assert other[:4] == data[:4] and len(other) == len(data)
             words = [int.from_bytes(other[at : at + 32], "big") for at in range(4, len(data), 32)]
             ((place, value),) = [
@@ -163,6 +193,71 @@ def test_conditions_are_found_in_the_syntax_tree():
     assert not has_condition(None)
 
 
+def run_tracer(steps, account="0x" + "ab" * 20):
+    """What the tracer returns for `(pc, opcode, stack..)`, with the top of the stack first."""
+    script = f"""
+      function toHex(address) {{ return address; }}
+      var tracer = {comparison_tracer(account)};
+      {json.dumps(steps)}.forEach(function(step) {{
+        tracer.step({{
+          op: {{ toString: function() {{ return step[1]; }} }},
+          getPC: function() {{ return step[0]; }},
+          contract: {{ getAddress: function() {{ return step.account || {account!r}; }} }},
+          stack: {{ peek: function(at) {{ return BigInt(step[2 + at]); }} }},
+        }}, null);
+      }});
+      console.log(JSON.stringify(tracer.result(null, null)));"""
+    done = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    return json.loads(done.stdout)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_the_tracer_says_where_values_come_from():
+    owner, sender = "0x99", "0x5e"
+    assert run_tracer(
+        [
+            (0, "PUSH1"),
+            (1, "SHR", "0xe0", "0x01"),  # the selector, in front of any read
+            (2, "EQ", "0x11", "0x11"),
+            (3, "SLOAD", "0x4"),
+            (4, "DIV", "0x9900", "0x100"),
+            (5, "EQ", owner, sender),
+            (6, "SLOAD", "0x5"),
+            (7, "SHR", "0xa0", "0x1"),
+            (8, "ISZERO", "0x0"),
+            (8, "SHR", "0x8", "0x1"),  # behind the comparison, so that it says nothing about it
+            (9, "JUMPI", "0x20", "0x1"),
+            (10, "ISZERO", "0x1"),
+            (11, "SLOAD", "0x6"),
+            (12, "DIV", "0x64", "0x3e8"),  # not a move
+            (13, "SHR", "0x3", "0x64"),
+            (14, "SHR", "0x100", "0x64"),
+            (15, "LT", "0x7", "0x8"),
+        ]
+    ) == [
+        [2, "EQ", "11", "11", 1],
+        [5, "EQ", "99", "5e", 1, ["4", 1]],
+        # The first one stays as it was when the code went on.
+        [8, "ISZERO", "0", "0", 1, ["4", 1], ["5", 20]],
+        [10, "ISZERO", "1", "0", 1],
+        [15, "LT", "7", "8", 1, ["6", 0]],
+    ]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_the_tracer_counts_how_often_a_call_was_at_a_place():
+    def helper(slot):
+        return [(5, "SLOAD", slot), (6, "ISZERO", "0x0"), (7, "JUMPI", "0x9", "0x1")]
+
+    twice = [(0, "PUSH1"), *helper("0x4"), *helper("0x5")]
+    first, second = [6, "ISZERO", "0", "0", 1, ["4", 0]], [6, "ISZERO", "0", "0", 2, ["5", 0]]
+    assert run_tracer(twice) == [first, second]
+    # The next call begins again, and finds nothing new.
+    assert run_tracer([*twice, *twice]) == [first, second]
+    loop = [(0, "PUSH1"), *(step for _ in range(50) for step in helper("0x4"))]
+    assert [item[4] for item in run_tracer(loop)] == [1, 2, 3, 4]
+
+
 def test_the_tracer_only_looks_at_one_account():
     tracer = comparison_tracer("0x" + "AB" * 20)
     assert "'0x" + "ab" * 20 + "'" in tracer
@@ -171,6 +266,12 @@ def test_the_tracer_only_looks_at_one_account():
 
 NOW = 1_700_000_000
 ONE_CODE, OTHER_CODE = b"\x01", b"\x02"
+
+
+def with_times(seen):
+    """Put how often its place was reached in front of each comparison."""
+    places = [pc for pc, *_ in seen]
+    return [(places[: at + 1].count(places[at]), item) for at, item in enumerate(seen)]
 
 
 class Chain:
@@ -202,9 +303,9 @@ class Chain:
         if options["tracer"].startswith("{"):
             assert overrides[A]["code"] == "0x01", "the skeleton must not choose its own tests"
             return [
-                [pc, name, f"{a:x}", f"{b:x}", *(slot[2:].lstrip("0") for slot in read)]
+                [pc, name, f"{a:x}", f"{b:x}", time, *([slot[2:].lstrip("0"), 0] for slot in read)]
                 for _, seen in results
-                for pc, name, a, b, *read in seen
+                for time, (pc, name, a, b, *read) in with_times(seen)
             ]
         return together(*((word(value), {}) for value, _ in results))
 
@@ -244,6 +345,17 @@ def locked_wrong(first, second, _):
     return 5, []
 
 
+def helper(first, second, argument):
+    seen = [(1, "EQ", first, 7, SLOT)]  # asked for two members by the same code
+    if first == 7:
+        seen.append((1, "EQ", second, 7, SECOND))
+    return int(first == second == 7), seen
+
+
+def helper_wrong(first, second, _):
+    return 0, []
+
+
 def amount(first, second, _):
     return (second if first <= NOW else 0), [(1, "GT", first, NOW, SLOT)]
 
@@ -261,6 +373,8 @@ def amount_wrong(first, second, _):
         (nested, nested_wrong, "wrong"),  # only behind the first condition
         (locked, locked, "same"),
         (locked, locked_wrong, "wrong"),  # only if two slots and the argument are right together
+        (helper, helper, "same"),
+        (helper, helper_wrong, "wrong"),  # only if the same code gets the same answer twice
         (amount, amount, "same"),
         (amount, amount_wrong, "wrong"),  # only at the very second, and if there is an amount
     ],

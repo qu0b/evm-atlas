@@ -14,26 +14,44 @@ from typing import Any
 from .call_truth import Shape, in_range
 
 _ORDER, _EQUALITY = ("LT", "GT", "SLT", "SGT"), ("EQ", "SUB", "XOR")
+_MAX_TIMES = 4  # that a place is told apart in one call, so that a loop does not go on forever
 _MAX_CHANGES = 24  # of one state, so that a loop over a list does not ask for thousands
 
 
 def comparison_tracer(account: str) -> str:
     """Return a tracer that lists the comparisons of code that runs on the storage of the account.
 
-    Each is `[pc, opcode, left, right, slots that were read since the last branch..]`.
+    Each is `[pc, opcode, left, right, time, [slot, byte]..]`. `time` counts how often the call was at
+    this place: functions that ask `isAdmin(a)` and `isAdmin(b)` do it with the same code. The slots
+    are those that were read since the last branch, with the byte that the code moved to the right end
+    of the word, where a packed variable begins.
     """
-    names = ",".join(f"{name}:1" for name in (*_ORDER, *_EQUALITY))
+    names = ",".join(f"{name}:1" for name in (*_ORDER, *_EQUALITY, "ISZERO", "SLOAD", "JUMPI"))
     return f"""{{
-  found: [], seen: {{}}, slots: [], account: '{account.lower()}', names: {{{names}}},
+  found: [], seen: {{}}, slots: [], times: {{}}, account: '{account.lower()}',
+  names: {{{names},DIV:1,SHR:1}},
   step: function(log, db) {{
-    var name = log.op.toString();
-    if (name != 'ISZERO' && name != 'SLOAD' && name != 'JUMPI' && !this.names[name]) return;
+    var name = log.op.toString(), pc = log.getPC();
+    if (pc == 0) this.times = {{}};
+    if (!this.names[name]) return;
     if (this.found.length > 400 || toHex(log.contract.getAddress()) != this.account) return;
     if (name == 'JUMPI') {{ this.slots = []; return; }}
     var left = log.stack.peek(0).toString(16);
-    if (name == 'SLOAD') {{ if (this.slots.length < 8) this.slots.push(left); return; }}
+    if (name == 'SLOAD') {{ if (this.slots.length < 8) this.slots.push([left, 0]); return; }}
+    var last = this.slots[this.slots.length - 1];
+    if (name == 'SHR') {{
+      var bits = parseInt(left, 16);
+      if (last && bits < 256 && bits % 8 == 0) last[1] = bits / 8;
+      return;
+    }}
     var right = name == 'ISZERO' ? '0' : log.stack.peek(1).toString(16);
-    var item = [log.getPC(), name, left, right].concat(this.slots), key = item.join();
+    if (name == 'DIV') {{
+      if (last && /^1(00)*$/.test(right)) last[1] = (right.length - 1) / 2;
+      return;
+    }}
+    var time = this.times[pc] = Math.min((this.times[pc] || 0) + 1, {_MAX_TIMES});
+    var read = this.slots.map(function(slot) {{ return slot.slice(); }});
+    var item = [pc, name, left, right, time].concat(read), key = item.join();
     if (!this.seen[key]) {{ this.seen[key] = 1; this.found.push(item); }}
   }},
   fault: function(log, db) {{}},
@@ -67,11 +85,20 @@ def _wanted(name: str, left: int, right: int) -> list[tuple[int, int]]:
     return [(value, new) for _, value, new in valid]
 
 
-def _replaced(word: int, value: int, new: int) -> Iterator[int]:
-    """Yield the word with `new` in place of `value`, wherever whole bytes of it hold the value."""
+def _replaced(word: int, value: int, new: int, start: int | None) -> Iterator[int]:
+    """Yield the word with `new` in place of `value`, wherever whole bytes of it hold the value.
+
+    A zero does not show where it was. It is replaced at the byte `start`, or in an empty word if that
+    is unknown.
+    """
     if value == 0:
-        if word == 0:
-            yield new
+        if start is None and word:
+            return
+        start = start or 0
+        moved = new << 8 * start
+        mask = (1 << 8 * ((new.bit_length() + 7) // 8)) - 1 << 8 * start
+        if word & mask == 0 and moved < 1 << 256:
+            yield word | moved
         return
     size = (value.bit_length() + 7) // 8
     for at in range(33 - size):
@@ -92,15 +119,15 @@ def other_storage(
     just before it come first. That is what tells empty slots apart.
     """
     found: dict[tuple[str, str], int] = {}
-    places: dict[int, dict[tuple[str, str], None]] = {}
-    for pc, name, left, right, *read in comparisons:
-        recent = {f"0x{slot.zfill(64)}" for slot in read}
-        places.setdefault(pc, {}).update(
+    places: dict[tuple[int, int], dict[tuple[str, str], None]] = {}
+    for pc, name, left, right, time, *read in comparisons:
+        recent = {f"0x{slot.zfill(64)}": start for slot, start in read}
+        places.setdefault((pc, time), {}).update(
             dict.fromkeys(
                 (slot, f"0x{changed:064x}")
                 for slot in sorted(storage, key=lambda slot: (slot not in recent, slot))
                 for value, new in _wanted(name, int(left, 16), int(right, 16))
-                for changed in _replaced(int(storage[slot], 16), value, new)
+                for changed in _replaced(int(storage[slot], 16), value, new, recent.get(slot))
             )
         )
     for changes in places.values():

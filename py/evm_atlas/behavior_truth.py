@@ -422,8 +422,8 @@ def replay_steered(
             pairs += _pairs(group, traces)  # it is not known where these calls could lead
             continue
         compared, accounts = traces
-        compared = [item for item in compared if item[0] not in known]
-        known.update(pc for pc, *_ in compared)
+        compared = [item for item in compared if (item[0], item[4]) not in known]
+        known.update((item[0], item[4]) for item in compared)
         first, stored = group[0], dict(group[0].stored)
         storage = accounts.get(first.account, {}).get("storage", {})
         datas = other_arguments(compared, members, [call.data for call in group])
