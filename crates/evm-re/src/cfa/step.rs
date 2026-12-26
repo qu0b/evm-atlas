@@ -448,13 +448,6 @@ pub(super) fn step_insn(
     }
 }
 
-/// `fold_binary`, except for an `EXP` with an exponent of 256 or more. It overflows unless the base is 0
-/// or 1, and takes hundreds of multiplications, but limits on instructions count it as one.
-fn fold_words(op: u8, a: &Word, b: &Word) -> Option<Word> {
-    let is_slow = op == 0x0a && b[..31].iter().any(|&byte| byte != 0);
-    if is_slow { None } else { fold_binary(op, a, b) }
-}
-
 /// Whether this is a small negative number. solc subtracts a constant by adding one.
 fn is_negative(value: AbsVal) -> bool {
     value.as_word32().is_some_and(|word| word[..8] == [0xff; 8])
@@ -510,7 +503,7 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
             AbsVal::Region(Region { position, ..*r })
         }
         (AbsVal::Const(x), AbsVal::Const(y)) => {
-            fold_words(op, x, y).map_or(AbsVal::Top, AbsVal::Const)
+            fold_binary(op, x, y).map_or(AbsVal::Top, AbsVal::Const)
         }
         _ if op == 0x16
             && let Some(number) = a.masked(c).or_else(|| c.masked(a)) =>
@@ -533,7 +526,7 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
             number
         }
         _ => match (a.as_word32(), c.as_word32()) {
-            (Some(x), Some(y)) => fold_words(op, &x, &y).map_or(AbsVal::Top, AbsVal::DeployConst),
+            (Some(x), Some(y)) => fold_binary(op, &x, &y).map_or(AbsVal::Top, AbsVal::DeployConst),
             _ => AbsVal::fold_range(op, a, c).unwrap_or(if a.is_varying() || c.is_varying() {
                 AbsVal::Varying
             } else {
@@ -695,21 +688,21 @@ mod tests {
 
     #[test]
     fn powers_are_folded_if_their_exponent_is_a_byte() {
-        let shift = fold_words(0x0a, &word(2), &word(160)).expect("a mask for addresses");
+        let shift = fold_binary(0x0a, &word(2), &word(160)).expect("a mask for addresses");
         assert_eq!(
             (shift[11], shift.iter().map(|&b| u32::from(b)).sum()),
             (1, 1)
         );
-        assert_eq!(fold_words(0x0a, &MAX, &word(255)), Some(MAX));
+        assert_eq!(fold_binary(0x0a, &MAX, &word(255)), Some(MAX));
         let mut exponent = word(0);
         exponent[30] = 1;
-        assert_eq!(fold_words(0x0a, &word(2), &exponent), None);
-        assert_eq!(fold_words(0x0a, &MAX, &MAX), None);
+        assert_eq!(fold_binary(0x0a, &word(2), &exponent), None);
+        assert_eq!(fold_binary(0x0a, &MAX, &MAX), None);
     }
 
     #[test]
     fn other_operations_take_words_of_any_size() {
-        assert_eq!(fold_words(0x16, &word(7), &MAX), Some(word(7)));
-        assert_eq!(fold_words(0x03, &word(7), &MAX), Some(word(8)));
+        assert_eq!(fold_binary(0x16, &word(7), &MAX), Some(word(7)));
+        assert_eq!(fold_binary(0x03, &word(7), &MAX), Some(word(8)));
     }
 }

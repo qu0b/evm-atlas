@@ -62,23 +62,34 @@ fn pow(mut base: Halves, mut exponent: Halves) -> Halves {
     out
 }
 
-/// Quotient and remainder by long division, one bit at a time. `b` must not be zero.
+/// Quotient and remainder. `b` must not be zero.
+///
+/// One bit at a time, this would take up to 256 rounds, and limits on instructions count it as one. A round
+/// here finds about 60 bits: it divides the highest 128 bits of what is left by the highest 64 of `b`.
 fn div_rem(a: Halves, b: Halves) -> (Halves, Halves) {
-    if a.0 == 0 && b.0 == 0 {
-        return ((0, a.1 / b.1), (0, a.1 % b.1));
-    }
-    let zeros = |v: Halves| match v {
-        (0, low) => 128 + low.leading_zeros(),
-        (high, _) => high.leading_zeros(),
+    let bits = |v: Halves| match v {
+        (0, low) => 128 - low.leading_zeros(),
+        (high, _) => 256 - high.leading_zeros(),
     };
     let (mut quotient, mut rest) = ((0, 0), a);
-    // `b` shifted further than this is larger than `a`.
-    for n in (0..=zeros(b).saturating_sub(zeros(a))).rev() {
-        let part = shl(n, b);
-        if part <= rest {
-            rest = sub(rest, part);
-            quotient = add(quotient, shl(n, (0, 1)));
+    while rest >= b {
+        if rest.0 == 0 {
+            return (add(quotient, (0, rest.1 / b.1)), (0, rest.1 % b.1));
         }
+        let shift = bits(rest) - 128;
+        let cut = bits(b).saturating_sub(64);
+        // Rounded up, so that the estimate is not too large.
+        let divisor = shr(cut, b).1 + u128::from(cut > 0);
+        let estimate = (0, shr(shift, rest).1 / divisor);
+        let part = if shift >= cut {
+            shl(shift - cut, estimate)
+        } else {
+            shr(cut - shift, estimate)
+        };
+        // At least once, because `rest` is not smaller than `b`.
+        let part = part.max((0, 1));
+        quotient = add(quotient, part);
+        rest = sub(rest, mul(part, b));
     }
     (quotient, rest)
 }
@@ -149,6 +160,8 @@ pub(crate) fn fold_binary(op: u8, a: &Word, b: &Word) -> Option<Word> {
         0x04 => div_rem(a, b).0,
         // `numbers[OWNER % 5]` with an immutable `OWNER` picks a slot.
         0x06 => div_rem(a, b).1,
+        // This would take hundreds of multiplications, and limits on instructions count it as one.
+        0x0a if b >= (0, 256) => return None,
         0x0a => pow(a, b),
         0x10 => flag(a < b),
         0x11 => flag(a > b),
@@ -293,6 +306,12 @@ mod tests {
             bit(254),
             bin(0x03, bit(128), w(1)),
         ]);
+        // Neighbours of powers of two, where an estimate of the quotient is off most easily.
+        words.extend(
+            [63, 64, 65, 127, 129, 191, 192, 193, 255]
+                .into_iter()
+                .flat_map(|n| [bin(0x03, bit(n), w(1)), bit(n), bin(0x01, bit(n), w(1))]),
+        );
         for a in &words {
             for b in words.iter().filter(|b| **b != ZERO) {
                 let (quotient, rest) = (bin(0x04, *a, *b), bin(0x06, *a, *b));
@@ -368,10 +387,15 @@ mod tests {
         for n in 0..256 {
             assert_eq!(bin(0x0a, w(2), w(n as u128)), bit(n));
         }
-        assert_eq!(bin(0x0a, w(2), w(256)), ZERO);
+        let power = |base, exponent| join(pow(split(&base), split(&exponent)));
+        assert_eq!(power(w(2), w(256)), ZERO);
         // (-1) ** n, with exponents that need all 256 bits.
-        assert_eq!(bin(0x0a, MAX, MAX), MAX);
-        assert_eq!(bin(0x0a, MAX, bit(255)), w(1));
+        assert_eq!(power(MAX, MAX), MAX);
+        assert_eq!(power(MAX, bit(255)), w(1));
+        // They are exact, but too slow for constants in hostile code.
+        for exponent in [w(256), bit(255), MAX] {
+            assert_eq!(fold_binary(0x0a, &MAX, &exponent), None);
+        }
     }
 
     #[test]
