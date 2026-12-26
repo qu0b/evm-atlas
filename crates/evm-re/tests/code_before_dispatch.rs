@@ -171,6 +171,19 @@ fn a_detour_that_is_not_followed_to_its_end_may_write() {
             format!("{sled} @back next: {log} 56"),
         ),
         (
+            "both come back, one writes",
+            fork(&format!("{log} @back 56"), "@back 56"),
+        ),
+        (
+            "both come back, the other writes",
+            fork("@back 56", &format!("{log} @back 56")),
+        ),
+        // The helper runs twice, and only the second time it returns to the dispatcher.
+        (
+            "a helper that is called again",
+            format!("{sled} {log} @again @helper 56 again: @back @helper 56 helper: 56"),
+        ),
+        (
             "another way that returns",
             format!("{sled} @back 600435 @other 57 56 other: {log} 56"),
         ),
@@ -191,18 +204,28 @@ fn a_detour_that_is_not_followed_to_its_end_may_write() {
         ("long", sled.clone()),
         ("two long ways", fork("5f5ffd", "")),
         ("a call that returns", format!("{sled} @end 56 end:")),
-        ("a loop and a return", format!("@end {count} end:")),
-        // `mstore(0, n)`, where `n` is also the address of the dispatcher.
-        (
-            "a number that looks like an address",
-            format!("@back 5f 52 @end {count} end:"),
-        ),
+        ("an address that is not used", format!("@back {sled}")),
+        ("a jump to somewhere else", format!("@end {sled} 56 end:")),
     ] {
         let before = format!("5f54 @log 57 @back 56 log: {log} {elsewhere} 00 back:");
         assert_eq!(mutability(&before), [Mutability::View; 2], "{name}");
     }
-    // A number on the stack, `end + 2`, that is the address of the dispatcher by chance.
-    let before = format!("5f54 @log 57 @back 56 log: {log} @end 600201 {sled} end: 00 back:");
+    // `end + 2` is the address of the dispatcher by chance. It stays on the stack, also below an address that
+    // a jump takes.
+    for elsewhere in [sled.clone(), format!("@other {sled} 56 other:")] {
+        let before =
+            format!("5f54 @log 57 @back 56 log: {log} @end 600201 {elsewhere} 00 end: 00 back:");
+        assert_eq!(
+            mutability(&before),
+            [Mutability::View; 2],
+            "{elsewhere:.20}"
+        );
+    }
+    // `PUSH2 n; CALLVALUE; ADD` is no address, although the same with `PC` is the one of the dispatcher.
+    let sum = assemble("+back back:");
+    let sum = format!("61{:02x}{:02x} 34 01", sum[1], sum[2] + 4);
+    let before =
+        format!("5f54 @log 57 @back 56 log: {log} {sled} @end next: {sum} 50 56 end: 00 back:");
     assert_eq!(mutability(&before), [Mutability::View; 2]);
 }
 
@@ -227,6 +250,31 @@ fn a_detour_may_come_back_to_an_address_relative_to_pc() {
     // The address is the sum, neither `n` alone nor another number that is added to it.
     let before = format!("5f54 @log 57 @back 56 log: 5f5fa0 @back 6001 01 {sled} 00 back:");
     assert_eq!(mutability(&before), [Mutability::View; 2]);
+}
+
+/// Only the way that does not write gets to the dispatcher, by a jump whose target is known.
+#[test]
+fn a_known_jump_leaves_no_address_behind() {
+    let sled = "5b".repeat(12_000);
+    let before = format!(
+        "5f54 @log 57 @back 56 log: {sled} 600435 @other 57 @back 56
+         other: @end next: 5f5fa0 56 end: 00 back:"
+    );
+    assert_eq!(mutability(&before), [Mutability::View; 2]);
+}
+
+/// A way that is too long to follow may end the call with success.
+#[test]
+fn a_call_that_is_not_followed_to_its_end_may_succeed() {
+    let accepts = |before: &str| {
+        let report = analyze_bytecode(&contract(before)).0;
+        report.dispatch.has_fallback_or_receive
+    };
+    for length in [10, 12_000] {
+        let sled = "5b".repeat(length);
+        assert!(accepts(&format!("36 @functions 57 {sled} 00 functions:")));
+    }
+    assert!(!accepts("36 @functions 57 5f5ffd functions:"));
 }
 
 #[test]

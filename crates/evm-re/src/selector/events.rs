@@ -292,9 +292,9 @@ mod tests {
         let mut jumps = program([0x60, 4, 0x60, 15, 0x5f], &[0x5b, 0x5b, 0x00]);
         jumps[9] = 16;
         assert_eq!(found(&jumps), [0, 11, 13, 15, 16].into());
-        // PUSH1 4, CALLDATASIZE, PUSH1 15: this only copies to 15, so 15 may be a function.
+        // PUSH1 4, CALLVALUE, PUSH1 15: this only copies to 15, so 15 may be a function.
         assert_eq!(
-            found(&program([0x60, 4, 0x36, 0x60, 15], &data)),
+            found(&program([0x60, 4, 0x34, 0x60, 15], &data)),
             [0, 11, 13, 15].into()
         );
         // PUSH1 14 reads from the last byte of a block that runs.
