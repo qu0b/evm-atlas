@@ -189,8 +189,10 @@ def _changes(state: dict[str, Any], sender: str) -> dict[str, Any]:
 
 def outcome_of(trace: dict[str, Any], sender: str) -> Outcome:
     """Take what a caller or anyone else could notice from a `_TRACER` result, except for gas."""
-    changes = _changes(trace["prestateTracer"], sender)
-    return _seen_by_caller(trace["callTracer"])._replace(changes=changes)
+    outcome = _seen_by_caller(trace["callTracer"])
+    if not outcome.succeeded:
+        return outcome  # what the tracer lists then was only touched
+    return outcome._replace(changes=_changes(trace["prestateTracer"], sender))
 
 
 def outcomes_of(trace: dict[str, Any], count: int) -> list[Outcome] | None:
@@ -199,7 +201,9 @@ def outcomes_of(trace: dict[str, Any], count: int) -> list[Outcome] | None:
     if "error" in trace["callTracer"] or len(calls) != count:
         return None
     outcomes = [_seen_by_caller(call) for call in calls]
-    outcomes[-1] = outcomes[-1]._replace(changes=_changes(trace["prestateTracer"], _ORIGIN))
+    if any(outcome.succeeded for outcome in outcomes):
+        changes = _changes(trace["prestateTracer"], _ORIGIN)
+        outcomes[-1] = outcomes[-1]._replace(changes=changes)
     return outcomes
 
 

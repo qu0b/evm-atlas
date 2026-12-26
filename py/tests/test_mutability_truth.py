@@ -173,6 +173,18 @@ def old_ast():
         }
 
     nodes = [function("function g", "h"), function("function f", "1")]
+    values = {"FIXED": {"isPure": True}, "COMPUTED": {"isPure": False}, "NAMED": {}}
+    for name, value in values.items():
+        nodes.append(
+            {
+                "nodeType": "VariableDeclaration",
+                "name": name,
+                "visibility": "public",
+                "constant": True,
+                "value": value,
+                "src": "0:0:0",
+            }
+        )
     contract = {
         "nodeType": "ContractDefinition",
         "id": 1,
@@ -204,8 +216,18 @@ def test_old_releases_tell_places_only_in_the_message(monkeypatch):
         return {"errors": messages}
 
     monkeypatch.setattr(Solc, "run", run)
-    found = strictest_labels(Solc("solc", given(OLD)["stdJsonInput"]), "a.sol:Main")
-    assert found == {("g", 0): ("view", "check"), ("f", 0): ("nonpayable", "override")}
+    solc = Solc("solc", given(OLD)["stdJsonInput"])
+    found = strictest_labels(solc, "a.sol:Main", pure_constants=False)
+    assert found == {
+        ("g", 0): ("view", "check"),
+        ("f", 0): ("nonpayable", "override"),
+        ("FIXED", 0): ("pure", "check"),
+        # `10 ** uint(decimals)`, which these releases compute again at each use
+        ("COMPUTED", 0): ("view", "check"),
+        # NAMED is that of another constant or of a variable, and the compiler does not say which.
+    }
+    # Later releases refuse such a constant.
+    assert strictest_labels(solc, "a.sol:Main")["COMPUTED", 0] == ("pure", "check")
 
 
 def test_a_complaint_about_something_else_is_not_ignored(monkeypatch):
@@ -256,7 +278,7 @@ def truth(monkeypatch):
         ("h", 0): ("view", "immutable"),
         selector("pays()"): ("pure", ""),
     }
-    monkeypatch.setattr(mutability_truth, "strictest_labels", lambda solc, target: answers)
+    monkeypatch.setattr(mutability_truth, "strictest_labels", lambda *_, **__: answers)
 
 
 REPORTED = {"pays": "nonpayable", "f": "pure", "g": "nonpayable", "h": "pure"}

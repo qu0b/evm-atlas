@@ -19,6 +19,7 @@ from evm_atlas.behavior_truth import (
     functions_in,
     judge,
     outcome_of,
+    outcomes_of,
 )
 from evm_atlas.compile_rate import Compiled, compile_skeleton
 from evm_atlas.rpc import RpcError
@@ -172,6 +173,22 @@ def test_logs_are_compared_in_the_order_they_were_written():
     inner = {"type": "CALL", "logs": [log(1, B)]}
     nested = result(ONE, [log(0), log(2)], calls=[inner])
     assert [entry[0] for entry in outcome_of(nested, EOA).logs] == [A, B, A]
+
+
+def test_a_failed_call_changes_nothing_whatever_the_tracer_lists():
+    touched = {A: {"balance": "0x0"}}
+    failed = {"error": "execution reverted"}
+    assert outcome_of(result("0x", post=touched, **failed), EOA).changes == {}
+    assert outcome_of(result("0x", post=touched), EOA).changes != {}
+
+    def driven(*calls):
+        return outcomes_of(result(post=touched, calls=list(calls)), len(calls))
+
+    done, reverted = {"type": "CALL"}, {"type": "CALL", **failed}
+    assert [o.changes for o in driven(reverted, reverted)] == [{}, {}]
+    # Changes of the first call are only seen after the last one, also if that fails.
+    assert [bool(o.changes) for o in driven(done, reverted)] == [False, True]
+    assert [bool(o.changes) for o in driven(reverted, done)] == [False, True]
 
 
 def outcome(output="0x", ok=True, logs=(), changes=None):

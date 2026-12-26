@@ -240,11 +240,13 @@ class _Labels:
 Truth = dict[tuple[str, int] | str, tuple[str, str]]
 
 
-def strictest_labels(solc: Solc, target: str) -> Truth:
+def strictest_labels(solc: Solc, target: str, *, pure_constants: bool = True) -> Truth:
     """The strictest label of each public function of `target`, which is `file:contract`, and why.
 
     Keys are selectors, or name and number of parameters where the release does not tell selectors.
     Of functions that only differ in the types of their parameters, those have none.
+
+    Before 0.5, constants can be computed from state, at each use. `pure_constants` is false there.
     """
     result = solc.run(solc.sources, {"*": {"": ["ast"]}})
     asts = {file: entry.get("ast") for file, entry in (result.get("sources") or {}).items()}
@@ -268,7 +270,7 @@ def strictest_labels(solc: Solc, target: str) -> Truth:
     labels.solve()
 
     found: Truth = {}
-    ambiguous = "", ""
+    unknown = "", ""
     for base in chosen["linearizedBaseContracts"]:  # from the most derived one on
         path, contract = contracts[base]
         here: Truth = {}
@@ -279,8 +281,13 @@ def strictest_labels(solc: Solc, target: str) -> Truth:
             if node["nodeType"] == "VariableDeclaration":
                 # A getter has no label to change. Immutable variables count as state for solc.
                 immutable = node.get("mutability") == "immutable"
-                label = "pure" if node.get("constant") else "view"
+                # Not told of a mere name, which can be that of a constant or of a variable.
+                is_pure = pure_constants or (node.get("value") or {}).get("isPure")
+                fixed = node.get("constant") and is_pure
+                label = "pure" if fixed else "view"
                 truth = label, "immutable" if immutable else "check"
+                if node.get("constant") and is_pure is None:
+                    truth = unknown
                 key = "0x" + selector if selector else (node["name"], _getter_parameters(node))
             elif _is_free_to_choose(node):
                 number = labels.index[path, _span(node)[0]]
@@ -288,9 +295,9 @@ def strictest_labels(solc: Solc, target: str) -> Truth:
                 key = "0x" + selector if selector else (node["name"], _count_parameters(node))
             else:
                 continue
-            here[key] = ambiguous if key in here else truth
+            here[key] = unknown if key in here else truth
         found = here | found
-    return {key: truth for key, truth in found.items() if truth != ambiguous}
+    return {key: truth for key, truth in found.items() if truth != unknown}
 
 
 def load_releases(paths: Iterable[str]) -> dict[tuple[int, ...], str]:
@@ -329,7 +336,8 @@ def _judge(given: Any, compilers: Mapping[tuple[int, ...], str]) -> Truth:
         solc = Solc(compilers[release], given["stdJsonInput"])
     except (KeyError, TypeError, AttributeError) as error:
         raise NotJudged("no_sources") from error
-    return strictest_labels(solc, compilation["fullyQualifiedName"])
+    target = compilation["fullyQualifiedName"]
+    return strictest_labels(solc, target, pure_constants=release >= (0, 5, 0))
 
 
 def _summarize(counts: Counter[tuple[str, str, str]]) -> dict[str, Any]:
