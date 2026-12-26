@@ -18,6 +18,29 @@
 //! }
 //! ```
 //!
+//! `EITHER`: the same jump goes to a known function or to a stored one, depending on the arguments. solc
+//! shares the call behind both ways and, optimized, the code that the calls return to.
+//!
+//! ```text
+//! contract Either {
+//!     function() internal hook;
+//!     function() internal view returns (uint256) getter;
+//!     uint256 total; uint256 other;
+//!     constructor() public { hook = bump; getter = read; }
+//!     function bump() internal { total += 1; }
+//!     function nothing() internal { }
+//!     function read() internal view returns (uint256) { return total; }
+//!     function run(bool b) public { function() internal f = b ? nothing : hook; f(); }
+//!     function late(bool b) public { function() internal f = nothing; if (b) f = hook; f(); }
+//!     function get(bool b) public view returns (uint256) {
+//!         function() internal view returns (uint256) f = getter;
+//!         if (b) f = read;
+//!         return f();
+//!     }
+//!     function plain() public view returns (uint256) { return other; }
+//! }
+//! ```
+//!
 //! `TRIES`: both ways through a legacy `try` in a loop meet with stacks of different heights.
 //!
 //! ```text
@@ -60,6 +83,25 @@ const STORED: [(&str, &str); 5] = [
     ),
 ];
 
+const EITHER: [(&str, &str); 4] = [
+    (
+        "0.4.26 optimized",
+        "6080604052600436106100615763ffffffff7c0100000000000000000000000000000000000000000000000000000000600035041663166a2ad5811461006657806359748c981461008257806396fee61b146100a9578063c1be9f7a146100c3575b600080fd5b34801561007257600080fd5b5061008060043515156100dd565b005b34801561008e57600080fd5b5061009761010d565b60408051918252519081900360200190f35b3480156100b557600080fd5b506100806004351515610113565b3480156100cf57600080fd5b506100976004351515610137565b610177816100f75760005467ffffffffffffffff166100fb565b61016f5b90506101098163ffffffff16565b5050565b60025490565b61016f811561012b575060005467ffffffffffffffff165b6101098163ffffffff16565b6000805468010000000000000000900467ffffffffffffffff16821561015c57506101715b6101688163ffffffff16565b9392505050565b565b60015490565bfe5b60018054810190555600",
+    ),
+    (
+        "0.6.12",
+        "608060405234801561001057600080fd5b506004361061004c5760003560e01c8063166a2ad51461005157806359748c981461008157806396fee61b1461009f578063c1be9f7a146100cf575b600080fd5b61007f6004803603602081101561006757600080fd5b81019080803515159060200190929190505050610113565b005b610089610152565b6040518082815260200191505060405180910390f35b6100cd600480360360208110156100b557600080fd5b8101908080351515906020019092919050505061015c565b005b6100fd600480360360208110156100e557600080fd5b81019080803515159060200190929190505050610199565b6040518082815260200191505060405180910390f35b6101fc8161013c5760008054906101000a900480156101fc021767ffffffffffffffff16610140565b6101fa5b905061014e8163ffffffff16565b5050565b6000600254905090565b6101fc6101fa905081156101895760008054906101000a900480156101fc021767ffffffffffffffff1690505b6101958163ffffffff16565b5050565b60006101fc600060089054906101000a900480156101fc021767ffffffffffffffff16905082156101ca576101f090505b6101d68163ffffffff16565b915050919050565b60018060008282540192505081905550565b6000600154905090565b565bfefe",
+    ),
+    (
+        "0.8.0 optimized",
+        "608060405234801561001057600080fd5b506004361061004c5760003560e01c8063166a2ad51461005157806359748c981461006657806396fee61b14610084578063c1be9f7a14610097575b600080fd5b61006461005f366004610189565b6100aa565b005b61006e6100e1565b60405161007b91906101a9565b60405180910390f35b610064610092366004610189565b6100e7565b61006e6100a5366004610189565b610112565b610173816100cb576000548015610173021767ffffffffffffffff166100cf565b6101715b90506100dd8163ffffffff16565b5050565b60025490565b610171811561010657506000548015610173021767ffffffffffffffff165b6100dd8163ffffffff16565b6000805467ffffffffffffffff680100000000000000009091048015610173021716821561013f575061016b5b61014b8163ffffffff16565b9392505050565b600180600082825461016491906101b2565b9091555050565b60015490565b565b634e487b7160e01b600052605160045260246000fd5b60006020828403121561019a578081fd5b8135801515811461014b578182fd5b90815260200190565b600082198211156101d157634e487b7160e01b81526011600452602481fd5b50019056fe",
+    ),
+    (
+        "0.8.28 optimized",
+        "608060405234801561000f575f5ffd5b506004361061004a575f3560e01c8063166a2ad51461004e57806359748c981461006357806396fee61b14610079578063c1be9f7a1461008c575b5f5ffd5b61006161005c366004610166565b61009f565b005b6002545b60405190815260200160405180910390f35b610061610087366004610166565b6100d5565b61006761009a366004610166565b6100ff565b61015e816100bf575f54801561015e021767ffffffffffffffff166100c3565b61015c5b90506100d18163ffffffff16565b5050565b61015c81156100f357505f54801561015e021767ffffffffffffffff165b6100d18163ffffffff16565b5f805467ffffffffffffffff68010000000000000000909104801561015e021716821561012b57506101565b6101378163ffffffff16565b9392505050565b6001805f82825461014f9190610185565b9091555050565b60015490565b565b61015c6101aa565b5f60208284031215610176575f5ffd5b81358015158114610137575f5ffd5b808201808211156101a457634e487b7160e01b5f52601160045260245ffd5b92915050565b634e487b7160e01b5f52605160045260245ffd",
+    ),
+];
+
 const TRIES: [(&str, &str); 3] = [
     (
         "0.8.0 optimized",
@@ -97,6 +139,21 @@ fn a_call_of_a_stored_pointer_may_write() {
 }
 
 #[test]
+fn a_call_that_only_sometimes_goes_to_a_stored_pointer_may_write() {
+    for (name, hex) in EITHER {
+        let found = labels(&hex::decode(hex).unwrap());
+        let expected = [
+            ("0x166a2ad5", Nonpayable), // run(bool)
+            ("0x59748c98", View),       // plain()
+            ("0x96fee61b", Nonpayable), // late(bool)
+            ("0xc1be9f7a", Nonpayable), // get(bool): only the type of the pointer says `view`
+        ];
+        let expected = expected.map(|(selector, label)| (selector.to_owned(), label));
+        assert_eq!(found, BTreeMap::from(expected), "{name}");
+    }
+}
+
+#[test]
 fn a_return_behind_a_try_is_no_call_of_a_stored_pointer() {
     for (name, hex) in TRIES {
         let found = labels(&hex::decode(hex).unwrap());
@@ -110,6 +167,21 @@ fn a_return_behind_a_try_is_no_call_of_a_stored_pointer() {
 fn a_stored_word_above_the_return_address_is_no_target() {
     let push_and_pop = "602d 5f35 6021 57 5f54 5b 5f35 6028 57 50 5b 56 fefefe 5b 00";
     assert_eq!(label(push_and_pop), View);
+}
+
+/// The search for a jump into storage goes on behind another unknown jump, and is tried again with more
+/// work if the function is long.
+#[test]
+fn a_stored_target_behind_a_lot_of_code_is_found() {
+    let unknown_jump = "6001 35 5f35 57"; // if (calldataload(1)) jump(calldataload(0))
+    for (pairs, last, expected) in [
+        (10, "5f54 56", Nonpayable),
+        (12_000, "5f54 56", Nonpayable),
+        (12_000, "5f54 00", View),
+    ] {
+        let body = format!("{unknown_jump} {} {last}", "5f50".repeat(pairs));
+        assert_eq!(label(&body), expected, "{pairs} {last}");
+    }
 }
 
 /// The label of a nonpayable function with this body, which starts at 0x18.
@@ -134,6 +206,15 @@ fn what_is_computed_from_storage_is_a_stored_target() {
         // Another unknown jump comes first: if (calldataload(1)) jump(calldataload(0)).
         "6001 35 5f35 57 5f54 56",
         "5f54 5f35 6001 35 57 56",
+        // jump(calldataload(0) != 0 ? stored : given), and the other way round: whichever way is
+        // followed first.
+        "5f35 5f35 6022 57 50 5f54 5b 56",
+        "5f54 5f35 6022 57 50 5f35 5b 56",
+        // The same with a constant that is no address.
+        "6001 5f35 6022 57 50 5f54 5b 56",
+        "5f54 5f35 6022 57 50 60ff 5b 56",
+        // jump(calldataload(0) != 0 ? 0x27 : stored & 0xff), masked in front of the jump.
+        "6027 5f35 6022 57 50 5f54 5b 60ff 16 56 5b 00",
     ] {
         assert_eq!(label(body), Nonpayable, "{body}");
     }
@@ -148,6 +229,9 @@ fn a_stored_word_that_is_not_the_target_changes_nothing() {
         "5f54 601e 57 00 5b 5f35 56", // the stored word is the condition
         "5f54 5f35 56",               // it stays below the target
         "5f54 50 601e 56 5b 00",      // the target is known
+        // A word that may be stored is dropped, and a computed word stays below the target.
+        "5f35 5f35 6022 57 50 5f54 5b 50 5f35 56",
+        "5f54 6001 01 5f35 56",
     ] {
         assert_eq!(label(body), View, "{body}");
     }
@@ -155,7 +239,7 @@ fn a_stored_word_that_is_not_the_target_changes_nothing() {
 
 #[test]
 fn no_prefix_of_such_code_panics() {
-    for (_, hex) in STORED.iter().chain(&TRIES) {
+    for (_, hex) in STORED.iter().chain(&EITHER).chain(&TRIES) {
         let code = hex::decode(hex).unwrap();
         for end in (0..=code.len()).step_by(3) {
             analyze_bytecode(&code[..end]);

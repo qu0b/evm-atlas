@@ -1078,6 +1078,16 @@ pub(super) fn is_patched_immutable(insn: &Instruction) -> bool {
     insn.opcode.byte == 0x7f && insn.immediate.len() == 32 && insn.immediate[0] == 0
 }
 
+/// `SLOAD` and `TLOAD`.
+const fn loads_from_storage(opcode: u8) -> bool {
+    matches!(opcode, 0x54 | 0x5c)
+}
+
+/// From `ADD` to `SAR`.
+const fn computes(opcode: u8) -> bool {
+    matches!(opcode, 0x01..=0x1d)
+}
+
 /// Execute one instruction of a function. Only the operand stack is followed: whatever is read from
 /// memory is unknown. So is what deployment fills in, because results must not depend on the
 /// constructor arguments of this copy.
@@ -1095,15 +1105,15 @@ fn execute_in_body(machine: &mut Machine, insn: &Instruction) -> Step {
         }
         return Step::Next;
     }
-    let loads = matches!(insn.opcode.byte, 0x54 | 0x5c);
-    // From `ADD` to `SAR`: what is computed from a stored word depends on storage.
-    let computes = matches!(insn.opcode.byte, 0x01..=0x1d)
-        && (0..insn.opcode.inputs.into()).any(|n| machine.peek(n) == Some(&Value::Stored));
+    // What is computed from a stored word depends on storage.
+    let is_stored = loads_from_storage(insn.opcode.byte)
+        || computes(insn.opcode.byte)
+            && (0..insn.opcode.inputs.into()).any(|n| machine.peek(n) == Some(&Value::Stored));
     let step = execute(&[], machine, insn);
     if matches!(step, Step::Fork(..)) {
         machine.push(Value::Unknown);
     }
-    if (loads || computes) && machine.peek(0) == Some(&Value::Unknown) {
+    if is_stored && machine.peek(0) == Some(&Value::Unknown) {
         machine.pop();
         machine.push(Value::Stored);
     }
@@ -1142,18 +1152,19 @@ struct UnknownJumps {
     stored: BTreeSet<usize>,
     /// The target was known on some path.
     known_elsewhere: BTreeSet<usize>,
+    /// The target of some jump was loaded from storage or computed from it directly in front of it.
+    calls_stored: bool,
 }
 
 impl UnknownJumps {
-    /// A return can look like a jump into storage: both ways through a legacy `try` meet with stacks
-    /// of different heights, and a variable is then taken for the return address. On other paths the
-    /// same instruction has a known target, which a call of a stored pointer never has.
-    fn kind(&self) -> Unfollowed {
-        if self.stored.is_subset(&self.known_elsewhere) {
-            Unfollowed::UnknownJump
-        } else {
-            Unfollowed::StoredJump
-        }
+    /// Whether some jump goes to an address from storage.
+    ///
+    /// A return can look like one: both ways through a legacy `try` meet with stacks of different
+    /// heights, and a variable is then taken for the return address. On other paths the same
+    /// instruction has a known target. So may a call, of `flag ? local : stored`, but solc takes the
+    /// address out of the pointer directly in front of the jump. A return finds it on the stack.
+    fn lead_into_storage(&self) -> bool {
+        self.calls_stored || !self.stored.is_subset(&self.known_elsewhere)
     }
 }
 
@@ -1182,6 +1193,7 @@ pub(super) fn follow_all_paths(
     let mut work = vec![(entry_pc, Machine::anywhere())];
     let mut budget = max_work;
     let mut unknown = UnknownJumps::default();
+    let mut is_cut_off = false;
     while let Some((pc, mut machine)) = work.pop() {
         let Some(block) = cfg.blocks.get(&pc) else {
             continue; // Running off the end of the code is an implicit `STOP`.
@@ -1204,8 +1216,12 @@ pub(super) fn follow_all_paths(
         let insns = &insns[block.insn_start..block.insn_end];
         let cost = insns.len() + machine.stack.len();
         if unknown.any {
-            let search = &mut limits.jump_search;
-            if spend(&mut budget, cost).and(spend(search, cost)).is_none() {
+            if unknown.calls_stored || spend(&mut limits.jump_search, cost).is_none() {
+                break;
+            }
+            if spend(&mut budget, cost).is_none() {
+                // With more work, a jump into storage may still turn up.
+                is_cut_off = true;
                 break;
             }
         } else {
@@ -1213,7 +1229,7 @@ pub(super) fn follow_all_paths(
             spend(&mut limits.bodies, cost).ok_or(Unfollowed::OutOfWork)?;
         }
         let mut next = vec![block.end_pc];
-        for insn in insns {
+        for (at, insn) in insns.iter().enumerate() {
             if matches!(insn.opcode.byte, 0xf1 | 0xfa) {
                 // A later round knows no more than this one, so one that cannot tell is enough.
                 if calls_builtin(&machine, insn) {
@@ -1240,12 +1256,16 @@ pub(super) fn follow_all_paths(
                 match target {
                     // A known target that is no `JUMPDEST` halts.
                     Value::Const { .. } => {
-                        unknown.known_elsewhere.insert(insn.pc);
-                        next.extend(target.as_usize().filter(|pc| is_jumpdest(*pc)));
+                        if let Some(pc) = target.as_usize().filter(|pc| is_jumpdest(*pc)) {
+                            unknown.known_elsewhere.insert(insn.pc);
+                            next.push(pc);
+                        }
                     }
                     Value::Stored => {
                         unknown.any = true;
                         unknown.stored.insert(insn.pc);
+                        unknown.calls_stored |= (at.checked_sub(1).map(|at| insns[at].opcode.byte))
+                            .is_some_and(|op| loads_from_storage(op) || computes(op));
                     }
                     _ => unknown.any = true,
                 }
@@ -1256,23 +1276,29 @@ pub(super) fn follow_all_paths(
             work.push((last, machine));
         }
     }
+    if unknown.lead_into_storage() {
+        return Err(Unfollowed::StoredJump);
+    }
+    if is_cut_off {
+        return Err(Unfollowed::OutOfWork);
+    }
     if unknown.any {
-        return Err(unknown.kind());
+        return Err(Unfollowed::UnknownJump);
     }
     body.builtin_calls.retain(|pc| !other_calls.contains(pc));
     Ok(body)
 }
 
-/// Keep what both stacks hold, counted from the top.
+/// Keep what both stacks hold, counted from the top. A word that is stored on one path may be stored.
 fn merge_stacks(stack: &mut Vec<Value>, other: &[Value]) {
     let len = stack.len().min(other.len());
     stack.drain(..stack.len() - len);
     for (value, other) in stack.iter_mut().zip(&other[other.len() - len..]) {
         if value != other {
-            *value = match (&*value, other) {
-                // Both are unknown. Keeping the older one costs no further round.
-                (Value::Stored | Value::Unknown, Value::Stored | Value::Unknown) => other.clone(),
-                _ => Value::Unknown,
+            *value = if [&*value, other].contains(&&Value::Stored) {
+                Value::Stored
+            } else {
+                Value::Unknown
             };
         }
     }
