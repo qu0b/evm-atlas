@@ -249,7 +249,8 @@ fn runs(bytes: &Bytes) -> Vec<Run> {
 enum Use {
     Truth,
     Number,
-    /// Moved to a fixed place in memory, from where it may be read again to be cleaned.
+    /// Moved to a fixed place in memory, from where it may be read again to be cleaned. What is hashed, logged,
+    /// returned, or passed on from there was not, see [`Machine::use_memory`].
     Spill,
 }
 
@@ -2000,6 +2001,16 @@ impl Machine {
         }
     }
 
+    /// What another contract, a hash, or a log gets from this memory. solc turns a `bool` into zero or one before
+    /// that, so a byte of storage that is still as it was loaded is a number.
+    fn use_memory(&self, terms: &mut Terms, from: Term, len: Term) {
+        if let (Some(from), Some(len)) = (terms.small(from), terms.small(len)) {
+            for (_, &word) in self.memory.range(from..from + len) {
+                terms.record_use(word, Use::Number);
+            }
+        }
+    }
+
     fn replace(&mut self, old: Term, new: Term) {
         for term in self.stack.iter_mut().chain(self.memory.values_mut()) {
             if *term == old {
@@ -2329,6 +2340,17 @@ impl Program<'_> {
             .map(|_| machine.stack.pop().unwrap_or_else(|| terms.unknown()))
             .collect();
         machine.called |= may_return_data(op.byte);
+        // Where the arguments for the memory that is read begin.
+        let read = match op.byte {
+            0x20 | 0xa0..=0xa4 | 0xf3 | 0xfd => Some(0),
+            0xf0 | 0xf5 => Some(1),
+            0xf4 | 0xfa => Some(2),
+            0xf1 | 0xf2 => Some(3),
+            _ => None,
+        };
+        if let Some(at) = read {
+            machine.use_memory(terms, inputs[at], inputs[at + 1]);
+        }
         let result = match (op.byte, inputs.as_slice()) {
             (0x00 | 0xf3 | 0xfd | 0xfe | 0xff, _) => return Step::Halt,
             (0x56, &[target]) => return Step::Jump(target, None),

@@ -1057,6 +1057,35 @@ fn contradictions_are_not_declared() {
     }
 }
 
+/// A byte that is only tested for zero is a `bool`, unless it leaves the contract, or is hashed, as it was loaded.
+#[test]
+fn a_bool_is_cleaned_before_it_is_passed_on() {
+    let truth = "5f5460ff16601f575b";
+    for (used, name) in [
+        ("6001602052 60405f20 50", "KECCAK256"),
+        ("6001 60205f a1", "LOG1"),
+        ("5f5f 60205f 5f335a f1 50", "CALL"),
+        ("5f5f 60205f 335a f4 50", "DELEGATECALL"),
+        ("5f5f 60205f 335a fa 50", "STATICCALL"),
+        ("60205f 5f f0 50", "CREATE"),
+        ("5f60205f 5f f5 50", "CREATE2"),
+        ("60205f f3", "RETURN"),
+        ("60205f fd", "REVERT"),
+    ] {
+        for (cleaned, expected) in [("", "uint8"), ("1515", "bool")] {
+            let body = format!("{truth} 5f5460ff16{cleaned}5f52 {used}").replace(' ', "");
+            let expected = format!("{expected} internal slot_0");
+            assert_eq!(lines(&body)[0], expected, "{name}");
+        }
+    }
+    // Kept in memory, and cleaned when it is read again: only the word at 0x80 is returned, or both of them.
+    let spilled = format!("{truth}5f5460ff165f525f511515608052");
+    for (returned, expected) in [("60206080f3", "bool"), ("60a05ff3", "uint8")] {
+        let expected = format!("{expected} internal slot_0");
+        assert_eq!(lines(&format!("{spilled}{returned}")), [expected]);
+    }
+}
+
 #[test]
 fn a_check_holds_on_one_of_its_ways() {
     // x = argument; if (x == uint8(x)) { a[x] } else { b[x] }, with the condition spelled in three ways.
