@@ -405,6 +405,12 @@ def format_eval_summary(report: dict[str, Any]) -> str:
         f"  Fallback  : P={f['precision']:.4f}  R={f['recall']:.4f}  F1={f['f1']:.4f} "
         f"(tp={f['tp']} pred={f['pred']} gt={f['gt']})"
     )
+    if "compiler" in report:
+        c, v = report["compiler"], report["version"]
+        lines.append(
+            f"  Compiler  : P={c['precision']:.4f}  R={c['recall']:.4f} (right={c['tp']} "
+            f"named={c['pred']} of {c['gt']}), version right={v['tp']} named={v['pred']} of {v['gt']}"
+        )
     if "storage" in report:
         lines.append(f"  Storage, {report['storage']['contracts']} contracts with a known layout:")
         for kind in (*KINDS, "namespaces"):

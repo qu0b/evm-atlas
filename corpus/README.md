@@ -48,6 +48,10 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
 - `fallback` scores whether the contract accepts calls that match no function: declared `fallback` or
   `receive` against the analysis' `has_fallback_or_receive`. Precision can reach 1.0. Recall cannot,
   because a declared fallback may do nothing but revert, which is common in solc 0.4.
+- `compiler` and `version` compare the compiler that the analysis names with the one that built the contract. Rules
+  that hold for one compiler only run if it is named, so a gain on compiled contracts, which have metadata, may not
+  reach deployed ones, which often have none. The version of Solar is its own, not the one of solc it is compatible
+  with. A wrong version is mostly the one of a contract that this one deploys.
 - Before solc 0.4.0, every function accepted ether, and so did a call that matches no function. The ABIs of
   that time do not say so and do not list a declared fallback. So `payable` is the expected label for these
   functions, and their fallbacks are not judged. Tried on the chain for 75 contracts: 580 of 582 functions that

@@ -7,6 +7,7 @@ Scores `evm-re` predictions stored in SQLite against verified Sourcify ABIs:
 - Attainable recall for events and errors, since ABIs also list ones the bytecode never uses
 - Function state-mutability accuracy and confusion matrix
 - Whether calls that match no function are accepted, by a declared `fallback` or `receive`
+- The compiler family and version that the analysis names, since some passes depend on them
 - Storage slots, for contracts whose compiler `storageLayout` is known (see `storage_truth`)
 - Calls, creations, and self-destructs, for contracts whose source map is known (see `code_truth`)
 - Per-contract and per-compiler failure diagnostics to guide the next `evm-re` pass
@@ -57,6 +58,8 @@ _COMPILER_FAMILY_TOKENS = (
     ("solidity", "solidity"),
     ("yul", "yul"),
 )
+# Compilers that can write their name into the metadata.
+_METADATA_FAMILIES = {"solc", "vyper", "solar", "fe"}
 
 
 def keccak256_hex(text: str) -> str:
@@ -149,6 +152,13 @@ class ContractEvalResult:
     gt_fallback: int = 0
     pred_fallback: int = 0
     tp_fallback: int = 0
+    # 1 if the compiler, or its version, is known, is named by the analysis, and both agree.
+    gt_compiler: int = 0
+    pred_compiler: int = 0
+    tp_compiler: int = 0
+    gt_version: int = 0
+    pred_version: int = 0
+    tp_version: int = 0
     mut_checked: int = 0
     mut_exact: int = 0
     # None if the compiler's storage layout is unknown.
@@ -250,6 +260,44 @@ def with_implied_payable(abi: Any, compiler_version: Any, compiler: Any = None) 
         else item
         for item in abi
     ]
+
+
+def true_compiler(compiler_version: Any, compiler: Any = None) -> tuple[str | None, str | None]:
+    """Family and version as the metadata of a contract spells them, `None` where unknown.
+
+    Solar's version string starts with the solc version it is compatible with. The metadata has its own.
+    """
+    family = _compiler_group(compiler_version, compiler).split()[0].replace("solidity", "solc")
+    if family not in _METADATA_FAMILIES:
+        return None, None
+    text = compiler_version if isinstance(compiler_version, str) else ""
+    if family == "solar":
+        text = text.partition(".solar.")[2]
+    match = _SEMVER_RE.search(text)
+    return family, match[0] if match and match[3] else None
+
+
+def score_compiler(analysis: Any, compiler_version: Any, compiler: Any = None) -> dict[str, int]:
+    """Compare the compiler that the analysis names with the one that built the contract.
+
+    A version only counts as right together with its family.
+    """
+    family, version = true_compiler(compiler_version, compiler)
+    metadata = analysis.get("metadata") if isinstance(analysis, dict) else None
+    named = metadata if family and isinstance(metadata, dict) else {}
+    pred, pred_version = named.get("compiler"), named.get("compiler_version")
+    match = _SEMVER_RE.search(pred_version) if isinstance(pred_version, str) else None
+    same = pred == family and family is not None
+    return {
+        "gt_compiler": int(family is not None),
+        "pred_compiler": int(bool(pred)),
+        "tp_compiler": int(same),
+        "gt_version": int(version is not None),
+        "pred_version": int(version is not None and bool(pred_version)),
+        "tp_version": int(
+            same and version is not None and match is not None and match[0] == version
+        ),
+    }
 
 
 def compiler_stratum(compiler_version: Any, compiler: Any = None, via_ir: Any = False) -> str:
@@ -501,6 +549,7 @@ def evaluate_contract(
         gt_fallback=int(gt_fallback),
         pred_fallback=int(pred_fallback),
         tp_fallback=int(gt_fallback and pred_fallback),
+        **score_compiler(analysis, compiler_version, compiler),
         mut_checked=len(tp_s),
         mut_exact=mut_exact,
         storage=score_storage(storage_layout, analysis, code),
@@ -511,7 +560,7 @@ def evaluate_contract(
     return result, mut_confusion
 
 
-_COUNTERS = ("selectors", "events", "errors", "fallback")
+_COUNTERS = ("selectors", "events", "errors", "fallback", "compiler", "version")
 
 
 def _new_bucket() -> dict[str, Any]:

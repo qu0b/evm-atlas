@@ -18,6 +18,7 @@ from evm_atlas.eval_loop import (
     evaluate_store,
     keccak256_hex,
     normalize_abi_mutability,
+    true_compiler,
     with_implied_payable,
 )
 from evm_atlas.split import instructions, parse_code
@@ -884,6 +885,59 @@ def test_fallback_is_scored_per_contract(declared, flag, predicted):
     result, _ = evaluate_contract(abi, {"dispatch": {"has_fallback_or_receive": flag}})
     expected = (int(bool(declared)), predicted, int(bool(declared) and predicted))
     assert (result.gt_fallback, result.pred_fallback, result.tp_fallback) == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "family", "expected"),
+    [
+        ("0.8.20+commit.a1b79de6", "solc", ("solc", "0.8.20")),
+        ("0.8.20-nightly.2023.5.1+commit.a1b79de6", None, ("solc", "0.8.20")),
+        ("v0.4.24+commit.e67f0147", "solc", ("solc", "0.4.24")),
+        ("0.3.10+commit.91361694", "vyper", ("vyper", "0.3.10")),
+        ("vyper:0.2.15", None, ("vyper", "0.2.15")),
+        ("26.1.0", "fe", ("fe", "26.1.0")),
+        # The first number is the solc version that Solar is compatible with.
+        ("0.8.39+commit.a849fe3d.solar.0.3.1", "solar", ("solar", "0.3.1")),
+        ("0.8.38+commit.a2b44354.solar.0.3.0-dev", "solar", ("solar", "0.3.0")),
+        ("0.8.39+commit.a849fe3d", "solar", ("solar", None)),
+        ("0.8", "solc", ("solc", None)),
+        # Yul code has no metadata, and an unknown compiler proves nothing.
+        ("0.8.20", "yul", (None, None)),
+        (None, None, (None, None)),
+    ],
+)
+def test_true_compiler_is_spelled_like_the_metadata(version, family, expected):
+    assert true_compiler(version, family) == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "family", "metadata", "found", "found_version"),
+    [
+        ("0.8.20+commit.a1b79de6", "solc", ("solc", "0.8.20"), (1, 1, 1), (1, 1, 1)),
+        # The metadata of an embedded contract: right family, other version.
+        ("0.8.20+commit.a1b79de6", "solc", ("solc", "0.8.24"), (1, 1, 1), (1, 1, 0)),
+        ("0.8.20+commit.a1b79de6", "solc", ("solc", "nightly"), (1, 1, 1), (1, 1, 0)),
+        ("0.8.20+commit.a1b79de6", "solc", ("solc", None), (1, 1, 1), (1, 0, 0)),
+        ("0.8.39+commit.a849fe3d.solar.0.3.1", "solar", ("solc", None), (1, 1, 0), (1, 0, 0)),
+        # The right number of the wrong compiler is no version.
+        ("0.8.39+commit.a849fe3d.solar.0.3.1", "solar", ("solc", "0.3.1"), (1, 1, 0), (1, 1, 0)),
+        ("0.3.10", "vyper", (None, None), (1, 0, 0), (1, 0, 0)),
+        # Nothing is known about this contract, so naming a compiler is not judged.
+        ("", "", ("solc", "0.8.20"), (0, 0, 0), (0, 0, 0)),
+    ],
+)
+def test_compiler_is_scored_by_family_and_version(version, family, metadata, found, found_version):
+    analysis = {"metadata": dict(zip(("compiler", "compiler_version"), metadata, strict=True))}
+    result, _ = evaluate_contract([], analysis, compiler_version=version, compiler=family)
+    assert (result.gt_compiler, result.pred_compiler, result.tp_compiler) == found
+    assert (result.gt_version, result.pred_version, result.tp_version) == found_version
+
+
+@pytest.mark.parametrize("analysis", [{}, None, {"metadata": None}, {"metadata": ["solc"]}])
+def test_a_missing_name_is_a_missed_compiler(analysis):
+    result, _ = evaluate_contract([], analysis, compiler_version="0.8.20", compiler="solc")
+    assert (result.gt_compiler, result.pred_compiler, result.tp_compiler) == (1, 0, 0)
+    assert (result.gt_version, result.pred_version) == (1, 0)
 
 
 def test_custom_errors_scored_without_builtins():

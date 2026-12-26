@@ -1,0 +1,67 @@
+# Solar writes each jump label as short as it can. With no free memory pointer, that names the compiler when the metadata is missing.
+id = "labels-of-two-widths"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+An assembler has to choose how many bytes a jump target takes before it knows where the target is. solc and Vyper choose
+one width for the whole contract: `PUSH2` everywhere, or `PUSH1` everywhere if the code is short enough. Solar chooses the
+shortest push for each label, so code of more than 255 bytes has both:
+
+    push1 0x3c jumpi      a target in front of byte 256
+    push2 0x0134 jumpi    a target behind it
+
+Most contracts of Solar on mainnet are deployed without metadata (30 of 32 in two random samples).
+"""
+
+rule = """
+Solar built the code if the straight-line code at its start stores nothing at 0x40, and one of these holds:
+
+- it has the word 0x4e487b71 as a `PUSH4` that is not shifted to the high end (see `panic-from-scratch-memory`)
+- static jumps go through `PUSH1` and `PUSH2` labels, and selectors are compared with `EQ`
+
+It finds all of 32 real contracts of Solar, and none of 8,247 of solc, Vyper, and Fe. Run the code at the start with a
+stack instead of comparing bytes, because solc also writes the pointer as `push1 0x40 push1 0x80 dup2 mstore`.
+"""
+
+counterexamples = [
+  "Fe has labels of two widths and no free memory pointer, but does not compare selectors with `EQ`.",
+  "The optimizer of solc drops the free memory pointer if nothing uses it. Its labels still have one width.",
+  "Code written by hand has no pointer either. In six such contracts from mainnet all labels had one width.",
+  "Bytes behind the code can look like a `PUSH1` and a jump. Count a label only if it leads to a `JUMPDEST`.",
+  "A contract of Solar with less than 256 bytes and no checked arithmetic has neither sign. That proves nothing.",
+  "A contract of Solar whose own code sets the free memory pointer at the start looks like solc.",
+]
+
+# Compiled by Solar 0.3.1. solc 0.8.28 gives all 25 labels of the same source two bytes.
+[reproduction]
+solar = "0.3.1"
+evm = "shanghai"
+optimizer_runs = 200
+metadata = "none"
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0 <0.9.0;
+contract Registry {
+    address owner;
+    mapping(address => bool) listed;
+    mapping(address => address) nextOf;
+    event Listed(address indexed who, address next);
+    function setOwner(address next) external { require(msg.sender == owner); owner = next; }
+    function list(address who, address next) external {
+        require(msg.sender == owner);
+        listed[who] = true;
+        nextOf[who] = next;
+        emit Listed(who, next);
+    }
+    function isListed(address who) external view returns (bool) { return listed[who]; }
+    function unlist(address who) external {
+        require(msg.sender == owner);
+        listed[who] = false;
+        nextOf[who] = address(0);
+        emit Listed(who, address(0));
+    }
+    function following(address who) external view returns (address) { return nextOf[who]; }
+}
+"""
+runtime = "0x34603c575f3560e01c806313af40351460405780633ecbbf3914606257806374a5a41b14610134578063bde3672d1460f8578063f794062e1460cf575b5f5ffd5b60043560a01c6024361017603c575f5460601b60601c3303603c576004355f55005b60043560a01c604436101760243560a01c17603c575f5460601b60601c3303603c57602435600435805f526001602052600160405f205560026020528160405f2055905b5f527fa49aeae07a7ed37970d12ceac772aa3e6ffeeeeb59f0c4a006b0365479a85a3060205fa2005b60043560a01c6024361017603c576004355f52600160205260405f205460ff165f105f5260205ff35b60043560a01c6024361017603c575f5460601b60601c3303603c57600435805f5260016020525f60405f205560026020525f60405f20555f60a6565b60043560a01c6024361017603c576004355f52600260205260405f205460601b60601c5f5260205ff3"
