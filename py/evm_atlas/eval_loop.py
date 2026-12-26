@@ -133,6 +133,7 @@ class ContractEvalResult:
     gt_events: int = 0
     pred_events: int = 0
     tp_events: int = 0
+    extra_events: list[str] = field(default_factory=list)
     gt_errors: int = 0
     pred_errors: int = 0
     tp_errors: int = 0
@@ -241,7 +242,7 @@ STORAGE_LAYOUT_SQL = (
     "CASE WHEN json_valid(gt.sources_json) "
     "THEN json_extract(gt.sources_json, '$.storageLayout') END"
 )
-_OWN_INSTRUCTIONS_SQL = (
+OWN_INSTRUCTIONS_SQL = (
     "CASE WHEN json_valid(gt.sources_json) "
     "THEN json_extract(gt.sources_json, '$.ownInstructions') END"
 )
@@ -444,6 +445,7 @@ def evaluate_contract(
         gt_events=len(gt_e_set),
         pred_events=len(pred_ev_set),
         tp_events=len(tp_e),
+        extra_events=sorted(pred_ev_set - gt_e_set),
         gt_errors=len(gt_err_set),
         pred_errors=len(pred_err_set),
         tp_errors=len(tp_err),
@@ -590,7 +592,7 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
         has_sources = "sources_json" in gt_columns
         via_ir_expr = VIA_IR_SQL if has_sources else "NULL"
         layout_expr = STORAGE_LAYOUT_SQL if has_sources else "NULL"
-        own_expr = _OWN_INSTRUCTIONS_SQL if has_sources else "NULL"
+        own_expr = OWN_INSTRUCTIONS_SQL if has_sources else "NULL"
         bytecode_columns = {row["name"] for row in conn.execute("PRAGMA table_info(bytecodes)")}
         code_expr = "b.bytecode_zstd" if "bytecode_zstd" in bytecode_columns else "NULL"
         rows = conn.execute(

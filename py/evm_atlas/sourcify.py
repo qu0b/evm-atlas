@@ -20,7 +20,7 @@ import httpx
 from .code_truth import count_instructions
 from .rpc import ArchiveRpcClient
 
-SOURCIFY_V2_URL = "https://sourcify.dev/server/v2/contract/{chain_id}/{address}?fields=all"
+SOURCIFY_V2_URL = "https://sourcify.dev/server/v2/contract/{chain_id}/{address}?fields={fields}"
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 MAX_RETRY_AFTER_SECONDS = 30.0
 _ADDRESS_RE = re.compile(r"0x[0-9a-f]{40}")
@@ -103,6 +103,7 @@ def fetch_sourcify_contract(
     max_retries: int = 3,
     backoff_base: float = 0.25,
     sleep_fn: Callable[[float], None] | None = None,
+    fields: str = "all",
 ) -> dict[str, Any] | None:
     """Fetch a Sourcify v2 contract payload with retries/backoff for transient failures."""
     _validate_chain_id(chain_id)
@@ -110,7 +111,7 @@ def fetch_sourcify_contract(
     if normalized is None:
         return None
 
-    url = SOURCIFY_V2_URL.format(chain_id=chain_id, address=normalized)
+    url = SOURCIFY_V2_URL.format(chain_id=chain_id, address=normalized, fields=fields)
     sleeper = time.sleep if sleep_fn is None else sleep_fn
     retries = max(0, max_retries)
     if not math.isfinite(backoff_base) or backoff_base < 0:

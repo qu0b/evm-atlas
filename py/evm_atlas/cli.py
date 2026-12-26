@@ -34,6 +34,7 @@ from .sampling import (
     check_split,
     sample_catalog,
 )
+from .source_truth import evaluate_sources
 from .sourcify import bootstrap_from_sourcify, find_rust_cli
 from .split import SPLITS, BlindCatalogError
 from .storage_truth import KINDS
@@ -242,6 +243,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Re-analyze a private copy with this checkout's evm-atlas binary first",
     )
 
+    p_sources = sub.add_parser(
+        "source-eval",
+        help="Look for events and errors that an ABI does not list in the contract's sources",
+    )
+    p_sources.add_argument("--db", type=Path, required=True)
+
     p_cost = sub.add_parser(
         "cost-eval", help="Measure CPU time and memory per contract, and count crashes"
     )
@@ -290,7 +297,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_generator.add_argument("--seed", type=int, required=True, help="Use a new one to retest")
         p_generator.add_argument("--jobs", type=int, default=4)
 
-    for p_measure in (p_eval, p_compile, p_proxy, p_activity):
+    for p_measure in (p_eval, p_compile, p_proxy, p_activity, p_sources):
         p_measure.add_argument(
             "--fresh",
             action="store_true",
@@ -657,6 +664,10 @@ def _dispatch(args: argparse.Namespace) -> int:
                 progress=lambda line: print(line, file=sys.stderr, flush=True),
             )
         print(json.dumps(report, indent=2))
+        return 0
+
+    if args.cmd == "source-eval":
+        print(json.dumps(evaluate_sources(args.db), indent=2))
         return 0
 
     if args.cmd == "dispatch-eval":

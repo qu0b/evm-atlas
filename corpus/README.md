@@ -204,6 +204,18 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     Nobody knows which functions those have, so `recall` says nothing there.
   - Vyper chooses a list by the remainder of the selector. With more than 22 lists, a false function can seem
     to exist.
+- `source-eval` looks for the events and errors that an ABI does not list in the contract's sources, which it
+  gets from Sourcify. ABIs omit some: solc lists events of libraries only since 0.8.20, and never an error that
+  is encoded by hand. So `eval` counts them as wrong although the authors wrote them down. **Judge the precision
+  of errors by this score.** It covers Solidity only.
+  - Right: `declared`, `text` (the signature is spelled out, as in `keccak256("E(uint256)")`), and `constant`.
+  - Wrong: `embedded` occurs only behind the contract's own code, so it belongs to a contract that this one
+    deploys. `function` is the selector of a function: a call taken for a revert. `absent` is nowhere.
+  - `control` looks for the items that the ABI does list. As far as `declared` is below `listed` there, the
+    parser misses declarations, and `absent` proves nothing. The ones that are `embedded` there show
+    how often that rule hits an item that the ABI does list.
+  - `unjudged` items are in contracts whose sources Sourcify did not give (`no_sources`) or that could not be
+    asked for (`not_fetched`). Repeat the run if there are any of the latter.
 - `cost-eval` analyzes each contract in a process of its own and reports CPU milliseconds, crashes, and
   timeouts. Compare engines only within one run, with `--baseline`: times from different runs also
   differ by what else the machine was doing, and small differences stay noise even then. Look at
