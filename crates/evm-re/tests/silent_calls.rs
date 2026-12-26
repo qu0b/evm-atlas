@@ -87,26 +87,54 @@ fn vyper_drops_the_data_of_a_failure_up_to_0_3_0() {
     }
 }
 
-/// The body of `f(uint256)`: it asks the caller for one word, goes on at `ok` if that succeeds, and runs `failed`
-/// otherwise. Behind `ok` it runs `short` if the answer has less than 32 bytes, and stores it if not.
-fn asking(op: &str, failed: &str, short: &str) -> String {
-    let len = |code: &str| {
-        code.split_whitespace()
-            .map(|part| part.len() / 2)
-            .sum::<usize>()
+/// The body of `f(uint256)`, which looks first whether the caller has code if `checks_code`, and asks it for one
+/// word then. It runs `failed` if that fails, and `short` if the answer has less than 32 bytes. Otherwise it
+/// stores the word.
+fn asking(op: &str, checks_code: bool, failed: &str, short: &str) -> String {
+    let check = if checks_code {
+        "33 3b @there 57 5f 5f fd there:"
+    } else {
+        ""
     };
-    let selector = &keccak256_hex(b"f(uint256)")[2..10];
-    let start = format!("5f 35 60e0 1c 63{selector} 14 6011 57 5f 5f fd 5b");
     let ask = match op {
         "call" => "6318160ddd 5f 52 6020 5f 6004 601c 5f 33 5a f1",
         _ => "6318160ddd 5f 52 6020 5f 6004 601c 33 5a fa",
     };
-    let ok = len(&start) + len(ask) + 3 + len(failed);
-    let long = ok + 1 + 5 + 3 + len(short);
-    let code = format!(
-        "{start} {ask} 60{ok:02x} 57 {failed} 5b 6020 3d 10 15 60{long:02x} 57 {short} 5b 5f 51 5f 55 00"
-    );
-    let code = hex::decode(code.replace(' ', "")).unwrap();
+    alone(&format!(
+        "{check} {ask} @ok 57 {failed} ok: 6020 3d 10 15 @long 57 {short} long: 5f 51 5f 55 00"
+    ))
+}
+
+/// The same for a `CALL` that gives nothing but a flag.
+fn telling(failed: &str) -> String {
+    alone(&format!(
+        "33 3b @there 57 5f 5f fd there: 5f 5f 5f 5f 5f 33 5a f1 @ok 57 {failed} ok: 6001 5f 55 00"
+    ))
+}
+
+/// The body of `f(uint256)`, which runs `code`. `@x` pushes the place of the `JUMPDEST` that is written `x:`.
+fn alone(code: &str) -> String {
+    let selector = &keccak256_hex(b"f(uint256)")[2..10];
+    let code = format!("5f 35 60e0 1c 63{selector} 14 @start 57 5f 5f fd start: {code}");
+    let mut places = BTreeMap::new();
+    let mut at = 0;
+    for part in code.split_whitespace() {
+        at += match part.strip_suffix(':') {
+            Some(name) => {
+                places.insert(name, at);
+                1
+            }
+            None if part.starts_with('@') => 2,
+            None => part.len() / 2,
+        };
+    }
+    let bytes = |part: &str| match (part.strip_prefix('@'), part.ends_with(':')) {
+        (Some(name), _) => format!("60{:02x}", places[name]),
+        (_, true) => "5b".to_string(),
+        _ => part.to_string(),
+    };
+    let code: String = code.split_whitespace().map(bytes).collect();
+    let code = hex::decode(code).unwrap();
     body(&skeleton(&code, &["f(uint256)"]), "f(uint256)")
 }
 
@@ -126,9 +154,9 @@ fn only_a_failure_without_any_data_is_silent() {
         ),
     ] {
         let body = |name: &str| format!("uint256 answer0 = {name}; slot_0 = answer0;");
-        assert_eq!(asking(op, PASS_ON, SILENT), body(ask), "{op}");
+        assert_eq!(asking(op, false, PASS_ON, SILENT), body(ask), "{op}");
         let silent = ask.replacen('(', "Silently(", 1);
-        assert_eq!(asking(op, SILENT, SILENT), body(&silent), "{op}");
+        assert_eq!(asking(op, false, SILENT, SILENT), body(&silent), "{op}");
         for (failed, short) in [
             ("6001 5f fd", SILENT),            // a byte that is zero
             ("6001 5f 52 6020 5f fd", SILENT), // other data
@@ -142,9 +170,83 @@ fn only_a_failure_without_any_data_is_silent() {
             (SILENT, PASS_ON),
             ("3d 6001 57 5f 5f fd", SILENT), // it depends on the size of the data
         ] {
-            assert_eq!(asking(op, failed, short), "", "{op} {failed} | {short}");
+            assert_eq!(
+                asking(op, false, failed, short),
+                "",
+                "{op} {failed} | {short}"
+            );
         }
     }
+}
+
+#[test]
+fn a_check_for_code_belongs_to_a_silent_call_as_well() {
+    let data = "abi.encodeWithSelector(0x18160ddd)";
+    for (failed, how) in [(PASS_ON, ""), (SILENT, "Silently")] {
+        for (op, call) in [
+            ("call", format!("_callContract{how}(msg.sender, 0, {data})")),
+            (
+                "staticcall",
+                format!("_askContract{how}(msg.sender, {data})"),
+            ),
+        ] {
+            let expected = format!("uint256 answer0 = {call}; slot_0 = answer0;");
+            assert_eq!(asking(op, true, failed, SILENT), expected, "{op}");
+        }
+        let expected = format!(r#"_callContractMany{how}(msg.sender, 0, "", 0); slot_0 = 1;"#);
+        assert_eq!(telling(failed), expected);
+    }
+    for failed in [
+        "6001 5f fd",
+        "6001 5f 52 6020 5f fd",
+        "5f 5f f3",
+        "fe",
+        "3d 5f fd",
+    ] {
+        assert_eq!(telling(failed), "", "{failed}");
+        assert_eq!(asking("call", true, failed, SILENT), "", "{failed}");
+    }
+}
+
+/// The function that a silent call uses makes the same kind of call, and drops the data.
+#[test]
+fn the_functions_that_are_used_do_what_their_names_say() {
+    let (_, code) = builds().next().unwrap();
+    let skeleton = skeleton(&code, &SIGNATURES);
+    let definition = |name: &str| {
+        let start = format!("    function {name}(address target, ");
+        let line = skeleton.lines().find(|line| line.starts_with(&start));
+        line.unwrap_or_else(|| panic!("{name} is missing in\n{skeleton}"))
+    };
+    let fails = "{ revert(0, 0) } if lt(returndatasize(), 32) { revert(0, 0) }";
+    let ask = definition("_askSilently");
+    assert!(ask.contains("private view "), "{ask}");
+    assert!(
+        ask.contains(&format!(
+            "if iszero(staticcall(gas(), target, add(data, 32), mload(data), 0, 32)) {fails}"
+        )),
+        "{ask}"
+    );
+    let call = definition("_callSilently");
+    assert!(!call.contains(" view "), "{call}");
+    assert!(
+        call.contains(&format!(
+            "if iszero(call(gas(), target, value, add(data, 32), mload(data), 0, 32)) {fails}"
+        )),
+        "{call}"
+    );
+    // The function for no word at all is built from two others.
+    let contract = definition("_callContractManySilently");
+    assert!(
+        contract.contains("if iszero(extcodesize(target)) { revert(0, 0) }"),
+        "{contract}"
+    );
+    assert!(contract.contains("return _callManySilently("), "{contract}");
+    let many = definition("_callManySilently");
+    assert!(
+        many.contains("0, 0)) { revert(0, 0) } if lt(returndatasize(), mul(count, 32))"),
+        "{many}"
+    );
 }
 
 #[test]

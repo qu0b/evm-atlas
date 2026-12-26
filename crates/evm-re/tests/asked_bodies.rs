@@ -86,7 +86,6 @@ const LOOKALIKES: &[&str] = &[
     "size(address)",
     "halfError(address)",
     "changedError(address)",
-    "emptyError(address)",
     "codeOfAnother(address,address)",
     "codeIsRefused(address)",
     "recovered(bytes32,uint8,bytes32,bytes32)",
@@ -181,12 +180,17 @@ fn calls_that_are_treated_in_another_way_have_no_body() {
     let builds = builds("Lookalikes");
     assert_eq!(builds.len(), 3);
     let mut signatures = LOOKALIKES.to_vec();
-    signatures.push("same(address)");
+    signatures.extend(["same(address)", "emptyError(address)"]);
     for (build, code) in builds {
         let skeleton = skeleton(&code, &signatures);
         for signature in LOOKALIKES {
             assert_eq!(body(&skeleton, signature), "", "{build} {signature}");
         }
+        // This one fails without data if the call fails, and has a function that does so, too.
+        assert!(
+            body(&skeleton, "emptyError(address)").contains("= _askSilently(arg0, "),
+            "{build}"
+        );
         // The same assembly without the difference.
         assert!(
             body(&skeleton, "same(address)").contains("= _ask(arg0, "),

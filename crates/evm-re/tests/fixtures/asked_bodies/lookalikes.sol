@@ -142,7 +142,7 @@ contract Lookalikes {
         }
     }
 
-    /// The only one that does the same.
+    /// This one does the same as `_ask`, and `emptyError` the same as `_askSilently`.
     function same(address who) external view returns (uint256 word) {
         assembly {
             mstore(0, shl(224, 0x8381f58a))

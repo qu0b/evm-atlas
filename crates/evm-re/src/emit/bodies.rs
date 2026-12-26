@@ -4167,13 +4167,14 @@ mod tests {
     fn a_failed_call_passes_all_its_data_on() {
         let spelled = |failed: &str, short: &str| {
             let code = asking("6001", failed, short);
-            body(&code, Mutability::View, Some(&[]), &["uint256"]).is_some()
+            body(&code, Mutability::View, Some(&[]), &["uint256"])
         };
         let (bubble, empty) = ("3d 5f 5f 3e 3d 5f fd", "5f 5f fd");
-        assert!(spelled(bubble, empty));
-        assert!(spelled("3d 5f 6080 3e 3d 6080 fd", empty));
+        for passes_on in [bubble, "3d 5f 6080 3e 3d 6080 fd"] {
+            assert!(spelled(passes_on, empty).unwrap().contains("= _ask("));
+        }
+        assert!(spelled(empty, empty).unwrap().contains("= _askSilently("));
         for failed in [
-            empty,
             "3d 5f 5f 3e 6004 5f fd",        // some of it
             "3d 5f 5f 3e 3d 6001 fd",        // from another place
             "3d 6001 5f 3e 3d 5f fd",        // without the first byte
@@ -4182,10 +4183,10 @@ mod tests {
             "3d 5f 5f 3e 3d 5f f3",          // as a result
             "",                              // goes on
         ] {
-            assert!(!spelled(failed, empty), "{failed}");
+            assert_eq!(spelled(failed, empty), None, "{failed}");
         }
         for short in ["6001 5f fd", "6020 5f f3", ""] {
-            assert!(!spelled(bubble, short), "{short}");
+            assert_eq!(spelled(bubble, short), None, "{short}");
         }
     }
 
