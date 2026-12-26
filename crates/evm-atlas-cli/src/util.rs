@@ -4,9 +4,16 @@ use reqwest::header::RETRY_AFTER;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// How long a node or a web server has for one answer.
+const HTTP_TIME_LIMIT: Duration = Duration::from_secs(60);
+/// Largest answer that is read. No chain has code of 8 MB, and reports stay below 1 MB.
+const MAX_ANSWER_BYTES: usize = 16 << 20;
+/// Longest message that is shown. A server can put a whole answer into one.
+const MAX_MESSAGE_BYTES: usize = 16 << 10;
 
 pub fn load_bytecode_arg(arg: &str) -> Result<Vec<u8>> {
     let raw_hex = if arg == "-" {
@@ -24,6 +31,40 @@ pub fn load_bytecode_arg(arg: &str) -> Result<Vec<u8>> {
         arg.to_string()
     };
     decode_hex_bytecode(&raw_hex).context("invalid hex bytecode")
+}
+
+/// A client for nodes and web servers. After a redirect, it does not send the first URL along as
+/// `Referer`: an API key or a signature in it would go to the other server.
+pub fn http_client() -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
+        .timeout(HTTP_TIME_LIMIT)
+        .referer(false)
+        .build()?)
+}
+
+/// The whole answer, unless it is too large or takes too long. The time limit of the client starts
+/// again with every piece that arrives, so a server that sends one byte a second would never end.
+pub fn read_answer(answer: impl Read) -> Result<Vec<u8>> {
+    read_until(answer, Instant::now() + HTTP_TIME_LIMIT)
+}
+
+fn read_until(mut answer: impl Read, deadline: Instant) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut piece = vec![0; 64 << 10];
+    loop {
+        match answer.read(&mut piece) {
+            Ok(0) => return Ok(raw),
+            Ok(n) => raw.extend_from_slice(&piece[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err).context("the answer is incomplete"),
+        }
+        if raw.len() > MAX_ANSWER_BYTES {
+            bail!("the answer is larger than {MAX_ANSWER_BYTES} bytes");
+        }
+        if Instant::now() >= deadline {
+            bail!("the answer takes too long");
+        }
+    }
 }
 
 /// How often a request is sent before it counts as failed, and the wait before the second time.
@@ -143,9 +184,11 @@ fn rpc_attempt<T: DeserializeOwned>(
             ..RpcFailure::http(err, "RPC returned HTTP error")
         });
     }
-    let raw = response
-        .bytes()
-        .map_err(|err| RpcFailure::http(err, "RPC response is incomplete"))?;
+    let raw = read_answer(response).map_err(|err| {
+        // The next answer is most likely as large as this one, but it may arrive as a whole.
+        let cut_off = err.is::<std::io::Error>();
+        RpcFailure::new(err.context("failed to read the RPC response"), cut_off)
+    })?;
     let response: RpcResponse<T> = serde_json::from_slice(&raw)
         .map_err(|err| RpcFailure::new(anyhow!(err).context("invalid JSON from RPC"), false))?;
     if let Some(err) = response.error {
@@ -208,12 +251,18 @@ pub fn normalize_selector(input: &str) -> Result<String> {
 }
 
 /// `text` without the control characters that a terminal obeys. Else a file that somebody else wrote
-/// could clear the screen and print another result than the real one.
+/// could clear the screen and print another result than the real one. The end of a very long text is
+/// left out.
 pub fn printable(text: &str) -> String {
-    text.replace(
+    let shown = &text[..text.floor_char_boundary(MAX_MESSAGE_BYTES)];
+    let mut clean = shown.replace(
         |c: char| c.is_control() && c != '\n' && c != '\t',
         "\u{fffd}",
-    )
+    );
+    if shown.len() < text.len() {
+        clean.push_str(&format!(" [... {} more bytes]", text.len() - shown.len()));
+    }
+    clean
 }
 
 /// Write to stdout. If nobody reads it any more, as after `| head`, the rest is dropped without an
@@ -459,5 +508,84 @@ mod tests {
             printable("\u{1b}[2J\r\u{7}\u{7f}\u{9b}\0"),
             "\u{fffd}[2J\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}"
         );
+    }
+    #[test]
+    fn a_long_text_is_cut_between_two_characters() {
+        let fits = "é".repeat(MAX_MESSAGE_BYTES / 2);
+        assert_eq!(printable(&fits), fits);
+        // One byte more, so that the limit is in the middle of a character.
+        assert_eq!(
+            printable(&format!("x{fits}")),
+            format!("x{} [... 2 more bytes]", &fits[2..])
+        );
+    }
+
+    /// Sends blanks in small pieces and counts them. Never ends if `left` is `None`.
+    struct Blanks {
+        left: Option<usize>,
+        sent: usize,
+        pause: Duration,
+    }
+
+    impl Read for Blanks {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.pause);
+            let n = self.left.unwrap_or(usize::MAX).min(buf.len());
+            buf[..n].fill(b' ');
+            self.left = self.left.map(|left| left - n);
+            self.sent += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn an_answer_ends_at_the_size_limit() {
+        let read = |left| {
+            let mut blanks = Blanks {
+                left,
+                sent: 0,
+                pause: Duration::ZERO,
+            };
+            (read_answer(&mut blanks), blanks.sent)
+        };
+        let (whole, _) = read(Some(MAX_ANSWER_BYTES));
+        assert_eq!(whole.unwrap().len(), MAX_ANSWER_BYTES);
+        let (over, _) = read(Some(MAX_ANSWER_BYTES + 1));
+        assert!(over.unwrap_err().to_string().contains("larger than"));
+        let (endless, sent) = read(None);
+        assert!(endless.is_err());
+        assert!(sent <= MAX_ANSWER_BYTES + (64 << 10), "{sent}");
+    }
+
+    #[test]
+    fn an_answer_ends_at_the_time_limit_although_it_keeps_coming() {
+        let slow = |left| Blanks {
+            left,
+            sent: 0,
+            pause: Duration::from_millis(1),
+        };
+        let started = Instant::now();
+        let mut endless = slow(None);
+        let err = read_until(&mut endless, started + Duration::from_millis(20)).unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
+        assert!(started.elapsed() >= Duration::from_millis(20));
+
+        let hour = started + Duration::from_secs(3600);
+        assert_eq!(read_until(slow(Some(9)), hour).unwrap().len(), 9);
+    }
+
+    #[test]
+    fn an_answer_that_breaks_off_is_not_taken_for_a_whole_one() {
+        struct FailsOnce(Option<ErrorKind>);
+        impl Read for FailsOnce {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0.take().map_or(Ok(0), |kind| Err(kind.into()))
+            }
+        }
+        let read = |kind| read_answer((&b"1"[..]).chain(FailsOnce(Some(kind))).chain(&b"2"[..]));
+        // A signal interrupts the call, not the answer.
+        assert_eq!(read(ErrorKind::Interrupted).unwrap(), b"12");
+        let err = read(ErrorKind::ConnectionReset).unwrap_err();
+        assert!(err.to_string().contains("incomplete"), "{err}");
     }
 }

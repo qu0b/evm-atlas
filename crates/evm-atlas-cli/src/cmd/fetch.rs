@@ -1,4 +1,4 @@
-use crate::util::{parse_block_num, rpc_call, rpc_call_as};
+use crate::util::{http_client, parse_block_num, printable, rpc_call, rpc_call_as};
 use anyhow::{Context, Result, bail};
 use evm_re::proxy::ProxyKind;
 use evm_re::{ContractAnalysis, analyze_bytecode, decode_hex_bytecode};
@@ -7,7 +7,6 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Duration;
 
 const EIP1967_BEACON_SLOT: &str =
     "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
@@ -210,7 +209,8 @@ impl Fetcher<'_> {
         self.block_num = match parse_block_num(block) {
             Some(number) => Some(number),
             None => block_of_tag(self.client, self.rpc, block).unwrap_or_else(|err| {
-                eprintln!("warning: failed to look up block {block:?}: {err:#}");
+                let err = printable(&format!("{err:#}"));
+                eprintln!("warning: failed to look up block {block:?}: {err}");
                 None
             }),
         };
@@ -247,7 +247,8 @@ impl Fetcher<'_> {
             ) {
                 Ok(value) => value,
                 Err(err) => {
-                    eprintln!("warning: {addr}: failed to read slot {slot}: {err:#}");
+                    let err = printable(&format!("{err:#}"));
+                    eprintln!("warning: {addr}: failed to read slot {slot}: {err}");
                     continue;
                 }
             };
@@ -274,7 +275,8 @@ impl Fetcher<'_> {
             Ok(Some(target)) => return Some(target),
             Ok(None) => {}
             Err(err) => eprintln!(
-                "warning: {addr}: implementation not found in storage, and tracing a call failed: {err:#}"
+                "warning: {addr}: implementation not found in storage, and tracing a call failed: {}",
+                printable(&format!("{err:#}"))
             ),
         }
         if let Some(beacon) = &beacon {
@@ -409,9 +411,7 @@ impl Fetcher<'_> {
 
 pub fn run(args: Args) -> Result<()> {
     let addresses = normalize_address_args(&args.addresses)?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
+    let client = http_client()?;
     let chain_id =
         chain_of_node(&client, &args.rpc).context("failed to look up the chain of the node")?;
     let mut store = AtlasStore::open(&args.db)?.on_chain(chain_id)?;
@@ -443,7 +443,7 @@ pub fn run(args: Args) -> Result<()> {
         match fetched {
             Ok(()) => in_a_row = 0,
             Err(err) => {
-                eprintln!("error: {addr}: {err:#}");
+                eprintln!("error: {addr}: {}", printable(&format!("{err:#}")));
                 failed += 1;
                 in_a_row += 1;
             }
