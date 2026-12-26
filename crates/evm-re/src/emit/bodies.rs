@@ -16,14 +16,18 @@
 //! What another contract returns is asked for by a function of its own, too, in the order in which the code
 //! asks. So a call that fails does so with the same data, and at the same point.
 //!
+//! An argument can be of any size. The code then has to end in the same way for all sizes, see
+//! [`lengths`](super::lengths). So a body can say nothing about such an argument, or about what is in it.
+//!
 //! The code for a text in storage branches on its length. There the call is followed once for each of
 //! some lengths, which are chosen to cover both ways to store a text.
 
 use super::ParsedSig;
 use super::follow::{
-    Byte, Bytes, Call, End, MAX_FORKS, Program, Request, Run, Source, Sources, ZERO, keccak, known,
-    literal,
+    Byte, Bytes, Call, End, Log, MAX_FORKS, Program, Request, Run, Source, Sources, ZERO, keccak,
+    known, literal,
 };
+use super::lengths::{depends_on_rest, encode, parts, turning_points, width_of};
 use super::storage::{Variable, place_name};
 use super::storage_types::StorageType;
 use super::types::{AbiType, TypeBase};
@@ -347,9 +351,20 @@ impl<'a> Bodies<'a> {
             waiting: 0,
             reach: 0,
         };
-        let calldata = speller.calldata(&function.selector)?;
+        let parts = parts(speller.params);
+        if parts.len() > MAX_PARAMETERS {
+            return None;
+        }
+        let some_lengths: Vec<usize> = (0..).zip(&parts).map(some_length).collect();
+        let calldata = speller.calldata(&function.selector, &some_lengths)?;
         let is_payable = function.mutability == Mutability::Payable;
         let end = self.follow(&calldata, is_payable, &[], &mut speller.sources, MAX_FORKS);
+        if !parts.is_empty() {
+            let end = end.as_ref()?;
+            if !self.is_same_for_all_lengths(function, &parts, &some_lengths, end, &mut speller) {
+                return None;
+            }
+        }
         let given: Option<Vec<AbiType>> = returns.and_then(|types| types.iter().cloned().collect());
         let (results, found) = match given {
             Some(types) => (Results::Types(types), None),
@@ -376,9 +391,10 @@ impl<'a> Bodies<'a> {
         };
         let is_text = matches!(returns, [ty] if ty.canonical() == "string");
         speller.results = returns.len();
-        let is_too_wide = speller.params.len() > MAX_PARAMETERS
+        let slots = speller.slots_from(0);
+        let is_too_wide = slots > MAX_PARAMETERS
             || speller.results > MAX_RESULTS
-            || speller.params.len() + speller.results > MAX_REACH;
+            || slots + speller.results > MAX_REACH;
         if is_too_wide && !matches!(end, Some(End::Revert(_) | End::Invalid)) {
             return None;
         }
@@ -399,7 +415,7 @@ impl<'a> Bodies<'a> {
         });
         let text = match ending {
             Some(ending) => ending.text(),
-            None if is_text => {
+            None if is_text && parts.is_empty() => {
                 let text = self.text_variable(&calldata, is_payable, &mut speller)?;
                 format!("return {text};")
             }
@@ -426,6 +442,62 @@ impl<'a> Bodies<'a> {
         })
     }
 
+    /// Whether a call ends with `end` whatever the lengths of its arguments are.
+    fn is_same_for_all_lengths(
+        &mut self,
+        function: &FunctionEntry,
+        parts: &[bool],
+        some_lengths: &[usize],
+        end: &End,
+        speller: &mut Speller<'_>,
+    ) -> bool {
+        let is_payable = function.mutability == Mutability::Payable;
+        let mut places: Option<Vec<usize>> = None;
+        // The decisions of a call with this length for this part, if it ends in the same way as the others
+        // and takes the same way.
+        let mut log = |part: usize, length: usize| -> Option<Vec<_>> {
+            let mut lengths = some_lengths.to_vec();
+            lengths[part] = length;
+            let calldata = speller.calldata(&function.selector, &lengths)?;
+            self.budget = self.budget.checked_sub(calldata.len() / 8)?;
+            let log = Log::default();
+            let call = Call {
+                calldata: &calldata,
+                is_payable,
+                storage: &[],
+                behind: 0,
+                log: Some(&log),
+            };
+            let found = self.follow_call(&call, &mut speller.sources, MAX_FORKS)?;
+            let log = log.into_inner();
+            let way = || log.iter().map(|(pc, _)| *pc);
+            let places = places.get_or_insert_with(|| way().collect());
+            let is_same = found == *end && way().eq(places.iter().copied());
+            is_same.then_some(log)
+        };
+        let mut is_same = |part: usize, are_bytes: bool| -> Option<()> {
+            let samples: &[[usize; 3]] = match are_bytes {
+                true => &[[32, 96, 160], [33, 97, 161], [63, 127, 191]],
+                false => &[[2, 3, 5]],
+            };
+            let mut others = BTreeSet::from([0, 1]);
+            let mut before: Option<Vec<_>> = None;
+            for lengths in samples {
+                let [a, b, c] = lengths.map(|length| log(part, length));
+                let (a, b, c) = (a?, b?, c?);
+                others.extend(turning_points(*lengths, are_bytes, [&a, &b, &c])?);
+                if before.is_some_and(|before| depends_on_rest(&before, &a)) {
+                    others.extend(32..64);
+                }
+                before = Some(a);
+            }
+            (others.into_iter()).try_for_each(|length| log(part, length).map(drop))
+        };
+        (0..)
+            .zip(parts)
+            .all(|(part, are_bytes)| is_same(part, *are_bytes).is_some())
+    }
+
     fn follow(
         &mut self,
         calldata: &[Byte],
@@ -434,11 +506,6 @@ impl<'a> Bodies<'a> {
         sources: &mut Sources,
         forks: usize,
     ) -> Option<End> {
-        let program = Program {
-            code: self.code,
-            insns: &self.insns,
-            jumpdests: &self.cfg.valid_jumpdests,
-        };
         let mut end = None;
         for tail in TAILS {
             let mut calldata = calldata.to_vec();
@@ -452,17 +519,28 @@ impl<'a> Bodies<'a> {
                 is_payable,
                 storage,
                 behind: tail,
+                log: None,
             };
-            let limit = self.budget.min(MAX_CALL_WORK);
-            let mut left = limit;
-            let found = program.follow(&call, sources, &mut left, forks);
-            self.budget -= limit - left;
+            let found = self.follow_call(&call, sources, forks);
             if found.is_none() || end.is_some() && found != end {
                 return None;
             }
             end = found;
         }
         end
+    }
+
+    fn follow_call(&mut self, call: &Call<'_>, sources: &mut Sources, forks: usize) -> Option<End> {
+        let program = Program {
+            code: self.code,
+            insns: &self.insns,
+            jumpdests: &self.cfg.valid_jumpdests,
+        };
+        let limit = self.budget.min(MAX_CALL_WORK);
+        let mut left = limit;
+        let found = program.follow(call, sources, &mut left, forks);
+        self.budget -= limit - left;
+        found
     }
 
     /// The text in storage that the call returns, whatever its length is.
@@ -513,6 +591,15 @@ impl<'a> Bodies<'a> {
             }
         }
         Some(path)
+    }
+}
+
+/// A length for the part of the arguments with this number, which is different for each, and whether it is in
+/// bytes.
+fn some_length((number, are_bytes): (usize, &bool)) -> usize {
+    match are_bytes {
+        true => 37 + 64 * number,
+        false => 3 + number,
     }
 }
 
@@ -703,6 +790,13 @@ fn converted((expression, from): Typed, to: &str) -> Option<String> {
     if let (Some(narrow), Some(wide)) = (narrow, wide) {
         return (narrow <= wide).then_some(expression);
     }
+    if let (Some(narrow), Some(wide)) = (width(&from, "int"), width(to, "int")) {
+        return (narrow <= wide).then_some(expression);
+    }
+    if width(&from, "int").is_some_and(|bits| bits < 256) {
+        let word = format!("int256({expression})");
+        return (to == "uint256").then(|| format!("uint256({word})"));
+    }
     match (from.as_str(), to) {
         ("address", "uint160") => Some(format!("uint160({expression})")),
         ("address", _) if wide > Some(160) => Some(format!("uint160({expression})")),
@@ -717,39 +811,43 @@ fn converted((expression, from): Typed, to: &str) -> Option<String> {
     }
 }
 
+/// The word of the argument with this number, if its type is a value.
+fn argument(sources: &mut Sources, number: u32, ty: &str) -> Option<Bytes> {
+    let source = Source::Argument(number, ty == "bool");
+    if let Some((len, has_sign)) = width_of(ty) {
+        return Some(match has_sign && len < 32 {
+            true => sources.word(Source::Signed(number, len as u8), 32),
+            false => sources.word(source, len),
+        });
+    }
+    let len = width(ty, "bytes").filter(|len| (1..=32).contains(len))?;
+    let mut word = sources.word(source, 32);
+    word[..32 - len].fill(ZERO);
+    Some(word)
+}
+
 impl<'a> Speller<'a> {
-    /// The calldata of a well-formed call, if all arguments are values.
-    fn calldata(&mut self, selector: &str) -> Option<Vec<Byte>> {
+    /// The calldata of a well-formed call, whose arguments have these lengths.
+    fn calldata(&mut self, selector: &str, lengths: &[usize]) -> Option<Vec<Byte>> {
         let selector = hex::decode(selector.strip_prefix("0x")?).ok()?;
         let mut calldata: Vec<Byte> = selector.into_iter().map(Byte::Literal).collect();
         if calldata.len() != 4 {
             return None;
         }
-        for (number, ty) in (0..).zip(self.params) {
-            let word = self.argument(number, elementary(ty)?)?;
-            calldata.extend(word.iter().rev());
-        }
+        let params = self.params;
+        let mut named = |sources: &mut Sources, number: usize| {
+            argument(sources, number as u32, elementary(&params[number])?)
+        };
+        let mut lengths = lengths.iter().copied();
+        calldata.extend(encode(params, &mut lengths, &mut self.sources, &mut named)?);
         Some(calldata)
     }
 
-    fn argument(&mut self, number: u32, ty: &str) -> Option<Bytes> {
-        let source = Source::Argument(number, ty == "bool");
-        let len = match ty {
-            "bool" => 1,
-            "address" => 20,
-            // Numbers with a sign are filled with copies of it, which the bytes cannot tell.
-            "int256" => 32,
-            _ => match (width(ty, "uint"), width(ty, "bytes")) {
-                (Some(bits), _) => bits / 8,
-                (_, Some(len)) => {
-                    let mut word = self.sources.word(source, 32);
-                    word[..32 - len].fill(ZERO);
-                    return Some(word);
-                }
-                _ => return None,
-            },
-        };
-        Some(self.sources.word(source, len))
+    /// Words on the stack that the parameters from this one on take. An argument without a fixed size is a
+    /// place and a length.
+    fn slots_from(&self, number: usize) -> usize {
+        let slots = |ty: &AbiType| 1 + usize::from(ty.is_calldata_slice());
+        self.params[number..].iter().map(slots).sum()
     }
 
     /// What a call does that ends with `end`. If the signature is not known, a call that fails may just
@@ -1158,12 +1256,29 @@ impl<'a> Speller<'a> {
                 code = code.as_u128()?
             )));
         }
-        let error = *self.errors.get(&selector)?;
+        let Some(error) = self.errors.get(&selector).copied() else {
+            return self.failed_with(data, selector);
+        };
         let values = self.values(values, &error.params, false)?;
         Some(Ending::Failure(format!(
             "revert {}({});",
             error.name,
             values.join(", ")
+        )))
+    }
+
+    /// Fails with an error that has no declaration, because nothing knows its name.
+    fn failed_with(&mut self, data: &[Byte], selector: [u8; 4]) -> Option<Ending> {
+        if data.len() == 4 {
+            let selector = hex::encode(selector);
+            return Some(Ending::Failure(format!(
+                "assembly {{ mstore(0, shl(224, 0x{selector})) revert(0, 4) }}"
+            )));
+        }
+        // The variable for the data is on the stack already.
+        let encoded = self.inside(1, |speller| speller.asked_data(data))?;
+        Some(Ending::Failure(format!(
+            "bytes memory data = {encoded}; assembly {{ revert(add(data, 32), mload(data)) }}"
         )))
     }
 
@@ -1346,11 +1461,11 @@ impl<'a> Speller<'a> {
     fn typed(&mut self, word: &Bytes) -> Option<Typed> {
         let run = self.sources.run(word)?;
         match run.source {
-            Source::Argument(number, _) => {
+            Source::Argument(number, _) | Source::Signed(number, _) => {
                 let ty = elementary(self.params.get(number as usize)?)?.to_string();
-                let is_whole = self.argument(number, &ty)? == *word;
+                let is_whole = argument(&mut self.sources, number, &ty)? == *word;
                 self.uses_arguments = true;
-                let behind = self.params.len() - number as usize;
+                let behind = self.slots_from(number as usize);
                 let shift = CONSTANT * usize::from(!is_whole && run.from > 0);
                 self.reach = (self.reach).max(behind + self.results + self.waiting + shift);
                 let name = format!("{ARGUMENT}{number}");
@@ -1925,17 +2040,17 @@ mod tests {
     fn an_argument_is_named_as_a_whole_or_as_a_part_of_a_number() {
         let params = types(&["uint64", "bytes4", "bool", "uint256"]);
         let mut speller = speller(&[], &params);
-        let whole = speller.argument(0, "uint64").unwrap();
+        let whole = argument(&mut speller.sources, 0, "uint64").unwrap();
         assert_eq!(speller.spell(&whole, "uint256").as_deref(), Some("arg0"));
         assert_eq!(speller.spell(&piece(&whole, 0, 1, 0), "uint256"), None);
-        let bytes = speller.argument(1, "bytes4").unwrap();
+        let bytes = argument(&mut speller.sources, 1, "bytes4").unwrap();
         assert_eq!(speller.spell(&bytes, "bytes4").as_deref(), Some("arg1"));
         assert_eq!(speller.spell(&piece(&bytes, 28, 4, 0), "uint32"), None);
-        let flag = speller.argument(2, "bool").unwrap();
+        let flag = argument(&mut speller.sources, 2, "bool").unwrap();
         assert_eq!(speller.spell(&flag, "bool").as_deref(), Some("arg2"));
         assert_eq!(speller.spell(&flag, "uint256"), None);
         // A part of a number is a number, but only where it ends up at the end of the word.
-        let word = speller.argument(3, "uint256").unwrap();
+        let word = argument(&mut speller.sources, 3, "uint256").unwrap();
         let some = |text: &str| Some(text.to_string());
         let mut spell = |part: Bytes, ty: &str| speller.spell(&part, ty);
         assert_eq!(spell(word, "uint256"), some("arg3"));
@@ -1964,9 +2079,9 @@ mod tests {
         let slots: Vec<Bytes> = (0..4).map(|n| speller.sources.load(&number(n))).collect();
         let [count, delta] = [slots[0], slots[1]];
         let (flag, owner) = (piece(&slots[2], 0, 1, 0), piece(&slots[3], 0, 20, 0));
-        let n = speller.argument(0, "uint256").unwrap();
-        let is = speller.argument(1, "bool").unwrap();
-        let signed = speller.argument(2, "int256").unwrap();
+        let n = argument(&mut speller.sources, 0, "uint256").unwrap();
+        let is = argument(&mut speller.sources, 1, "bool").unwrap();
+        let signed = argument(&mut speller.sources, 2, "int256").unwrap();
         const LT: u8 = 0x10;
         const GT: u8 = 0x11;
         const SLT: u8 = 0x12;
@@ -2015,8 +2130,9 @@ mod tests {
     fn two_ways_become_one_body() {
         let params = types(&["uint256", "uint256", "bool", "bool"]);
         let mut speller = speller(&[], &params);
-        let [n, m] = [0, 1].map(|number| speller.argument(number, "uint256").unwrap());
-        let [p, q] = [2, 3].map(|number| speller.argument(number, "bool").unwrap());
+        let [n, m] =
+            [0, 1].map(|number| argument(&mut speller.sources, number, "uint256").unwrap());
+        let [p, q] = [2, 3].map(|number| argument(&mut speller.sources, number, "bool").unwrap());
         let equal = speller.sources.binary(0x14, &n, &m);
         let data = |word: &Bytes| End::Return(word.iter().rev().copied().collect());
         let either = |flag: &Bytes, yes: End, no: End| End::Either(Box::new((*flag, [yes, no])));
@@ -2084,7 +2200,7 @@ mod tests {
         let (stored, count) = (piece(&slots[1], 0, 1, 0), piece(&slots[2], 0, 8, 0));
         let tag = piece(&slots[3], 0, 4, 28);
         let [who, flag, n] = [(0, "address"), (1, "bool"), (2, "uint256")]
-            .map(|(number, ty)| speller.argument(number, ty).unwrap());
+            .map(|(number, ty)| argument(&mut speller.sources, number, ty).unwrap());
         let question = speller.sources.binary(0x14, &owner, &who);
         let sum = speller.sources.unknown();
         let word = |bytes: &Bytes| bytes.iter().rev().copied().collect::<Vec<Byte>>();
@@ -2161,8 +2277,8 @@ mod tests {
         ]);
         let params = types(&["address", "bool"]);
         let mut speller = speller(&variables, &params);
-        let account = speller.argument(0, "address").unwrap();
-        let flag = speller.argument(1, "bool").unwrap();
+        let account = argument(&mut speller.sources, 0, "address").unwrap();
+        let flag = argument(&mut speller.sources, 1, "bool").unwrap();
         let mut hash = |key: &Bytes, slot: &Bytes| {
             let (key, slot) = (speller.sources.term(key), speller.sources.term(slot));
             speller.sources.word(Source::Hash(key, slot), 32)
@@ -2233,8 +2349,8 @@ mod tests {
     fn only_slots_that_are_known_are_read_by_their_number() {
         let params = types(&["uint256", "bytes4"]);
         let mut speller = speller(&[], &params);
-        let n = speller.argument(0, "uint256").unwrap();
-        let tag = speller.argument(1, "bytes4").unwrap();
+        let n = argument(&mut speller.sources, 0, "uint256").unwrap();
+        let tag = argument(&mut speller.sources, 1, "bytes4").unwrap();
         let load = |speller: &mut Speller, slot: &Bytes| {
             speller.uses_loader = false;
             let word = speller.sources.load(slot);
@@ -2717,7 +2833,9 @@ mod tests {
             reverted("08c379a0", 5, hello).as_deref(),
             Some("revert(\"hello\");")
         );
-        assert_eq!(reverted("08c379a1", 5, hello), None);
+        // Another error with the same data is passed on as it is.
+        let other = reverted("08c379a1", 5, hello).unwrap();
+        assert!(other.contains("abi.encodeWithSelector(0x08c379a1, 32, 5, 0x68656c6c6f00"));
         assert_eq!(reverted("08c379a0", 33, hello), None);
         assert_eq!(reverted("08c379a0", 5, "68656c6c0a"), None);
         assert_eq!(

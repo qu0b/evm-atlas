@@ -12,6 +12,7 @@
 
 use crate::disasm::Instruction;
 use crate::selector::word::Word;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use tiny_keccak::{Hasher, Keccak};
 
@@ -31,6 +32,9 @@ type Term = u32;
 pub(super) enum Source {
     /// The argument with this number, and whether it is a `bool`.
     Argument(u32, bool),
+    /// The argument with this number, if it is a number of so many bytes with a sign. The word is filled with
+    /// copies of the sign.
+    Signed(u32, u8),
     /// The word of storage in this slot.
     Load(Term),
     /// `keccak256(first . second)`.
@@ -247,6 +251,38 @@ impl Sources {
         )
     }
 
+    /// What an instruction decides or does that could differ with the length of an argument.
+    fn decisions(&self, op: u8, inputs: &[Bytes; 6]) -> [Option<Decision>; 2] {
+        let [a, b, c, d, e, f] = inputs;
+        let zero = literal(Word::ZERO);
+        let exact = |word: &Bytes| known(word).unwrap_or(Word::ZERO);
+        // A word that is not known is compared with something by the bounds that it has.
+        let between = |a: &Bytes, b: &Bytes| {
+            let of = |f: fn(&Self, &Bytes) -> Word| Some(Decision::Between(f(self, a), f(self, b)));
+            match (known(a), known(b)) {
+                (None, None) => [None; 2],
+                (Some(_), Some(_)) => [of(Self::smallest), None],
+                _ => [of(Self::smallest), of(Self::largest)],
+            }
+        };
+        let uneven = |a: &Bytes, b: &Bytes| Some(Decision::Uneven(op, exact(a), exact(b)));
+        let memory = |from: &Bytes, len: &Bytes| Some(Decision::Memory(exact(from), exact(len)));
+        let word = literal(Word::new(32));
+        match op {
+            0x03 | 0x10..=0x14 | 0x18 => between(a, b),
+            0x15 => between(a, &zero),
+            0x57 => [between(b, &zero)[0], uneven(a, &zero)],
+            0x56 => [uneven(a, &zero), None],
+            0x04..=0x0b | 0x16 | 0x17 | 0x19..=0x1d => [uneven(a, b), None],
+            0x20 | 0xf3 | 0xfd => [memory(a, b), None],
+            0x37 | 0x39 | 0x3e => [memory(a, c), None],
+            0x5e => [memory(a, c), memory(b, c)],
+            0x51..=0x53 => [memory(a, &word), None],
+            0xfa => [memory(c, d), memory(e, f)],
+            _ => [None; 2],
+        }
+    }
+
     /// The first slot that was read.
     pub(super) fn first_load(&self) -> Option<Bytes> {
         self.list.iter().find_map(|(source, _)| match source {
@@ -430,6 +466,7 @@ impl Sources {
             0x04 | 0x06 if x == Some(Word::ZERO) || y == Some(Word::ZERO) => {
                 Some(literal(Word::ZERO))
             }
+            0x0b => (self.is_extended(a, b)).then_some(*b),
             0x10..=0x13 if a == b => Some(literal(Word::ZERO)),
             0x02 => (x.and_then(byte_shift).map(|by| shifted(b, by as isize)))
                 .or_else(|| y.and_then(byte_shift).map(|by| shifted(a, by as isize))),
@@ -491,6 +528,25 @@ impl Sources {
                 self.word(Source::Difference(op, a, b), 32)
             }),
             _ => found.unwrap_or_else(|| self.computed(op, a, b)),
+        }
+    }
+
+    /// Whether `word` is a number whose sign fills all bytes behind the one with the number `last`.
+    fn is_extended(&self, last: &Bytes, word: &Bytes) -> bool {
+        let source = (self.run(word).filter(|run| run.len == 32)).map(|run| run.source);
+        match (source, small(last)) {
+            (Some(Source::Signed(_, len)), Some(last)) => usize::from(len) <= last + 1,
+            _ => false,
+        }
+    }
+
+    /// Some value of a type of `len` bytes that is filled with zeros, or with its sign.
+    pub(super) fn some_value(&mut self, len: usize, has_sign: bool) -> Bytes {
+        self.others += 1;
+        match has_sign {
+            // No signature has so many parameters.
+            true => self.word(Source::Signed(u32::MAX - self.others, len as u8), 32),
+            false => self.word(Source::Other(self.others, false), len),
         }
     }
 
@@ -732,6 +788,20 @@ pub(super) struct Program<'a> {
     pub(super) jumpdests: &'a BTreeSet<usize>,
 }
 
+/// Something in a call that may depend on how long its arguments are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Decision {
+    /// What these numbers are depends on which one is larger, or whether they are equal.
+    Between(Word, Word),
+    /// An instruction whose result does not grow evenly with its operands.
+    Uneven(u8, Word, Word),
+    /// So many bytes of memory are read or written from this one on.
+    Memory(Word, Word),
+}
+
+/// The decisions of a call, each with its place in the code.
+pub(super) type Log = RefCell<Vec<(usize, Decision)>>;
+
 pub(super) struct Call<'a> {
     pub(super) calldata: &'a [Byte],
     pub(super) is_payable: bool,
@@ -739,6 +809,8 @@ pub(super) struct Call<'a> {
     pub(super) storage: &'a [(Bytes, Bytes)],
     /// Number of bytes that other contracts return behind what they are asked for.
     pub(super) behind: usize,
+    /// Where to write down what may depend on the length of the calldata.
+    pub(super) log: Option<&'a Log>,
 }
 
 impl Program<'_> {
@@ -799,6 +871,12 @@ impl Program<'_> {
                 *input = stack.pop()?;
             }
             let [a, b, c, d, e, f] = &inputs;
+            if let Some(log) = call.log {
+                let decisions = sources.decisions(op.byte, &inputs);
+                let decisions = decisions.into_iter().flatten();
+                log.borrow_mut()
+                    .extend(decisions.map(|decision| (insn.pc, decision)));
+            }
             if let Outcome::Copied(call, start) = *outcome {
                 match op.byte {
                     0xfd if small(a) == Some(start)
@@ -1082,6 +1160,7 @@ mod tests {
             is_payable: false,
             storage: &[],
             behind: 0,
+            log: None,
         };
         let mut sources = Sources::default();
         let end = program.follow(&call, &mut sources, budget, 0);
@@ -1335,6 +1414,7 @@ mod tests {
             is_payable: false,
             storage: &[],
             behind: 0,
+            log: None,
         };
         program.follow(&call, &mut Sources::default(), budget, forks)
     }

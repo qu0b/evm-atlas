@@ -9,6 +9,7 @@
 //! - [`errors`]: resolved and unresolved custom error declarations
 //! - [`functions`]: resolved and unresolved external function stubs + fallback
 //! - [`bodies`] and [`follow`]: bodies of functions that only return something or fail
+//! - [`lengths`]: calldata for arguments of any size, for the bodies
 //! - [`returns`]: return types, read from how the code encodes its results
 //! - [`vyper`]: types of results and storage variables for Vyper, which cleans neither
 //! - [`types`] and [`abicoder`]: the ABI type tree and the parameter decoding plan
@@ -24,6 +25,7 @@ mod events;
 mod follow;
 mod functions;
 mod header;
+mod lengths;
 mod returns;
 mod storage;
 mod storage_types;
