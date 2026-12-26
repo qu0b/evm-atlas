@@ -53,6 +53,9 @@ fn declares_what_accepts_unmatched_calls() {
             "OnlyWithoutData" | "OldOnlyWithoutData" => &[RECEIVE],
             "OnlyShortData" => &[PAYABLE],
             "ReceiveAndShortData" => &[RECEIVE, PAYABLE],
+            "TwoBytes" | "OldTwoBytes" => &[UNPAID],
+            // The same code takes calls without data and with two bytes, so none of it is a `receive`.
+            "OneToThreeBytes" | "NoneOrTwoBytes" => &[PAYABLE],
             // Nothing, or something that always reverts.
             "Neither" | "OldNone" | "Refuses" | "RefusesLate" | "RefusesBoth" => &[],
             _ => panic!("no expectation for {contract}"),
@@ -60,7 +63,7 @@ fn declares_what_accepts_unmatched_calls() {
         assert_eq!(declared(&code), expected, "{contract}, {compiler}");
         count += 1;
     }
-    assert_eq!(count, 185);
+    assert_eq!(count, 220);
 }
 
 #[test]
@@ -91,6 +94,17 @@ fn a_value_check_that_short_calls_skip_does_not_make_the_fallback_unpaid() {
 fn calls_without_data_that_must_not_send_value_are_no_receive() {
     // if calldatasize { revert } if callvalue { revert } stop
     assert_eq!(declared_hex("3660095734600957005b5f5ffd"), [UNPAID]);
+}
+
+#[test]
+fn a_call_without_data_that_alone_may_send_value_is_for_receive() {
+    // if calldatasize & 1 { revert } if calldatasize { if callvalue { revert } } stop
+    // A call with two bytes runs all that one without data does, and more.
+    let checked = "36600116600d57366011575b005b5f5ffd5b34600d57600b56";
+    assert_eq!(declared_hex(checked), [RECEIVE, UNPAID]);
+    // Without the check of the value, both do the same.
+    let unchecked = checked.replace("34600d57", "");
+    assert_eq!(declared_hex(&unchecked), [PAYABLE]);
 }
 
 #[test]

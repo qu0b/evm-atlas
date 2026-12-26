@@ -24,6 +24,13 @@ contract ReceiveAndShortData is Base {
     receive() external payable { n += msg.value; }
     fallback() external payable { require(msg.data.length < 4); n += 7; }
 }
+contract TwoBytes is Base { fallback() external { require(msg.data.length == 2); n += 7; } }
+contract OneToThreeBytes is Base {
+    fallback() external payable { require(msg.data.length > 0 && msg.data.length < 4); n += 7; }
+}
+contract NoneOrTwoBytes is Base {
+    fallback() external payable { require(msg.data.length < 4 && msg.data.length % 2 == 0); n += 7; }
+}
 contract OnlyWithoutData is Base { fallback() external payable { require(msg.data.length == 0); n += 7; } }
 contract OnlyWithValue is Base { fallback() external payable { require(msg.value > 0); n += 1; } }
 contract NoFunctions { uint256 n; receive() external payable { n += msg.value; } }

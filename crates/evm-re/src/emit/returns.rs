@@ -744,6 +744,9 @@ enum Returned {
     Words(Vec<Evidence>),
     /// As many words, one of which could also be the offset of something that is not understood.
     Ambiguous(Vec<Evidence>),
+    /// The same, but it is known to be no text: more than the zeros that fill its last word follows behind the
+    /// end. No result of this function has a text in this place then, whatever other paths look like.
+    NoText(Vec<Evidence>),
     /// `bytes` or `string`.
     Text,
     /// A dynamic array. `words` is the encoded size of its elements, if that is known and could be a
@@ -936,30 +939,31 @@ fn returned_words(words: &[Option<Value>], is_end: impl Fn(usize) -> bool) -> Re
     let Some(results) = results else {
         return Returned::Words(types);
     };
-    match with_texts(words, is_end, types[..results].to_vec()) {
-        Some(types) => Returned::Words(types),
-        None => Returned::Ambiguous(types),
-    }
+    with_texts(words, is_end, types, results)
 }
 
-/// `types` of the results at the start of `words`, where the other words are the texts among them.
+/// The results of a function that returns `words`, of which the first `results` are values or the offsets of
+/// texts, and all others these texts. `types` has what each word shows.
 fn with_texts(
     words: &[Option<Value>],
     is_end: impl Fn(usize) -> bool,
-    mut types: Vec<Evidence>,
-) -> Option<Vec<Evidence>> {
+    types: Vec<Evidence>,
+    results: usize,
+) -> Returned {
     let number = |i: usize| (*words.get(i)?)?.word().and_then(small);
-    let results = types.len();
+    let mut found = types[..results].to_vec();
     let mut next = results;
-    for (i, result) in types.iter_mut().enumerate() {
+    for (i, result) in found.iter_mut().enumerate() {
         if number(i) != Some(32 * next) || next == words.len() {
             continue;
         }
-        let len = number(next)?;
+        let Some(len) = number(next) else {
+            return Returned::Ambiguous(types);
+        };
         let end = next + 1 + len.div_ceil(32);
         // An array with this many elements would take the same space.
         if len < 2 || end > words.len() {
-            return None;
+            return Returned::Ambiguous(types);
         }
         // Bytes behind the end of a text are zero. That does not show where it was copied, but whoever stores
         // a word that may have others there does not encode a text.
@@ -970,12 +974,16 @@ fn with_texts(
         };
         let is_longer = words[end - 1].map_or(!is_end(32 * (next + 1) + len), is_longer);
         if unused > 0 && is_longer {
-            return None;
+            return Returned::NoText(types);
         }
         *result = Evidence::cleaned(Cleanup::Text);
         next = end;
     }
-    (next == words.len()).then_some(types)
+    if next == words.len() {
+        Returned::Words(found)
+    } else {
+        Returned::Ambiguous(types)
+    }
 }
 
 /// What the compiler that built the code is known to do.
@@ -1064,10 +1072,20 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
     let or_unknown = |name: Option<String>| name.unwrap_or_else(|| UNKNOWN.to_string());
     let mut words: Option<Vec<Evidence>> = None;
     let (mut texts, mut arrays, mut doubts) = (false, Vec::new(), Vec::new());
+    let is_text = |returned: &Returned| match returned {
+        Returned::Text => true,
+        Returned::Words(found) => found.iter().any(|w| w.cleanup == Some(Cleanup::Text)),
+        _ => false,
+    };
+    // What one path returns as a text cannot be anything else on another one.
+    let is_denied = |returned: &Returned| matches!(returned, Returned::NoText(_));
+    if observed.iter().any(is_text) && observed.iter().any(is_denied) {
+        return None;
+    }
     for returned in observed {
         match returned {
             Returned::Unclear => {}
-            Returned::Ambiguous(words) => doubts.push(words),
+            Returned::Ambiguous(words) | Returned::NoText(words) => doubts.push(words),
             Returned::Nested => return None,
             Returned::Text => texts = true,
             Returned::Array { element, words } => arrays.push((*element, *words)),
@@ -1553,6 +1571,40 @@ mod tests {
             assert_eq!(of(certain.join(doubt)), None, "{certain:?} {doubt:?}");
             assert_eq!(of(doubt.join(certain)), None, "{doubt:?} {certain:?}");
         }
+    }
+
+    /// A path that returns more behind the end than the zeros of a text shows that there is no text on the others.
+    #[test]
+    fn what_is_no_text_on_one_path_is_none_on_all() {
+        let text = |last: Value| {
+            let head = [
+                Value::cleaned(Cleanup::Bool),
+                Value::number(0x40),
+                Value::number(10),
+            ];
+            let words: Vec<_> = head.into_iter().chain([last]).map(Some).collect();
+            returned_words(&words, |_| false)
+        };
+        let clean = text(Value::cleaned(Cleanup::Bytes(10)));
+        let longer = text(Value::FULL);
+        assert!(matches!(longer, Returned::NoText(_)));
+        let types = |observed: &[&Returned]| {
+            let observed: Vec<_> = observed.iter().map(|&r| r.clone()).collect();
+            agreed_types(&observed, OLD)
+        };
+        let names = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(types(&[&clean, &clean]), names(&["bool", "string"]));
+        assert_eq!(types(&[&clean, &longer]), None);
+        assert_eq!(types(&[&longer, &clean]), None);
+        assert_eq!(types(&[&Returned::Text, &longer]), None);
+        // An array of ten elements has the same start, but not the same size. That denies nothing.
+        let other = Returned::Ambiguous(vec![Evidence::FULL; 12]);
+        assert_eq!(types(&[&clean, &other]), names(&["bool", "string"]));
+        // Four numbers on another path, two of which happened to be 64 and 10 here.
+        let numbers = Returned::Words(vec![Evidence::cleaned(Cleanup::Bool); 4]);
+        let found = types(&[&longer, &numbers]).unwrap();
+        assert_eq!((found.len(), found[0].as_str()), (4, "bool"));
+        assert!(!found.contains(&"string".to_string()));
     }
 
     /// Both paths have to read the selector, and one that called another contract is enough.

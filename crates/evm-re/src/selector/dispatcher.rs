@@ -889,13 +889,12 @@ impl Machine {
             Some(Value::Unknown) if insn.opcode.byte == 0x36 => {
                 self.pop();
                 self.push(match call {
-                    Call::Empty => Value::ZERO,
-                    Call::ZeroByte => Value::constant(Word::ONE),
+                    Call::Zeros(len) => Value::constant(Word::new(len.into())),
                     Call::Selector(_) => Value::CallSize,
                 });
                 return;
             }
-            Some(Value::CalldataHead) if !matches!(call, Call::Selector(_)) => Some(Word::ZERO),
+            Some(Value::CalldataHead) if matches!(call, Call::Zeros(_)) => Some(Word::ZERO),
             Some(Value::Selector(hash)) => eval_hash(hash, selector),
             // A nonzero value would contradict the selector.
             Some(Value::Condition(c))
@@ -1474,7 +1473,8 @@ fn is_library_check(first_block: &[Instruction], at: usize) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct UnmatchedCalls {
     /// Calls without data may send value, and the contract tells them from calls with one to three
-    /// bytes. A `fallback` alone does not: compilers only test whether there are four.
+    /// bytes, or no other unmatched call may. A `fallback` alone does not: compilers only test whether there
+    /// are four.
     pub(crate) receive: bool,
     /// Any other unmatched call succeeds: one with an unknown selector, one with too few bytes for a
     /// selector, or one without data that is not for `receive`.
@@ -1483,8 +1483,8 @@ pub(crate) struct UnmatchedCalls {
     pub(crate) fallback_payable: bool,
 }
 
-/// Run a call without data, one with a single byte, and one with a selector that is not in
-/// `functions`. `None` if the budget does not cover them.
+/// Run calls with zero to three bytes, and one with a selector that is not in `functions`. `None` if the
+/// budget does not cover them.
 pub(super) fn unmatched_calls(
     code: &[u8],
     insns: &[Instruction],
@@ -1508,17 +1508,22 @@ pub(super) fn unmatched_calls(
     let mut budget = MAX_CALL_INSTRUCTIONS;
     let mut follow = |call| walker.follow_call(call, None, None, &mut budget);
     let data = follow(Call::Selector(unknown))?;
-    let empty = follow(Call::Empty)?;
-    let short = follow(Call::ZeroByte)?;
-    let is_separate = !empty.blocks.is_subset(&short.blocks);
+    let empty = follow(Call::Zeros(0))?;
+    let short: Vec<_> = (1..4)
+        .map(|len| follow(Call::Zeros(len)))
+        .collect::<Option<_>>()?;
+    let is_separate = !(short.iter()).any(|call| empty.blocks.is_subset(&call.blocks))
+        || !(short.iter().chain([&data])).any(|call| call.accepts_value);
     // `receive` is always payable.
     let receive = empty.accepts_value && is_separate;
-    let others = [Some(&data), Some(&short), (!receive).then_some(&empty)];
-    let any = |test: fn(&Behavior) -> bool| others.into_iter().flatten().any(test);
+    let others = || {
+        let empty = (!receive).then_some(&empty);
+        short.iter().chain([&data]).chain(empty)
+    };
     Some(UnmatchedCalls {
         receive,
-        fallback: any(|call| call.succeeds),
-        fallback_payable: any(|call| call.accepts_value),
+        fallback: others().any(|call| call.succeeds),
+        fallback_payable: others().any(|call| call.accepts_value),
     })
 }
 
@@ -1543,9 +1548,9 @@ pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -
 /// The calldata of a call that is followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Call {
-    Empty,
-    /// One zero byte. It reads like empty calldata, so only `CALLDATASIZE` tells the two apart.
-    ZeroByte,
+    /// Less than four bytes, all of them zero. They read like empty calldata, so only `CALLDATASIZE` tells these
+    /// calls apart.
+    Zeros(u8),
     /// At least four bytes, starting with this selector.
     Selector(u32),
 }
@@ -1554,7 +1559,7 @@ impl Call {
     /// What `msg.sig` reads as; missing calldata is zero.
     fn selector(self) -> u32 {
         match self {
-            Self::Empty | Self::ZeroByte => 0,
+            Self::Zeros(_) => 0,
             Self::Selector(selector) => selector,
         }
     }
@@ -1821,9 +1826,10 @@ impl Walker<'_> {
             .collect();
         // The walk also saw what the candidates do. It never misses a success, but may invent one.
         if self.found.accepts_unmatched_calls && !unmatched.succeeds {
-            self.found.accepts_unmatched_calls = self
-                .follow_call(Call::Empty, None, None, &mut budget)
-                .is_none_or(|empty| empty.succeeds);
+            self.found.accepts_unmatched_calls = (0..4).any(|len| {
+                self.follow_call(Call::Zeros(len), None, None, &mut budget)
+                    .is_none_or(|call| call.succeeds)
+            });
         }
         let mut decided = BTreeMap::new();
         for &selector in &candidates {
