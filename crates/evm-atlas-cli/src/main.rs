@@ -34,6 +34,7 @@ enum Command {
     /// Query stored contracts implementing a 4-byte selector (e.g. 0xa9059cbb).
     QuerySelector(cmd::query_selector::Args),
     /// Deterministically verify a source/decompilation submission against target runtime bytecode.
+    /// The report lists what this does not check, such as the constructor.
     VerifySubmission(cmd::verify_submission::Args),
     /// Roll up or display overarching decompilation progress across indexed contracts.
     Progress(cmd::progress::Args),

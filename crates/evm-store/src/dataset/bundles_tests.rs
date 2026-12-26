@@ -317,6 +317,7 @@ fn a_result_is_saved_while_the_last_bundles_compile() {
         Checked {
             artifact_sha256: Some(digests[value as usize].clone()),
             codehash: Some(codehash.clone()),
+            unused_files: Vec::new(),
             record: Ok(VerifiedSubmissionRecord {
                 codehash,
                 tier: VerificationTier::BytecodeExact,
@@ -677,14 +678,22 @@ fn a_bundle_is_published_only_with_the_digest_that_was_checked() {
     let digest = sha256_hex(&checked);
 
     setup.stage("0", &dispatcher(0), &dispatcher(1), json!({}));
-    assert!(!worker.keep(&files[0], &digest).unwrap());
+    assert!(!worker.keep(&files[0], &[], &digest).unwrap());
     assert!(!bundles.exists());
 
     // Neither the formatting nor a label, which can be any text, changes what is published.
     let mut same: Value = serde_json::from_slice(&checked).unwrap();
     same["immutable_ranges"] = json!([{"offset": 0, "len": 1, "label": "any text"}]);
     fs::write(&files[0], format!("{same:#}")).unwrap();
-    assert!(worker.keep(&files[0], &digest).unwrap());
+    assert!(worker.keep(&files[0], &[], &digest).unwrap());
+    assert_eq!(fs::read(kept_path(&bundles, &digest)).unwrap(), checked);
+
+    // Files that the contract does not use are left out, and no others.
+    same["sources"]["Token.sol"] = json!("contract Token {}");
+    fs::write(&files[0], same.to_string()).unwrap();
+    assert!(!worker.keep(&files[0], &[], &digest).unwrap());
+    let unused = ["Token.sol".to_string()];
+    assert!(worker.keep(&files[0], &unused, &digest).unwrap());
     assert_eq!(fs::read(kept_path(&bundles, &digest)).unwrap(), checked);
 }
 
@@ -792,6 +801,15 @@ fn only_what_was_checked_is_published() {
         (
             "claimed bytecode",
             first(&format!(r#""compiled_runtime_hex":"{secret}""#)),
+        ),
+        // The compiler accepts it, and the contract is another one.
+        (
+            "unused file",
+            plain.replacen(
+                r#""sources":{"#,
+                r#""sources":{"Token.sol":"contract Token { /* nobody can mint */ }","#,
+                1,
+            ),
         ),
         ("blank space", format!("{plain}{}", " \n".repeat(1000))),
         (

@@ -16,11 +16,16 @@
 //! compiler, `compiled_runtime_hex` is the submitter's claim (copying the on-chain code gives an
 //! exact match), so such a report has no [`VerificationReport::recompiled_with`] and
 //! `dataset promote` does not accept it.
+//!
+//! No tier says anything about the constructor. The target is the code that it returned, and one
+//! `codehash` can be the result of many: two tokens that share it can have given everything to two
+//! different owners. [`VerificationReport::not_checked`] says so in each report.
 
 pub use crate::sha256::{sha256_bytes, sha256_hex};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use tiny_keccak::{Hasher, Keccak};
 
@@ -104,6 +109,11 @@ pub const MAX_SINGLE_IMMUTABLE_RANGE_LEN: usize = 32;
 
 /// Maximum fraction of executable bytecode bytes that may be masked as immutables/libraries (25%).
 pub const MAX_IMMUTABLE_MASK_PCT: usize = 25;
+
+/// Most bytes that the names of unused files can have together. A result waits in memory for those of
+/// earlier bundles, and a bundle has room for 16 MiB of names. All files of the largest dev contract
+/// have 20 KB.
+const MAX_UNUSED_NAMES_LEN: usize = 64 << 10;
 
 /// Longest text in a published row, in bytes.
 pub(crate) const MAX_RECORD_TEXT_LEN: usize = 256;
@@ -220,6 +230,15 @@ pub struct SubmissionBundle {
 }
 
 impl SubmissionBundle {
+    /// The same submission without some of its files.
+    pub fn without(&self, files: &[String]) -> Self {
+        let mut smaller = self.clone();
+        for file in files {
+            smaller.sources.remove(file);
+        }
+        smaller
+    }
+
     /// The JSON that is published if the bundle is accepted: only what a recompilation uses.
     ///
     /// The staged file can hold more, which no check has seen: unknown fields, a source that a second
@@ -236,6 +255,48 @@ impl SubmissionBundle {
             ..self.clone()
         };
         Ok(serde_json::to_vec(&used)?)
+    }
+}
+
+/// A part of a submission that its tier says nothing about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotChecked {
+    /// No compiler ran, so nothing connects the sources with the bytecode.
+    Sources,
+    /// What it stored when the contract was created: who owns it, or who has the first balance.
+    Constructor,
+    /// What the functions do. Only their selectors were compared.
+    Functions,
+    /// Whether all files belong to the contract. Some may not, but the code is another one without them.
+    Files,
+}
+
+impl NotChecked {
+    pub fn explain(self) -> &'static str {
+        match self {
+            Self::Sources => "the sources, because no compiler ran",
+            Self::Constructor => {
+                "the constructor, because the runtime code does not show what it did"
+            }
+            Self::Functions => "what the functions do, because only their selectors were compared",
+            Self::Files => {
+                "whether all files belong to the contract, because the code is another one without some"
+            }
+        }
+    }
+
+    /// For an accepted submission. If the sources are not checked, neither is their constructor.
+    fn by(tier: VerificationTier, was_recompiled: bool) -> Vec<Self> {
+        let mut parts = vec![if was_recompiled {
+            Self::Constructor
+        } else {
+            Self::Sources
+        }];
+        if tier.rank() < VerificationTier::RevmEquivalent.rank() {
+            parts.push(Self::Functions);
+        }
+        parts
     }
 }
 
@@ -263,6 +324,17 @@ pub struct VerificationReport {
     /// Values found in the target at the positions the compiler left open, by immutable or library.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub immutable_values: BTreeMap<String, String>,
+    /// Digests of the source in the target that differ from those of the submission, by offset. They
+    /// need not match, but the code could read them, for example as an address.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_digests: BTreeMap<usize, String>,
+    /// Files that have nothing to do with the contract: the code is the same without them. They can
+    /// say anything about it, so a submission is published without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unused_files: Vec<String>,
+    /// What the tier says nothing about. Empty if the submission is rejected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_checked: Vec<NotChecked>,
 }
 
 /// Compute lowercase `0x`-prefixed Keccak-256 hex digest.
@@ -494,6 +566,21 @@ fn read_open_values(
     Ok(values)
 }
 
+/// Read those of the `digests` in the target that are not the ones of `compiled`.
+fn read_other_digests(
+    target: &[u8],
+    compiled: &[u8],
+    digests: impl Iterator<Item = Range<usize>>,
+) -> BTreeMap<usize, String> {
+    digests
+        .filter(|digest| target[digest.clone()] != compiled[digest.clone()])
+        .map(|digest| {
+            let value = format!("0x{}", hex::encode(&target[digest.clone()]));
+            (digest.start, value)
+        })
+        .collect()
+}
+
 /// Verify `compiled_runtime` against `target_runtime`, trusting neither the bytecode nor the
 /// `immutable_ranges`, which are both the submitter's: ranges are limited in size.
 pub fn verify_compiled_bytecode(
@@ -566,7 +653,11 @@ fn compare_runtime(
         reason: String::new(),
         recompiled_with: recompiled.map(|c| c.compiler_version.clone()),
         immutable_values: BTreeMap::new(),
+        source_digests: BTreeMap::new(),
+        unused_files: Vec::new(),
+        not_checked: Vec::new(),
     };
+    let not_checked = |tier| NotChecked::by(tier, recompiled.is_some());
 
     // Tier 0: Exact bit-for-bit bytecode match (including metadata).
     if target_runtime == compiled_runtime && !target_runtime.is_empty() {
@@ -577,6 +668,7 @@ fn compare_runtime(
             selector_recall: 1.0,
             selector_f1: 1.0,
             reason: "exact runtime bytecode match (T0)".to_string(),
+            not_checked: not_checked(VerificationTier::BytecodeExact),
             ..rejected
         };
     }
@@ -649,7 +741,7 @@ fn compare_runtime(
         let ranges = recompiled.map_or(&[][..], |c| &c.open_ranges);
         match read_open_values(target_part, ranges) {
             Ok(immutable_values) => {
-                let mut reason = match (recompiled, digest_at_end) {
+                let mut reason = match (recompiled, &digest_at_end) {
                     (None, _) => "executable bytecode match after CBOR metadata strip",
                     (_, Some(_)) => "bytecode match except for the source digest in the metadata",
                     (_, None) => "bytecode match",
@@ -661,6 +753,8 @@ fn compare_runtime(
                 if digest_bytes > 0 {
                     reason += &format!(", {digest_bytes} embedded metadata digest bytes");
                 }
+                let embedded = recompiled.map_or(&[][..], |c| &c.embedded_digests);
+                let digests = embedded.iter().cloned().chain(digest_at_end);
                 return VerificationReport {
                     accepted: true,
                     tier: Some(VerificationTier::BytecodeExecMatch),
@@ -670,6 +764,8 @@ fn compare_runtime(
                     selector_f1: 1.0,
                     reason: reason + " (T1)",
                     immutable_values,
+                    source_digests: read_other_digests(target_part, compiled_part, digests),
+                    not_checked: not_checked(VerificationTier::BytecodeExecMatch),
                     ..rejected
                 };
             }
@@ -715,6 +811,11 @@ fn compare_runtime(
     VerificationReport {
         accepted: abi_aligned,
         tier: abi_aligned.then_some(VerificationTier::CandidateCompiled),
+        not_checked: if abi_aligned {
+            not_checked(VerificationTier::CandidateCompiled)
+        } else {
+            Vec::new()
+        },
         masked_bytes: masked_bytes + digest_bytes,
         first_mismatch_offset: first_mismatch,
         selector_precision,
@@ -838,6 +939,60 @@ pub fn verify_submission_with_compiler(
     if compilers.solc.is_none() && compilers.vyper.is_none() {
         return verify_submission_bundle(submission, target_runtime);
     }
+    let (_, report) = compile_and_compare(submission, target_runtime, compilers)?;
+    Ok(report)
+}
+
+/// Compile the sources, compare the code with the target, and find files that have nothing to do with
+/// it. The digest in the metadata only covers what the contract uses, so an exact match says nothing
+/// about the others, and whoever reads the published bundle could take one for the source. If there are
+/// some, the result is that of the submission without them, because that one is published.
+fn compile_and_compare(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+) -> Result<(CompiledRuntime, VerificationReport)> {
+    let compiled = recompile(submission, target_runtime, compilers)?;
+    let mut report = verify_recompiled(target_runtime, &compiled);
+    let is_match = Some(VerificationTier::BytecodeExecMatch) <= report.tier;
+    if !is_match || compiled.maybe_unused.is_empty() {
+        return Ok((compiled, report));
+    }
+    let smaller = submission.without(&compiled.maybe_unused);
+    // Fails if the contract imports one of them. The code can also depend on a file that nothing
+    // imports, because `viaIR` names functions after numbers that count all declarations.
+    match recompile(&smaller, target_runtime, compilers) {
+        Ok(alone) => {
+            let without = verify_recompiled(target_runtime, &alone);
+            // It can be better: until solc 0.4.13, the digest covers all files.
+            if without.tier >= report.tier {
+                let unused_files = compiled.maybe_unused;
+                if unused_files.iter().map(String::len).sum::<usize>() > MAX_UNUSED_NAMES_LEN {
+                    bail!(
+                        "the contract does not use {} files of the submission; leave them out",
+                        unused_files.len()
+                    );
+                }
+                let report = VerificationReport {
+                    unused_files,
+                    ..without
+                };
+                return Ok((alone, report));
+            }
+        }
+        Err(err) if err.is::<HostFault>() => return Err(err),
+        Err(_) => {}
+    }
+    report.not_checked.push(NotChecked::Files);
+    Ok((compiled, report))
+}
+
+/// The runtime code of the sources, if nothing else is wrong with the submission.
+fn recompile(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+) -> Result<CompiledRuntime> {
     validate_envelope(submission, target_runtime)?;
     let compiler = compilers.select(submission)?;
     let compiled = if is_vyper(submission) {
@@ -850,7 +1005,7 @@ pub fn verify_submission_with_compiler(
     };
 
     check_declared_ranges(&submission.immutable_ranges, &compiled)?;
-    Ok(verify_recompiled(target_runtime, &compiled))
+    Ok(compiled)
 }
 
 #[cfg(test)]
@@ -1105,6 +1260,9 @@ mod tests {
         assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
         assert_eq!(report.selector_precision, 6.0 / 7.0);
         assert_eq!(report.selector_recall, 6.0 / 8.0);
+        // Nobody compiled anything here, and the functions differ in what they do.
+        let not_checked = [NotChecked::Sources, NotChecked::Functions];
+        assert_eq!(report.not_checked, not_checked);
         assert!(
             report.reason.contains("(selector_f1=0.8000, T3)"),
             "{}",
@@ -1112,6 +1270,7 @@ mod tests {
         );
         let report = compare(0..7, 2..10);
         assert_eq!((report.accepted, report.tier), (false, None));
+        assert_eq!(report.not_checked, []);
         assert!(report.reason.contains("insufficient"), "{}", report.reason);
         // Functions on one side alone.
         for report in [compare(0..0, 1..2), compare(1..2, 0..0)] {
