@@ -240,12 +240,11 @@ impl SubmissionBundle {
         Ok(serde_json::to_vec(&used)?)
     }
 
-    /// The same sources and settings as a submission for another contract. What this one says about
-    /// its own code is left out: it need not hold for the other, and no recompilation needs it.
+    /// The same sources and settings as a submission for another contract, whose bytecode is not the
+    /// one that this submission may have.
     pub fn for_codehash(&self, codehash: &str) -> Self {
         Self {
             codehash: codehash.to_string(),
-            immutable_ranges: Vec::new(),
             compiled_runtime_hex: String::new(),
             ..self.clone()
         }

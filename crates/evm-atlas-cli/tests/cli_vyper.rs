@@ -208,10 +208,9 @@ fn a_submission_for_one_contract_makes_those_for_its_siblings() {
     }
     drop(store);
 
-    // What a submission says about its own code does not hold for the others.
     let mut submission: serde_json::Value = serde_json::from_str(&bundle()).unwrap();
     submission["compiled_runtime_hex"] = json!(hex::encode(target()));
-    submission["immutable_ranges"] = json!([{"offset": 30, "len": 32, "label": "owner"}]);
+    let sources = submission["sources"].clone();
     let submission = dir.write("token.json", &submission.to_string());
     let (db, vyper) = (db.to_str().unwrap(), fake_vyper());
     let vyper = ["--vyper", vyper.to_str().unwrap()];
@@ -263,6 +262,14 @@ fn a_submission_for_one_contract_makes_those_for_its_siblings() {
     assert_eq!(report["tier"], "bytecode_exec_match");
     let files = codehashes.each_ref().map(|hash| format!("{hash}.json"));
     assert_eq!(written(), files.each_ref().map(String::as_str));
+    for (file, codehash) in files.iter().zip(&codehashes) {
+        let json = fs::read(bundles.join(file)).unwrap();
+        let sibling: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(sibling["codehash"], json!(codehash));
+        // The bytecode in the submission is that of another contract.
+        assert_eq!(sibling["compiled_runtime_hex"], "");
+        assert_eq!(sibling["sources"], sources);
+    }
 
     // The promoter accepts them without knowing where they come from.
     let path = |name: &str| dir.0.join(name).display().to_string();
