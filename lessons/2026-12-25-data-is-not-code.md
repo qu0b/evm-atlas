@@ -43,6 +43,10 @@
     could run, and the tests demanded a wrong answer.
   - Asking only code that something mentions where data is. solc keeps internal functions that nothing
     calls, and one of them was the only place that named the second of two embedded contracts.
+    corpus-eval then found crowdsales where such a function holds the only copy at all: solc 0.4.6 to
+    0.4.21 keep it after the constructor used it to deploy the token, whose events were reported for the
+    sale. So these functions may also say where the first data starts, but only if a computed jump can
+    land there. Without that condition, two instructions that never run cancelled the rule.
   - Trusting the catalogs alone. Both mistakes changed at most 4 of 6,085 real contracts. Small
     compiled factories and the tests of the open pull requests showed them at once.
   - Taking a filtered CFG for enough. Event recovery also searches the instructions directly, so about

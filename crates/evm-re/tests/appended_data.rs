@@ -710,6 +710,12 @@ fn a_function_that_nothing_mentions_can_state_all_data() {
     // own start, so this says nothing about the write at 0x28.
     let creation = [0x5b, 0x60, 0x0e, 0x60, 0x28, 0x5f, 0x39, 0x00];
     assert!(written("", 0x08, "5f3556", &creation));
+    // CODECOPY(0, `start`, `length`) after the first copy. Only the earliest start counts, and what follows
+    // directly on that data.
+    let second = |start: u8, length: u8| format!("60{length:02x}60{start:02x}5f395f3556");
+    assert!(!written("", 0x16, &second(0x28, 0x02), &data));
+    assert!(!written("", 0x08, &second(0x28, 0x0e), &data));
+    assert!(written("", 0x08, &second(0x2a, 0x0c), &data));
 }
 
 /// Bytes that no jump can land at say nothing about data, whatever they read as.
