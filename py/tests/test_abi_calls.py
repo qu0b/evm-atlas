@@ -205,7 +205,9 @@ def test_empty_slots_are_filled_so_that_reading_another_one_shows(
     assert judge(pair for _, pair in pairs) == verdict
     repeated = [call for call, _ in pairs[2:]]
     fills = traced and not storage
-    assert repeated == ([call._replace(filled=(ONE,)) for call in calls] if fills else [])
+    assert repeated == (
+        [call._replace(stored=((ONE, _FILLING),)) for call in calls] if fills else []
+    )
     assert int(_FILLING, 16) >> 248 == int(_FILLING, 16) & 0xFF == 1
 
 

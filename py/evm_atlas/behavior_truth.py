@@ -20,23 +20,27 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import partial
+from heapq import heappop, heappush
 from pathlib import Path
 from threading import Lock
 from typing import Any, NamedTuple
 
 from .abi_calls import MAX_TOGETHER, TOTAL_GAS, driver, is_address, make_calls, words_in
 from .activity_truth import CALLS, embedded_compiler, frames
+from .call_truth import Shape, shape
 from .compile_rate import Compiled, compile_skeleton, emit
 from .eval_loop import VIA_IR_SQL, compiler_stratum
 from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
+from .steering import comparison_tracer, has_condition, other_arguments, other_storage
 
 _WORKERS = 12
 _MAX_CALLS = 4  # per function
 _MAX_DATA = 1 << 15
 _MAX_SHOWN = 200
+_MAX_STATES = 8  # to which calls to a function with conditions are steered
 _MAX_BODIES = 3  # per verified contract, so that a few large ones do not take all the time
 # Providers serve the last 128 blocks from other nodes, which may not have all tracers.
 _DEPTH = 256
@@ -78,7 +82,7 @@ _TRACER = {
 class Execution(NamedTuple):
     """A call as the called code saw it. `account` is whose storage it used.
 
-    `filled` slots of it, which were empty, hold `_FILLING` instead.
+    `stored` slots of it hold other words than on the chain.
     """
 
     block: int
@@ -86,7 +90,7 @@ class Execution(NamedTuple):
     sender: str
     value: int
     data: bytes
-    filled: tuple[str, ...] = ()
+    stored: tuple[tuple[str, str], ...] = ()
 
 
 class Outcome(NamedTuple):
@@ -129,8 +133,16 @@ def evm_version(block: int) -> str:
     return [name for first, name in _FORKS if first <= block][-1]
 
 
-def functions_in(ast: Any) -> dict[str, tuple[str, bool]]:
-    """Map each selector of the original to the skeleton's own one and whether there is a body."""
+class Body(NamedTuple):
+    """What a skeleton has for a function: its own selector for it, and how much code."""
+
+    selector: str = ""
+    exists: bool = False
+    has_condition: bool = False
+
+
+def functions_in(ast: Any) -> dict[str, Body]:
+    """Map each selector of the original to what the skeleton has for it."""
     found = {}
     for contract in ast["nodes"]:
         for node in contract.get("nodes", ()):
@@ -140,7 +152,8 @@ def functions_in(ast: Any) -> dict[str, tuple[str, bool]]:
                     (node.get("body") or {}).get("statements")
                 )
                 own = "0x" + selector
-                found[original_selector(node["name"]) or own] = own, has_body
+                body = Body(own, has_body, has_body and has_condition(node.get("body")))
+                found[original_selector(node["name"]) or own] = body
     return found
 
 
@@ -219,8 +232,8 @@ def _trace_together(
     rpc: ArchiveRpcClient,
     calls: Sequence[Execution],
     codes: Sequence[tuple[bytes, str | None]],
-    tracer: dict[str, Any],
-) -> list[dict[str, Any]] | None:
+    *tracers: dict[str, Any],
+) -> list[Any] | None:
     """Trace calls that differ only in value and data one after the other, with each of the codes."""
     first = calls[0]
     requests = []
@@ -232,12 +245,13 @@ def _trace_together(
             first.sender: {"balance": _BALANCE, "code": "0x" + driver(first.account, made).hex()},
             first.account: {
                 "code": "0x" + code.hex(),
-                "stateDiff": dict.fromkeys(first.filled, _FILLING),
+                "stateDiff": dict(first.stored),
             },
         }
         message = {"from": _ORIGIN, "to": first.sender, "gas": hex(TOTAL_GAS), "data": "0x"}
-        options = {**tracer, "stateOverrides": accounts}
-        requests.append(("debug_traceCall", [message, hex(first.block - 1), options]))
+        for tracer in tracers:
+            options = {**tracer, "stateOverrides": accounts}
+            requests.append(("debug_traceCall", [message, hex(first.block - 1), options]))
     try:
         return with_rate_limit_backoff(partial(rpc.call_batch, requests))
     except RpcError:
@@ -260,8 +274,8 @@ def _fill(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: bytes) -> lis
         return []
     account = traces[0].get(calls[0].account, {})
     slots = (slot for slot, word in account.get("storage", {}).items() if int(word, 16) == 0)
-    filled = tuple(sorted(slots))
-    return [call._replace(filled=filled) for call in calls] if filled else []
+    stored = tuple((slot, _FILLING) for slot in sorted(slots))
+    return [call._replace(stored=stored) for call in calls] if stored else []
 
 
 def replay_together(
@@ -282,6 +296,57 @@ def replay_together(
         filled = _run_together(rpc, again, codes)
         if filled:
             pairs += [(call, list(pair)) for call, *pair in zip(again, *filled, strict=True)]
+    return pairs
+
+
+def replay_steered(
+    rpc: ArchiveRpcClient,
+    calls: Sequence[Execution],
+    members: Sequence[Shape],
+    code: bytes,
+    other: bytes,
+    selector: str,
+) -> list[tuple[Execution, list[Outcome]]]:
+    """Repeat calls with arguments and storage that lead the original code other ways.
+
+    A place in the code that such a call is the first to reach leads further, until `_MAX_STATES`
+    were tried.
+    """
+    tracers = ({"tracer": comparison_tracer(calls[0].account)}, {"tracer": "prestateTracer"})
+    # The best change for each comparison first, and of those the one furthest into the function.
+    waiting = [(0, 0, 0, list(calls))]
+    seen, known = {tuple(calls)}, set()
+    pairs: list[tuple[Execution, list[Outcome]]] = []
+    for tried in range(_MAX_STATES + 1):
+        if not waiting:
+            break
+        _, depth, _, group = heappop(waiting)
+        if tried:  # the calls that were given have been replayed
+            found = _run_together(rpc, group, [(code, None), (other, selector)])
+            for call, *pair in zip(group, *found, strict=True) if found else ():
+                pairs.append((call, list(pair)))
+        if tried == _MAX_STATES:
+            break
+        compared, accounts = _trace_together(rpc, group, [(code, None)], *tracers) or ([], {})
+        compared = [item for item in compared if item[0] not in known]
+        known.update(pc for pc, *_ in compared)
+        first, stored = group[0], dict(group[0].stored)
+        storage = accounts.get(first.account, {}).get("storage", {})
+        datas = other_arguments(compared, members, [call.data for call in group])
+        changes = [
+            (at, [first._replace(value=0, data=data) for data in datas[at : at + MAX_TOGETHER]])
+            for at in range(0, len(datas), MAX_TOGETHER)
+        ]
+        empty = {slot: _FILLING for slot, word in storage.items() if int(word, 16) == 0}
+        for rank, slot, word in other_storage(compared, {**storage, **stored}):
+            # A condition is easy to miss if what is returned then is empty.
+            for around in (empty, {}):
+                changed = tuple(sorted({**around, **stored, slot: word}.items()))
+                changes.append((rank, [call._replace(stored=changed) for call in group]))
+        for rank, changed_group in changes:
+            if tuple(changed_group) not in seen:
+                seen.add(tuple(changed_group))
+                heappush(waiting, (rank, depth - 1, len(seen), changed_group))
     return pairs
 
 
@@ -395,6 +460,8 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
             0 if counts["not_chosen"] else sum(functions.values()),
         ),
         "have_body": _ratio(sum(functions.values()) - counts["empty"], sum(functions.values())),
+        # Those of the bodies that were run whose result depends on a comparison.
+        "conditional": {name: counts[f"conditional_{name}"] for name in names[:4]},
     }
 
 
@@ -465,7 +532,7 @@ def evaluate_behavior(
         version = evm_version(first - 1)  # the state is that of the block before
         parsed = compile_skeleton(solc, source, ("ast", "abi"), version)
         functions = {} if parsed.error else functions_in(parsed.ast)
-        if not any(functions.get(selector, ("", False))[1] for selector in calls[codehash]):
+        if not any(functions.get(selector, Body()).exists for selector in calls[codehash]):
             return parsed  # nothing to run, and generating code takes most of the time
         return compile_skeleton(solc, source, ("ast", "evm.deployedBytecode.object"), version)
 
@@ -478,37 +545,40 @@ def evaluate_behavior(
         for key in (None, published[strata[codehash]]):
             totals.setdefault(key, Counter()).update(counts)
 
-    # `(codehash, selector, its own selector in the skeleton, calls that are made together)`
-    pending: list[tuple[str, str, str, list[Execution]]] = []
+    # `(codehash, selector, what the skeleton has, calls that are made together)`
+    pending: list[tuple[str, str, Body, list[Execution]]] = []
     for codehash, skeleton in skeletons.items():
         count(codehash, contracts=1, failed=int(skeleton.error is not None))
         functions = {} if skeleton.error else functions_in(skeleton.ast)
         bodies = 0
-        # Those with arguments first, which can go wrong in more ways. Selectors say nothing.
-        order = sorted((len(v[0].data) == 4, k, v) for k, v in calls[codehash].items())
-        for _, selector, seen in order:
-            if selector not in functions:  # forwarded by a proxy, or accepted by a fallback
-                continue
-            own, has_body = functions[selector]
-            bodies += has_body
-            if not has_body:
+        # Not those that a proxy forwards, or that a fallback accepts.
+        declared = [(functions[k], k, v) for k, v in calls[codehash].items() if k in functions]
+        # Those with conditions first, and then with arguments, which can go wrong in more ways.
+        declared.sort(key=lambda f: (not f[0].has_condition, len(f[2][0].data) == 4, f[1]))
+        for body, selector, seen in declared:
+            bodies += body.exists
+            if not body.exists:
                 count(codehash, empty=1)
             elif not made_up:
-                pending += [(codehash, selector, own, [call]) for call in seen]
+                pending += [(codehash, selector, body, [call]) for call in seen]
             elif bodies <= _MAX_BODIES:
-                pending.append((codehash, selector, own, seen))
+                pending.append((codehash, selector, body, seen))
             else:
                 count(codehash, not_chosen=1)
     progress(f"{sum(len(seen) for *_, seen in pending)} calls to functions with a body")
 
     def run(
-        job: tuple[str, str, str, list[Execution]],
+        job: tuple[str, str, Body, list[Execution]],
     ) -> list[tuple[Execution, list[Outcome] | None]]:
-        codehash, _, own, seen = job
-        code, other = codes[codehash], skeletons[codehash].runtime
-        if made_up:
-            return replay_together(rpc, seen, code, other, own)
-        return [(call, replay(rpc, call, code, other, own)) for call in seen]
+        codehash, selector, body, seen = job
+        code, other, own = codes[codehash], skeletons[codehash].runtime, body.selector
+        if not made_up:
+            return [(call, replay(rpc, call, code, other, own)) for call in seen]
+        pairs = replay_together(rpc, seen, code, other, own)
+        if body.has_condition:
+            members = [shape(param) for param in declared_types(known[codehash][1])[selector][0][1]]
+            pairs += replay_steered(rpc, seen, members, code, other, own)
+        return pairs
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         results = list(zip(pending, pool.map(run, pending), strict=True))
@@ -520,10 +590,13 @@ def evaluate_behavior(
     judged: dict[tuple[str, str], list[tuple[Execution, list[Outcome] | None]]] = {}
     for (codehash, selector, *_), pairs in results:
         judged.setdefault((codehash, selector), []).extend(pairs)
+    conditional = {(codehash, k) for codehash, k, body, _ in pending if body.has_condition}
     failures = []
     for (codehash, selector), pairs in judged.items():
         verdict = judge(pair for _, pair in pairs)
         count(codehash, **{verdict: 1})
+        if (codehash, selector) in conditional:
+            count(codehash, **{f"conditional_{verdict}": 1})
         if verdict == "wrong":
             call, pair = next((c, p) for c, p in pairs if p and p[0] != p[1])
             failures.append(
@@ -534,7 +607,7 @@ def evaluate_behavior(
                     "account": call.account,
                     "sender": call.sender,
                     "value": call.value,
-                    "filled_slots": list(call.filled),
+                    "stored": dict(call.stored),
                     "data": "0x" + call.data.hex()[:_MAX_SHOWN],
                     "original": _shown(pair[0]),
                     "skeleton": _shown(pair[1]),

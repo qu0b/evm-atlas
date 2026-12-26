@@ -73,7 +73,7 @@ def shape(param: dict[str, Any]) -> Shape:
     )
 
 
-def _in_range(value: int, name: str) -> bool:
+def in_range(value: int, name: str) -> bool:
     word = _WORD.fullmatch(name)
     if word is None:
         raise ValueError(f"unknown type: {name}")
@@ -111,7 +111,7 @@ class _Reader:
     def value(self, item: Shape, at: int) -> None:
         kind, _, detail = item
         if kind == "word":
-            if not _in_range(self.number(at), detail):
+            if not in_range(self.number(at), detail):
                 raise _Unfit
         elif kind == "bytes":
             length = self.number(at)

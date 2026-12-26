@@ -80,8 +80,8 @@ def test_the_compiler_gets_the_evm_version_and_returns_code_and_tree(tmp_path):
     assert settings["outputSelection"] == {"*": {"*": ["evm.deployedBytecode.object"], "": ["ast"]}}
 
 
-def function(name, selector, statements=0, kind="FunctionDefinition"):
-    body = {"statements": [{}] * statements}
+def function(name, selector, statements=0, kind="FunctionDefinition", statement=None):
+    body = {"statements": [statement or {}] * statements}
     return {"nodeType": kind, "name": name, "functionSelector": selector[2:], "body": body}
 
 
@@ -95,11 +95,13 @@ def test_bodies_are_found_by_the_selector_of_the_original():
         function("transfer", "0x00000001", 1),
         function("unresolved_11223344", "0x00000002"),
         getter,
+        function("isOpen", "0x00000004", 1, statement={"nodeType": "IfStatement"}),
     )
     assert functions_in(ast) == {
-        "0x00000001": ("0x00000001", True),
-        SEL: ("0x00000002", False),
-        "0x00000003": ("0x00000003", True),
+        "0x00000001": ("0x00000001", True, False),
+        SEL: ("0x00000002", False, False),
+        "0x00000003": ("0x00000003", True, False),
+        "0x00000004": ("0x00000004", True, True),
     }
 
 
@@ -111,15 +113,18 @@ contract C {
     uint256 public total;
     function unresolved_11223344() external { /* empty */ }
     function one() external pure returns (uint256) { return 1; }
+    function isLarge() external view returns (bool) { return total >= 5; }
 }"""
     parsed = compile_skeleton("solc", source, ("ast", "abi"), "london")
     if parsed.error:
         pytest.skip(f"solc does not take this source: {parsed.error}")
     functions = functions_in(parsed.ast)
-    assert functions[SEL] == (keccak_hex(b"unresolved_11223344()")[:10], False)
-    assert {name: functions[keccak_hex(name)[:10]][1] for name in (b"total()", b"one()")} == {
-        b"total()": True,
-        b"one()": True,
+    assert functions[SEL] == (keccak_hex(b"unresolved_11223344()")[:10], False, False)
+    names = (b"total()", b"one()", b"isLarge()")
+    assert {name: functions[keccak_hex(name)[:10]][1:] for name in names} == {
+        b"total()": (True, False),
+        b"one()": (True, False),
+        b"isLarge()": (True, True),
     }
     assert parsed.runtime == b""
     outputs = ("ast", "evm.deployedBytecode.object")
@@ -244,7 +249,8 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
     )
     ast = tree(
         function("unresolved_11223344", "0xabcdef01", 1),
-        *(function(f"f{s}", s, 1) for s in selectors[1:4]),
+        function("f", OTHER, 1, statement={"nodeType": "IfStatement"}),
+        *(function(f"f{s}", s, 1) for s in selectors[2:4]),
         function("empty", "0x00000003"),
     )
     monkeypatch.setenv("EVM_ATLAS_BIN", str(write_exe(tmp_path / "evm-atlas", "print('source')")))
@@ -278,6 +284,7 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         "precision": 0.5,
         "coverage": 0.2,
         "have_body": 0.8,
+        "conditional": {"same": 0, "wrong": 1, "idle": 0, "not_replayed": 0},
         **({"blind": True} if split == "holdout" else {}),
     }
     assert sum(s["contracts"] for s in strata.values()) == 2
