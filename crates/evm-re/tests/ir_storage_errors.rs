@@ -581,6 +581,8 @@ fn exponential_dup_add_bomb_is_bounded_and_fast() {
     }
 }
 
+mod timing;
+
 #[test]
 fn quadratic_mload_add_mstore_chain_is_linear_and_fast() {
     // PR #54 reproducer: repeating the 7-byte sequence
@@ -595,9 +597,7 @@ fn quadratic_mload_add_mstore_chain_is_linear_and_fast() {
     }
     code.resize(TARGET_LEN, 0x00); // STOP padding to exactly 24 KiB
 
-    let started = Instant::now();
-    let sym = analyze(&code);
-    let elapsed = started.elapsed();
+    let (sym, elapsed) = timing::timed(|| analyze(&code));
 
     assert!(sym.storage_slots.is_empty());
     assert!(sym.revert_selectors.is_empty());
