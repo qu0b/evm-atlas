@@ -331,6 +331,10 @@ fn variables_in_memory_are_out_of_reach_of_computed_addresses() {
             &store_heap(0x60),
             &[CALLDATASIZE, 0x60, 10, JUMPI, JUMPDEST],
         ]),
+        concat(&[
+            &store_heap(0x60),
+            &[CALLDATASIZE, ISZERO, 0x60, 11, JUMPI, JUMPDEST],
+        ]),
         other_limit,
         longer_than,
         other_word,
