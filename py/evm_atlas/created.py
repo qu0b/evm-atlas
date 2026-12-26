@@ -5,8 +5,8 @@ still used in a random block. Neither shows much of what most of the chain consi
 wallets written by hand, data stored as code, and contracts from compilers that nobody verifies.
 Every creation is in the trace of its block, also those by other contracts.
 
-Such a catalog has no ABIs. Score it with `dispatch-eval`, which asks the code itself, `cost-eval`,
-and `behavior-eval`.
+Such a catalog has no ABIs. Score it with `dispatch-eval`, which asks the code itself, `proxy-eval`,
+`cost-eval`, `behavior-eval`, and with `activity-eval` after `trace-activity`.
 """
 
 from __future__ import annotations

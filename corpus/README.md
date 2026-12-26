@@ -18,7 +18,7 @@ Run from `py/`:
 uv run evm-atlas-py eval --fresh --db "$CATALOG"            # P/R/F1, mutability, per stratum
 uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28  # and declared ABI
 uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceCall at ETH_RPC_URL
-uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by sample-active
+uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by sample-active, or trace-activity run once
 uv run evm-atlas-py flow-eval --db "$ACTIVE"                # needs evm-eval, and trace-flow run once
 uv run evm-atlas-py call-eval --fresh --no-sigs --db "$ACTIVE"  # needs trace-calls run once
 uv run evm-atlas-py behavior-eval --fresh --db "$ACTIVE"    # needs debug_traceCall with stateOverrides
@@ -160,6 +160,11 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     although the analysis says that they accept no such call.
   - There is no precision, because functions nobody called are unknown. A selector that the code uses
     for an outgoing call or an expected callback can be counted as missed by mistake.
+  - **`trace-activity` gives other catalogs such facts,** also those from `sample-created`, where nothing else says
+    which events, errors, and variables are missed. It calls each function on the state of a recent block, like
+    `behavior-eval`, and stores what the code does. The engine under test only chooses the types of the arguments if
+    there is no ABI. Another run adds to what is known. Most functions that change something refuse a stranger, so
+    this shows few events: read the counts, not only the rates.
 - `flow-eval` compares the code that the engine reaches from each function's entry with the jumps that
   traced calls took. Everything else is recovered from reached code only, so look here first when several
   scores drop together. `trace-flow` records the jumps, in seconds for 60 blocks.
@@ -385,7 +390,8 @@ uv run evm-atlas-py sample-created --split holdout --db "$CREATED_HOLDOUT" --exc
 `sample-created` takes the code that random blocks created, verified or not, and needs `trace_block`. Most
 creations are clones, so 1,500 blocks give 90 to 160 new contracts for a split. Clones with other data behind
 their code, such as the arguments of a minimal proxy, count as one. As these have no ABI, score them with
-`dispatch-eval`, `proxy-eval`, `behavior-eval`, and `cost-eval`; the others find nothing to compare with.
+`dispatch-eval`, `proxy-eval`, `behavior-eval`, and `cost-eval`, and with `activity-eval` after `trace-activity`. The
+others find nothing to compare with.
 Do not add them to a catalog from `sample-active`: scores that repeat its traced calls leave out what has none.
 
 Each run of `sample-catalog` takes candidates from the whole export in random order until each stratum's

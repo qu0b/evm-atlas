@@ -20,15 +20,18 @@ from evm_atlas.split import keccak_hex
 SEL, OTHER, STRANGER = "0x11223344", "0x55667788", "0x" + "5e" * 20
 EVENT, ERROR = "0x" + "e7" * 32, "0xbadc0de5"
 EMPTY, USED = "0x" + "0" * 64, "0x" + "1".zfill(64)
+# The compiler evaluated the hash that says where the elements of the array at slot 1 are.
+ELEMENTS = keccak_hex(bytes.fromhex(USED[2:]))
 # The slots 0 and 1 are constants of the code, and so are the event and the error.
-CODE = b"\x5f\x60\x01\x7f" + bytes.fromhex(EVENT[2:]) + b"\x63" + bytes.fromhex(ERROR[2:]) + SOLC
+CODE = b"\x5f\x60\x01\x7f" + bytes.fromhex(EVENT[2:]) + b"\x63" + bytes.fromhex(ERROR[2:])
+CODE += b"\x7f" + bytes.fromhex(ELEMENTS[2:]) + SOLC
 
 
 class Node:
-    """`SEL` fails with an error as long as slot 0 is empty, then it logs and stores."""
+    """`SEL` fails with an error as long as slot 0 is empty, then it logs and appends to an array."""
 
-    def __init__(self, event=EVENT, refuses=()):
-        self.event, self.refuses, self.tried = event, refuses, []
+    def __init__(self, event=EVENT, refuses=(), looks_up=True):
+        self.event, self.refuses, self.looks_up, self.tried = event, refuses, looks_up, []
 
     def call_batch(self, calls):
         found = []
@@ -45,7 +48,9 @@ class Node:
                 call["logs"] = [{"topics": [self.event], "data": "0x"}]
             else:
                 call |= {"error": "execution reverted", "output": ERROR}
-            used = {"read": ["0"], "written": ["1"] * bool(filled), "hashed": []}
+            if tracer == "prestateTracer" and not self.looks_up:
+                raise RpcError(method, "tracer timeout")
+            used = {"read": ["0"], "written": ["1", ELEMENTS[2:]] if filled else [], "hashed": []}
             nothing = {"read": [], "written": [], "hashed": [], "tload": False, "tstore": False}
             found.append(
                 {A: {"storage": {EMPTY: EMPTY}}}
@@ -115,6 +120,16 @@ def test_another_run_adds_to_what_is_known(world, tmp_path):
     trace_activity(db, tmp_path, Node())
     trace_activity(db, tmp_path, Node(event=other))
     assert stored(db)[keccak_hex(CODE)].events == {EVENT, other}
+
+
+def test_what_was_seen_counts_although_the_second_round_is_refused(world, tmp_path):
+    db = world()
+    stats = trace_activity(db, tmp_path, Node(looks_up=False))
+    assert (stats["active"], stats["refused"]) == (1, {"no error code": 1})
+    assert (stored(db)[keccak_hex(CODE)].errors, stored(db)[keccak_hex(CODE)].events) == (
+        {ERROR},
+        set(),
+    )
 
 
 def test_refused_calls_are_counted(world, tmp_path):

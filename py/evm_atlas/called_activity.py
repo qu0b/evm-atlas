@@ -28,21 +28,21 @@ _TRACERS = ({"tracer": "callTracer", "tracerConfig": {"withLog": True}}, {"trace
 
 def observe_calls(
     rpc: ArchiveRpcClient, calls: Sequence[Execution], code: bytes
-) -> Activity | Refusal:
-    """Return what `code` does in calls to one of its functions."""
+) -> tuple[Activity, Refusal | None]:
+    """Return what `code` does in calls to one of its functions, and why the node did not run them all."""
     account, seen = calls[0].account, Activity()
     for attempt in (lambda: calls, lambda: fill(rpc, calls, code)):
         made = attempt()
-        if not made:
-            return made if isinstance(made, Refusal) else seen  # it read no empty slot
-        traces = trace_together(rpc, made, [code], *_TRACERS)
+        traces = trace_together(rpc, made, [code], *_TRACERS) if made else made
         if isinstance(traces, Refusal):
-            return traces
+            return seen, traces
+        if not traces:  # it read no empty slot
+            break
         root, slots = traces
         for frame, used in zip(frames(root), slots, strict=True):
             frame["slots"] = used
         seen.update(observe_transaction(root, {account: code}).get(account, Activity()))
-    return seen
+    return seen, None
 
 
 def trace_activity(
@@ -72,12 +72,11 @@ def trace_activity(
     found = {codehash: Activity() for codehash in made.codes}
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         observed = pool.map(lambda job: observe_calls(rpc, job[1], made.codes[job[0]]), pending)
-        for (codehash, _), activity in zip(pending, observed, strict=True):
-            if isinstance(activity, Refusal):
-                refused[activity.reason] += 1
-            else:
-                found[codehash].update(activity)
-    if pending and refused.total() == len(pending):
+        for (codehash, _), (activity, refusal) in zip(pending, observed, strict=True):
+            found[codehash].update(activity)
+            if refusal is not None:
+                refused[refusal.reason] += 1
+    if pending and not any(found.values()) and refused.total() == len(pending):
         raise ValueError(
             "the node could not run any call; it needs debug_traceCall with JavaScript tracers and "
             "stateOverrides"
