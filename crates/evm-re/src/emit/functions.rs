@@ -167,9 +167,29 @@ pub(crate) fn write_functions(
         });
         let sig_params = row.sig.as_ref().map_or(&[][..], |sig| &sig.params);
         let returned = returns.get(&func.selector).map_or(&[][..], Vec::as_slice);
-        let (declared, note) = declared_returns(sig_params, returned, coder);
+        let (mut declared, note) = declared_returns(sig_params, returned, coder);
         let known_params = row.sig.as_ref().map(|sig| sig.params.as_slice());
-        let body = (bodies.as_mut()).and_then(|bodies| bodies.body(func, known_params, &declared));
+        // Without a type, the body may show what it is.
+        let is_unknown = |name: &String| name.contains(UNKNOWN);
+        let wanted: Option<Vec<Option<AbiType>>> = if returned.is_empty() {
+            None
+        } else if returned.iter().any(is_unknown) {
+            let known = |name: &String| (name != UNKNOWN).then(|| AbiType::from_return(name));
+            Some(returned.iter().map(known).collect())
+        } else {
+            Some(declared.iter().cloned().map(Some).collect())
+        };
+        let body = (bodies.as_mut())
+            .and_then(|bodies| bodies.body(func, known_params, wanted.as_deref()))
+            .filter(|body| match &body.returns {
+                Some(types) => {
+                    coder.declarable_returns(sig_params, types.clone()).as_ref() == Some(types)
+                }
+                None => true,
+            });
+        let found = body.as_ref().and_then(|body| body.returns.clone());
+        let note = if found.is_some() { String::new() } else { note };
+        declared = found.unwrap_or(declared);
         let names_results = body.as_ref().is_some_and(|body| body.names_results);
         let results = render_returns(&declared, names_results, structs);
         if body.as_ref().is_some_and(|body| body.names_arguments) {

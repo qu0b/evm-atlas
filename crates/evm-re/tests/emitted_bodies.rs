@@ -75,22 +75,22 @@ const OTHERS: &[&str] = &[
 ];
 
 /// Functions of `Others` that choose what to do, and their bodies.
-const CHOOSERS: &[(&str, &str)] = &[
+const CHOOSERS: &[(&str, &[&str])] = &[
     (
         "either()",
-        "if (!slot_0_byte_20) { return 0; } return slot_4;",
+        &["if (!slot_0_byte_20) { return 0; } return slot_4;"],
     ),
     (
         "onlyOwner()",
-        "require(msg.sender == slot_0); return slot_4;",
+        &["require(msg.sender == slot_0); return slot_4;"],
     ),
     (
         "atLeastOne(uint256)",
-        "if (arg0 == 0) { return 1; } return arg0;",
+        &["if (arg0 == 0) { return 1; } return arg0;"],
     ),
     (
         "mustBePaid(uint256)",
-        r#"require(arg0 == 1, "price"); return 1;"#,
+        &[r#"require(arg0 == 1, "price"); return 1;"#],
     ),
 ];
 
@@ -261,10 +261,18 @@ fn function(skeleton: &str, selector: &str) -> (String, String) {
     (before.trim().to_string(), body.to_string())
 }
 
+/// The body of a function, with `return` where it returns a constant without having a type for it.
+fn typed_body(skeleton: &str, signature: &str) -> String {
+    let (declaration, body) = function(skeleton, &selector(signature));
+    let is_typed = declaration.contains(" returns (");
+    assert!(!is_typed || !body.contains("assembly"), "{body}");
+    (body.replace("assembly { mstore(0, ", "return ")).replace(") return(0, 32) }", ";")
+}
+
 #[test]
 fn functions_that_only_return_something_get_a_body() {
     let signatures: Vec<&str> = RETURNERS.iter().map(|(signature, _)| *signature).collect();
-    let (mut builds, mut bodies) = (0, 0);
+    let (mut builds, mut bodies, mut words) = (0, 0, 0);
     for (compiler, code) in rows("Returners") {
         builds += 1;
         let skeleton = skeleton(&code, &analyze_bytecode(&code).0, &signatures);
@@ -274,6 +282,15 @@ fn functions_that_only_return_something_get_a_body() {
             let is_found = (expected.split(['[', ' ']))
                 .filter(|word| word.starts_with("mapping_slot_"))
                 .all(|mapping| skeleton.contains(&format!(" internal {mapping};")));
+            if !is_typed && is_found && body.contains("assembly") {
+                // Nothing shows the type of this word, so none is declared.
+                let word = body.strip_suffix("assembly { mstore(0, word) return(0, 32) }");
+                let word = word.and_then(|body| body.trim().strip_prefix("uint256 word = "));
+                let is_constant = body.starts_with("assembly { mstore(0, ");
+                assert!(word.is_some() || is_constant, "{compiler}: {body}");
+                words += 1;
+                continue;
+            }
             let expected = if is_typed && is_found { expected } else { "" };
             assert_eq!(body, expected, "{compiler}: {declaration}");
             bodies += usize::from(!body.is_empty());
@@ -288,6 +305,7 @@ fn functions_that_only_return_something_get_a_body() {
     }
     assert_eq!(builds, 12);
     assert!(bodies >= 252, "{bodies}");
+    assert!(words >= 1, "{words}");
 }
 
 #[test]
@@ -309,9 +327,10 @@ fn functions_that_choose_get_a_body_with_conditions() {
     let mut bodies = 0;
     for (compiler, code) in rows("Others") {
         let skeleton = skeleton(&code, &analyze_bytecode(&code).0, &signatures);
-        for (signature, expected) in CHOOSERS {
-            let (_, body) = function(&skeleton, &selector(signature));
-            assert!(body.is_empty() || body == *expected, "{compiler}: {body}");
+        for (signature, forms) in CHOOSERS {
+            let body = typed_body(&skeleton, signature);
+            let is_right = forms.contains(&body.as_str());
+            assert!(body.is_empty() || is_right, "{compiler}: {body}");
             bodies += usize::from(!body.is_empty());
         }
     }
@@ -328,7 +347,7 @@ fn functions_that_choose_get_a_body_with_conditions() {
     for (signature, forms, expected) in CONDITIONS {
         let mut found = 0;
         for (compiler, skeleton) in &skeletons {
-            let (_, body) = function(skeleton, &selector(signature));
+            let body = typed_body(skeleton, signature);
             let is_right = forms.contains(&body.as_str());
             assert!(
                 body.is_empty() || is_right,
@@ -338,6 +357,165 @@ fn functions_that_choose_get_a_body_with_conditions() {
         }
         assert!(found >= *expected, "{signature}: {found}");
     }
+}
+
+/// Functions of `Words`, and all bodies that they may have. The first ones are for a declared type.
+const WORDS: &[(&str, &[&str])] = &[
+    (
+        "decimals()",
+        &["return 18;", "assembly { mstore(0, 18) return(0, 32) }"],
+    ),
+    (
+        "token()",
+        &[
+            "return 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;",
+            "assembly { mstore(0, \
+             0x000000000000000000000000c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2) return(0, 32) }",
+        ],
+    ),
+    (
+        "role()",
+        &[
+            "return 0;",
+            "return 0x0000000000000000000000000000000000000000000000000000000000000000;",
+            "assembly { mstore(0, 0) return(0, 32) }",
+        ],
+    ),
+    (
+        "tag()",
+        &[
+            "return 0x150b7a02;",
+            "assembly { mstore(0, \
+             0x150b7a0200000000000000000000000000000000000000000000000000000000) return(0, 32) }",
+        ],
+    ),
+    // It returns a `uint256`, and the variable is a `uint64`, so the variable does not show the type.
+    (
+        "widened()",
+        &[
+            "return slot_1;",
+            "uint256 word = slot_1; assembly { mstore(0, word) return(0, 32) }",
+        ],
+    ),
+    // A remainder, a part of a word, and no result on one of two ways.
+    ("odd()", &[""]),
+    ("part()", &[""]),
+    ("lengths(uint256)", &[""]),
+];
+
+#[test]
+fn a_word_of_unknown_type_is_returned_without_one() {
+    let signatures: Vec<&str> = WORDS.iter().map(|row| row.0).collect();
+    let rows = rows("Words");
+    assert_eq!(rows.len(), 12);
+    let mut untyped = 0;
+    for (compiler, code) in rows {
+        let skeleton = skeleton(&code, &analyze_bytecode(&code).0, &signatures);
+        for (signature, forms) in WORDS {
+            let (declaration, body) = function(&skeleton, &selector(signature));
+            assert!(forms.contains(&body.as_str()), "{compiler}: {body}");
+            let is_typed = declaration.contains(" returns (");
+            if !body.is_empty() {
+                assert_eq!(is_typed, !body.contains("assembly"), "{compiler}: {body}");
+                untyped += usize::from(!is_typed);
+            }
+        }
+    }
+    assert!(untyped >= 20, "{untyped}");
+}
+
+/// Functions of `Failing`, and all bodies that they may have.
+const FAILING: &[(&str, &[&str])] = &[
+    (
+        "onlyOwner()",
+        &[
+            "if (msg.sender != slot_0) { revert Unauthorized(); } return slot_1;",
+            "if (slot_0 != msg.sender) { revert Unauthorized(); } return slot_1;",
+        ],
+    ),
+    (
+        "holderOf(uint256)",
+        &[
+            "if (mapping_slot_2[arg0] == address(0)) { revert NotFound(arg0); } \
+           return mapping_slot_2[arg0];",
+        ],
+    ),
+    (
+        "details(address)",
+        &[
+            "if (arg0 == slot_0) { revert Refused(arg0, slot_0_byte_21, 0x12345678, slot_0_byte_20); } \
+           return slot_1;",
+            "if (slot_0 == arg0) { revert Refused(arg0, slot_0_byte_21, 0x12345678, slot_0_byte_20); } \
+           return slot_1;",
+        ],
+    ),
+    ("closed(uint256)", &["revert Unauthorized();"]),
+    (
+        "never(uint256)",
+        &["if (arg0 == 7) { revert Unauthorized(); } revert NotFound(arg0);"],
+    ),
+    (
+        "check(address)",
+        &[
+            "if (arg0 != slot_0) { revert Unauthorized(); } return;",
+            "if (slot_0 != arg0) { revert Unauthorized(); } return;",
+        ],
+    ),
+    ("nothing()", &["return;"]),
+];
+
+/// Errors with a text, a computed argument, no known name, and data that is shorter, longer, or not what
+/// solc writes for the type.
+const OTHER_FAILURES: &[&str] = &[
+    "reason()",
+    "triple(uint256)",
+    "unlisted(uint256)",
+    "cutOff(uint256)",
+    "tooLong(uint256)",
+    "dirty(uint256)",
+];
+
+/// The errors are given, because this is not about finding them.
+#[test]
+fn custom_errors_are_reverted_with_their_arguments() {
+    let errors = [
+        "Unauthorized()",
+        "NotFound(uint256)",
+        "Refused(address,uint64,bytes4,bool)",
+        "Reason(string)",
+        "Holder(address)",
+    ];
+    let functions = FAILING.iter().map(|row| row.0);
+    let signatures: Vec<&str> = (functions.chain(errors))
+        .chain(OTHER_FAILURES.iter().copied())
+        .collect();
+    let rows = rows("Failing");
+    assert_eq!(rows.len(), 6);
+    let mut found = 0;
+    for (compiler, code) in rows {
+        let mut analysis = analyze_bytecode(&code).0;
+        let given = errors.iter().chain(&["Unlisted(uint256)"]);
+        analysis.symbolic.revert_selectors = given.map(|error| selector(error)).collect();
+        let with_errors = skeleton(&code, &analysis, &signatures);
+        for (signature, forms) in FAILING {
+            let (_, body) = function(&with_errors, &selector(signature));
+            let is_right = forms.contains(&body.as_str());
+            assert!(body.is_empty() || is_right, "{compiler}: {body}");
+            found += usize::from(is_right);
+        }
+        for signature in OTHER_FAILURES {
+            let (_, body) = function(&with_errors, &selector(signature));
+            assert_eq!(body, "", "{compiler} {signature}");
+        }
+        // An error that is not declared cannot be named.
+        analysis.symbolic.revert_selectors.clear();
+        let without = skeleton(&code, &analysis, &signatures);
+        for (signature, forms) in FAILING.iter().filter(|row| row.0 != "nothing()") {
+            assert!(forms[0].contains("revert"), "{signature}");
+            assert_eq!(function(&without, &selector(signature)).1, "", "{compiler}");
+        }
+    }
+    assert!(found >= 40, "{found}");
 }
 
 #[test]
@@ -447,10 +625,19 @@ fn broken_code_does_not_panic() {
     let returners: Vec<&str> = RETURNERS.iter().map(|(signature, _)| *signature).collect();
     let conditions: Vec<&str> = CONDITIONS.iter().map(|row| row.0).collect();
     let (returners, conditions) = (&returners[..], &conditions[..]);
+    let words: Vec<&str> = WORDS.iter().map(|row| row.0).collect();
+    let failing: Vec<&str> = (FAILING.iter().map(|row| row.0))
+        .chain(["NotFound(uint256)", "Holder(address)", "Reason(string)"])
+        .collect();
+    let (words, failing) = (&words[..], &failing[..]);
     std::thread::scope(|scope| {
         for build in [4, 11] {
             scope.spawn(move || break_code("Returners", returners, build));
             scope.spawn(move || break_code("Conditions", conditions, build));
+        }
+        for build in [0, 5] {
+            scope.spawn(move || break_code("Failing", failing, build));
+            scope.spawn(move || break_code("Words", words, build));
         }
     });
 }
