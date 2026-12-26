@@ -106,16 +106,11 @@ pub fn analyze_bytecode(
     let (exec_slice, metadata) = split_executable(raw_bytecode);
     let insns = disassemble(exec_slice);
     let cfg = ControlFlowGraph::build(&insns);
-    let code = runnable_code(&insns);
-    let runnable = if code.len() < insns.len() {
-        ControlFlowGraph::build(code)
-    } else {
-        runnable_blocks(&insns, &cfg, raw_bytecode)
-    };
-    let running = running_insns(code, &runnable);
+    let runnable = runnable_blocks(&insns, &cfg, raw_bytecode);
+    let running = running_insns(&insns, &runnable);
     let proxy = detect_proxy(raw_bytecode, &running);
     // These two may read the data that the code loads, so they get all instructions.
-    let mut dispatch = analyze_dispatch_and_events(code, &runnable);
+    let mut dispatch = analyze_dispatch_and_events(&insns, &runnable);
     // It also finds each `LOG` with a constant next to it, whether or not a block of the CFG holds it.
     let events = &mut dispatch.events;
     let found = events.len();
@@ -126,7 +121,7 @@ pub fn analyze_bytecode(
         let again = analyze_dispatch_and_events(&running, &ControlFlowGraph::build(&[])).events;
         events.extend((again.into_iter()).filter(|event| known.insert(event.topic0.clone())));
     }
-    let symbolic = analyze_symbolic(code, &runnable);
+    let symbolic = analyze_symbolic(&insns, &runnable);
 
     let analysis = ContractAnalysis {
         codehash,
@@ -145,22 +140,11 @@ pub fn analyze_bytecode(
     (analysis, insns, cfg)
 }
 
-/// The part of a contract's instructions that the findings of a report come from.
-///
-/// Contracts that store data (SSTORE2, ERC-5202 blueprints) start with an instruction that halts.
-/// Execution starts there too, so nothing behind it can run. [`analyze_bytecode`] still returns the
-/// instructions and the CFG of all bytes, so that a listing can show the data.
-pub fn runnable_code(insns: &[Instruction]) -> &[Instruction] {
-    match insns {
-        [first, ..] if first.opcode.is_halting() => &insns[..1],
-        _ => insns,
-    }
-}
-
 /// The blocks of `cfg` that a call to the contract can run. The findings of a report come from these.
 ///
-/// Compilers append data to the code: creation code of contracts to deploy, long strings, tables. Read
-/// as opcodes, it holds blocks like any other code.
+/// Compilers append data to the code: creation code of contracts to deploy, long strings, tables. Contracts
+/// that store data (SSTORE2, ERC-5202 blueprints) start with an instruction that halts. Read as opcodes, data
+/// holds blocks like any other code.
 ///
 /// - A block runs if it is at PC 0, if a running block continues there, or if a running jump may land there.
 /// - Where jumps land is found by following the stack from PC 0, see [`landings`]. If the target of one
@@ -224,11 +208,11 @@ fn runs_from(
 fn names_every_jumpdest(insns: &[Instruction], cfg: &ControlFlowGraph) -> bool {
     let named = follow(insns, cfg, vec![0], |block, work| {
         let block = block_insns(insns, block);
-        let mut copies = Vec::new();
+        let mut copies: BTreeSet<usize> = BTreeSet::new();
         if block.iter().any(|insn| insn.opcode.byte == 0x39) {
             trace_operands(block, |at, operands| {
                 if block[at].opcode.byte == 0x39 {
-                    copies.extend(operands.iter().flatten());
+                    copies.extend(operands.iter().flatten().copied());
                 }
             });
         }
@@ -308,10 +292,7 @@ fn table_copies(block: &[Instruction]) -> Vec<(usize, usize, usize)> {
                 }
                 None
             }
-            _ if block[at].opcode.is_push() => {
-                block[at].imm_as_u64().and_then(|n| n.try_into().ok())
-            }
-            _ => None,
+            _ => block[at].imm_as_u64().and_then(|n| n.try_into().ok()),
         };
         largest[at] = value;
     });
@@ -395,9 +376,10 @@ fn landings(insns: &[Instruction], cfg: &ControlFlowGraph, bytecode: &[u8]) -> O
             (target, mask) = match operands.map(|&[a, b]| (a, constant(a), b, constant(b))) {
                 Some((_, Some(bits), of, _) | (of, _, _, Some(bits))) => (of, mask & bits),
                 _ => {
-                    let table = tables.entries(insns, bytecode, target);
+                    let left = MAX_ENTRIES - entries;
+                    let table = tables.entries(insns, bytecode, target, left);
                     let table = table.or_else(|| computed_entries(insns, target));
-                    let table = table.filter(|table| entries + table.len() <= MAX_ENTRIES);
+                    let table = table.filter(|table| table.len() <= left);
                     break table.map(|table| {
                         entries += table.len();
                         let valid = |to: &usize| cfg.valid_jumpdests.contains(to);
@@ -465,29 +447,29 @@ fn gets_to(
         match value {
             0 if !exact => Value::Any,
             0 => Value::Known(0),
-            _ if masks.iter().any(address) => Value::Known(value),
+            _ if masks.len() > MAX_MASKS || masks.iter().any(address) => Value::Known(value),
             _ => Value::Number,
         }
     };
     let effect = |block: &BasicBlock| {
         let block = block_insns(insns, block);
-        let mut negations = BTreeMap::new();
+        // For each `ISZERO`, what a chain of them started with, and how many there are.
+        let mut negations: BTreeMap<usize, (Source, usize)> = BTreeMap::new();
         let mut tested = None;
         let c = constants(block, |at, _, operands| {
             match (block[at].opcode.byte, operands) {
                 (0x15, &[of]) => {
-                    negations.insert(at, of);
+                    let before = of.ok().and_then(|of| negations.get(&of));
+                    let &(root, negated) = before.unwrap_or(&(of, 0));
+                    negations.insert(at, (root, negated + 1));
                 }
                 (0x57, &[condition, _]) => tested = Some(condition),
                 _ => {}
             };
         });
-        let root = |mut value: Source| {
-            let mut negated = 0;
-            while let Some(&of) = value.ok().and_then(|at| negations.get(&at)) {
-                (value, negated) = (of, negated + 1);
-            }
-            (value, negated)
+        let root = |value: Source| {
+            let chain = value.ok().and_then(|at| negations.get(&at));
+            *chain.unwrap_or(&(value, 0))
         };
         let left = (c.sources.into_iter().zip(c.stack)).map(|(source, value)| {
             let (root, negated) = root(source);
@@ -718,8 +700,10 @@ impl Stacks {
                 *top = first;
                 true
             });
-            self.charge(ways.len() + more.len() * taken)?;
+            self.charge(ways.len())?;
             if !more.is_empty() {
+                // Copying, and comparing with each other, reads all values so far.
+                self.charge((ways.len() + more.len()) * taken)?;
                 ways.append(&mut more);
                 ways.sort_unstable();
                 ways.dedup();
@@ -769,12 +753,14 @@ impl TableLoads {
 
     /// The low 64 bits of all entries that `target` can be, if a valid jump target has no more bytes than an
     /// entry. Then what is in memory before the entry does not matter: the jump fails if that is not zero.
-    /// The index is only known to be below the end, so this reads an entry at each address of the table.
+    /// The index is only known to be below the end, so this reads an entry at each address of the table. If
+    /// these are more than `limit`, it reads none.
     fn entries(
         &self,
         block: &[Instruction],
         bytecode: &[u8],
         target: Source,
+        limit: usize,
     ) -> Option<Vec<usize>> {
         let &(copy, length) = self.loads.get(&target.ok()?)?;
         if length == 0 || length < 8 && bytecode.len() > 1 << (8 * length) {
@@ -783,6 +769,9 @@ impl TableLoads {
         let tables = table_copies(block);
         let &(_, start, end) = tables.iter().find(|table| table.0 == copy)?;
         let entries = bytecode.get(start..end)?.windows(length);
+        if entries.len() > limit {
+            return None;
+        }
         let low = |entry: &[u8]| {
             let last = &entry[length.saturating_sub(8)..];
             (last.iter()).fold(0, |low, &byte| low << 8 | usize::from(byte))
@@ -973,6 +962,10 @@ fn constant_or_depth(values: &[Option<usize>], source: Source) -> Option<Source>
         Err(depth) => Some(Err(depth)),
     }
 }
+
+/// If the code masks jump targets in more ways, [`gets_to`] does not try all of them for each constant. That a
+/// constant is no address only saves work. solc has one mask, or two.
+const MAX_MASKS: usize = 16;
 
 /// Limits the entries of all tables that [`landings`] reads.
 const MAX_ENTRIES: usize = 16_384;

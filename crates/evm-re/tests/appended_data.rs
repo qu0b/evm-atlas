@@ -197,9 +197,10 @@ fn a_number_that_names_the_tail_keeps_it() {
 }
 
 /// CODECOPY(0, tail, 5); `jump`, which gets the address of the `JUMPDEST` in the tail plus `off`.
-fn jump_to_copied_code_is_reported(jump: impl Fn(u8) -> String, off: u8) -> bool {
+fn jump_to_copied_code_is_reported(jump: impl Fn(u8) -> String, off: i8) -> bool {
     let tail = 6 + hex::decode(jump(0)).unwrap().len() as u8;
-    let head = format!("600560{tail:02x}5f39{}", jump(tail + 2 + off));
+    let to = (tail + 2).checked_add_signed(off).unwrap();
+    let head = format!("600560{tail:02x}5f39{}", jump(to));
     tail_is_reported(&hex::decode(head).unwrap(), &[])
 }
 
@@ -230,8 +231,9 @@ fn copied_code_that_a_jump_may_land_in_is_kept() {
     ];
     for (name, jump) in jumps {
         assert!(jump_to_copied_code_is_reported(jump, 0), "{name}");
-        // Next to the JUMPDEST: nothing gets to the selfdestruct.
+        // Next to the JUMPDEST, or at the start of the tail, which is a block without one: the jump fails.
         assert!(!jump_to_copied_code_is_reported(jump, 1), "{name}");
+        assert!(!jump_to_copied_code_is_reported(jump, -2), "{name}");
     }
 }
 
@@ -287,6 +289,10 @@ fn copied_code_is_kept_if_the_target_of_a_jump_is_unknown() {
             "behind a number with 64 zero bits",
             "5f35680100000000000000005b601757005b56",
         ),
+        // ARG; PUSH0; n: &y; JUMPI; JUMP; y: STOP
+        ("behind a zero that is tested", "5f355f5b600e57565b00"),
+        // ARG; PUSH1 1; n: ISZERO; &y; JUMPI; JUMP; y: STOP
+        ("behind a one that is negated", "5f3560015b15601057565b00"),
         ("CALLDATACOPY; MLOAD", "60205f5f375f5156"),
         ("MSTORE; MLOAD", "5f355f525f5156"),
         ("MSTORE; MCOPY; MLOAD", "5f35602052602060205f5e5f5156"),
@@ -440,6 +446,48 @@ fn a_jump_into_a_row_of_code_lands_only_at_its_entries() {
     // No remainder is as large as its divisor.
     assert!(!exact("60019006600e02"));
     assert!(exact("60029006600e02"));
+}
+
+/// The entries of a table can have any length up to a word.
+#[test]
+fn entries_of_any_length_are_read() {
+    let is_kept = |length: u8, to: u8| {
+        // CODECOPY(32 - length, 19 + (CALLDATALOAD(0) & 0), length); JUMP(MLOAD(0)); JUMPDEST; CALLER; SELFDESTRUCT;
+        // INVALID, and the only entry.
+        let head = format!(
+            "60{length:02x}5f355f1660130160{:02x}395f51565b33fffe",
+            32 - length
+        );
+        let mut code = hex::decode(head).unwrap();
+        code.resize(code.len() + usize::from(length), 0x00);
+        *code.last_mut().unwrap() = to;
+        code.push(0x00);
+        analyze_bytecode(&code).0.symbolic.selfdestruct_count == 1
+    };
+    for length in 1..=32 {
+        assert!(is_kept(length, 15), "{length}");
+        assert!(!is_kept(length, 14), "{length}");
+    }
+    // Nothing is copied, so the target is whatever was in memory.
+    assert!(is_kept(0, 0xfe));
+}
+
+/// [`runnable_cfg`] only knows the instructions. If they end within a `PUSH`, the zeros that stand for the missing
+/// bytes are no entries of a table.
+#[test]
+fn entries_behind_the_last_instruction_are_not_known() {
+    // CODECOPY(30, 23 + (CALLDATALOAD(0) & 0), 2); JUMP(MLOAD(0) & 0xffff); JUMPDEST; CALLER; SELFDESTRUCT; PUSH2,
+    // and the entry in place of its immediate. With a `STOP` behind it, both of its bytes are known.
+    let is_kept = |entry: &[u8]| {
+        let head = hex::decode("60025f355f16601701601e395f5161ffff16565b33ff61").unwrap();
+        let insns = disassemble(&[&head, entry].concat());
+        let kept = runnable_cfg(&insns, &ControlFlowGraph::build(&insns));
+        kept.blocks.contains_key(&19)
+    };
+    assert!(is_kept(&[0, 19, 0x00]));
+    assert!(!is_kept(&[0, 0, 0x00]));
+    assert!(is_kept(&[]));
+    assert!(is_kept(&[0]));
 }
 
 /// Of a target that is computed from an index, exactly the values that it can have count.
@@ -611,6 +659,20 @@ fn paths_that_cannot_run_do_not_land_in_copied_data() {
         (
             "the first test negates it",
             "5f35601a3480156012575f905b601757565b50565b00",
+        ),
+        // ARG; PUSH1 1; n: &y; JUMPI; JUMP; y: STOP
+        ("a jump that is always taken", "5f3560015b600f57565b00"),
+        // ARG; PUSH0; n: &y; JUMPI; STOP; y: JUMP
+        ("a jump that is never taken", "5f355f5b600e57005b56"),
+        // ARG; PUSH0; n: ISZERO; m: &y; JUMPI; JUMP; y: STOP
+        (
+            "a zero, negated in another block",
+            "5f355f5b155b601057565b00",
+        ),
+        // ARG; PUSH1 1; n: ISZERO; m: &y; JUMPI; STOP; y: JUMP
+        (
+            "a one, negated in another block",
+            "5f3560015b155b601157005b56",
         ),
         // ARG; &end; &f; JUMP; f: CALLVALUE; &r; JUMPI; &r; &f; JUMP; r: JUMP; end: STOP
         (
@@ -987,6 +1049,8 @@ fn many_jumps_with_many_stacks_are_too_many_paths() {
         program(300, 300, &|t| "5050".to_string() + &jump(t + 24)),
         // JUMP(11), and then on through all of the 4000.
         program(1200, 0, &|_| "600b56".to_string()),
+        // Fewer stacks, so that only the price of each state stops the walk, and not that of their values.
+        program(100, 0, &|t| jump(t + 22)),
     ];
     for code in shapes {
         let insns = disassemble(&code);
@@ -1048,6 +1112,45 @@ fn hostile_code_of_maximum_size_is_fast() {
             &[0x00; 24_576 - 7 - 500 * 22 - 14],
             &[0x60, 0x00, 0x5b, 0x33, 0xff],
             &[0x00; 9],
+        ]
+        .concat(),
+        // 1445 times a jump through a table of 24,320 entries, which is all of the code. Reading them takes longer than
+        // everything else: JUMPDEST; CODECOPY(30, CALLDATALOAD(0) & 0x5f00 + 0, 2); JUMP(MLOAD(0))
+        [
+            hex::decode("5b60025f35615f00165f01601e395f5156")
+                .unwrap()
+                .repeat(1445),
+            vec![0x00; 24_576 - 1445 * 17],
+        ]
+        .concat(),
+        // CALLVALUE; 12,000 times DUP1; ISZERO: each value that stays on the stack is a chain of all before it.
+        [
+            &[0x34][..],
+            &[0x80, 0x15].repeat(12_000),
+            &COMPUTED_JUMP,
+            &[0x5b; 24_576 - 1 - 24_000 - 3],
+        ]
+        .concat(),
+        // PUSH2 0xffff; DUP1s; a computed jump, and 3000 blocks that mask their target in different ways:
+        // JUMPDEST; PUSH2 mask; AND; JUMP
+        [
+            vec![0x61, 0xff, 0xff],
+            vec![0x80; 24_576 - 3 - 3 - 3000 * 6],
+            COMPUTED_JUMP.to_vec(),
+            (0x6000..0x6000 + 3000_u16)
+                .flat_map(|mask| {
+                    let [high, low] = mask.to_be_bytes();
+                    [0x5b, 0x61, high, low, 0x16, 0x56]
+                })
+                .collect(),
+        ]
+        .concat(),
+        // PUSH1 1; 6000 times DUP1; DUP1; DUP1; CODECOPY: all of them have the same operands.
+        [
+            &[0x60, 0x01][..],
+            &[0x80, 0x80, 0x80, 0x39].repeat(6_000),
+            &COMPUTED_JUMP,
+            &[0x5b; 24_576 - 2 - 24_000 - 3],
         ]
         .concat(),
         // CODECOPY(0, 0x5ff0, 5). 1500 times a loop that pushes its own address, and one that pops:

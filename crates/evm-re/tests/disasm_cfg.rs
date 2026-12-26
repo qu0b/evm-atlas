@@ -1076,6 +1076,54 @@ fn block_and_instruction_lookup_boundaries() {
     assert!(synthetic.block_containing_pc(6).is_none());
 }
 
+/// How a block ends follows from its last instruction, for every byte.
+#[test]
+fn every_opcode_ends_a_block_in_its_own_way() {
+    for byte in 0..=u8::MAX {
+        // The instruction with its immediate, then JUMPDEST; STOP.
+        let immediate = usize::from(evm_re::opcode::decode_opcode(byte).immediate_len);
+        let mut code = vec![0x00; 1 + immediate];
+        code[0] = byte;
+        let next = code.len();
+        code.extend([0x5b, 0x00]);
+        let cfg = ControlFlowGraph::build(&disassemble(&code));
+        let block = &cfg.blocks[&0];
+        assert_eq!(block.end_pc, next, "{byte:#x}");
+        let ends = [
+            block.ends_with_revert,
+            block.ends_with_return,
+            block.ends_with_stop,
+            block.has_dynamic_jump,
+        ];
+        let expected = [
+            matches!(byte, 0xfd | 0xfe),
+            byte == 0xf3,
+            byte == 0x00,
+            matches!(byte, 0x56 | 0x57),
+        ];
+        assert_eq!(ends, expected, "{byte:#x}");
+        // An undefined opcode halts, as far as the static CFG is concerned.
+        let undefined = evm_re::opcode::decode_opcode(byte).is_unknown();
+        let edges = match byte {
+            0x57 => vec![(next, EdgeKind::ConditionalJumpFalse)],
+            0x00 | 0x56 | 0xf3 | 0xfd | 0xfe | 0xff => vec![],
+            _ if undefined => vec![],
+            _ => vec![(next, EdgeKind::Fallthrough)],
+        };
+        assert_eq!(edge_targets(&cfg, 0), edges, "{byte:#x}");
+    }
+}
+
+#[test]
+fn reachable_blocks_are_limited() {
+    // Four times JUMPDEST: a chain of blocks.
+    let cfg = ControlFlowGraph::build(&disassemble(&[0x5b; 4]));
+    for limit in 1..=5 {
+        let expected: BTreeSet<usize> = (0..limit.min(4)).collect();
+        assert_eq!(cfg.reachable_from(0, limit), expected, "{limit}");
+    }
+}
+
 #[test]
 fn public_serialization_fields_are_unchanged() {
     use serde_json::{Value, json};

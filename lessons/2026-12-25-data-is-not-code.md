@@ -129,6 +129,9 @@
     log them. One diamond counts as a custom proxy now, because only
     such functions, compiled in from its library, showed what it is.
   - When a rule gets an exact check behind it, ask what the rule is still for.
+  - The same question removed `runnable_code`, the special case for contracts that start with a halting instruction.
+- Not done: a walk for every contract. The profile has no single expensive place: hashing, allocation, and
+  the stacks of a block share the cost. It would need another design to save 14 findings in 6,154 contracts.
 - Lost on purpose: 10 errors that one diamond throws only in its constructor. The ABI lists them, but
   all jumps in the 210 bytes that can run are static, and none leads there.
 - Retry of: 2026-12-25-scored-sets-miss-data-contracts.md

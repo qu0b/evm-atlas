@@ -8,7 +8,7 @@ use evm::{Call, Rng, Word, compute, run};
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::{Instruction, disassemble};
 use evm_re::opcode::decode_opcode;
-use evm_re::{analyze_bytecode, keccak256_hex, runnable_cfg, runnable_code};
+use evm_re::{analyze_bytecode, keccak256_hex, runnable_cfg};
 use std::collections::BTreeSet;
 
 const MATRIX: &str = include_str!("fixtures/appended_data/matrix.txt");
@@ -115,10 +115,7 @@ fn run_and_check(
     rng: &mut Rng,
 ) -> (BTreeSet<usize>, bool) {
     let (_, insns, cfg) = analyze_bytecode(code);
-    let runnable = match runnable_code(&insns) {
-        some if some.len() < insns.len() => ControlFlowGraph::build(some),
-        all => runnable_cfg(all, &cfg),
-    };
+    let runnable = runnable_cfg(&insns, &cfg);
     let mut ran = execute(build, code, pointers, runs, rng);
     // Metadata is no part of the CFG, unless code can run into it. Behind the code is a `STOP`.
     ran.retain(|pc| *pc < code.len());
@@ -931,14 +928,17 @@ fn large_constants_are_not_taken_for_small_ones() {
         Some((0x0a, 3, true)),    // 3 ** x
     ];
     let (mut programs, mut known) = (0, 0);
-    for opcode in ARITHMETIC {
+    for opcode in ARITHMETIC.into_iter().chain([0x19]) {
         for (a, b) in (numbers.iter()).flat_map(|&a| numbers.iter().map(move |&b| (a, b))) {
+            let operands = &[a, b][..usize::from(decode_opcode(opcode).inputs)];
+            let result = compute(opcode, operands);
             for then in uses {
                 let mut code = COPY_TAIL.to_vec();
-                push32(&mut code, b);
-                push32(&mut code, a);
+                for &operand in operands.iter().rev() {
+                    push32(&mut code, operand);
+                }
                 code.push(opcode);
-                let mut value = compute(opcode, &[a, b]);
+                let mut value = result;
                 if let Some((opcode, other, is_first)) = then {
                     let other = Word::from(other);
                     push32(&mut code, other);
@@ -950,7 +950,13 @@ fn large_constants_are_not_taken_for_small_ones() {
                 }
                 if let Some(value) = value {
                     programs += 1;
-                    known += usize::from(is_kept_and_known(code, value, one, false));
+                    let is_known = is_kept_and_known(code, value, one, false);
+                    known += usize::from(is_known);
+                    // Nothing is lost here, so there is no reason not to know the result.
+                    let fits = |x: Word| x < near_power(64, Word::default());
+                    if [a, b, result.unwrap(), value].into_iter().all(fits) {
+                        assert!(is_known, "{opcode:#x} {a:?} {b:?} {then:?}");
+                    }
                 }
             }
         }
