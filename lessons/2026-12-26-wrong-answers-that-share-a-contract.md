@@ -13,6 +13,8 @@
 - **Most contracts with the same code start gave no types at all, and that hid the fault.** Right return types on Solar 0.3.1 went from
   2,252 to 3,805 of 6,915. A missing answer deserves the same question as a wrong one: why here?
 - My own earlier patch for Solar made three more contracts fail like this, and its totals still looked better than before.
+- `compile-rate` counts such contracts now (`returns.mostly_wrong_contracts`), which is safe to publish for a holdout too. Solar
+  0.3.1: 26 of 404 before any patch, 5 with my first one, 0 with both parts of the fix.
 - 963 contracts of solc with other settings: no declared type changes, and no slot, event, or function is lost.
 - Retry of: 2026-12-26-real-sources-under-other-settings
 - Killed by: -

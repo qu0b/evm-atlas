@@ -30,6 +30,8 @@ _PLACEHOLDER = re.compile(r"unresolved_([0-9a-f]{8})(?:_\d+)?")
 _SCORES = ("functions", "events", "errors", "returns", "unnamed_parameters", "fallbacks")
 # Scores of inferred types, which also count the lists with the same encoding.
 _INFERRED = ("returns", "unnamed_parameters")
+# Declared results that a contract needs before most of them being wrong counts as a pattern.
+_FEWEST_JUDGED = 4
 # Types whose values have the same encoding, checks, and cleanup, by the most common one.
 SAME_ENCODING = {
     "int256": "uint256",
@@ -217,10 +219,12 @@ def score_interface(truth_abi: Any, skeleton_abi: Any, fallbacks: bool = True) -
 
         # Every ABI function is a chance to recover a return type, even one the skeleton lacks.
         counts["gt_returns"] = sum(bool(_types(item, "outputs")) for item in truth.values())
+        unjudged = 0
         for sig, item, is_unnamed, expected in _pairs(truth_abi, skeleton_abi):
             counts["unnamed"] += is_unnamed
             if expected is None:
                 counts["pred_returns"] += bool(_types(item, "outputs"))
+                unjudged += bool(_types(item, "outputs"))
                 continue
             if is_unnamed:
                 counts["gt_unnamed_parameters"] += bool(_types(expected, "inputs"))
@@ -232,6 +236,9 @@ def score_interface(truth_abi: Any, skeleton_abi: Any, fallbacks: bool = True) -
             counts["mutability_exact"] += normalize_abi_mutability(
                 expected
             ) == normalize_abi_mutability(item)
+        judged = counts["pred_returns"] - unjudged
+        wrong = judged - counts["same_encoding_returns"]
+        counts["mostly_wrong_returns"] = int(judged >= _FEWEST_JUDGED and 2 * wrong > judged)
     return counts
 
 
@@ -275,6 +282,8 @@ def summarize_interface(counts: Counter[str]) -> dict[str, Any]:
         if name in _INFERRED:
             same = counts[f"same_encoding_{name}"]
             summary[name]["same_encoding"] = {"tp": same, **precision_recall_f1(same, pred, gt)}
+    # Contracts, not functions: many wrong types in one of them have one cause.
+    summary["returns"]["mostly_wrong_contracts"] = counts["mostly_wrong_returns"]
     summary["functions"]["unnamed"] = counts["unnamed"]
     summary["functions"]["wrong_name"] = counts["wrong_name"]
     summary["events"]["indexed_exact"] = counts["indexed_exact"]

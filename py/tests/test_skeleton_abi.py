@@ -298,6 +298,31 @@ def test_consistency_allows_what_solidity_cannot_express():
     assert consistency({}, [], layout()) == ((0, 0), (0, 0))
 
 
+@pytest.mark.parametrize(
+    ("right", "wrong", "unknown", "expected"),
+    [
+        (1, 3, 0, 1),
+        (2, 2, 0, 0),  # half is not most
+        (0, 3, 0, 0),  # too few to tell a pattern
+        (0, 4, 0, 1),
+        (4, 0, 9, 0),  # what the ABI lacks is not wrong
+        (0, 3, 9, 0),
+        (4, 5, 9, 1),
+    ],
+)
+def test_contracts_with_mostly_wrong_returns(right, wrong, unknown, expected):
+    # Both kinds of wrong: another encoding, and a result where there is none. `bytes32` is encoded
+    # like `uint256`, so that is right.
+    declared = [("bytes32", "uint256")] * right + [("bool", "string")] * wrong
+    declared[-1] = ("", "string") if wrong else declared[-1]
+    truth = [function(f"f{n}", (), [t] if t else []) for n, (t, _) in enumerate(declared)]
+    skeleton = [function(f"f{n}", (), [t]) for n, (_, t) in enumerate(declared)]
+    skeleton += [function(f"g{n}", (), ["string"]) for n in range(unknown)]
+    counts = skeleton_abi.score_interface(truth, skeleton)
+    report = skeleton_abi.summarize_interface(counts + counts)
+    assert report["returns"]["mostly_wrong_contracts"] == 2 * expected
+
+
 def test_counts_of_several_contracts_add_up():
     counts = Counter()
     for skeleton in ([TRANSFER], []):

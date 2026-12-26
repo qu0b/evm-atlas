@@ -100,6 +100,9 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   - `functions`, `events`, and `errors` depend on the signature database in `EVM_ATLAS_SIGS_DB`. A
     database that contains the evaluated contracts' own verified signatures makes these scores
     circular. Always state which database was used.
+  - `returns.mostly_wrong_contracts` counts contracts in which most declared results (of at least four) have
+    another encoding. Anything above zero is one fault per contract, such as a walk that takes one function
+    for another, and disappears among the totals of all functions.
   - `storage_types` compares the types of the declared variables with solc's `storageLayout`, in slots that the
     analysis found with the right kind. `eval` only scores the slots, so a skeleton that declares
     `uint256` and `mapping(uint256 => uint256)` everywhere passes there. Its scores go from strict to lenient:
