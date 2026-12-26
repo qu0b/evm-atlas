@@ -12,7 +12,7 @@
 use crate::segment::{
     Address, Codehash, NO_ADDRESS, Row, collect_segment_files, parse_codehash, read_segment,
 };
-use crate::verify::VerificationTier;
+use crate::verify::{NotChecked, VerificationTier};
 use crate::{AtlasStore, MAINNET, chain_of_addresses};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -154,6 +154,10 @@ pub struct VerifiedSubmissionRecord {
     /// Digest of the published bundle, see [`crate::verify::SubmissionBundle::published`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_sha256: Option<String>,
+    /// What the tier says nothing about, as in the report. Whoever reads a segment has no report, and
+    /// would take the comments of an exact match for proven. Absent in records of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_checked: Option<Vec<NotChecked>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1115,6 +1119,7 @@ mod tests {
                 model: None,
                 selector_f1: Some(1.0),
                 artifact_sha256: None,
+                not_checked: None,
             },
             // First T3 candidate for ch_exact, then upgraded to T0 exact match
             VerifiedSubmissionRecord {
@@ -1128,6 +1133,7 @@ mod tests {
                 model: Some("model-a".into()),
                 selector_f1: Some(0.9),
                 artifact_sha256: None,
+                not_checked: None,
             },
             VerifiedSubmissionRecord {
                 codehash: ch_exact.clone(),
@@ -1140,6 +1146,7 @@ mod tests {
                 model: Some("model-b".into()),
                 selector_f1: Some(1.0),
                 artifact_sha256: None,
+                not_checked: None,
             },
             // Lower-tier duplicate after T0 -> skipped
             VerifiedSubmissionRecord {
@@ -1153,6 +1160,7 @@ mod tests {
                 model: None,
                 selector_f1: Some(1.0),
                 artifact_sha256: None,
+                not_checked: None,
             },
             // T1 exec match for ch_exec
             VerifiedSubmissionRecord {
@@ -1166,6 +1174,7 @@ mod tests {
                 model: Some("model-a".into()),
                 selector_f1: Some(1.0),
                 artifact_sha256: None,
+                not_checked: None,
             },
             // Unindexed codehash -> skipped
             VerifiedSubmissionRecord {
@@ -1179,6 +1188,7 @@ mod tests {
                 model: None,
                 selector_f1: None,
                 artifact_sha256: None,
+                not_checked: None,
             },
         ];
         let subs_path = root.join("submissions.ndjson");
