@@ -1308,6 +1308,179 @@ fn a_slot_has_the_same_length_until_something_can_change_it() {
     assert_eq!(found(&call(DELEGATECALL), 7), "0x = ?");
 }
 
+/// Calls the function at `at`. `args` pushes what it is called with, the first one last.
+fn called(at: usize, args: &[u8]) -> Vec<u8> {
+    // From `PC` to the last byte.
+    let back = args.len() as u8 + 6;
+    let jump = [0x61, (at >> 8) as u8, at as u8, 0x56, 0x5b];
+    [&[0x60, back, 0x58, ADD][..], args, &jump].concat()
+}
+
+/// Like `behind_pointer`, with functions that stay apart. `before` gets their addresses.
+fn behind_pointer_with(functions: &[&[u8]], before: impl Fn(&[usize]) -> Vec<u8>) -> String {
+    let mut code = vec![0x61, 0, 0, 0x56];
+    let mut at = Vec::new();
+    for body in functions {
+        at.push(code.len());
+        code.extend([&[0x5b][..], body, &[0x56]].concat());
+    }
+    let start = code.len();
+    code[1..3].copy_from_slice(&(start as u16).to_be_bytes());
+    let load = [0x60, 0x40, MLOAD];
+    let parts = [
+        &[0x5b, 0x60, 0x80, 0x60, 0x40, MSTORE][..],
+        &before(&at),
+        &load,
+        &argument(0),
+        &[0x81, MSTORE],
+        &load,
+        &[0x60, 64, ADD, 0x60, 0x40, MSTORE],
+        &put(0, 1),
+        &[0x60, 32, 0x90, KECCAK256, PUSH0, SSTORE],
+    ];
+    code.extend(parts.concat());
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let program = lift_with_calls(&code, &insns, &cfg, [0; 4]).expect("lifts");
+    assert_eq!(program.functions.len(), functions.len() + 1);
+    facts(&program.functions[0]).pop().expect("a store")
+}
+
+/// Finds `[return address, length, to]` on the stack: `CALLDATACOPY(to, 0, length)`.
+const COPY: [u8; 3] = [PUSH0, 0x90, CALLDATACOPY];
+
+/// `copy(length, to)` only returns if the length was small, and so does what calls it.
+#[test]
+fn a_length_is_small_if_a_function_returned_that_copied_as_many_bytes() {
+    let length = argument(2);
+    let (known, unknown) = ("0x = keccak(a0)", "0x = ?");
+    let found_with = |to: &[u8], body: &[u8], passed: &[u8]| {
+        behind_pointer_with(&[body], |at| {
+            allocated(&length, &[], &called(at[0], &[passed, to].concat()))
+        })
+    };
+    let found = |body: &[u8], passed: &[u8]| found_with(&[0x60, 0x80], body, passed);
+    assert_eq!(found(&COPY, &length), known);
+    // The pointer is loaded again for the call, before anything was copied.
+    let load = [0x60, 0x40, MLOAD];
+    assert_eq!(found_with(&load, &COPY, &length), unknown);
+    let hash = [0x60, 32, 0x60, 0x40, MLOAD, KECCAK256, PUSH0, SSTORE];
+    assert_eq!(found(&[&hash[..], &COPY].concat(), &length), unknown);
+    // A copy of another number of bytes, or no copy on one of two ways.
+    assert_eq!(found(&COPY, &argument(1)), unknown);
+    let half = [&[0x90, 0x60, 1, 0x1c, 0x90][..], &COPY].concat();
+    assert_eq!(found(&half, &length), unknown);
+    let sometimes = skip_if_argument_3(&[&[0x81, 0x81][..], &COPY].concat());
+    let sometimes = [&sometimes[..], &[0x50, 0x50]].concat();
+    assert_eq!(found(&sometimes, &length), unknown);
+    let leave = skip_if_argument_3(&[0x50, 0x50, 0x56]);
+    assert_eq!(found(&[&leave[..], &COPY].concat(), &length), unknown);
+    // The number is replaced before the copy, which says nothing about the one that was passed.
+    let replace = [&[0x90, 0x50][..], &argument(1), &[0x90]].concat();
+    assert_eq!(found(&[&replace[..], &COPY].concat(), &length), unknown);
+    let sometimes = skip_if_argument_3(&replace);
+    assert_eq!(found(&[&sometimes[..], &COPY].concat(), &length), unknown);
+    // Only one of two ways leads to the call.
+    let sometimes = behind_pointer_with(&[&COPY], |at| {
+        let call = called(at[0], &[&length[..], &[0x60, 0x80]].concat());
+        allocated(&length, &[], &skip_if_argument_3(&call))
+    });
+    assert_eq!(sometimes, unknown);
+}
+
+/// A function that only calls itself with the same length has not shown anything about it.
+#[test]
+fn a_function_that_calls_itself_has_to_copy_at_the_end() {
+    let length = argument(2);
+    let found = |end: &[u8]| {
+        // if (!argument 3) self(length, to); end
+        let call = called(4, &[0x82, 0x82]);
+        let body = [&skip_if_argument_3(&call)[..], end].concat();
+        behind_pointer_with(&[&body], |at| {
+            assert_eq!(at, [4]);
+            let call = called(at[0], &[&length[..], &[0x60, 0x80]].concat());
+            allocated(&length, &[], &call)
+        })
+    };
+    assert_eq!(found(&COPY), "0x = keccak(a0)");
+    assert_eq!(found(&[0x50, 0x50]), "0x = ?");
+}
+
+/// In `f(a, b)`, only the callers know which one is the pointer. solc clears the word behind a copy like that.
+#[test]
+fn either_argument_of_a_function_can_be_the_pointer() {
+    let small = [&argument(2)[..], &[0x60, 0xff, 0x16]].concat();
+    // The pointer is no constant.
+    let grow = [&small[..], &[0x60, 0x40, MLOAD, ADD, 0x60, 0x40, MSTORE]].concat();
+    let grow = skip_if_argument_3(&grow);
+    // MSTORE(a + b, 1)
+    let clear = [ADD, 0x60, 1, 0x90, MSTORE];
+    let load = [0x60, 0x40, MLOAD];
+    let found = |args: &[&[u8]]| {
+        behind_pointer_with(&[&clear], |at| {
+            // `argument 0` stays at the pointer only if the function writes behind it.
+            let calls = args.iter().map(|args| called(at[0], args));
+            let hash = [&[0x60, 32][..], &load, &[KECCAK256, PUSH0, SSTORE]].concat();
+            let write = [&argument(0)[..], &load, &[MSTORE]].concat();
+            let calls: Vec<u8> = calls.flatten().collect();
+            [&grow[..], &calls, &write, &put(0, 1), &hash, &[0x00]].concat()
+        })
+    };
+    let (known, unknown) = ("0x = keccak(a0)", "0x = ?");
+    let small = [&small[..], &[0x60, 32, ADD]].concat();
+    let first = [&small[..], &load].concat();
+    let last = [&load[..], &small].concat();
+    assert_eq!(found(&[&first]), known);
+    assert_eq!(found(&[&last]), known);
+    // One time it is this one, and one time the other one, or none is.
+    assert_eq!(found(&[&first, &last]), unknown);
+    let none = [&argument(1)[..], &argument(2)].concat();
+    assert_eq!(found(&[&none]), unknown);
+    let large = [&argument(1)[..], &load].concat();
+    assert_eq!(found(&[&large]), unknown);
+}
+
+/// solc 0.8 decodes the length of a string in storage in a function, and calls that twice.
+#[test]
+fn a_function_returns_the_same_for_the_same_as_long_as_it_depends_on_nothing_else() {
+    // [return address, word]: return word >> 1, or (word >> 1) & 0x7f if the lowest bit is not set
+    let half = [0x80, 0x60, 1, 0x1c];
+    let is_long = [0x81, 0x60, 1, 0x16, 0x60, 6, 0x58, ADD, JUMPI];
+    let decode = [
+        &half[..],
+        &is_long,
+        &[0x60, 0x7f, 0x16, 0x5b, 0x90, 0x50, 0x90],
+    ]
+    .concat();
+    let (known, unknown) = ("0x = keccak(a0)", "0x = ?");
+    let load = |slot: u8| [0x60, slot, 0x54];
+    let found = |body: &[u8], between: &[u8], slot: u8| {
+        behind_pointer_with(&[body], |at| {
+            let copy = copied_behind(&called(at[0], &load(slot)));
+            allocated(&called(at[0], &load(7)), between, &copy)
+        })
+    };
+    assert_eq!(found(&decode, &[], 7), known);
+    assert_eq!(found(&decode, &[], 8), unknown);
+    let store = |slot: u8| [&argument(1)[..], &[0x60, slot, SSTORE]].concat();
+    assert_eq!(found(&decode, &store(7), 7), unknown);
+    assert_eq!(found(&decode, &skip_if_argument_3(&store(7)), 7), unknown);
+    // It adds something that can be another number the next time.
+    for more in [
+        &[RETURNDATASIZE][..],
+        &[0x5a],
+        &load(9),
+        &[0x60, 0x20, MLOAD],
+    ] {
+        let body = [&decode[..decode.len() - 1], more, &[ADD, 0x90]].concat();
+        let between = put(0x20, 1);
+        assert_eq!(found(&body, &between, 7), unknown, "{more:x?}");
+    }
+    // It writes to storage itself, so the word that is loaded next can be another one.
+    let writes = [&store(7)[..], &decode].concat();
+    assert_eq!(found(&writes, &[], 7), unknown);
+}
+
 /// `MSTORE(old, 1); end = old + length; to = old; do { MSTORE(to, 1); to += 32 } while (end > to)`
 #[test]
 fn a_length_is_small_behind_a_loop_that_writes_as_far() {
