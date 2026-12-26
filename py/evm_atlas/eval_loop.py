@@ -28,7 +28,7 @@ from typing import Any
 
 from Crypto.Hash import keccak
 
-from .code_truth import OPERATIONS, score_code
+from .code_truth import OPERATIONS, own_code, score_code
 from .slot_trace import is_library
 from .split import (
     MIN_BLIND_STRATUM,
@@ -280,17 +280,29 @@ def _load_json(raw: Any, default: Any) -> Any:
         return default
 
 
-def attainable_hashes(declared: set[str], code: bytes) -> set[str]:
+def attainable_hashes(declared: set[str], code: bytes, end: int | None = None) -> set[str]:
     """Those of `declared` that occur as a constant in `code`.
 
-    The raw search finds constants that solc moves to a data section and loads with CODECOPY.
+    The raw search finds constants that solc moves to a data section and loads with CODECOPY. The
+    data can also hold contracts that this one deploys. If it is known where the own code ends, what
+    is only pushed behind it does not count: that is code of another contract.
     """
-    constants = push_constants(code)
+    own, data = code[:end], b"" if end is None else code[end:]
+    constants = push_constants(own)
     return {
         h
         for h in declared
-        if strip_trailing_zero_bits(int(h, 16)) in constants or bytes.fromhex(h[2:]) in code
+        if strip_trailing_zero_bits(int(h, 16)) in constants
+        or (raw := bytes.fromhex(h[2:])) in own
+        or _is_stored(raw, data)
     }
+
+
+def _is_stored(constant: bytes, data: bytes) -> bool:
+    """Whether `constant` is in `data` without a PUSH of its own length or of a whole word before."""
+    pushes = {0x5F + len(constant), 0x7F}
+    found = re.finditer(b"(?=" + re.escape(constant) + b")", data)
+    return any(m.start() == 0 or data[m.start() - 1] not in pushes for m in found)
 
 
 def _with_struct_names(item: Any) -> Any:
@@ -331,9 +343,11 @@ def as_hashed(abi: Any, code: bytes | None) -> Any:
     return abi
 
 
-def _attainable(declared: set[str], found: set[str], code: bytes | None) -> int | None:
+def _attainable(
+    declared: set[str], found: set[str], code: bytes | None, end: int | None
+) -> int | None:
     """Count declared hashes that analysis could recover: already found, or a constant in `code`."""
-    return None if code is None else len(attainable_hashes(declared, code) | found)
+    return None if code is None else len(attainable_hashes(declared, code, end) | found)
 
 
 def evaluate_contract(
@@ -457,6 +471,9 @@ def evaluate_contract(
             mut_exact += 1
         _increment_confusion(mut_confusion, expected, predicted)
 
+    own = own_code(code or b"", own_instructions)
+    end = own[1] if own else None
+
     missed = [f"{sel} ({gt_fn_map[sel][0]})" for sel in sorted(gt_s_set - pred_s_set)]
     extra = sorted(pred_s_set - gt_s_set)
 
@@ -479,8 +496,8 @@ def evaluate_contract(
         missed_errors=[f"{sel} ({gt_err_map[sel]})" for sel in sorted(gt_err_set - tp_err)],
         extra_errors=sorted(pred_err_set - gt_err_set),
         unlistable_errors=0 if errors_listed else len(pred_err_set - gt_err_set),
-        attainable_events=_attainable(gt_e_set, tp_e, code),
-        attainable_errors=_attainable(gt_err_set, tp_err, code),
+        attainable_events=_attainable(gt_e_set, tp_e, code, end),
+        attainable_errors=_attainable(gt_err_set, tp_err, code, end),
         gt_fallback=int(gt_fallback),
         pred_fallback=int(pred_fallback),
         tp_fallback=int(gt_fallback and pred_fallback),

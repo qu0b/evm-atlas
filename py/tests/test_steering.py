@@ -183,7 +183,7 @@ class Chain:
     def call_batch(self, requests):
         self.requests += len(requests)
         if self.fails:
-            raise RpcError("debug_traceCall", "no")
+            raise RpcError("debug_traceCall", "no", -32000)
         return [self.run(*params) for _, params in requests]
 
     def run(self, message, _, options):
@@ -324,4 +324,6 @@ def test_functions_with_conditions_come_first_and_are_steered(tmp_path, monkeypa
 
 def test_a_node_that_cannot_trace_leaves_the_other_calls():
     calls = [Execution(9, A, OWNER, 0, bytes(36))]
-    assert replay_steered(Chain(ended, ended, True), calls, [], ONE_CODE, OTHER_CODE) == []
+    pairs = replay_steered(Chain(ended, ended, True), calls, [], ONE_CODE, OTHER_CODE)
+    # It is not known where else the calls lead, and that must not look like a tested condition.
+    assert [(call, pair.reason) for call, pair in pairs] == [(calls[0], "error -32000")]

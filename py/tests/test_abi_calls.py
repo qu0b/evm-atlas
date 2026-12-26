@@ -26,6 +26,7 @@ from evm_atlas.behavior_truth import (
     _STRANGER,
     Execution,
     Outcome,
+    Refusal,
     compare_decoding,
     evm_version,
     judge,
@@ -357,7 +358,9 @@ def test_empty_slots_are_filled_so_that_reading_another_one_shows(
     calls = [Execution(9, A, OWNER, value, bytes.fromhex(selector[2:])) for value in (0, 1)]
     pairs = replay_together(node, calls, b"\x01", b"\x02")
     assert judge(pair for _, pair in pairs) == verdict
-    repeated = [call for call, _ in pairs[2:]]
+    refusals = [(call, pair.reason) for call, pair in pairs if isinstance(pair, Refusal)]
+    assert refusals == ([] if traced or storage else [(call, "no error code") for call in calls])
+    repeated = [call for call, pair in pairs[2:] if pair]
     fills = traced and not storage
     assert repeated == (
         [call._replace(stored=((ONE, _FILLING),)) for call in calls] if fills else []
@@ -409,7 +412,7 @@ def test_malformed_arguments_show_how_a_code_decodes(original, skeleton, dirty, 
         (call._replace(data=good[:-1] + b"\0"), [refused, refused]),
         (call._replace(stored=()), [Outcome(True, ZERO, [], {})] * 2),  # shows less
         (call._replace(value=1), [done, done]),
-        (call._replace(data=b"lost"), None),
+        (call._replace(data=b"lost"), Refusal("x")),
         (call, [done, done]),
     ]
     members = [shape({"type": "address"})]

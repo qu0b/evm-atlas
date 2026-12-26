@@ -42,7 +42,9 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   before you call the change overfit.
 - `attainable` counts the declared events or errors that are recovered or whose constant occurs in
   the bytecode. ABIs also list ones the code never uses, so compare `attainable_recall`, not
-  `recall`, with 1.0. It is an upper bound: a constant can occur for another reason.
+  `recall`, with 1.0. It is an upper bound: a constant can occur for another reason. If the end of the
+  contract's own code is known, a constant that is only pushed behind it does not count, because that is the
+  code of a contract that this one deploys.
 - `fallback` scores whether the contract accepts calls that match no function: declared `fallback` or
   `receive` against the analysis' `has_fallback_or_receive`. Precision can reach 1.0. Recall cannot,
   because a declared fallback may do nothing but revert, which is common in solc 0.4.
@@ -164,6 +166,9 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   - `failed` skeletons do not compile, with code generation. On dev, `not_compiled` says which and why.
   - `idle`: equal, but an empty body would do the same in these calls, so this shows nothing. `not_replayed`:
     the node could not run the calls.
+  - `calls` counts the `replayed` calls, and the `refused` ones by error code. Read it before any verdict: with
+    too many calls at once a node refuses some, and a score of the rest looks as good as a full one. A
+    function can be `same` although some of its calls were refused.
   - `empty`: the function was called, and the skeleton has no body for it.
   - `precision` is `same` over `same` and `wrong`. **It has to be 1.0**, because an empty body is the honest
     answer if the code was not understood. `coverage` is `same` over all functions that were called.

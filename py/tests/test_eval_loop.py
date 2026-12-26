@@ -948,6 +948,33 @@ def test_data_section_idiom_is_attainable_without_a_push():
     assert (result.tp_events, result.attainable_events) == (0, 1)
 
 
+PAUSED = "9e87fac8"
+OWN_CODE = "5f355f5500"  # five instructions: PUSH0 CALLDATALOAD PUSH0 SSTORE STOP
+
+
+@pytest.mark.parametrize(
+    ("own", "data", "attainable"),
+    [
+        ("", "fe63" + PAUSED + "60e01b", 0),  # a deployed contract has it as PUSH4
+        ("", "fe7f" + PAUSED + "00" * 28, 0),  # or left-aligned as PUSH32
+        ("", "fe6313d0ff5960e31b", 0),  # or without its trailing zero bits
+        ("", "fe" + PAUSED + "00" * 28, 1),  # a constant for CODECOPY
+        ("", PAUSED + "00" * 28, 1),  # the same without a separator, as Solar writes it
+        ("", "fe63" + PAUSED + "00" + PAUSED + "00" * 28, 1),  # both, the constant last
+        ("63" + PAUSED + "50", "fe", 1),  # the own code has it
+        ("63" + PAUSED + "50", "fe63" + PAUSED, 1),
+    ],
+)
+def test_code_of_deployed_contracts_makes_nothing_attainable(own, data, attainable):
+    code = bytes.fromhex(own + OWN_CODE + data)
+    known = {"code": code, "own_instructions": 5 + (2 if own else 0)}
+    result, _ = evaluate_contract([_error("Paused")], {}, **known)
+    assert result.attainable_errors == attainable
+    # Where the own code ends is not always known. Then nothing is ruled out.
+    result, _ = evaluate_contract([_error("Paused")], {}, code=code)
+    assert result.attainable_errors == 1
+
+
 def test_attainable_never_falls_below_what_was_found():
     analysis = {"symbolic": {"revert_selectors": [_selector("Paused()")]}}
     result, _ = evaluate_contract([_error("Paused")], analysis, code=b"\x00")

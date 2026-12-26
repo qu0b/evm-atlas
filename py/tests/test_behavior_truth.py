@@ -14,6 +14,7 @@ from evm_atlas.abi_calls import forwarder
 from evm_atlas.behavior_truth import (
     Execution,
     Outcome,
+    Refusal,
     Skeleton,
     evaluate_behavior,
     evm_version,
@@ -223,8 +224,8 @@ def test_equal_outcomes_only_count_if_an_empty_body_would_differ():
     assert judge([[o, o] for o in idle]) == "idle"
     assert judge([[idle[0], idle[0]], [busy[0], busy[0]]]) == "same"
     assert judge([[busy[0], busy[0]], [idle[0], busy[1]]]) == "wrong"
-    assert judge([None, [busy[0], busy[0]]]) == "same"
-    assert judge([None]) == "not_replayed"
+    assert judge([Refusal("x"), [busy[0], busy[0]]]) == "same"
+    assert judge([Refusal("x")]) == "not_replayed"
 
 
 def front(called, own):
@@ -340,6 +341,7 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         "coverage": 0.2,
         "have_body": 0.8,
         "conditional": {"same": 0, "wrong": 1, "idle": 0, "not_replayed": 0},
+        "calls": {"replayed": 3, "refused": {"no error code": 1}},
         **({"blind": True} if split == "holdout" else {}),
     }
     assert sum(s["contracts"] for s in strata.values()) == 2
