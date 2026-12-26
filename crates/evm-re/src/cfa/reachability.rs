@@ -294,7 +294,17 @@ pub fn run_rc_cfa(
     extra_roots: &[usize],
 ) -> CfaResult {
     let program = Program::new(insns, HashOrder::default());
-    explore(insns, cfg, &program, extra_roots, MAX_STATES_TOTAL, false).result
+    let facts = Facts::default();
+    explore(
+        insns,
+        cfg,
+        &program,
+        extra_roots,
+        MAX_STATES_TOTAL,
+        false,
+        facts,
+    )
+    .result
 }
 
 /// What is known at the start of each block.
@@ -360,10 +370,24 @@ fn facts_in_order(
     let program = Program::new(insns, order).assuming_private(private_memory.clone());
     // Telling functions apart takes more states. Where they do not suffice, it is better to join
     // functions than to miss some of them.
-    let mut exploration = explore(insns, cfg, &program, &[], MAX_STATES_BY_FUNCTION, true);
+    let explore = |max_states, tell_functions_apart, facts| {
+        explore(
+            insns,
+            cfg,
+            &program,
+            &[],
+            max_states,
+            tell_functions_apart,
+            facts,
+        )
+    };
+    let mut exploration = explore(MAX_STATES_BY_FUNCTION, true, Facts::default());
     if exploration.result.hit_state_cap {
+        // What was found until then holds, and joined functions may hide it.
+        let mut found = std::mem::take(&mut exploration.facts);
+        found.log_topics = std::mem::take(&mut exploration.result.resolved_log_topics);
         drop(exploration);
-        exploration = explore(insns, cfg, &program, &[], MAX_STATES_FOR_FACTS, false);
+        exploration = explore(MAX_STATES_FOR_FACTS, false, found);
     }
     let Exploration {
         result,
@@ -458,6 +482,7 @@ fn explore(
     extra_roots: &[usize],
     max_states: usize,
     tell_functions_apart: bool,
+    mut facts: Facts,
 ) -> Exploration {
     let mut result = CfaResult::default();
     // solc merges the `LOG` of several events into one block, which they enter with different topics.
@@ -478,7 +503,6 @@ fn explore(
         frontier.tell_functions_apart();
     }
     let mut effort = Effort::default();
-    let mut facts = Facts::default();
     let mut explored = BTreeSet::new();
     // The same by PC, because most states enter a block that is known.
     let mut is_explored = vec![false; cfg.blocks.last_key_value().map_or(0, |(pc, _)| pc + 1)];
