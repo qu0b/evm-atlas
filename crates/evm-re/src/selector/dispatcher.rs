@@ -1123,6 +1123,8 @@ pub(super) fn rejects_value(
 /// those that the block alone does not show to be one.
 pub(super) fn state_access(block: &[Instruction], builtin_calls: &BTreeSet<usize>) -> (bool, bool) {
     let mut machine = Machine::anywhere();
+    // Only the operands of these are looked at, and few blocks have one.
+    let last_call = (block.iter()).rposition(|insn| matches!(insn.opcode.byte, 0xf1 | 0xfa));
     let (mut writes, mut reads) = (false, false);
     for (i, insn) in block.iter().enumerate() {
         let stateless = is_gas_argument(&block[i..])
@@ -1130,7 +1132,9 @@ pub(super) fn state_access(block: &[Instruction], builtin_calls: &BTreeSet<usize
             || calls_builtin(&machine, insn);
         writes |= insn.opcode.is_state_modifying && !stateless;
         reads |= insn.opcode.is_state_reading && !stateless;
-        execute_in_body(&mut machine, insn);
+        if last_call.is_some_and(|last| i < last) {
+            execute_in_body(&mut machine, insn);
+        }
     }
     (writes, reads)
 }
@@ -1221,8 +1225,8 @@ struct UnknownJumps {
     any: bool,
     /// The target was computed from a stored word on some path.
     stored: BTreeSet<usize>,
-    /// The target was known on some path.
-    known_elsewhere: BTreeSet<usize>,
+    /// The target was known on some path. A list, because this is asked only if `stored` is not empty.
+    known_elsewhere: Vec<usize>,
     /// The target of some jump was computed from a stored word directly in front of it.
     calls_stored: bool,
 }
@@ -1235,7 +1239,8 @@ impl UnknownJumps {
     /// instruction has a known target. So may a call, of `flag ? local : stored`, but solc takes the
     /// address out of the pointer directly in front of the jump. A return finds it on the stack.
     fn lead_into_storage(&self) -> bool {
-        self.calls_stored || !self.stored.is_subset(&self.known_elsewhere)
+        let known = || self.known_elsewhere.iter().copied().collect();
+        self.calls_stored || !self.stored.is_empty() && !self.stored.is_subset(&known())
     }
 }
 
@@ -1287,7 +1292,10 @@ pub(super) fn follow_all_paths(
             .filter(|(_, address)| jumpdests.contains(*address))
             .collect();
         match states.entry((pc, addresses)) {
-            hash_map::Entry::Vacant(entry) => drop(entry.insert(machine.stack.clone())),
+            hash_map::Entry::Vacant(entry) => {
+                entry.insert(machine.stack.clone());
+                body.blocks.insert(pc);
+            }
             hash_map::Entry::Occupied(mut entry) => {
                 merge_stacks(&mut machine.stack, entry.get());
                 if *entry.get() == machine.stack {
@@ -1296,7 +1304,6 @@ pub(super) fn follow_all_paths(
                 entry.insert(machine.stack.clone());
             }
         }
-        body.blocks.insert(pc);
         let insns = &insns[block.insn_start..block.insn_end];
         let cost = insns.len() + machine.stack.len();
         if unknown.any {
@@ -1312,7 +1319,7 @@ pub(super) fn follow_all_paths(
             spend(&mut budget, cost).ok_or(Unfollowed::OutOfWork)?;
             spend(&mut limits.bodies, cost).ok_or(Unfollowed::OutOfWork)?;
         }
-        let mut next = vec![block.end_pc];
+        let (mut goes_on, mut jumps_to) = (true, None);
         for (at, insn) in insns.iter().enumerate() {
             if matches!(insn.opcode.byte, 0xf1 | 0xfa) {
                 // A later round knows no more than this one, so one that cannot tell is enough.
@@ -1326,23 +1333,21 @@ pub(super) fn follow_all_paths(
                 Step::Accept if !insn.opcode.is_terminator => continue,
                 Step::Next | Step::Fork(..) => continue,
                 Step::Accept | Step::Abort => {
-                    next.clear();
+                    goes_on = false;
                     break;
                 }
                 Step::Jump(target) => (target, Value::constant(Word::ONE)),
                 Step::Branch(target, condition) => (target, condition),
             };
             let taken = condition.as_word().map(|word| word != Word::ZERO);
-            if taken == Some(true) {
-                next.clear();
-            }
+            goes_on = taken != Some(true);
             if taken != Some(false) {
                 match target {
                     // A known target that is no `JUMPDEST` halts.
                     Value::Const { .. } => {
                         if let Some(pc) = target.as_usize().filter(|pc| jumpdests.contains(*pc)) {
-                            unknown.known_elsewhere.insert(insn.pc);
-                            next.push(pc);
+                            unknown.known_elsewhere.push(insn.pc);
+                            jumps_to = Some(pc);
                         }
                     }
                     Value::Stored => {
@@ -1354,10 +1359,11 @@ pub(super) fn follow_all_paths(
                 }
             }
         }
-        if let Some(last) = next.pop() {
-            work.extend(next.into_iter().map(|pc| (pc, machine.clone())));
-            work.push((last, machine));
+        let next = goes_on.then_some(block.end_pc);
+        if let Some((next, _)) = next.zip(jumps_to) {
+            work.push((next, machine.clone()));
         }
+        work.extend(jumps_to.or(next).map(|pc| (pc, machine)));
     }
     if unknown.lead_into_storage() {
         return Err(Unfollowed::StoredJump);

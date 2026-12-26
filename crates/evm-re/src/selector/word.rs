@@ -16,14 +16,10 @@ impl Word {
     }
 
     pub(super) fn from_be_bytes(bytes: [u8; 32]) -> Self {
-        let half = |range: std::ops::Range<usize>| {
-            bytes[range]
-                .iter()
-                .fold(0u128, |acc, &b| (acc << 8) | u128::from(b))
-        };
+        let (halves, _) = bytes.as_chunks::<16>();
         Self {
-            hi: half(0..16),
-            lo: half(16..32),
+            hi: u128::from_be_bytes(halves[0]),
+            lo: u128::from_be_bytes(halves[1]),
         }
     }
 
