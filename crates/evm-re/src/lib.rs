@@ -365,7 +365,7 @@ fn landings(insns: &[Instruction], cfg: &ControlFlowGraph, bytecode: &[u8]) -> O
     let mut masks = BTreeSet::new();
     let mut entries = 0;
     let mut targets = BTreeMap::new();
-    for block in cfg.blocks.values() {
+    for block in cfg.blocks.values().filter(|block| block.has_dynamic_jump) {
         let insns = block_insns(insns, block);
         // The operands of each `AND`. solc masks function pointers before it jumps to them.
         let mut masked = BTreeMap::new();
@@ -381,7 +381,7 @@ fn landings(insns: &[Instruction], cfg: &ControlFlowGraph, bytecode: &[u8]) -> O
                 _ => {}
             }
         });
-        let Some(mut target) = target.filter(|_| block.has_dynamic_jump) else {
+        let Some(mut target) = target else {
             continue;
         };
         let mut mask = usize::MAX;
