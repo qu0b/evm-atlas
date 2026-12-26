@@ -12,7 +12,7 @@ use cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use disasm::{Instruction, disassemble};
 use ir::{SymbolicSummary, analyze_symbolic};
 use metadata::{ContractMetadata, strip_metadata};
-use opcode::decode_opcode;
+use opcode::decode_first;
 use proxy::{ProxyInfo, detect_proxy};
 use selector::{DispatchAnalysis, analyze_dispatch_and_events};
 use serde::{Deserialize, Serialize};
@@ -78,17 +78,16 @@ fn runs_past(bytecode: &[u8], end: usize) -> bool {
     // none of it gets past `end`.
     let (mut pc, mut runs) = (0, true);
     loop {
-        let Some(&byte) = bytecode.get(pc) else {
+        let Some(op) = bytecode.get(pc..).and_then(decode_first) else {
             return false;
         };
-        let op = decode_opcode(byte);
         let next = pc + 1 + usize::from(op.immediate_len);
-        runs |= byte == 0x5b;
+        runs |= op.byte == 0x5b;
         if runs && next > end {
             break; // Something might, so follow the paths from PC 0.
         }
         // A `JUMPI` (0x57) runs on, and a later fork may define an undefined opcode.
-        runs &= !op.is_terminator || op.is_unknown() || byte == 0x57;
+        runs &= !op.is_terminator || op.is_unknown() || op.byte == 0x57;
         pc = next;
     }
 
@@ -303,7 +302,7 @@ fn table_copies(block: &[Instruction]) -> Vec<(usize, usize, usize)> {
 /// its depth on the stack before the block.
 type Source = Result<usize, usize>;
 
-/// Calls `visit` for each instruction of `block` that is no `DUP` or `SWAP`, with its position and those
+/// Calls `visit` for each instruction of `block` that does not just copy or swap values, with its position and those
 /// of the instructions that computed its operands, the top of the stack last. Returns the same for the
 /// stack at the end, and how many values from before the block it used.
 fn trace_operands(
@@ -323,9 +322,9 @@ fn trace_operands(
         let first = stack.len() - inputs;
         if op.is_dup() {
             stack.push(stack[first]);
-        } else if op.is_swap() {
+        } else if let Some((upper, _)) = insn.swapped_depths() {
             let top = stack.len() - 1;
-            stack.swap(first, top);
+            stack.swap(first, top - upper);
         } else {
             visit(at, &stack[first..]);
             stack.truncate(first);
@@ -961,11 +960,8 @@ fn constants(
 
 /// The low 64 bits of a constant.
 fn low_word(insn: &Instruction) -> Option<usize> {
-    let bytes = match &insn.immediate[..] {
-        [] if insn.opcode.byte != 0x5f => return None,
-        bytes => &bytes[bytes.len().saturating_sub(8)..],
-    };
-    Some((bytes.iter()).fold(0, |low, &byte| low << 8 | usize::from(byte)))
+    let word = insn.imm_as_word32()?;
+    Some((word[24..].iter()).fold(0, |low, &byte| low << 8 | usize::from(byte)))
 }
 
 /// A constant, or its depth on the stack before the block. `None` if the block computes it from more.

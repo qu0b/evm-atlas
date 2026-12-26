@@ -13,14 +13,16 @@ pub enum EvmFork {
     Shanghai,
     Cancun,
     Osaka,
+    Amsterdam,
 }
 
-/// Complete EVM opcode table (Frontier through Osaka).
+/// What is known about an opcode, or, from [`decode_first`], about one instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct OpcodeInfo {
     pub byte: u8,
     pub name: &'static str,
-    /// Number of immediate bytes following the opcode (1..=32 for PUSH1..PUSH32, 0 otherwise).
+    /// Number of immediate bytes following the opcode (1..=32 for PUSH1..PUSH32, 1 for DUPN, SWAPN, and
+    /// EXCHANGE, 0 otherwise).
     pub immediate_len: u8,
     /// Number of stack items popped.
     pub inputs: u8,
@@ -40,11 +42,11 @@ impl OpcodeInfo {
     }
 
     pub const fn is_dup(&self) -> bool {
-        self.byte >= 0x80 && self.byte <= 0x8f
+        self.dup_depth().is_some()
     }
 
     pub const fn is_swap(&self) -> bool {
-        self.byte >= 0x90 && self.byte <= 0x9f
+        self.swap_depth().is_some()
     }
 
     pub const fn is_log(&self) -> bool {
@@ -62,6 +64,7 @@ impl OpcodeInfo {
             0x5f => Some(EvmFork::Shanghai),
             0x49 | 0x4a | 0x5c | 0x5d | 0x5e => Some(EvmFork::Cancun),
             0x1e => Some(EvmFork::Osaka),
+            0x4b | 0xe6..=0xe8 => Some(EvmFork::Amsterdam),
             byte => {
                 if is_valid_byte(byte) {
                     Some(EvmFork::Frontier)
@@ -74,7 +77,8 @@ impl OpcodeInfo {
 
     /// Net stack change: `outputs - inputs`.
     pub const fn stack_delta(&self) -> i8 {
-        self.outputs as i8 - self.inputs as i8
+        // DUPN pushes one of up to 235 values back, so the counts themselves may not fit.
+        self.outputs.wrapping_sub(self.inputs) as i8
     }
 
     /// True for bytes that do not map to a defined EVM opcode.
@@ -84,7 +88,13 @@ impl OpcodeInfo {
 
     /// True for opcodes that terminate execution.
     pub const fn is_halting(&self) -> bool {
-        matches!(self.byte, 0x00 | 0xf3 | 0xfd | 0xfe | 0xff)
+        matches!(self.byte, 0x00 | 0xf3 | 0xfd | 0xfe | 0xff) || self.has_invalid_operand()
+    }
+
+    /// True for a DUPN, SWAPN, or EXCHANGE whose operand is not allowed. Execution fails there, and the
+    /// byte behind it is an instruction of its own.
+    pub const fn has_invalid_operand(&self) -> bool {
+        matches!(self.byte, 0xe6..=0xe8) && self.immediate_len == 0
     }
 
     pub const fn is_jump(&self) -> bool {
@@ -116,18 +126,20 @@ impl OpcodeInfo {
         }
     }
 
-    /// Depth for `DUP1..DUP16` (1..=16).
+    /// Depth for `DUP1..DUP16` (1..=16) and `DUPN` (17..=235).
     pub const fn dup_depth(&self) -> Option<u8> {
         match self.byte {
             0x80..=0x8f => Some(self.byte - 0x7f),
+            0xe6 if !self.has_invalid_operand() => Some(self.inputs),
             _ => None,
         }
     }
 
-    /// Depth for `SWAP1..SWAP16` (1..=16).
+    /// Depth for `SWAP1..SWAP16` (1..=16) and `SWAPN` (17..=235).
     pub const fn swap_depth(&self) -> Option<u8> {
         match self.byte {
             0x90..=0x9f => Some(self.byte - 0x8f),
+            0xe7 if !self.has_invalid_operand() => Some(self.inputs - 1),
             _ => None,
         }
     }
@@ -154,12 +166,13 @@ const fn is_valid_byte(byte: u8) -> bool {
             | 0x10..=0x1e
             | 0x20
             | 0x30..=0x3f
-            | 0x40..=0x4a
+            | 0x40..=0x4b
             | 0x50..=0x5f
             | 0x60..=0x7f
             | 0x80..=0x8f
             | 0x90..=0x9f
             | 0xa0..=0xa4
+            | 0xe6..=0xe8
             | 0xf0..=0xf5
             | 0xfa
             | 0xfd..=0xff
@@ -193,7 +206,9 @@ const fn unk(byte: u8) -> OpcodeInfo {
     op(byte, "UNKNOWN", 0, 0, 0, true, false, false)
 }
 
-/// Complete 256-entry opcode lookup table.
+/// Complete 256-entry opcode lookup table (Frontier through Amsterdam).
+///
+/// The rows of DUPN, SWAPN, and EXCHANGE are those of the smallest operand. [`decode_first`] reads the real one.
 pub const OPCODE_TABLE: [OpcodeInfo; 256] = [
     op(0x00, "STOP", 0, 0, 0, true, false, false),  // 0x00
     op(0x01, "ADD", 0, 2, 1, false, false, false),  // 0x01
@@ -270,7 +285,7 @@ pub const OPCODE_TABLE: [OpcodeInfo; 256] = [
     op(0x48, "BASEFEE", 0, 0, 1, false, false, true), // 0x48
     op(0x49, "BLOBHASH", 0, 1, 1, false, false, true), // 0x49
     op(0x4a, "BLOBBASEFEE", 0, 0, 1, false, false, true), // 0x4a
-    unk(0x4b),
+    op(0x4b, "SLOTNUM", 0, 0, 1, false, false, true), // 0x4b
     unk(0x4c),
     unk(0x4d),
     unk(0x4e),
@@ -425,9 +440,9 @@ pub const OPCODE_TABLE: [OpcodeInfo; 256] = [
     unk(0xe3),
     unk(0xe4),
     unk(0xe5),
-    unk(0xe6),
-    unk(0xe7),
-    unk(0xe8),
+    op(0xe6, "DUPN", 1, 17, 18, false, false, false), // 0xe6
+    op(0xe7, "SWAPN", 1, 18, 18, false, false, false), // 0xe7
+    op(0xe8, "EXCHANGE", 1, 3, 3, false, false, false), // 0xe8
     unk(0xe9),
     unk(0xea),
     unk(0xeb),
@@ -454,8 +469,56 @@ pub const OPCODE_TABLE: [OpcodeInfo; 256] = [
 ];
 
 /// Look up an EVM opcode by byte value. Unknown bytes return an `UNKNOWN` entry.
+///
+/// To step through code, use [`decode_first`]: one byte does not tell the length of every instruction.
 pub const fn decode_opcode(byte: u8) -> OpcodeInfo {
     OPCODE_TABLE[byte as usize]
+}
+
+/// The instruction at the start of `code`, or `None` if `code` is empty.
+///
+/// EIP-8024 gives DUPN, SWAPN, and EXCHANGE an operand that says how deep they reach, and it leaves out the
+/// operands that would hide a `JUMPDEST` or look like a `PUSH`. With one of these, the instruction fails and
+/// has no operand, so the bytes that a jump can land on are the same as before that fork.
+pub const fn decode_first(code: &[u8]) -> Option<OpcodeInfo> {
+    let (byte, operand) = match code {
+        [] => return None,
+        // An operand behind the end of the code reads as zero.
+        [byte] => (*byte, 0),
+        [byte, operand, ..] => (*byte, *operand),
+    };
+    let mut info = decode_opcode(byte);
+    match (byte, operand) {
+        (0xe6 | 0xe7, 0..=90 | 128..) => {
+            let depth = operand.wrapping_add(145);
+            info.outputs = depth + 1;
+            info.inputs = if byte == 0xe6 { depth } else { depth + 1 };
+        }
+        (0xe8, 0..=81 | 128..) => {
+            let (_, deeper) = exchanged(operand);
+            info.inputs = deeper + 1;
+            info.outputs = deeper + 1;
+        }
+        (0xe6, _) => info = invalid(byte, "INVALID_DUPN"),
+        (0xe7, _) => info = invalid(byte, "INVALID_SWAPN"),
+        (0xe8, _) => info = invalid(byte, "INVALID_EXCHANGE"),
+        _ => {}
+    }
+    Some(info)
+}
+
+const fn invalid(byte: u8, name: &'static str) -> OpcodeInfo {
+    op(byte, name, 0, 0, 0, true, false, false)
+}
+
+/// The depths of the two values that EXCHANGE swaps, for an operand that is allowed. The top of the stack has depth 0.
+pub(crate) const fn exchanged(operand: u8) -> (u8, u8) {
+    let (row, column) = ((operand ^ 143) / 16, (operand ^ 143) % 16);
+    if row < column {
+        (row + 1, column + 1)
+    } else {
+        (column + 1, 29 - row)
+    }
 }
 
 /// Look up an opcode by mnemonic, case-insensitively, ignoring surrounding whitespace.

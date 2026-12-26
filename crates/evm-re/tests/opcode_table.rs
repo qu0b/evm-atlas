@@ -136,7 +136,9 @@ fn exhaustive_256_byte_table() {
         }
 
         if !info.is_push() {
-            assert_eq!(info.immediate_len, 0);
+            // EIP-8024: DUPN, SWAPN, and EXCHANGE.
+            let expected = u8::from((0xe6..=0xe8).contains(&b));
+            assert_eq!(info.immediate_len, expected, "0x{b:02x}");
         }
         assert_eq!(info.stack_delta(), info.outputs as i8 - info.inputs as i8);
     }
@@ -432,6 +434,7 @@ fn exhaustive_fork_classification() {
             0x5f => EvmFork::Shanghai,
             0x49 | 0x4a | 0x5c | 0x5d | 0x5e => EvmFork::Cancun,
             0x1e => EvmFork::Osaka,
+            0x4b | 0xe6..=0xe8 => EvmFork::Amsterdam,
             _ => return None,
         })
     }
@@ -470,6 +473,10 @@ fn exhaustive_fork_classification() {
         ("TSTORE", EvmFork::Cancun),
         ("MCOPY", EvmFork::Cancun),
         ("CLZ", EvmFork::Osaka),
+        ("SLOTNUM", EvmFork::Amsterdam),
+        ("DUPN", EvmFork::Amsterdam),
+        ("SWAPN", EvmFork::Amsterdam),
+        ("EXCHANGE", EvmFork::Amsterdam),
     ] {
         let info = opcode_by_name(name).expect("known opcode");
         assert_eq!(info.introduced_in(), Some(fork), "wrong fork for {name}");
@@ -498,7 +505,8 @@ fn exhaustive_helper_consistency() {
         assert_eq!(info.is_log(), info.log_topics().is_some(), "0x{b:02x}");
         assert_eq!(
             info.immediate_len,
-            info.push_len().unwrap_or(0),
+            info.push_len()
+                .unwrap_or(u8::from((0xe6..=0xe8).contains(&b))),
             "immediate length mismatch for 0x{b:02x}"
         );
     }
@@ -514,12 +522,13 @@ fn unknown_bytes_exact_set() {
         (0x10..=0x1e).collect(),
         vec![0x20],
         (0x30..=0x3f).collect(),
-        (0x40..=0x4a).collect(),
+        (0x40..=0x4b).collect(),
         (0x50..=0x5f).collect(),
         (0x60..=0x7f).collect(),
         (0x80..=0x8f).collect(),
         (0x90..=0x9f).collect(),
         (0xa0..=0xa4).collect(),
+        (0xe6..=0xe8).collect(),
         (0xf0..=0xf5).collect(),
         vec![0xfa],
         (0xfd..=0xff).collect(),

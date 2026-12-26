@@ -1,12 +1,12 @@
-use crate::opcode::{OpcodeInfo, decode_opcode};
+use crate::opcode::{OpcodeInfo, decode_first, exchanged};
 use serde::{Serialize, Serializer};
 use std::fmt;
 use std::ops::Deref;
 
-/// Operand of a `PUSH1`..`PUSH32`, stored inline as the 256-bit word that the instruction pushes.
+/// Operand of an instruction, stored inline. For `PUSH1`..`PUSH32`, `word` is what the instruction pushes.
 ///
 /// Dereferences to the operand bytes as declared in the code (`len` of them), so leading zeros
-/// written by the compiler stay visible. Every other opcode has an empty operand.
+/// written by the compiler stay visible. Only `PUSH1`..`PUSH32`, `DUPN`, `SWAPN`, and `EXCHANGE` have one.
 ///
 /// Not `Copy`, so that callers can borrow it like the `Vec<u8>` it replaced without a Clippy warning.
 #[derive(Clone, Eq)]
@@ -18,7 +18,7 @@ pub struct Immediate {
 
 impl Immediate {
     /// Operand of `opcode`, read from the start of `rest`.
-    /// Per EVM Yellow Paper, a PUSH truncated by the end of the code reads zero bytes there.
+    /// Per EVM Yellow Paper and EIP-8024, an operand truncated by the end of the code reads zero bytes there.
     fn read(opcode: &OpcodeInfo, rest: &[u8]) -> Self {
         let len = usize::from(opcode.immediate_len);
         let present = &rest[..len.min(rest.len())];
@@ -63,7 +63,7 @@ impl Serialize for Immediate {
     }
 }
 
-/// A single decoded EVM instruction with its byte offset and optional PUSH immediate.
+/// A single decoded EVM instruction with its byte offset and optional immediate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Instruction {
     pub pc: usize,
@@ -86,7 +86,7 @@ impl Instruction {
 
     /// Interpret the immediate as a 4-byte function selector if pushed via PUSH1..PUSH4.
     pub fn imm_as_selector4(&self) -> Option<[u8; 4]> {
-        matches!(self.immediate.len, 1..=4)
+        (self.opcode.is_push() && matches!(self.immediate.len, 1..=4))
             .then(|| self.immediate.word.last_chunk().copied())
             .flatten()
     }
@@ -95,12 +95,31 @@ impl Instruction {
     pub fn imm_as_word32(&self) -> Option<[u8; 32]> {
         self.opcode.is_push().then_some(self.immediate.word)
     }
+
+    /// The depths of the two stack values that `SWAP1`..`SWAP16`, `SWAPN`, or `EXCHANGE` swaps, the smaller one
+    /// first. The top of the stack has depth 0.
+    pub fn swapped_depths(&self) -> Option<(usize, usize)> {
+        let (upper, lower) = match (self.opcode.byte, &self.immediate[..]) {
+            (0xe8, &[operand]) => exchanged(operand),
+            _ => (0, self.opcode.swap_depth()?),
+        };
+        Some((upper.into(), lower.into()))
+    }
 }
 
 impl fmt::Display for Instruction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.immediate.is_empty() {
             write!(f, "0x{:04x}: {}", self.pc, self.opcode.name)
+        } else if !self.opcode.is_push() {
+            // What the operand means, in the notation of EIP-8024.
+            write!(f, "0x{:04x}: {}", self.pc, self.opcode.name)?;
+            match (self.opcode.dup_depth(), self.swapped_depths()) {
+                (Some(depth), _) => write!(f, " {depth}"),
+                (_, Some((0, depth))) => write!(f, " {depth}"),
+                (_, Some((upper, lower))) => write!(f, " {upper} {lower}"),
+                _ => Ok(()),
+            }
         } else {
             write!(
                 f,
@@ -121,7 +140,7 @@ pub fn disassemble(code: &[u8]) -> Vec<Instruction> {
         let mut next = 0usize;
         std::iter::from_fn(move || {
             let pc = next;
-            let opcode = decode_opcode(*code.get(pc)?);
+            let opcode = decode_first(code.get(pc..)?)?;
             next += 1 + usize::from(opcode.immediate_len);
             Some((pc, opcode))
         })

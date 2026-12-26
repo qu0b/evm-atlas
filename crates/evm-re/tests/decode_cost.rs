@@ -76,10 +76,20 @@ fn check_against_reference(code: &[u8], insn: &Instruction) {
     let word = pushed_word(code, insn.pc);
     assert_eq!(insn.imm_as_word32(), word, "{insn} in {code:02x?}");
 
+    // EIP-8024: DUPN, SWAPN, and EXCHANGE have an operand if it is one of the allowed ones.
+    let next = code.get(insn.pc + 1).copied().unwrap_or(0);
+    let stated = match code[insn.pc] {
+        0xe6 | 0xe7 if !(91..128).contains(&next) => Some(next),
+        0xe8 if !(82..128).contains(&next) => Some(next),
+        _ => None,
+    };
     let width = word.map_or(0, |_| usize::from(code[insn.pc] - 0x5f));
-    assert_eq!(insn.byte_len(), 1 + width);
     let word = word.unwrap_or_default();
-    assert_eq!(insn.immediate, word[32 - width..]);
+    match stated {
+        Some(operand) => assert_eq!(insn.immediate, [operand]),
+        None => assert_eq!(insn.immediate, word[32 - width..]),
+    }
+    assert_eq!(insn.byte_len(), 1 + insn.immediate.len());
 
     let fits = insn.opcode.is_push() && word[..24].iter().all(|&b| b == 0);
     let low = word[24..].iter().fold(0u64, |n, &b| n << 8 | u64::from(b));
@@ -101,7 +111,10 @@ fn every_opcode_and_truncation_decodes_like_the_evm() {
                 for len in 1..=full.len() {
                     let code = &full[..len];
                     let insns = disassemble(code);
-                    assert_eq!(insns[0].opcode, decode_opcode(byte));
+                    assert_eq!(insns[0].opcode.byte, byte);
+                    if !(0xe6..=0xe8).contains(&byte) {
+                        assert_eq!(insns[0].opcode, decode_opcode(byte));
+                    }
                     check_against_reference(code, &insns[0]);
                 }
             }

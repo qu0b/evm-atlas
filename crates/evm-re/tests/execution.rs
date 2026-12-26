@@ -750,7 +750,9 @@ fn a_table_of_bytes_does_not_hold_addresses_of_two() {
 
 /// Random blocks that move addresses, arguments, and flags over the stack, call each other, and jump to
 /// what they find there. The last ones are behind a `STOP`, and a `CODECOPY` states them as data.
-fn stack_program(rng: &mut Rng) -> (Vec<u8>, usize) {
+///
+/// `deep` ones start with more values than `SWAP16` reaches, and use DUPN, SWAPN, and EXCHANGE as well.
+fn stack_program(rng: &mut Rng, deep: bool) -> (Vec<u8>, usize) {
     const BLOCKS: usize = 9;
     let copied = BLOCKS - 1 - rng.below(3);
     // `Err` is the address of a block.
@@ -758,15 +760,22 @@ fn stack_program(rng: &mut Rng) -> (Vec<u8>, usize) {
     for at in 0..BLOCKS {
         let mut block = vec![Ok(0x5b)];
         for _ in 0..1 + rng.below(7) {
-            let deep = rng.below(3) as u8;
-            match rng.below(12) {
+            let depth = rng.below(3) as u8;
+            match rng.below(if deep { 18 } else { 12 }) {
                 0..=2 => block.push(Err(rng.below(BLOCKS))),
                 3 => block.push(Ok(0x34)),               // CALLVALUE
                 4 => block.extend([Ok(0x5f), Ok(0x35)]), // the argument
-                5 | 6 => block.push(Ok(0x80 + deep)),
-                7 | 8 => block.push(Ok(0x90 + deep)),
+                5 | 6 => block.push(Ok(0x80 + depth)),
+                7 | 8 => block.push(Ok(0x90 + depth)),
                 9 => block.push(Ok(0x50)),
                 10 => block.push(Ok(0x15)),
+                // Operands of 17 to 19.
+                12 | 13 => block.extend([Ok(0xe6), Ok(0x80 + depth)]),
+                14 | 15 => block.extend([Ok(0xe7), Ok(0x80 + depth)]),
+                // Now and then an operand that is not allowed.
+                16 | 17 => {
+                    block.extend([Ok(0xe8), Ok(rng.next() as u8 | 0x80 >> (rng.below(9) / 8))])
+                }
                 _ => block.push(Ok(0x5f)),
             }
         }
@@ -787,15 +796,21 @@ fn stack_program(rng: &mut Rng) -> (Vec<u8>, usize) {
         let sizes = block.iter().map(|part| if part.is_ok() { 1 } else { 3 });
         sizes.sum::<usize>()
     };
+    let below: Vec<_> = (0..if deep { 32 } else { 0 })
+        .map(|_| match rng.below(3) {
+            0 => Ok(0x5f),
+            _ => Err(rng.below(BLOCKS)),
+        })
+        .collect();
     // PUSH1 length; PUSH2 start; PUSH0; CODECOPY
-    let mut starts = vec![7];
+    let mut starts = vec![7 + size(&below)];
     for block in &blocks {
         starts.push(starts.last().unwrap() + size(block));
     }
     let start = starts[copied];
     let mut code = vec![0x60, (starts[BLOCKS] - start) as u8, 0x61];
     code.extend([(start >> 8) as u8, start as u8, 0x5f, 0x39]);
-    for part in blocks.concat() {
+    for part in below.into_iter().chain(blocks.concat()) {
         match part {
             Ok(byte) => code.push(byte),
             Err(block) => code.extend([0x61, (starts[block] >> 8) as u8, starts[block] as u8]),
@@ -806,10 +821,23 @@ fn stack_program(rng: &mut Rng) -> (Vec<u8>, usize) {
 
 #[test]
 fn copied_code_that_random_jumps_get_to_is_kept() {
+    let (runs, left_out) = run_stack_programs(false);
+    // Both happen often enough for this to mean something.
+    assert!(runs > 200 && left_out > 2_000, "{runs} {left_out}");
+}
+
+#[test]
+fn copied_code_that_jumps_get_to_from_deep_in_the_stack_is_kept() {
+    let (runs, left_out) = run_stack_programs(true);
+    assert!(runs > 200 && left_out > 1_000, "{runs} {left_out}");
+}
+
+/// In how many programs copied code runs, and in how many the engine leaves it out.
+fn run_stack_programs(deep: bool) -> (usize, usize) {
     let mut rng = Rng::new(30);
     let (mut runs, mut left_out) = (0, 0);
     for _ in 0..5_000 {
-        let (code, start) = stack_program(&mut rng);
+        let (code, start) = stack_program(&mut rng, deep);
         let insns = disassemble(&code);
         let kept = runnable_cfg(&insns, &ControlFlowGraph::build(&insns));
         let jumpdests = insns.iter().filter(|insn| insn.opcode.byte == 0x5b);
@@ -837,8 +865,7 @@ fn copied_code_that_random_jumps_get_to_is_kept() {
         runs += usize::from(ran.iter().any(|&pc| pc >= start && pc < code.len()));
         left_out += usize::from(kept.block_containing_pc(start).is_none());
     }
-    // Both happen often enough for this to mean something.
-    assert!(runs > 200 && left_out > 2_000, "{runs} {left_out}");
+    (runs, left_out)
 }
 
 /// `2 ** bits + more`, modulo 2^256.
