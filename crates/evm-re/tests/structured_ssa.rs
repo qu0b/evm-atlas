@@ -1245,6 +1245,52 @@ fn hostile_addresses_do_not_take_long() {
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }
 
+/// Hundreds of branches compare one length with other numbers, and then the free memory pointer moves by that length
+/// again and again. Each of these stores asks what is known about the length there.
+#[test]
+fn hostile_lengths_do_not_take_long() {
+    let mut code = vec![0x60, 0x80, 0x60, 0x40, MSTORE];
+    for n in 0..600u16 {
+        let [high, low] = n.to_be_bytes();
+        // if (calldataload(n) > calldataload(4)) fail
+        code.extend([0x60, 4, CALLDATALOAD, 0x61, high, low, CALLDATALOAD]);
+        code.extend([0x11, 0x5f, JUMPI]);
+    }
+    for n in 0..400u16 {
+        let [high, low] = n.to_be_bytes();
+        // if (!calldataload(n)) pointer += calldataload(4)
+        let grow = [
+            0x60,
+            4,
+            CALLDATALOAD,
+            0x60,
+            0x40,
+            0x51,
+            ADD,
+            0x60,
+            0x40,
+            MSTORE,
+        ];
+        let distance = grow.len() as u8 + 3;
+        code.extend([
+            0x61,
+            high,
+            low,
+            CALLDATALOAD,
+            0x60,
+            distance,
+            0x58,
+            ADD,
+            JUMPI,
+        ]);
+        code.extend(grow);
+        code.push(0x5b);
+    }
+    let (took, writes) = time_to_lift(&code);
+    assert_eq!(writes, 401);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
 /// Every write is compared with all pieces of memory that are known, here as many as are tracked.
 #[test]
 fn memory_in_many_pieces_does_not_take_long() {

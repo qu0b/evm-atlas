@@ -40,6 +40,8 @@ const MAX_DEPTH: usize = 8;
 const MAX_WORK_PER_SUM: usize = 64;
 /// Values that are looked at in one program.
 const MAX_WORK: usize = 20_000;
+/// Values whose size is looked at in one program. Sums can share their operands.
+const MAX_SIZES: usize = 200_000;
 
 /// What has to be shown for one value of a function: that it is a pointer, or that it is small. Without a place,
 /// it has to hold everywhere.
@@ -72,7 +74,9 @@ pub(super) fn doubtful(functions: &[Lifted], heap: usize) -> BTreeSet<usize> {
         shown: BTreeSet::new(),
         counters: BTreeMap::new(),
         limited: BTreeMap::new(),
+        had_choice: false,
         work: 0,
+        sizes: 0,
     };
     loop {
         let mut new = loads_before_sets(functions, &checker.steps());
@@ -243,7 +247,10 @@ struct Checker<'a> {
     counters: BTreeMap<Claim, bool>,
     /// How many bits these have at most, if memory accesses or branches show it.
     limited: BTreeMap<Claim, Option<usize>>,
+    /// Whether nothing told which operand of a sum is the pointer.
+    had_choice: bool,
     work: usize,
+    sizes: usize,
 }
 
 impl Checker<'_> {
@@ -315,7 +322,8 @@ impl Checker<'_> {
     /// Whether this value is in the heap or behind it, if all pointers that were loaded are.
     fn is_pointer(&mut self, claim: Claim) -> bool {
         // Where nothing tells which operand of a sum is the pointer, take the first one, and then the last one.
-        self.all_follow(claim, false) || self.all_follow(claim, true)
+        self.had_choice = false;
+        self.all_follow(claim, false) || (self.had_choice && self.all_follow(claim, true))
     }
 
     fn all_follow(&mut self, claim: Claim, takes_last: bool) -> bool {
@@ -345,6 +353,10 @@ impl Checker<'_> {
         let function = &lifted.function;
         let heap = self.heap;
         let is_free = |id: ValueId| function.small(id).is_some_and(|at| at >= heap);
+        if let Value::Op { op: 0x01, args } = function.value(id) {
+            let [a, b] = [args[0], args[1]].map(|id| lifted.may_be_pointer(id));
+            self.had_choice |= a == b;
+        }
         let mut is_small = |id: ValueId| {
             self.bits((n, id, place), 0) <= MAX_BITS || self.is_small((n, id, place), 0)
         };
@@ -529,7 +541,8 @@ impl Checker<'_> {
 
     /// The number is less than two to the power of this.
     fn bits(&mut self, claim: Claim, depth: usize) -> usize {
-        if depth == MAX_DEPTH {
+        self.sizes += 1;
+        if depth == MAX_DEPTH || self.sizes > MAX_SIZES {
             return 256;
         }
         let (n, id, place) = claim;

@@ -899,7 +899,7 @@ fn length_program(rng: &mut Rng) -> Vec<u8> {
         let own = rng.pick(&[0, 0, 1, 2, 2]);
         let length = &lengths[own];
         let other = if rng.below(12) == 0 {
-            lengths[rng.below(3) as usize].clone()
+            lengths[rng.below(3)].clone()
         } else {
             length.clone()
         };
