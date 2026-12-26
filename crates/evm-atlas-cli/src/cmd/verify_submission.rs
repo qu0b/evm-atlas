@@ -1,11 +1,12 @@
-use crate::util::{load_bytecode_arg, print};
+use crate::util::{load_bytecode_arg, print, printable};
 use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
 use evm_store::dataset::{read_bundle_json, write_json_atomic};
 use evm_store::progress::VerifiedSubmissionRecord;
 use evm_store::verify::{
-    Compilers, SubmissionBundle, VerificationReport, sha256_hex, verify_submission_and_siblings,
-    verify_submission_with_compiler,
+    Compilers, NotChecked, SubmissionBundle, VerificationReport, sha256_hex,
+    verify_submission_and_siblings, verify_submission_with_compiler,
+    verify_submission_with_creation,
 };
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -20,6 +21,12 @@ pub struct Args {
     /// with --db).
     #[arg(long)]
     pub bytecode: Option<String>,
+    /// Also check the constructor, which runtime bytecode does not show: the code that created the
+    /// contract with the arguments behind it, as hex (0x...) or @path/to/file.hex. This is the
+    /// `input` of the transaction, or what a factory gave to CREATE or CREATE2. If it does not match,
+    /// the submission is rejected.
+    #[arg(long)]
+    pub creation_bytecode: Option<String>,
     /// SQLite atlas database used to look up target runtime bytecode by codehash or --address.
     #[arg(long)]
     pub db: Option<PathBuf>,
@@ -41,8 +48,9 @@ pub struct Args {
     pub record_out: Option<PathBuf>,
     /// Also find the contracts in --db that the same sources and settings prove at T0 or T1, for
     /// example with other immutables, and write a submission for each to this directory, named
-    /// after its codehash. They can be staged like the original. Needs --solc or --vyper.
-    #[arg(long, requires = "db")]
+    /// after its codehash. They can be staged like the original. Needs --solc or --vyper. Not with
+    /// --creation-bytecode, which is about one contract.
+    #[arg(long, requires = "db", conflicts_with = "creation_bytecode")]
     pub siblings_out: Option<PathBuf>,
     /// Most submissions to write to --siblings-out. Each one has a copy of all sources.
     #[arg(long, default_value_t = 1000, requires = "siblings_out")]
@@ -85,6 +93,48 @@ fn append_line(path: &Path, line: &str) -> Result<()> {
     // In one piece, so that lines of two processes do not mix.
     file.write_all(format!("{start}{line}\n").as_bytes())?;
     Ok(())
+}
+
+/// What the comparison skipped, one line each, so that nobody has to ask for the JSON report to learn
+/// that a masked value is an unexpected one.
+fn left_out(report: &VerificationReport) -> String {
+    let mut lines = String::new();
+    for (label, value) in &report.immutable_values {
+        // Names of libraries and files are the submitter's.
+        lines += &printable(&format!("not_compared: {label} = {value}\n"));
+    }
+    for (offset, digest) in &report.source_digests {
+        lines += &format!("not_compared: digest of the source at offset {offset} = {digest}\n");
+    }
+    if let Some(creation) = report.creation.as_ref().filter(|c| c.matches) {
+        for (label, value) in &creation.library_values {
+            if !report.immutable_values.contains_key(label) {
+                lines += &printable(&format!("not_compared: {label} = {value}\n"));
+            }
+        }
+        for (offset, digest) in &creation.source_digests {
+            lines += &format!(
+                "not_compared: digest of the source at offset {offset} of the creation code = {digest}\n"
+            );
+        }
+        let arguments = creation.constructor_arguments.as_str();
+        lines += &format!(
+            "constructor_arguments: {}\n",
+            if arguments.is_empty() {
+                "none"
+            } else {
+                arguments
+            }
+        );
+    }
+    for part in &report.not_checked {
+        let how = match part {
+            NotChecked::Constructor => " (--creation-bytecode compares it)",
+            NotChecked::Sources | NotChecked::Functions => "",
+        };
+        lines += &format!("not_checked: {}{how}\n", part.explain());
+    }
+    lines
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -136,8 +186,8 @@ pub fn run(args: Args) -> Result<()> {
         solc: args.solc,
         vyper: args.vyper,
     };
-    let (report, siblings) = match (&args.siblings_out, &catalog) {
-        (Some(dir), Some(store)) => {
+    let (report, siblings) = match (&args.siblings_out, &catalog, &args.creation_bytecode) {
+        (Some(dir), Some(store), _) => {
             let (report, siblings) = verify_submission_and_siblings(
                 &submission,
                 &target_runtime,
@@ -150,6 +200,20 @@ pub fn run(args: Args) -> Result<()> {
                 write_json_atomic(&path, &submission.for_codehash(codehash))?;
             }
             (report, Some(siblings))
+        }
+        (_, _, Some(raw)) => {
+            ensure!(
+                compilers.solc.is_some() || compilers.vyper.is_some(),
+                "--creation-bytecode needs --solc or --vyper: only the sources have a constructor"
+            );
+            let creation_code = load_bytecode_arg(raw).context("in --creation-bytecode")?;
+            let report = verify_submission_with_creation(
+                &submission,
+                &target_runtime,
+                &creation_code,
+                &compilers,
+            )?;
+            (report, None)
         }
         _ => {
             let report = verify_submission_with_compiler(&submission, &target_runtime, &compilers)?;
@@ -215,7 +279,7 @@ pub fn run(args: Args) -> Result<()> {
              exec_len: target={} compiled={} (masked={})\n\
              selector_f1: {:.4}\n\
              recompiled_with: {}\n\
-             reason: {}\n{siblings}",
+             reason: {}\n{}{siblings}",
             report.target_codehash,
             report.compiled_codehash,
             report.target_exec_len,
@@ -223,7 +287,8 @@ pub fn run(args: Args) -> Result<()> {
             report.masked_bytes,
             report.selector_f1,
             report.recompiled_with.as_deref().unwrap_or("none"),
-            report.reason
+            report.reason,
+            left_out(&report)
         )
     };
 

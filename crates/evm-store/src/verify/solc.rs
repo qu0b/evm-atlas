@@ -5,9 +5,9 @@
 //! version is taken from the compiler's own output.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, Limits, MAX_NAME_LEN, check_errors, is_release,
+    COMPILER_LIMITS, CompiledRuntime, Limits, MAX_NAME_LEN, Part, check_errors, is_release,
     resolve_compiler, run_and_read, run_standard_json, solar_version, validate_source_path,
-    wanted_contract,
+    wanted_contract, with_other_white_space,
 };
 use super::{ImmutableRange, SubmissionBundle, matches_bytecode, solc_before_json, used_settings};
 use anyhow::{Context, Result, bail};
@@ -91,6 +91,10 @@ fn nest_libraries(libraries: &mut Map<String, Value>) {
 
 /// Build a deterministic Solidity Standard JSON Input payload for `solc --standard-json`.
 pub fn build_solc_standard_json(submission: &SubmissionBundle) -> Result<Value> {
+    standard_json(submission, Part::Runtime)
+}
+
+pub(super) fn standard_json(submission: &SubmissionBundle, part: Part) -> Result<Value> {
     if !submission.language.eq_ignore_ascii_case("solidity") {
         bail!(
             "solc standard-json runner only supports language=\"solidity\" (got {:?})",
@@ -113,18 +117,18 @@ pub fn build_solc_standard_json(submission: &SubmissionBundle) -> Result<Value> 
         }
         _ => "*",
     };
+    let code = part.key();
+    let mut outputs = vec![
+        "metadata".to_string(),
+        format!("evm.{code}.object"),
+        format!("evm.{code}.linkReferences"),
+    ];
+    if part == Part::Runtime {
+        outputs.insert(2, format!("evm.{code}.immutableReferences"));
+    }
     settings.insert(
         "outputSelection".into(),
-        json!({
-            "*": {
-                contract: [
-                    "metadata",
-                    "evm.deployedBytecode.object",
-                    "evm.deployedBytecode.immutableReferences",
-                    "evm.deployedBytecode.linkReferences"
-                ]
-            }
-        }),
+        json!({ "*": { contract: outputs } }),
     );
     Ok(json!({
         "language": "Solidity",
@@ -142,6 +146,38 @@ pub fn compile_submission_with_solc(
     solc: &Path,
     target_runtime: &[u8],
 ) -> Result<CompiledRuntime> {
+    compile_part(
+        submission,
+        solc,
+        Part::Runtime,
+        |compiled| digest_candidates(compiled, target_runtime.len()),
+        |compiled| matches_bytecode(target_runtime, compiled),
+    )
+}
+
+/// The same for the creation code, which `matches` compares with one of `creation_len` bytes.
+pub(super) fn compile_creation_with_solc(
+    submission: &SubmissionBundle,
+    solc: &Path,
+    creation_len: usize,
+    matches: impl Fn(&CompiledRuntime) -> bool,
+) -> Result<CompiledRuntime> {
+    compile_part(
+        submission,
+        solc,
+        Part::Creation,
+        |compiled| digests_in_creation_code(compiled, creation_len),
+        matches,
+    )
+}
+
+fn compile_part(
+    submission: &SubmissionBundle,
+    solc: &Path,
+    part: Part,
+    candidates: impl Fn(&CompiledRuntime) -> Vec<Range<usize>>,
+    matches: impl Fn(&CompiledRuntime) -> bool,
+) -> Result<CompiledRuntime> {
     let started = Instant::now();
     // A directory can have both for the same release.
     let name = match solar_version(&submission.compiler_version) {
@@ -149,35 +185,36 @@ pub fn compile_submission_with_solc(
         None => "solc",
     };
     let solc = resolve_compiler(solc, name, &submission.compiler_version)?;
-    let compiled = compile(submission, &solc, COMPILER_LIMITS)?;
-    let candidates = digest_candidates(&compiled, target_runtime.len());
-    if candidates.is_empty() || matches_bytecode(target_runtime, &compiled) {
+    let compiled = compile(submission, &solc, part, COMPILER_LIMITS)?;
+    let candidates = candidates(&compiled);
+    if candidates.is_empty() || matches(&compiled) {
         return Ok(compiled);
     }
     let with_candidates = CompiledRuntime {
-        embedded_digests: candidates,
+        embedded_digests: candidates.clone(),
         ..compiled.clone()
     };
-    if !matches_bytecode(target_runtime, &with_candidates) {
+    if !matches(&with_candidates) {
         return Ok(compiled);
     }
-    // White space at the end of a file changes the digests and nothing else.
-    let mut changed = submission.clone();
-    for content in changed.sources.values_mut() {
-        content.push('\n');
-    }
+    let changed = with_other_white_space(submission);
     let limits = Limits {
         time: COMPILER_LIMITS.time.saturating_sub(started.elapsed()),
         ..COMPILER_LIMITS
     };
-    let changed = compile(&changed, &solc, limits)?;
-    Ok(with_digests(compiled, &changed))
+    let changed = compile(&changed, &solc, part, limits)?;
+    Ok(with_digests(compiled, &changed, candidates))
 }
 
-fn compile(submission: &SubmissionBundle, solc: &Path, limits: Limits) -> Result<CompiledRuntime> {
-    let input = serde_json::to_vec(&build_solc_standard_json(submission)?)?;
+fn compile(
+    submission: &SubmissionBundle,
+    solc: &Path,
+    part: Part,
+    limits: Limits,
+) -> Result<CompiledRuntime> {
+    let input = serde_json::to_vec(&standard_json(submission, part)?)?;
     if solc_before_json::lacks_standard_json(&submission.compiler_version) {
-        return solc_before_json::compile(submission, solc, limits);
+        return solc_before_json::compile(submission, solc, part, limits);
     }
     run_and_read(
         "solc",
@@ -187,7 +224,7 @@ fn compile(submission: &SubmissionBundle, solc: &Path, limits: Limits) -> Result
         |output| {
             let output = serde_json::from_slice(output)
                 .context("failed to parse solc standard-json stdout")?;
-            read_solc_output(submission, &output)
+            read_solc_output(submission, &output, part)
         },
     )
 }
@@ -250,16 +287,32 @@ pub(super) fn digest_candidates(
         .collect()
 }
 
+/// The same for creation code, at its end too: what looks like metadata there belongs to the runtime
+/// code or to another contract, or is a constant of the constructor.
+pub(super) fn digests_in_creation_code(
+    compiled: &CompiledRuntime,
+    creation_len: usize,
+) -> Vec<Range<usize>> {
+    let code = &compiled.runtime;
+    if compiled.without_digest || code.len() > creation_len {
+        return Vec::new();
+    }
+    find_all_metadata(code)
+        .iter()
+        .filter_map(|metadata| digest_range(code, metadata))
+        .collect()
+}
+
 /// Set the digests of `compiled`: candidates that differ in the code compiled from the same source
 /// with other white space. A constant stays the same, even one that repeats a real digest.
 pub(super) fn with_digests(
     mut compiled: CompiledRuntime,
     changed: &CompiledRuntime,
+    mut digests: Vec<Range<usize>>,
 ) -> CompiledRuntime {
     if compiled.runtime.len() != changed.runtime.len() {
         return compiled;
     }
-    let mut digests = digest_candidates(&compiled, changed.runtime.len());
     digests.retain(|range| {
         // Two hashes have almost no bytes in common. A constant that overlaps one has many.
         let same = range
@@ -275,6 +328,7 @@ pub(super) fn with_digests(
 pub(super) fn read_solc_output(
     submission: &SubmissionBundle,
     output: &Value,
+    part: Part,
 ) -> Result<CompiledRuntime> {
     check_errors(
         "solc",
@@ -311,15 +365,14 @@ pub(super) fn read_solc_output(
             })
         })
         .filter_map(|(contract, artifact)| {
-            let object = artifact["evm"]["deployedBytecode"]["object"]
-                .as_str()?
-                .trim();
+            let object = artifact["evm"][part.key()]["object"].as_str()?.trim();
             (!object.is_empty()).then_some((contract, artifact, object))
         })
         .collect();
     let (artifact, object) = match candidates.as_slice() {
         [] => bail!(
-            "solc produced no non-empty deployedBytecode.object (contract_name={:?})",
+            "solc produced no non-empty {}.object (contract_name={:?})",
+            part.key(),
             submission.contract_name
         ),
         [(_, artifact, object)] => (*artifact, *object),
@@ -346,7 +399,7 @@ pub(super) fn read_solc_output(
         );
     }
 
-    let (runtime, open_ranges) = read_runtime(&artifact["evm"]["deployedBytecode"], object)?;
+    let (runtime, open_ranges) = read_code(&artifact["evm"][part.key()], object)?;
     Ok(CompiledRuntime {
         runtime,
         open_ranges,
@@ -394,9 +447,9 @@ fn read_references(
     Ok(())
 }
 
-fn read_runtime(deployed: &Value, object: &str) -> Result<(Vec<u8>, Vec<ImmutableRange>)> {
+fn read_code(output: &Value, object: &str) -> Result<(Vec<u8>, Vec<ImmutableRange>)> {
     let mut libraries = Vec::new();
-    for (file, by_name) in deployed["linkReferences"].as_object().into_iter().flatten() {
+    for (file, by_name) in output["linkReferences"].as_object().into_iter().flatten() {
         read_references(
             by_name,
             |name| format!("library_{file}:{name}"),
@@ -414,11 +467,11 @@ fn read_runtime(deployed: &Value, object: &str) -> Result<(Vec<u8>, Vec<Immutabl
             .fill(b'0');
     }
     let runtime = hex::decode(&digits)
-        .context("failed to decode solc deployedBytecode.object (unlinked library?)")?;
+        .context("failed to decode the bytecode of solc (unlinked library?)")?;
 
     let mut open_ranges = libraries;
     read_references(
-        &deployed["immutableReferences"],
+        &output["immutableReferences"],
         |id| format!("immutable_{id}"),
         &mut open_ranges,
     )?;

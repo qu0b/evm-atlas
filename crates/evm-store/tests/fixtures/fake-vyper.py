@@ -3,8 +3,11 @@
 
 If the content is a list, prints one element of it, chosen by the size of the environment. That is
 how the order of functions varies in Vyper 0.3.4 to 0.3.7. The element "hang" never finishes.
+
+"<digest>" in the content becomes the SHA-256 of the content, as Vyper 0.4.1 and later do with the source.
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -24,9 +27,11 @@ if "CARGO_MANIFEST_DIR" in os.environ:
     sys.exit("environment of the caller is visible")
 request = json.loads(sys.stdin.buffer.read().decode("ascii"))
 (target,) = request["settings"]["outputSelection"]
-output = json.loads(request["sources"][target]["content"])
+content = request["sources"][target]["content"]
+output = json.loads(content)
 if isinstance(output, list):
     output = output[min(len(added), len(output) - 1)]
 if output == "hang":
     time.sleep(600)
-print(json.dumps(output))
+digest = hashlib.sha256(content.encode()).hexdigest()
+print(json.dumps(output).replace("<digest>", digest))
