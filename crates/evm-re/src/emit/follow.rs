@@ -6,6 +6,9 @@
 //! splits the call in two, and both parts go on with what the jump says about it. As soon as an
 //! instruction has an effect, the call is given up, so what is found holds for every such call in every
 //! state of the chain.
+//!
+//! A `STATICCALL` has no effect. It is followed if the code treats its result as solc does: a failure is
+//! passed on, a result that is too short is refused, and what is behind the result changes nothing.
 
 use crate::disasm::Instruction;
 use crate::selector::word::Word;
@@ -47,6 +50,13 @@ pub(super) enum Source {
     Computed(u8, Term, Term),
     /// What an instruction without operands gives, the same during the whole call.
     Environment(u8),
+    /// What `GAS` gives, with a number of its own.
+    Gas(u32),
+    /// The size of the code at an address.
+    CodeSize(Term),
+    /// The word that this one of [`Sources::calls`] returns, and the size of the data that it fails with.
+    Returned(u32),
+    FailureSize(u32),
     /// Anything else, with a number of its own, and whether it is zero or one.
     Other(u32, bool),
 }
@@ -71,6 +81,14 @@ pub(super) struct Run {
     pub(super) from: u8,
     pub(super) len: u8,
     pub(super) source: Source,
+}
+
+/// A `STATICCALL` that returns one word. No state changes while a function runs that has no effect, so the
+/// same call always gives the same.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Request {
+    pub(super) target: Bytes,
+    pub(super) data: Vec<Byte>,
 }
 
 pub(super) fn literal(word: Word) -> Bytes {
@@ -108,6 +126,7 @@ pub(super) struct Sources {
     terms: HashMap<Bytes, Term>,
     list: Vec<(Source, u8)>,
     numbers: HashMap<Source, u32>,
+    calls: Vec<Request>,
     others: u32,
 }
 
@@ -131,19 +150,40 @@ impl Sources {
         self.word(Source::Load(slot), 32)
     }
 
+    /// The number of `call`.
+    fn call(&mut self, call: Request) -> u32 {
+        let known = self.calls.iter().position(|known| *known == call);
+        known.unwrap_or_else(|| {
+            self.calls.push(call);
+            self.calls.len() - 1
+        }) as u32
+    }
+
+    pub(super) fn called(&self, call: u32) -> &Request {
+        &self.calls[call as usize]
+    }
+
     fn depth(&self, term: Term) -> u8 {
+        self.depth_of(&self.words[term as usize])
+    }
+
+    fn depth_of(&self, bytes: &[Byte]) -> u8 {
         let depth = |byte: &Byte| match byte {
             Byte::Literal(_) => 0,
             Byte::Of(source, _) => self.list[*source as usize].1,
         };
-        (self.words[term as usize].iter().map(depth).max()).unwrap_or(0)
+        bytes.iter().map(depth).max().unwrap_or(0)
     }
 
     /// The word of which the lowest `len` bytes come from `source`, and the others are zero.
     pub(super) fn word(&mut self, source: Source, len: usize) -> Bytes {
         let depth = match source {
             Source::Load(a) | Source::Data(a) | Source::Behind(a, _) => 1 + self.depth(a),
-            Source::IsZero(a) | Source::IsNotZero(a) => 1 + self.depth(a),
+            Source::IsZero(a) | Source::IsNotZero(a) | Source::CodeSize(a) => 1 + self.depth(a),
+            Source::Returned(call) | Source::FailureSize(call) => {
+                let Request { target, data } = self.called(call);
+                1 + self.depth_of(target).max(self.depth_of(data))
+            }
             Source::Hash(a, b)
             | Source::Compared(_, a, b)
             | Source::Difference(_, a, b)
@@ -283,6 +323,30 @@ impl Sources {
             };
             (flag, answer) = (inner, !answer);
         }
+    }
+
+    /// A source that is known to be a small number after this answer, and its bytes. solc compares what a
+    /// call returns with the same word without the bytes that its type does not have, or as a flag.
+    fn narrowed(&self, question: &Bytes, answer: bool) -> Option<(u32, Bytes)> {
+        let Source::Compared(0x14, a, b) = self.run(question)?.source else {
+            return None;
+        };
+        let words = [self.bytes(a), self.bytes(b)];
+        let [a, b] = &words;
+        [(a, b), (b, a)].into_iter().find_map(|(word, clean)| {
+            let Byte::Of(source, 0) = word[0] else {
+                return None;
+            };
+            let is_whole = (0..)
+                .zip(word)
+                .all(|(i, byte)| *byte == Byte::Of(source, i));
+            let is_part = (word.iter().zip(clean)).all(|(a, b)| a == b || *b == ZERO);
+            let is_flag = (self.run(clean)).is_some_and(|run| match run.source {
+                Source::IsNotZero(inner) => self.bytes(inner) == *word,
+                _ => false,
+            });
+            (answer && is_whole && (is_part || is_flag)).then_some((source, *clean))
+        })
     }
 
     /// Whether `a` and `b` are in the relation `op`, if that is not known.
@@ -535,6 +599,13 @@ fn product(a: Word, b: Word) -> Word {
     Word::from_be_bytes(bytes)
 }
 
+/// The address that a word stands for.
+fn address(word: &Bytes) -> Bytes {
+    let mut address = *word;
+    address[20..].fill(ZERO);
+    address
+}
+
 fn negated(word: Word) -> Bytes {
     literal(Word::apply(0x03, Word::ZERO, word).unwrap_or(Word::ZERO))
 }
@@ -565,6 +636,25 @@ pub(super) enum End {
     Revert(Vec<Byte>),
     /// A word that is zero or one, the end if it is one, and the end if it is zero.
     Either(Box<(Bytes, [End; 2])>),
+    /// This one of [`Sources::calls`] is made. If it fails, its data is passed on, and without a whole word
+    /// the end is a `REVERT` without data. Otherwise this is the end.
+    Called(u32, Box<End>),
+    /// `REVERT` with the data that a call failed with.
+    Forwarded(u32),
+}
+
+/// What the last call has returned.
+#[derive(Debug, Clone, Copy, Default)]
+enum Outcome {
+    #[default]
+    Nothing,
+    /// So many bytes, of which the first word is [`Source::Returned`].
+    Word(u32, usize),
+    /// So many bytes that are not known.
+    Short(usize),
+    Failed(u32),
+    /// The data of a failure is in memory from this byte on. Whatever was there is lost.
+    Copied(u32, usize),
 }
 
 /// What a call has done so far.
@@ -574,7 +664,8 @@ struct Path {
     at: usize,
     stack: Vec<Bytes>,
     memory: Vec<Byte>,
-    /// Questions that a jump depended on, and the answers that lead here.
+    outcome: Outcome,
+    /// Requests that a jump depended on, and the answers that lead here.
     answers: Vec<(Bytes, bool)>,
 }
 
@@ -582,7 +673,13 @@ impl Path {
     /// This path if the answer to `question` is `answer`, which everything computed from it now shows.
     fn assume(mut self, question: Bytes, answer: bool, sources: &mut Sources) -> Self {
         let mut seen = HashMap::new();
+        let narrow = sources.narrowed(&question, answer);
         for byte in self.stack.iter_mut().flatten().chain(&mut self.memory) {
+            if let (Some((source, clean)), Byte::Of(of, at)) = (&narrow, *byte)
+                && of == *source
+            {
+                *byte = clean[usize::from(at)];
+            }
             let Byte::Of(source, 0) = *byte else {
                 continue;
             };
@@ -611,6 +708,8 @@ pub(super) struct Call<'a> {
     pub(super) is_payable: bool,
     /// What is in some slots.
     pub(super) storage: &'a [(Bytes, Bytes)],
+    /// Number of bytes that other contracts return behind what they are asked for.
+    pub(super) behind: usize,
 }
 
 impl Program<'_> {
@@ -636,7 +735,11 @@ impl Program<'_> {
     ) -> Option<End> {
         loop {
             let Path {
-                at, stack, memory, ..
+                at,
+                stack,
+                memory,
+                outcome,
+                ..
             } = &mut path;
             *budget = budget.checked_sub(1)?;
             let insn = self.insns.get(*at)?;
@@ -662,11 +765,24 @@ impl Program<'_> {
                 stack.swap(top, top.checked_sub(depth.into())?);
                 continue;
             }
-            let mut inputs = [[ZERO; 32]; 4];
+            let mut inputs = [[ZERO; 32]; 6];
             for input in inputs.get_mut(..op.inputs.into())? {
                 *input = stack.pop()?;
             }
-            let [a, b, c, _] = &inputs;
+            let [a, b, c, d, e, f] = &inputs;
+            if let Outcome::Copied(call, start) = *outcome {
+                match op.byte {
+                    0xfd if small(a) == Some(start)
+                        && *b == sources.word(Source::FailureSize(call), 32) =>
+                    {
+                        return Some(End::Forwarded(call));
+                    }
+                    0x20 | 0x37 | 0x39 | 0x3c | 0x3e | 0x51..=0x53 | 0x5e | 0xf0..=0xff => {
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
             // The start of `len` bytes of memory, which exist from now on.
             let mut room = |from: &Bytes, len: usize| {
                 if len == 0 {
@@ -753,7 +869,96 @@ impl Program<'_> {
                     continue;
                 }
                 0x38 => literal(Word::new(self.code.len() as u128)),
-                0x3d => literal(Word::ZERO),
+                0x3b => {
+                    let address = sources.term(&address(a));
+                    sources.word(Source::CodeSize(address), 32)
+                }
+                0x3d => match *outcome {
+                    Outcome::Nothing => literal(Word::ZERO),
+                    Outcome::Word(_, len) | Outcome::Short(len) => literal(Word::new(len as u128)),
+                    Outcome::Failed(call) | Outcome::Copied(call, _) => {
+                        sources.word(Source::FailureSize(call), 32)
+                    }
+                },
+                0x3e => {
+                    match *outcome {
+                        Outcome::Failed(call) => {
+                            if small(b)? != 0 || *c != sources.word(Source::FailureSize(call), 32) {
+                                return None;
+                            }
+                            *outcome = Outcome::Copied(call, small(a)?);
+                        }
+                        Outcome::Word(_, len) | Outcome::Short(len) => {
+                            let (from, count) = (small(b)?, small(c)?);
+                            // Reading more than there is fails, and all gas is lost.
+                            if from.checked_add(count)? > len {
+                                return None;
+                            }
+                            let to = room(a, count)?;
+                            let word = match *outcome {
+                                Outcome::Word(call, _) => sources.word(Source::Returned(call), 32),
+                                _ => sources.other(false),
+                            };
+                            let rest = sources.other(false);
+                            for i in 0..count {
+                                let byte = word.iter().rev().nth(from + i);
+                                memory[to + i] = *byte.unwrap_or(&rest[0]);
+                            }
+                        }
+                        _ => return None,
+                    }
+                    continue;
+                }
+                0x5a => {
+                    sources.others += 1;
+                    sources.word(Source::Gas(sources.others), 32)
+                }
+                0xfa => {
+                    let is_all_gas = (sources.run(a))
+                        .is_some_and(|run| run.len == 32 && matches!(run.source, Source::Gas(_)));
+                    if !is_all_gas || small(f)? != 32 {
+                        return None;
+                    }
+                    let len = small(d)?;
+                    let from = room(c, len)?;
+                    let to = room(e, 32)?;
+                    let data = memory[from..from + len].to_vec();
+                    let target = address(b);
+                    let call_number = sources.call(Request { target, data });
+                    *forks = forks.checked_sub(1)?;
+                    *budget =
+                        budget.checked_sub(4 * (path.stack.len() + path.memory.len() / 32))?;
+                    // The bytes that come back are in memory also if the call fails.
+                    let mut after = |sources: &mut Sources, outcome, flag, written: usize| {
+                        let mut path = path.clone();
+                        let word = match outcome {
+                            Outcome::Word(call, _) => sources.word(Source::Returned(call), 32),
+                            _ => sources.other(false),
+                        };
+                        for (to, byte) in path.memory[to..]
+                            .iter_mut()
+                            .zip(word.iter().rev().take(written))
+                        {
+                            *to = *byte;
+                        }
+                        path.outcome = outcome;
+                        path.stack.push(literal(flag));
+                        self.go_on(path, call, sources, budget, forks)
+                    };
+                    let failed = after(sources, Outcome::Failed(call_number), Word::ZERO, 32)?;
+                    if failed != End::Forwarded(call_number) {
+                        return None;
+                    }
+                    for len in [0, 31] {
+                        let short = after(sources, Outcome::Short(len), Word::ONE, len)?;
+                        if short != End::Revert(Vec::new()) {
+                            return None;
+                        }
+                    }
+                    let len = 32 + call.behind;
+                    let end = after(sources, Outcome::Word(call_number, len), Word::ONE, 32)?;
+                    return Some(End::Called(call_number, Box::new(end)));
+                }
                 0x30 | 0x33 => sources.word(Source::Environment(op.byte), 20),
                 0x42 | 0x43 | 0x46 => sources.word(Source::Environment(op.byte), 32),
                 0x50 | 0x5b => continue,
@@ -824,12 +1029,10 @@ impl Program<'_> {
                 | 0x31
                 | 0x32
                 | 0x3a
-                | 0x3b
                 | 0x3f..=0x41
                 | 0x44
                 | 0x45
                 | 0x47..=0x4a
-                | 0x5a
                 | 0x5c => sources.other(false),
                 _ => return None,
             };
@@ -857,6 +1060,7 @@ mod tests {
             calldata,
             is_payable: false,
             storage: &[],
+            behind: 0,
         };
         let mut sources = Sources::default();
         let end = program.follow(&call, &mut sources, budget, 0);
