@@ -15,10 +15,14 @@
 - With the compiler known, one real contract of Solar still had 9 wrong mappings of 23 judged ones on dev. Eight had one cause: a `bytesN`
   key is checked by a shift to the left, and only the shift to the right was known. See
   `corpus/idioms/abi/check-of-fixed-bytes-by-a-shift.toml`.
-- The first version of the rule passed its tests and changed nothing in compiled code, because the tests left out the check of the length,
-  which Solar combines with it. Run a rule on real compiler output before trusting tests written by hand.
+- The first version of the rule changed nothing in compiled code. Solar combines the check with that of the length by an `or`, and the two
+  share no byte after a shift to the left, so the walk had put them together into one word. Run a rule on compiler output first.
 - A test had asserted the opposite, "low bytes that are zero prove nothing". 744 builds with every width and two versions of the compiler
   settled it. Ask the compiler before you defend or change such a test.
+- The ninth was `members[i] = members[last]`, whose store looks like clearing a variable next to the address. See
+  `corpus/idioms/storage/element-moved-with-a-mask.toml`. While its counter-examples were compiled to check the text of the idiom, one of them
+  showed a fault in the new rule. **Compile the counter-examples too, do not only write them down.**
+- Both rules together, with the compiler known: 14 to 21 of 23 mappings right on dev, and 2 to 7 of 15 on the blind holdout.
 - Retry of: 2026-12-26-wrong-answers-that-share-a-contract
 - Killed by: -
 - Worth retrying: yes, for Vyper. Only 76 of 570 contracts name it, and nobody measured what that costs.

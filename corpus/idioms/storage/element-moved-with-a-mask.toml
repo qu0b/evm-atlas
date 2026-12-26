@@ -1,0 +1,46 @@
+# Solar moves an element of an array as a cleaned word. That looks like clearing a variable next to it.
+id = "element-moved-with-a-mask"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+`a[i] = a[a.length - 1]` is how most contracts remove an element. For an `address[]`, solc keeps the high bytes of the
+slot that it writes to. Solar writes the whole slot, with zeros above the address:
+
+    sstore(add(data, i), and(sload(add(data, last)), 0xff..ff))
+
+An analysis that has one place for all elements of an array sees a load from that place, and a store to it that keeps the
+low 20 bytes and clears the other 12. So it declares a struct of an `address` and a `uint96`.
+"""
+
+rule = """
+If the place of a store stands for several slots, as the elements of an array or the values of a mapping do, a store that keeps
+the low bytes of a loaded word and clears the rest proves nothing about a variable in the rest. If there is one, other reads or
+writes show it. Known slots are one place each. There it does clear a variable.
+"""
+
+counterexamples = [
+  "`x.count = 0` for a `struct { address owner; uint96 count; }` gives the same store, to the slot that was loaded.",
+  "In a slot with a constant number, the store clears a variable above the value.",
+  "If bytes above the cleared ones are kept, it is no move: that clears one variable between two others.",
+]
+
+[reproduction]
+solar = "0.3.1"
+evm = "shanghai"
+optimizer_runs = 200
+metadata = "none"
+types = { "0.0" = "address[]" }
+selectors = { remove = "0x4cc82215" }
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0 <0.9.0;
+contract Members {
+    address[] members;
+    function remove(uint256 i) external {
+        members[i] = members[members.length - 1];
+        members.pop();
+    }
+}
+"""
+runtime = "0x346058575f3560e01c80634cc8221503605857602436106058575f546001810381156075576004355f5f5260205f209182015460601b60601c92811015605c578101919091555f548015606f575f1901805f55015f9055005b5f5ffd5b60325b602052634e487b715f526024601cfd5b6031605f565b6011605f56"
