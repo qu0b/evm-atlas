@@ -1853,6 +1853,59 @@ fn a_function_returns_the_same_for_the_same_as_long_as_it_depends_on_nothing_els
     assert_eq!(found(&writes, &[], 7), unknown);
 }
 
+/// `f(p, n)` returns `mload(p) + n`. A caller knows that much about the result, but only `f` has loaded the word, so
+/// the difference to something else must not claim that the caller computes it from a load of its own.
+#[test]
+fn a_word_that_another_function_loaded_is_no_part_of_a_difference() {
+    // Of these arguments of the caller [return address, p, n].
+    let number = [0x81];
+    let part = |mask: u8| vec![0x81, 0x60, mask, 0x16];
+    for minus in [number.to_vec(), part(31), part(0xf0), vec![0x60, 31]] {
+        let mut code = vec![0x61, 0, 0, 0x56];
+        let function = code.len();
+        code.extend([0x5b, 0x90, MLOAD, ADD, 0x90, 0x56]);
+        // `g(p, n)` stores `f(p, n) - minus`. Memory is still as it was when `g` was called, so what it holds has
+        // a name there.
+        let caller = code.len();
+        let store = [0x90, 0x03, PUSH0, SSTORE, 0x50, 0x50, 0x56];
+        code.extend(
+            [
+                &[0x5b][..],
+                &called(function, &[0x82, 0x82]),
+                &minus,
+                &store,
+            ]
+            .concat(),
+        );
+        code[2] = code.len() as u8;
+        let args = [&argument(1)[..], &argument(2)].concat();
+        code.extend([&[0x5b][..], &put(0, 3), &called(caller, &args), &[0x00]].concat());
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let program = lift_with_calls(&code, &insns, &cfg, [0; 4]).expect("lifts");
+        assert_eq!(program.functions.len(), 3);
+        let store = program.functions.iter().find_map(|function| {
+            let mut effects = function.blocks.iter().flat_map(|block| &block.effects);
+            Some((function, effects.find(|effect| effect.op == SSTORE)?))
+        });
+        let (caller, store) = store.expect("a store");
+        // Everything that the stored value is computed from.
+        let mut waiting = vec![store.args[1]];
+        let mut results = 0;
+        while let Some(id) = waiting.pop() {
+            match caller.value(id) {
+                Value::Op { op, args } => {
+                    assert_ne!(*op, MLOAD, "{minus:x?}");
+                    waiting.extend(args);
+                }
+                Value::Returned { .. } => results += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(results, 1, "{minus:x?}");
+    }
+}
+
 /// A function that hashes leaves what it wrote behind its argument, unless a caller passes an address in the
 /// scratch space.
 #[test]
