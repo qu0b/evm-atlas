@@ -579,7 +579,7 @@ impl Tally {
                 let count = match reason {
                     LiftError::UnknownJump(_) => &mut self.unknown_jumps,
                     LiftError::Recursion(_) => &mut self.recursive,
-                    LiftError::TooLarge => &mut self.too_large,
+                    LiftError::TooLarge | LiftError::ContractTooLarge => &mut self.too_large,
                     LiftError::NoFunction(_) => panic!("{name}: {reason}"),
                 };
                 (count, reason.to_string())

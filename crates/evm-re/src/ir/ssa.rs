@@ -1796,3 +1796,47 @@ impl Function {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disasm::disassemble;
+
+    /// What lifting this costs in all.
+    fn work(code: &[u8]) -> usize {
+        let insns = disassemble(code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let mut contract = Contract::new(code, &insns, &cfg);
+        assert!(contract.lift([0; 4]).is_ok());
+        contract.spent.work
+    }
+
+    /// Showing that pointers are pointers can cost more than lifting.
+    #[test]
+    fn proofs_count_as_work() {
+        // x = mload(0x40); and often x += calldataload(4) & 0xff; mstore(x, 1);
+        let mut code = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x60, 0x40, 0x51];
+        let write = [
+            0x60, 0x04, 0x35, 0x60, 0xff, 0x16, 0x01, 0x60, 0x01, 0x81, 0x52,
+        ];
+        code.extend(write.repeat(400));
+        // Each instruction is looked at once.
+        assert!(work(&code) > 10 * code.len(), "{}", work(&code));
+    }
+
+    /// Edges that go past a test are compared item by item.
+    #[test]
+    fn known_branches_count_as_work() {
+        // x = calldataload(0) ? 1 : 0; if (x) sstore(1, 1);
+        let code = [
+            0x5f, 0x35, 0x60, 0x09, 0x57, 0x5f, 0x60, 0x0c, 0x56, 0x5b, 0x60, 0x01, 0x5b, 0x60,
+            0x11, 0x57, 0x00, 0x5b, 0x60, 0x01, 0x80, 0x55, 0x00,
+        ];
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let contract = Contract::new(&code, &insns, &cfg);
+        let mut lifter = Lifter::new(&contract, [0; 4], None, false, None);
+        assert_eq!(lifter.explore(), Ok(()));
+        assert!(lifter.finish(&BTreeMap::new()).work > 0);
+    }
+}

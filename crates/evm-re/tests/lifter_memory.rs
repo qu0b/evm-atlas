@@ -169,7 +169,7 @@ fn blocks_with_many_edges(items: usize, edges: usize, start: usize) -> Vec<u8> {
 type Results = Vec<Result<usize, LiftError>>;
 
 /// The number of blocks of all functions, lifted one after the other, with copies and with calls. All of them are kept.
-fn lift_all(code: &[u8], functions: usize, name: &str) -> [Results; 2] {
+fn lift_all(code: &[u8], functions: usize, seconds: u64, name: &str) -> [Results; 2] {
     let insns = disassemble(code);
     let cfg = ControlFlowGraph::build(&insns);
     [false, true].map(|with_calls| {
@@ -183,7 +183,7 @@ fn lift_all(code: &[u8], functions: usize, name: &str) -> [Results; 2] {
         };
         let ((lifted, mib), took) = timing::timed(|| peak::peak_mib(run));
         assert!(mib < 400, "{name} held {mib} MiB");
-        assert!(took.as_secs() < 20, "{name} took {took:?}");
+        assert!(took.as_secs() < seconds, "{name} took {took:?}");
         let blocks = |functions: Vec<_>| functions.iter().map(blocks).sum();
         lifted.into_iter().map(|f| f.map(blocks)).collect()
     })
@@ -195,10 +195,26 @@ fn blocks(function: &evm_re::ir::ssa::Function) -> usize {
 
 /// Each function has its own limits. If that were all, a contract could multiply what one function costs by the
 /// number of its selectors, which can be more than 2,000.
+fn fails_as_a_whole(code: &[u8], functions: usize, name: &str) {
+    for results in lift_all(code, functions, 15, name) {
+        assert_eq!(results[0], Err(LiftError::TooLarge), "{name}");
+        let is_left = |r: &&Result<_, _>| **r != Err(LiftError::ContractTooLarge);
+        let lifted = results.iter().take_while(is_left).count();
+        assert!((3..functions).contains(&lifted), "{name}: {lifted}");
+        let mut rest = results[lifted..].iter();
+        assert!(rest.all(|r| !is_left(&r)), "{name}");
+    }
+    // On its own, the last one has all that a function may cost.
+    let insns = disassemble(code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let last = lift(code, &insns, &cfg, selector(functions - 1));
+    assert_eq!(last, Err(LiftError::TooLarge), "{name}");
+}
+
 #[test]
-fn a_contract_with_many_costly_functions() {
-    let effects = |_, start| {
-        // A loop that leaves 7 words, see above.
+fn a_contract_whose_functions_make_many_effects() {
+    // A loop that leaves 7 words, see above.
+    let body = |_, start| {
         let load = [
             &[0x5b][..],
             &[0x34; 7],
@@ -208,31 +224,13 @@ fn a_contract_with_many_costly_functions() {
         ];
         load.concat()
     };
-    let edges = |_, start| blocks_with_many_edges(100, 500, start);
-    let programs = [
-        ("values and effects", contract(40, 1, effects)),
-        ("work", contract(40, 1, edges)),
-    ];
-    for (name, code) in programs {
-        let insns = disassemble(&code);
-        let cfg = ControlFlowGraph::build(&insns);
-        for results in lift_all(&code, 40, name) {
-            assert_eq!(results[0], Err(LiftError::TooLarge), "{name}");
-            let end = results
-                .iter()
-                .position(|r| *r == Err(LiftError::ContractTooLarge));
-            let end = end.expect(name);
-            assert!(end > 2, "{name}: {end}");
-            let mut rest = results[end..].iter();
-            assert!(
-                rest.all(|r| *r == Err(LiftError::ContractTooLarge)),
-                "{name}"
-            );
-        }
-        // On its own, the last one has all that a function may cost.
-        let last = lift(&code, &insns, &cfg, selector(39));
-        assert_eq!(last, Err(LiftError::TooLarge), "{name}");
-    }
+    fails_as_a_whole(&contract(20, 1, body), 20, "effects");
+}
+
+#[test]
+fn a_contract_whose_functions_take_much_work() {
+    let body = |_, start| blocks_with_many_edges(100, 500, start);
+    fails_as_a_whole(&contract(40, 1, body), 40, "work");
 }
 
 /// What contracts really have does not come near the limit, and no function changes what another one becomes.
@@ -269,8 +267,8 @@ fn a_contract_with_many_ordinary_functions() {
 /// passes it on.
 #[test]
 fn pointers_that_are_passed_on_by_many_edges() {
-    let code = contract(1, 1, |_, start| blocks_with_many_edges(30, 700, start));
-    for results in lift_all(&code, 1, "edges") {
+    let code = contract(1, 1, |_, start| blocks_with_many_edges(30, 300, start));
+    for results in lift_all(&code, 1, 3, "edges") {
         assert!(results[0].is_ok(), "{results:?}");
     }
 }
