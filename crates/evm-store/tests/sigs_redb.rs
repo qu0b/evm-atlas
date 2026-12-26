@@ -559,6 +559,13 @@ fn lookup_normalizes_keys_and_ignores_invalid_or_empty_inputs() {
     ]);
     assert!(invalid_events.is_empty());
     assert!(lookup.lookup_events(&[]).is_empty());
+
+    // A key that is too short for either table does not cost the others their names.
+    let mixed = |valid: &str| vec_of(&["", "0x1", "g", valid]);
+    let found = lookup.try_lookup_functions(&mixed("11111111")).unwrap();
+    assert_eq!(found["11111111"], ["alpha()"]);
+    let found = lookup.try_lookup_events(&mixed(&ev)).unwrap();
+    assert_eq!(found[&ev], ["EventAb()"]);
 }
 
 #[test]
@@ -1110,6 +1117,32 @@ fn import_keeps_input_order_and_places_it_around_existing_candidates() {
             expected
         );
     }
+}
+
+/// The candidates of one selector stay in order when they are far apart, also in front of old ones.
+#[test]
+fn preferred_names_keep_their_order_across_other_selectors() {
+    for [first, second] in [COLLISION, [COLLISION[1], COLLISION[0]]] {
+        let dir = TempDir::new();
+        let path = dir.path().join("sigs.redb");
+        let input = format!("{first}\nname()\nsymbol()\n{second}");
+        import(&path, &input, Placement::BeforeExisting);
+        let key = selector_for(first);
+        let sigs = SigLookup::open(&path).unwrap();
+        let found = sigs.lookup_functions(std::slice::from_ref(&key));
+        assert_eq!(found[&key], [first, second]);
+    }
+}
+
+#[test]
+fn import_reports_the_first_rejected_lines_and_not_the_blank_ones() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    let bad: Vec<String> = (0..7).map(|n| format!("bad {n}")).collect();
+    let input = format!("\n  \nalpha()\r\n\r\n{}\n\n", bad.join("\n\t\n"));
+    let report = import(&path, &input, Placement::AfterExisting);
+    assert_eq!((report.lines, report.rejected, report.added), (8, 7, 1));
+    assert_eq!(report.rejected_examples, bad[..5]);
 }
 
 #[test]

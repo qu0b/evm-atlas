@@ -179,6 +179,8 @@ fn import_says_that_it_waits_for_another_one() {
     let mut text = String::new();
     stderr.read_line(&mut text).expect("read stderr");
     assert!(text.starts_with("waiting for another process"), "{text}");
+    // Long enough for several more attempts.
+    std::thread::sleep(Duration::from_millis(200));
     assert!(!path.exists(), "imported in spite of the lock");
 
     other.unlock().expect("release the lock");
@@ -409,6 +411,11 @@ fn an_empty_variable_names_no_database() {
     assert!(warns(&emit(Some(&missing), &[])));
     let option = ["--sigs-db", path.to_str().expect("UTF-8 path")];
     assert_named(&emit(Some(&missing), &option));
+    // Neither of them is used if the caller wants no names.
+    let without = emit(None, &["--no-sigs"]);
+    assert!(String::from_utf8_lossy(&without.stdout).contains("unresolved_18160ddd"));
+    assert_eq!(emit(Some(&path), &["--no-sigs"]), without);
+    assert_eq!(emit(None, &["--no-sigs", option[0], option[1]]), without);
     // An empty option is a mistake of the caller.
     assert_eq!(emit(None, &["--sigs-db", ""]).status.code(), Some(2));
 }
