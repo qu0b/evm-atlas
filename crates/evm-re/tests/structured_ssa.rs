@@ -879,7 +879,7 @@ fn code_behind_a_call_that_never_returns_is_not_there() {
 /// The time limits in these tests mean something only if work counts, and waiting for a processor does not.
 #[test]
 fn work_takes_time_and_waiting_does_not() {
-    let (sum, worked) = timing::timed(|| (0..3_000_000u64).fold(1, |a, n| (a ^ n).rotate_left(7)));
+    let (sum, worked) = timing::timed(|| (0..30_000_000u64).fold(1, |a, n| (a ^ n).rotate_left(7)));
     assert!(
         sum != 0 && worked > std::time::Duration::from_millis(1),
         "{worked:?}"

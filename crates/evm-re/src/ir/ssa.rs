@@ -1041,7 +1041,8 @@ impl Lifter<'_> {
     }
 
     /// Whether the code at `pc` only returns or reverts with what is in memory. Compilers keep one copy of such
-    /// code for all errors. Here each edge that leads to it has its own, so that they are not mixed up.
+    /// code for all errors. Here each edge that leads to it has its own, so that they are not mixed up. Only a
+    /// function that is very large keeps the rest of them together.
     fn is_ending(&self, pc: usize) -> bool {
         let code = self.cfg.blocks.get(&pc);
         let code = code.map(|code| &self.insns[code.insn_start..code.insn_end]);
@@ -1061,7 +1062,8 @@ impl Lifter<'_> {
         let on_stack: Vec<(usize, usize)> = on_stack.collect();
         let in_memory = state.memory.words();
         let in_memory = in_memory.filter_map(|(at, id)| Some((at, self.return_address(id)?)));
-        let edge = self.is_ending(pc).then_some(edge);
+        let is_copied = self.blocks.len() < MAX_BLOCKS / 4 && self.is_ending(pc);
+        let edge = is_copied.then_some(edge);
         let context = (pc, state.stack.len(), on_stack, in_memory.collect(), edge);
         if let Some(&block) = self.ids.get(&context) {
             return Ok(block);

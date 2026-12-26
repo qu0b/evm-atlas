@@ -710,6 +710,14 @@ fn a_loop_that_copies_keeps_what_is_in_front_of_it() {
             "revert a1,unknown"
         );
         assert_eq!(scaled(&[PUSH0], &argument(3), &next), "revert unknown");
+        let one_or_any = skip_if_argument_3(&[&[0x50][..], &argument(3)].concat());
+        let factor = [&[0x60, 1][..], &one_or_any].concat();
+        for swapped in [&[][..], &[0x90]] {
+            let factor = [&factor, swapped].concat();
+            assert_eq!(scaled(&[PUSH0], &factor, &next), "revert unknown");
+        }
+        // Halving comes closer to the pointer than the first turn, but not below it.
+        assert_eq!(code(&[0x60, 64], &[0x60, 1, 0x1c]), "revert a1,unknown");
         // It starts anywhere, grows by any number, by itself, or shrinks.
         let any = [&argument(3)[..], &[ADD]].concat();
         for (start, step) in [
