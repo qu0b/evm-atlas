@@ -2,6 +2,7 @@ use super::hash::Seeded;
 use super::hash_end::HashEnd;
 use super::values::{ValueId, Values};
 use super::word::{Word, fold_binary, keccak};
+use crate::cfg::CfgEdge;
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -1084,6 +1085,8 @@ struct Seen {
     joined: AbsState,
     /// Whether `joined` itself (not just the states below it) is explored or queued as precise.
     explored: bool,
+    /// Whether it is in `widened`.
+    waits: bool,
 }
 
 impl Frontier {
@@ -1212,6 +1215,7 @@ impl Frontier {
                     visits: 1,
                     joined: state.clone(),
                     explored: true,
+                    waits: false,
                 });
                 *self.contexts.entry((block_pc, precision)).or_default() += 1;
             }
@@ -1226,12 +1230,24 @@ impl Frontier {
                 }
                 seen.visits += 1;
                 if seen.visits > self.precise_visits {
-                    self.widened.insert(self.key.as_slice().into(), place);
+                    if !std::mem::replace(&mut seen.waits, true) {
+                        self.widened.insert(self.key.as_slice().into(), place);
+                    }
                     return;
                 }
             }
         }
         self.precise.push_back((block_pc, state));
+    }
+
+    /// Enter every block that `edges` of the one at `from` lead to.
+    pub(super) fn follow(&mut self, from: usize, edges: &[CfgEdge], state: AbsState) {
+        if let Some((last, others)) = edges.split_last() {
+            for edge in others {
+                self.push(from, edge.target_pc, state.fork());
+            }
+            self.push(from, last.target_pc, state);
+        }
     }
 
     pub(super) fn pop(&mut self) -> Option<(usize, AbsState)> {
@@ -1242,6 +1258,7 @@ impl Frontier {
         let (_, place) = self.widened.pop_first()?;
         let seen = &mut self.seen[place];
         seen.explored = true;
+        seen.waits = false;
         Some((seen.block_pc, seen.joined.fork()))
     }
 

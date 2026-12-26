@@ -11,8 +11,11 @@ type Halves = (u128, u128);
 const SIGN: u128 = 1 << 127;
 
 fn split(w: &Word) -> Halves {
-    let half = |r: &[u8]| r.iter().fold(0u128, |acc, &b| (acc << 8) | u128::from(b));
-    (half(&w[..16]), half(&w[16..]))
+    let (halves, _) = w.as_chunks::<16>();
+    (
+        u128::from_be_bytes(halves[0]),
+        u128::from_be_bytes(halves[1]),
+    )
 }
 
 fn join((hi, lo): Halves) -> Word {
