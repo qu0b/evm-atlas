@@ -61,11 +61,18 @@ _RANDOM_CONTROLS = 64
 _SAME_REMAINDER = 232_792_560
 
 # The distinct `pc:next pc` of each JUMP and JUMPI in the calls that the outermost code makes, but not
-# in what those call. The first ones are enough, a dispatcher comes before any long loop.
+# in what those call. The first ones are enough, a dispatcher comes before any long loop. Those behind a
+# call that passes the selector on, in front or as the first argument, do not count: they can depend on
+# what a proxy's implementation or a registry knows.
 _TRACER = """{
-  calls: [], depth: 0, seen: {}, count: 0,
+  calls: [], depth: 0, seen: {}, count: 0, selector: '',
   enter: function(call) {
-    if (++this.depth == 1) { this.seen = {}; this.count = 0; this.calls.push(this.seen); }
+    var data = toHex(call.getInput());
+    if (++this.depth == 1) {
+      this.seen = {}; this.count = 0; this.calls.push(this.seen); this.selector = data.slice(2, 10);
+    } else if (this.depth == 2 && (data.slice(2, 10) == this.selector || data.slice(10, 18) == this.selector)) {
+      this.count = 1e9;
+    }
   },
   exit: function(res) { this.depth--; },
   step: function(log, db) {
@@ -120,7 +127,8 @@ def neighbours(selector: str) -> list[str]:
 
 
 class Attempt(NamedTuple):
-    """The circumstances in which selectors are called. `filled` slots, which were empty, are not.
+    """The circumstances in which selectors are called. `filled` slots, which were empty, are not, or
+    the whole storage is empty.
 
     Calls are made in one transaction, `together` so many. Transient storage stays for the next one.
     """
@@ -129,15 +137,19 @@ class Attempt(NamedTuple):
     origin: str = _ORIGIN
     filled: tuple[str, ...] = ()
     together: int = _MAX_TOGETHER
+    without_storage: bool = False
 
 
 def _request(
     account: str, code: bytes, attempt: Attempt, selectors: Sequence[str], block: int, tracer: str
 ) -> tuple[str, list[Any]]:
+    storage: dict[str, Any] = {"stateDiff": dict.fromkeys(attempt.filled, _FILLING)}
+    if attempt.without_storage:
+        storage = {"state": {}}
     overrides = {
         attempt.origin: {"balance": _BALANCE},
         attempt.sender: {"code": "0x" + caller(account).hex()},
-        account: {"code": "0x" + code.hex(), "stateDiff": dict.fromkeys(attempt.filled, _FILLING)},
+        account: {"code": "0x" + code.hex(), **storage},
     }
     message = {
         "from": attempt.origin,
@@ -239,11 +251,17 @@ def overlooked(
 ) -> set[str] | None:
     """Return the selectors among the constants of the code that it tells from unknown ones.
 
-    Only a stranger calls them, once. Most constants are no selector of the contract, and trying each
-    in all circumstances would take longer than everything else.
+    Only a stranger calls them. Most constants are no selector of the contract, and trying each in all
+    circumstances would take longer than everything else. A diamond also knows the selectors in its
+    storage, which no analysis of the code can find, so what is found must not depend on that.
     """
-    unnamed = possible_selectors(code) - known
-    return answered(rpc, account, code, unnamed, known, block, retry=False)
+    found = possible_selectors(code) - known
+    for attempt in (Attempt(), Attempt(without_storage=True)):
+        answer = answered(rpc, account, code, found, known, block, only=attempt)
+        if answer is None:
+            return None
+        found = answer
+    return found
 
 
 def answered(
@@ -254,7 +272,7 @@ def answered(
     known: set[str],
     block: int,
     *,
-    retry: bool = True,
+    only: Attempt | None = None,
 ) -> set[str] | None:
     """Return those of the `asked` selectors that the code tells from unknown ones.
 
@@ -264,11 +282,13 @@ def answered(
     - with something in the slots that were empty, like a list of permitted callers;
     - in a transaction of their own, as an earlier call can leave a lock in transient storage;
     - by each address that the code knows, or in a transaction that it started.
+
+    With `only`, they are called in no other circumstances than those.
     """
     rng = random.Random(account)
     some = [f"0x{rng.getrandbits(32):08x}" for _ in range(_RANDOM_CONTROLS)]
     left, usual = set(asked), set()
-    attempts = [Attempt()]
+    attempts = [only or Attempt()]
     is_first = True
     while left and attempts:
         attempt = attempts.pop(0)
@@ -283,7 +303,7 @@ def answered(
             left -= {selector for selector in left if taken[selector] - usual}
         elif is_first:
             return None
-        if is_first and left and retry:
+        if is_first and left and not only:
             people, empty = surroundings(rpc, account, code, block)
             attempts = [Attempt(filled=empty)] * bool(empty) + [Attempt(together=1)]
             attempts += [Attempt(sender=address) for address in people]

@@ -161,6 +161,17 @@ def test_a_proxy_can_be_one_only_for_callers_that_it_knows(world):
     assert errors == {"embedded": "forwards", "stranger": "none"}
 
 
+def test_only_empty_slots_are_filled_to_see_where_a_proxy_would_forward(world):
+    node, db, add = world
+    flag = "0x" + "1".rjust(64, "0")
+
+    def behavior(data, storage):
+        return forward_to_slot(data, storage) if int(storage[flag], 16) == 1 else []
+
+    add("unset", behavior, CUSTOM, {SLOT: "0x" + "0" * 64, flag: "0x" + "1".rjust(64, "0")})
+    assert evaluate_proxies(db, node)["proxies"]["gt"] == 1
+
+
 def test_contracts_that_nobody_verified_are_judged_too(world):
     node, db, add = world
     add(None, lambda d, _: [("DELEGATECALL", TARGET, d)], NOT_PROXY)

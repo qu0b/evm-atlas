@@ -120,7 +120,9 @@ class Node:
             raise RpcError(-32000, "no")
         code = {address: bytes.fromhex(a.get("code", "0x")[2:]) for address, a in accounts.items()}
         (account,) = accounts.keys() & set(self.addresses)
-        storage = self.storage | accounts[account]["stateDiff"]
+        overrides = accounts[account]
+        assert ("state" in overrides) != ("stateDiff" in overrides)
+        storage = overrides.get("state", self.storage | overrides.get("stateDiff", {}))
         made, read, transient = [], set(), {}
 
         def call(target, data):
@@ -317,6 +319,19 @@ def test_a_constant_is_overlooked_only_if_the_code_compares_calldata_with_it():
     code = dispatcher(X, before=ONLY_FOR_THE_ADMIN)
     assert overlooked(node, A, code, set(), 30_000_000) == set()
     assert len(node.senders) == calls + 1  # no other circumstances are tried
+
+
+def test_a_function_that_only_the_storage_knows_is_not_overlooked():
+    # A diamond: if (sload(sig) == 0) stop. The constant is there for a call to another contract.
+    code = bytes.fromhex("63" + X[2:] + "5060003560e01c5415601257005b00")
+    assert code[0x12] == 0x5B
+    node = Node({f"0x{int(X, 16):064x}": "0x1"})
+    assert answered(node, A, code, {X}, {X}, 30_000_000) == {X}
+    assert overlooked(node, A, code, set(), 30_000_000) == set()
+
+
+def test_a_node_that_does_not_try_the_constants_is_no_answer():
+    code = dispatcher(X, before=ONLY_FOR_THE_ADMIN)
     assert overlooked(Node(refuses=[_STRANGER]), A, code, set(), 30_000_000) is None
 
 
