@@ -203,6 +203,24 @@ fn a_number_that_names_a_gap_does_not_end_the_code() {
     }
 }
 
+/// Vyper reads the entry of a jump table from `table + 2 * index`. That shows where the data begins, so
+/// other numbers that equal the address of a gap do not matter.
+#[test]
+fn a_jump_table_starts_the_data_and_not_a_number_that_names_a_gap() {
+    // PUSH1 2, 2 * calldata[0], PUSH2 table, ADD, PUSH1 30, CODECOPY, JUMP(MLOAD(0))
+    let code = |table: &str| {
+        asm(&format!(
+            "@gap 50 6002 5f35 6001 1b {table} 601e 39 5f 51 56 gap= 5f 50 00 body: {} 00
+             table= fe 5b {} 00",
+            log(1),
+            log(2)
+        ))
+    };
+    assert_eq!(topics(&code("@table 01")), [topic(1)].into());
+    // An unknown address could be the one in front, so nothing behind the gap counts.
+    assert_eq!(topics(&code("50 5f 54")), [].into());
+}
+
 /// Copying code does not make it foreign: this contract deploys a clone of itself.
 #[test]
 fn code_that_is_copied_and_run_still_counts() {
