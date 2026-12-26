@@ -8,7 +8,8 @@
 //! Each function is run from PC 0 with its selector as the only known input. The run follows both
 //! sides of every branch that it cannot decide, and records what memory holds at each `RETURN`.
 //! All of them encode the same type, so one that is understood is enough, and a path that cannot be
-//! followed only loses evidence.
+//! followed only loses evidence. That holds for paths which read the selector. Any other one proves
+//! nothing, since it could be a path of another function.
 //!
 //! Some types have the same encoding and cleanup. Those get the most common name of their group:
 //! `uint256` for `int256` and `bytes32`, `address` for `uint160`, `string` for `bytes`, and `uint8`
@@ -339,6 +340,14 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
                 _ => mask_cleanup(mask).map_or(Value::FULL, Value::cleaned),
             };
         }
+        // The proxy of Safe compares the whole word with `selector << 224`. If the selectors differ, so do
+        // the words.
+        (0x14, Value::CalldataHead, Value::Const(word, _))
+        | (0x14, Value::Const(word, _), Value::CalldataHead)
+            if Word::apply(0x1c, Word::new(224), word) != Some(Word::new(selector.into())) =>
+        {
+            return Value::Const(Word::ZERO, Some(Cleanup::Bool));
+        }
         // At least four bytes of calldata.
         (0x10, Value::CalldataSize, Value::Const(c, _))
         | (0x11, Value::Const(c, _), Value::CalldataSize)
@@ -596,6 +605,11 @@ struct Machine {
     /// A length was rounded to whole words since the last offset of a dynamic result was stored.
     /// Only `bytes` and `string` need that.
     rounded: bool,
+    /// The selector was read, so all branches that depend on it are decided. Without that, a path may
+    /// belong to any other function.
+    selected: bool,
+    /// Another contract was called or created. Until then, `RETURNDATASIZE` is zero.
+    called: bool,
 }
 
 /// What a call can return.
@@ -670,6 +684,8 @@ impl Machine {
         }
         self.memory.join(&other.memory);
         self.rounded |= other.rounded;
+        self.selected &= other.selected;
+        self.called |= other.called;
     }
 
     /// Read the result that `RETURN(from, len)` hands to the caller.
@@ -979,7 +995,10 @@ impl Program<'_> {
                 match self.step(selector, &mut machine, insn) {
                     Step::Next => {}
                     Step::Return(returned) => {
-                        if observed.len() < MAX_OBSERVED && !observed.contains(&returned) {
+                        if machine.selected
+                            && observed.len() < MAX_OBSERVED
+                            && !observed.contains(&returned)
+                        {
                             observed.push(returned);
                         }
                         next.clear();
@@ -1036,6 +1055,7 @@ impl Program<'_> {
             return Step::Next;
         }
         let inputs: Vec<Value> = (0..op.inputs).map(|_| machine.pop()).collect();
+        machine.called |= may_return_data(op.byte);
         let result = match (op.byte, inputs.as_slice()) {
             (0x00 | 0xfe | 0xff, _) => {
                 return if op.byte == 0x00 {
@@ -1074,7 +1094,16 @@ impl Program<'_> {
                     } else {
                         (a, b)
                     };
-                binary(op.byte, a, b, selector, insn.pc)
+                let result = binary(op.byte, a, b, selector, insn.pc);
+                machine.selected |= match (a, b) {
+                    // If this is not decided, the constant starts with the selector.
+                    (Value::CalldataHead, Value::Const(..))
+                    | (Value::Const(..), Value::CalldataHead) => {
+                        op.byte == 0x14 || result.word().is_some()
+                    }
+                    _ => false,
+                };
+                result
             }
             (0x15, &[value]) => match value.is_nonzero() {
                 Some(nonzero) => Value::Const(Word::from_bool(!nonzero), Some(Cleanup::Bool)),
@@ -1088,6 +1117,8 @@ impl Program<'_> {
             (0x30 | 0x32 | 0x33 | 0x41, _) => Value::cleaned(Cleanup::Uint(160)),
             (0x35, &[Value::Const(Word::ZERO, _)]) => Value::CalldataHead,
             (0x36, _) => Value::CalldataSize,
+            // Solar and code written by hand use it as a zero that costs less than `PUSH1 0`.
+            (0x3d, _) if !machine.called => Value::number(0),
             (0x58, _) => Value::number(insn.pc),
             (0x51, &[from]) if from.word() == Some(Word::new(0x40)) => machine.free_memory(insn.pc),
             (0x51, &[from]) => machine.memory.load(from).copied(),
@@ -1174,6 +1205,11 @@ impl Program<'_> {
         let is_word = len.word() == Some(Word::new(32));
         is_word.then(|| Word::from_be_bytes(std::array::from_fn(|i| bytes[i])))
     }
+}
+
+/// Whether this runs other code, which can leave data behind that it returned.
+pub(super) fn may_return_data(op: u8) -> bool {
+    matches!(op, 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa)
 }
 
 /// Whether `AND(a, b)` rounds a length that is not known to whole words, or takes the remainder.
@@ -1282,6 +1318,22 @@ mod tests {
             assert_eq!(of(certain.join(certain)).as_deref(), Some(name));
             assert_eq!(of(certain.join(doubt)), None, "{certain:?} {doubt:?}");
             assert_eq!(of(doubt.join(certain)), None, "{doubt:?} {certain:?}");
+        }
+    }
+
+    /// Both paths have to read the selector, and one that called another contract is enough.
+    #[test]
+    fn merged_paths_keep_what_makes_them_uncertain() {
+        for (one, other) in [(false, true), (true, false), (true, true), (false, false)] {
+            let path = |fact| Machine {
+                selected: fact,
+                called: fact,
+                ..Machine::default()
+            };
+            let mut merged = path(one);
+            merged.join(&path(other));
+            assert_eq!(merged.selected, one && other);
+            assert_eq!(merged.called, one || other);
         }
     }
 
