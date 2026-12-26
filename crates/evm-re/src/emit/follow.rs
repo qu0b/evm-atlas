@@ -12,7 +12,8 @@
 //! that are hashes of different things count as different, and as none of the first slots.
 //!
 //! A `STATICCALL` has no effect. It is followed if the code treats its result as solc does: a failure is
-//! passed on, a result that is too short is refused, and what is behind the result changes nothing.
+//! passed on, a result that is too short is refused, and what is behind the result changes nothing. Vyper up to
+//! 0.3.0 does not pass a failure on but refuses it without data, which is the other way that is followed.
 //!
 //! The contract that a `CALL` runs can do anything, also call this one. So a `CALL` begins a new state in which
 //! every slot, balance, and code may be another one. If the code asks for words, it has to treat them as solc
@@ -988,9 +989,10 @@ pub(super) enum End {
     Either(Box<(Bytes, [End; 2])>),
     /// This one of [`Sources::calls`] is made, whether it succeeds or not, and what happens then.
     Sent(u32, Box<End>),
-    /// This one of [`Sources::calls`] is made. If it fails, its data is passed on, and if it returns fewer
-    /// words the end is a `REVERT` without data. Otherwise this is the end.
-    Called(u32, Box<End>),
+    /// This one of [`Sources::calls`] is made. If it fails, its data is passed on, or the end is a `REVERT`
+    /// without data if this is `true`. The latter is the end also if it returns fewer words. Otherwise this is the
+    /// end.
+    Called(u32, bool, Box<End>),
     /// `REVERT` with the data that a call failed with.
     Forwarded(u32),
     /// The write that leads to this state, and what happens then.
@@ -1011,9 +1013,11 @@ impl End {
                 a.0 == b.0 && a.1.iter().zip(&b.1).all(|(a, b)| a.is_without_data(b))
             }
             (Self::Sent(m, a), Self::Sent(n, b))
-            | (Self::Called(m, a), Self::Called(n, b))
             | (Self::Wrote(m, a), Self::Wrote(n, b))
             | (Self::Logged(m, a), Self::Logged(n, b)) => m == n && a.is_without_data(b),
+            (Self::Called(m, is_silent, a), Self::Called(n, other, b)) => {
+                m == n && is_silent == other && a.is_without_data(b)
+            }
             _ => self == other,
         }
     }
@@ -1023,7 +1027,7 @@ impl End {
         match self {
             Self::Sent(..) => true,
             Self::Either(either) => either.1.iter().any(Self::has_flags),
-            Self::Called(_, end) | Self::Wrote(_, end) | Self::Logged(_, end) => end.has_flags(),
+            Self::Called(_, _, end) | Self::Wrote(_, end) | Self::Logged(_, end) => end.has_flags(),
             Self::Return(_) | Self::Revert(_) | Self::Forwarded(_) | Self::Invalid => false,
         }
     }
@@ -1407,7 +1411,8 @@ impl Program<'_> {
                     };
                     // The data is in memory also if the call fails.
                     let failed = after(sources, Outcome::Failed(asked), Word::ZERO, size)?;
-                    if failed != End::Forwarded(asked) {
+                    let is_silent = failed == End::Revert(Vec::new());
+                    if !is_silent && failed != End::Forwarded(asked) {
                         return None;
                     }
                     let mut short = vec![0, size.saturating_sub(32), size.saturating_sub(1)];
@@ -1420,7 +1425,7 @@ impl Program<'_> {
                     }
                     let outcome = Outcome::Words(asked, size + call.behind);
                     let end = after(sources, outcome, Word::ONE, size)?;
-                    return Some(End::Called(asked, Box::new(end)));
+                    return Some(End::Called(asked, is_silent, Box::new(end)));
                 }
                 0x30 | 0x32 | 0x33 | 0x41 => sources.word(Source::Environment(op.byte), 20),
                 0x3a | 0x42 | 0x43 | 0x45 | 0x46 => sources.word(Source::Environment(op.byte), 32),

@@ -1,0 +1,160 @@
+//! Bodies of functions that call other contracts and, if the call fails, fail without its data. Vyper does so up to
+//! 0.3.0, and passes the data on since 0.3.1.
+//!
+//! `fixtures/silent_calls/matrix.txt` holds runtimes compiled from the source next to it.
+
+use evm_re::emit::emit_solidity_skeleton_with_code;
+use evm_re::{analyze_bytecode, keccak256_hex};
+use std::collections::BTreeMap;
+
+const MATRIX: &str = include_str!("fixtures/silent_calls/matrix.txt");
+
+const SIGNATURES: [&str; 5] = [
+    "ask(address)",
+    "peek(address)",
+    "give(address,address,uint256)",
+    "poke(address)",
+    "last()",
+];
+
+fn skeleton(code: &[u8], signatures: &[&str]) -> String {
+    let names = (signatures.iter())
+        .map(|name| {
+            let selector = keccak256_hex(name.as_bytes())[..10].to_string();
+            (selector, vec![name.to_string()])
+        })
+        .collect();
+    let analysis = analyze_bytecode(code).0;
+    emit_solidity_skeleton_with_code(code, &analysis, &names, &BTreeMap::new())
+}
+
+/// The body of the function with this signature.
+fn body(skeleton: &str, signature: &str) -> String {
+    let selector = format!("selector={} ", &keccak256_hex(signature.as_bytes())[..10]);
+    let line = skeleton.lines().find(|line| line.contains(&selector));
+    let line = line.unwrap_or_else(|| panic!("{signature} is missing in\n{skeleton}"));
+    let (_, body) = line.split_once("*/").unwrap();
+    body.trim().trim_end_matches('}').trim().to_string()
+}
+
+fn builds() -> impl Iterator<Item = (&'static str, Vec<u8>)> {
+    let rows = MATRIX.lines().filter(|line| !line.starts_with('#'));
+    rows.map(|row| {
+        let (version, code) = row.split_once('|').unwrap();
+        (version, hex::decode(code).unwrap())
+    })
+}
+
+#[test]
+fn vyper_drops_the_data_of_a_failure_up_to_0_3_0() {
+    for (version, code) in builds() {
+        let skeleton = skeleton(&code, &SIGNATURES);
+        let how = match version {
+            "0.2.8" | "0.2.16" | "0.3.0" => "Silently",
+            _ => "",
+        };
+        let ask = format!("uint256 answer0 = _ask{how}(arg0, abi.encodeWithSelector(0x18160ddd));");
+        assert_eq!(
+            body(&skeleton, "ask(address)"),
+            format!("{ask} slot_0 = answer0;"),
+            "{version}"
+        );
+        // Up to 0.2.16 nothing shows the type of the result.
+        let peek = body(&skeleton, "peek(address)");
+        assert!(peek.starts_with(&ask), "{version} {peek}");
+        let give = body(&skeleton, SIGNATURES[2]);
+        let call = format!(
+            "uint256 answer0 = _call{how}(arg0, 0, abi.encodeWithSelector(0xa9059cbb, arg1, arg2));"
+        );
+        assert!(give.starts_with(&call), "{version} {give}");
+        assert!(
+            give.ends_with("require(answer0 != 0); slot_0 = arg2;"),
+            "{version} {give}"
+        );
+        // Without a result, the call only gives a flag.
+        assert_eq!(
+            body(&skeleton, "poke(address)"),
+            format!("_callContractMany{how}(arg0, 0, abi.encodeWithSelector(0x18178358), 0);"),
+            "{version}"
+        );
+        // Only what is used is defined.
+        for (name, is_there) in [
+            ("Silently(", !how.is_empty()),
+            ("returndatacopy(0,", how.is_empty()),
+        ] {
+            assert_eq!(skeleton.contains(name), is_there, "{version} {name}");
+        }
+    }
+}
+
+/// The body of `f(uint256)`: it asks the caller for one word, goes on at `ok` if that succeeds, and runs `failed`
+/// otherwise. Behind `ok` it runs `short` if the answer has less than 32 bytes, and stores it if not.
+fn asking(op: &str, failed: &str, short: &str) -> String {
+    let len = |code: &str| {
+        code.split_whitespace()
+            .map(|part| part.len() / 2)
+            .sum::<usize>()
+    };
+    let selector = &keccak256_hex(b"f(uint256)")[2..10];
+    let start = format!("5f 35 60e0 1c 63{selector} 14 6011 57 5f 5f fd 5b");
+    let ask = match op {
+        "call" => "6318160ddd 5f 52 6020 5f 6004 601c 5f 33 5a f1",
+        _ => "6318160ddd 5f 52 6020 5f 6004 601c 33 5a fa",
+    };
+    let ok = len(&start) + len(ask) + 3 + len(failed);
+    let long = ok + 1 + 5 + 3 + len(short);
+    let code = format!(
+        "{start} {ask} 60{ok:02x} 57 {failed} 5b 6020 3d 10 15 60{long:02x} 57 {short} 5b 5f 51 5f 55 00"
+    );
+    let code = hex::decode(code.replace(' ', "")).unwrap();
+    body(&skeleton(&code, &["f(uint256)"]), "f(uint256)")
+}
+
+const SILENT: &str = "5f 5f fd";
+const PASS_ON: &str = "3d 5f 5f 3e 3d 5f fd";
+
+#[test]
+fn only_a_failure_without_any_data_is_silent() {
+    for (op, ask) in [
+        (
+            "call",
+            "_call(msg.sender, 0, abi.encodeWithSelector(0x18160ddd))",
+        ),
+        (
+            "staticcall",
+            "_ask(msg.sender, abi.encodeWithSelector(0x18160ddd))",
+        ),
+    ] {
+        let body = |name: &str| format!("uint256 answer0 = {name}; slot_0 = answer0;");
+        assert_eq!(asking(op, PASS_ON, SILENT), body(ask), "{op}");
+        let silent = ask.replacen('(', "Silently(", 1);
+        assert_eq!(asking(op, SILENT, SILENT), body(&silent), "{op}");
+        for (failed, short) in [
+            ("6001 5f fd", SILENT),            // a byte that is zero
+            ("6001 5f 52 6020 5f fd", SILENT), // other data
+            ("5f 5f f3", SILENT),              // no failure at all
+            ("00", SILENT),
+            ("fe", SILENT),                // all gas is lost
+            ("6001 5f 55 5f 5f fd", "00"), // a short answer is no failure
+            (SILENT, "00"),
+            (SILENT, "fe"),
+            (SILENT, "6001 5f fd"),
+            (SILENT, PASS_ON),
+            ("3d 6001 57 5f 5f fd", SILENT), // it depends on the size of the data
+        ] {
+            assert_eq!(asking(op, failed, short), "", "{op} {failed} | {short}");
+        }
+    }
+}
+
+#[test]
+fn broken_calls_do_not_panic() {
+    for (_, code) in builds() {
+        for (number, at) in (0..code.len()).step_by(23).enumerate() {
+            skeleton(&code[..at], &SIGNATURES);
+            let mut code = code.clone();
+            code[at] = [0xf1, 0x3e, 0x3d, 0xfa, 0x57][number % 5];
+            skeleton(&code, &SIGNATURES);
+        }
+    }
+}
