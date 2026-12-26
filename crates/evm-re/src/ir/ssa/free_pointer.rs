@@ -640,10 +640,8 @@ impl Checker<'_> {
                 let first = word.get(zeros).map_or(0, |b| b.leading_zeros() as usize);
                 256 - 8 * zeros - first
             }
-            // The sizes of calldata and code.
-            Value::Op {
-                op: 0x36 | 0x38, ..
-            } => 64,
+            // The size of the calldata.
+            Value::Op { op: 0x36, .. } => 64,
             Value::Op { op, args } => match (op, &args[..]) {
                 (0x01, &[a, b]) => (of(a).max(of(b)) + 1).min(256),
                 (0x02, &[a, b]) => (of(a) + of(b)).min(256),

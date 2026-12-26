@@ -594,7 +594,10 @@ impl Function {
                 Value::Param { .. } | Value::Result { .. } | Value::Returned { .. } => {
                     found.insert(id);
                 }
-                Value::Const(_) | Value::Argument(_) | Value::ReturnAddress => {}
+                Value::Const(_)
+                | Value::Deployed { .. }
+                | Value::Argument(_)
+                | Value::ReturnAddress => {}
             }
         }
         None

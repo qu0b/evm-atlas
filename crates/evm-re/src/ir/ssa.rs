@@ -14,6 +14,12 @@
 //! more than its arguments and always returns the same number of items. Everything else is copied.
 //! A caller knows what such a function wrote and returned as far as that follows from its arguments.
 //!
+//! The constructor writes each `immutable` into the code: as the word of a `PUSH32`, or behind the code in Vyper, which
+//! copies it from there. Such a word is a value of its own that is computed with as if nothing was known about it. So
+//! both sides of `if (IMMUTABLE)` are there as in the source, and the function is right for every deployment, whatever
+//! the constructor wrote. Only where a jump leads is looked up in this one, and a `PUSH32` that begins with `0xff`
+//! counts as a literal, because masks and negative numbers do.
+//!
 //! What an instruction computes from its operands alone is a `Value`. Everything that reads or writes
 //! memory, storage, or the outside is an `Effect`, and they keep their number and order.
 //!
@@ -64,6 +70,9 @@ const MAX_FREE_VISITS: usize = 16;
 const MAX_STACK: usize = 1_024;
 /// Instructions of an ending that is copied. `revert(mload(0x40), end - mload(0x40))` has 8.
 const MAX_ENDING: usize = 16;
+/// Operations on words of the code that are looked at to tell what they give. A pointer to a function in an
+/// `immutable` is shifted and masked.
+const MAX_WORD_DEPTH: usize = 4;
 /// How often a function is lifted again because a free memory pointer cannot be trusted.
 const MAX_ROUNDS: usize = 4;
 
@@ -79,6 +88,13 @@ pub struct ValueId(u32);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Value {
     Const([u8; 32]),
+    /// The 32 bytes of the code at `at`: the word of a `PUSH32`, or what was copied. If it is an `immutable`, another
+    /// deployment has another one there. That cannot be seen, so hashes and selectors are here as well. Two of them can
+    /// only be the same variable if the words are equal. See `Function::word`.
+    Deployed {
+        at: usize,
+        word: [u8; 32],
+    },
     /// A variable that edges set, see `Edge::assign`. `block` is where it was found, or the one behind it if
     /// that is gone, and need not be the block that these edges lead to.
     Param {
@@ -259,6 +275,25 @@ pub struct Program {
 impl Function {
     pub fn value(&self, id: ValueId) -> &Value {
         &self.values[id.0 as usize]
+    }
+
+    /// What `id` is in this deployment, if it is a constant or computed from words of the code.
+    pub fn word(&self, id: ValueId) -> Option<[u8; 32]> {
+        in_this_deployment(&self.values, id, MAX_WORD_DEPTH)
+    }
+}
+
+/// The word that `id` is in this deployment, if it takes no more than `depth` operations to tell.
+fn in_this_deployment(values: &[Value], id: ValueId, depth: usize) -> Option<Word> {
+    let of = |id: ValueId| in_this_deployment(values, id, depth.checked_sub(1)?);
+    match &values[id.0 as usize] {
+        Value::Const(word) | Value::Deployed { word, .. } => Some(*word),
+        Value::Op { op, args } => match args[..] {
+            [a] => fold_unary(*op, &of(a)?),
+            [a, b] => fold_binary(*op, &of(a)?, &of(b)?),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -533,7 +568,7 @@ fn signed(number: i64) -> Word {
 
 /// Whether the result depends on nothing but the operands and the call. `op` is a defined opcode.
 fn is_pure(op: u8) -> bool {
-    matches!(op, 0x01..=0x1e | 0x30 | 0x32..=0x36 | 0x38 | 0x3a | 0x40..=0x46 | 0x48..=0x4a)
+    matches!(op, 0x01..=0x1e | 0x30 | 0x32..=0x36 | 0x3a | 0x40..=0x46 | 0x48..=0x4a)
 }
 
 /// Equal values have equal numbers, and operands have smaller ones than what uses them.
@@ -1186,7 +1221,10 @@ impl Lifter<'_> {
         if self.is_return_address(id) {
             return Some(CALLER);
         }
-        let target = self.values.as_const(id).and_then(number)?;
+        let (Value::Const(word) | Value::Deployed { word, .. }) = self.values.get(id) else {
+            return None;
+        };
+        let target = number(word)?;
         self.return_addresses.contains(&target).then_some(target)
     }
 
@@ -1357,12 +1395,20 @@ impl Lifter<'_> {
                 0x50 => {
                     stack.pop();
                 }
-                0x58 => {
-                    stack.push(self.values.constant(word(insn.pc)));
-                }
+                // The constructor changes words of the code, but not how many there are.
+                0x38 => stack.push(self.values.constant(word(self.code.len()))),
+                0x58 => stack.push(self.values.constant(word(insn.pc))),
                 0x5f..=0x7f => {
                     let word = insn.imm_as_word32().unwrap_or_default();
-                    stack.push(self.values.constant(word));
+                    // Masks and negative numbers meet other constants everywhere, and they begin with ones.
+                    let may_be_immutable = op == 0x7f && word[0] != 0xff;
+                    stack.push(self.values.id(match may_be_immutable {
+                        true => Value::Deployed {
+                            at: insn.pc + 1,
+                            word,
+                        },
+                        false => Value::Const(word),
+                    }));
                 }
                 0x80..=0x8f => stack.push(stack[bottom]),
                 0x90..=0x9f => {
@@ -1533,9 +1579,9 @@ impl Lifter<'_> {
             };
             return Ok(DraftExit::Return(results, returns));
         }
-        let target = self.values.as_const(args[0]);
+        let target = in_this_deployment(&self.values.list, args[0], MAX_WORD_DEPTH);
         let target = target.ok_or(LiftError::UnknownJump(pc))?;
-        let target = number(target).filter(|pc| self.cfg.valid_jumpdests.contains(pc));
+        let target = number(&target).filter(|pc| self.cfg.valid_jumpdests.contains(pc));
         if let Some(target) = target.filter(|_| self.finds_calls && condition.is_none()) {
             self.work += state.stack.len();
             // Within a function of its own, the selector would not be known. Unoptimized code from Yul has one
@@ -1565,7 +1611,7 @@ impl Lifter<'_> {
                         address_at,
                     } => (count, summary, address_at),
                 };
-                let back = self.values.as_const(state.stack[at]).and_then(number);
+                let back = self.return_address(state.stack[at]);
                 let back = back.ok_or(LiftError::UnknownJump(pc))?;
                 let args = state.stack.split_off(at + 1);
                 let address = state.stack.pop();
@@ -1782,6 +1828,7 @@ impl Function {
                 Value::Hash(data) => used.extend(data.iter().map(|piece| piece.value)),
                 Value::Param { .. } => used.extend(sources.get(&id).into_iter().flatten()),
                 Value::Const(_)
+                | Value::Deployed { .. }
                 | Value::Result { .. }
                 | Value::Argument(_)
                 | Value::Returned { .. }

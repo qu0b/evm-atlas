@@ -7,7 +7,8 @@ use crate::{CONTRACT_STEPS, Claims, GENERATED_STEPS, compiled, in_parallel, pars
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::ssa::{
-    Data, Exit, Function, LiftError, Piece, Program, Rest, Value, ValueId, lift, lift_with_calls,
+    Contract, Data, Exit, Function, LiftError, Piece, Program, Rest, Value, ValueId, lift,
+    lift_with_calls,
 };
 use evm_re::ir::structure::{Condition, Statement, StructureError, structure};
 use evm_re::opcode::decode_opcode;
@@ -130,6 +131,8 @@ impl Runner<'_> {
         let function = self.frame.function;
         match function.value(id) {
             Value::Const(word) => U256::from_be(word),
+            // What this deployment has there, which need not be the one that was lifted.
+            Value::Deployed { at, .. } => self.machine.code_word(*at),
             Value::Op { op, args } => {
                 if let Some(&known) = self.frame.computed.get(&id) {
                     return known;
@@ -703,6 +706,36 @@ fn lifted_functions_do_what_the_bytecode_does() {
     assert!(calls.helpers > 4_000, "{calls:?}");
 }
 
+/// A function with the code of others in it still does the right thing, so running it shows nothing. But the selector
+/// tells where the dispatcher goes, so only what the function itself reaches may be there.
+#[test]
+fn lifted_functions_contain_no_others() {
+    let mut contracts = compiled();
+    let rows = include_str!("../fixtures/immutable_branches/matrix.txt").lines();
+    contracts.extend(parse(rows.filter(|row| !row.starts_with('#'))));
+    let counts = in_parallel(&contracts, |(label, code)| {
+        let claims = Claims::new(code);
+        let mut contract = Contract::new(code, &claims.insns, &claims.cfg);
+        let entries = claims
+            .functions
+            .iter()
+            .map(|(function, ..)| function.entry_pc);
+        let entries: BTreeSet<usize> = entries.collect();
+        for (function, (own, _), _) in &claims.functions {
+            let mut selector = [0; 4];
+            hex::decode_to_slice(&function.selector[2..], &mut selector).expect("a selector");
+            let program = contract.lift_with_calls(selector);
+            let program = program.unwrap_or_else(|e| panic!("{label} {}: {e}", function.selector));
+            let blocks = program.functions.iter().flat_map(|f| &f.blocks);
+            let mut others = blocks.filter(|b| entries.contains(&b.pc) && !own.contains(&b.pc));
+            let other = others.next().map(|block| block.pc);
+            assert_eq!(other, None, "{label} {}", function.selector);
+        }
+        claims.functions.len()
+    });
+    assert!(counts.iter().sum::<usize>() > 900, "{counts:?}");
+}
+
 /// Programs with random jumps, whose first block can be a loop.
 #[test]
 fn lifted_programs_do_what_the_bytecode_does() {
@@ -1138,9 +1171,17 @@ fn copy_program(rng: &mut Rng) -> Vec<u8> {
     let length = |rng: &mut Rng| match rng.below(8) {
         0 | 1 => vec![0x3d],
         2 => vec![0x36],
-        3 => vec![0x60, 0x24],
+        3 => vec![0x60, rng.pick(&[0x24, 0x24, 0x44, 0x20, 4])],
         4 => small(rng, 0x3f),
         _ => argument.clone(),
+    };
+    // Where calldata is copied from. Behind the last address, `ADD` starts at 0 again.
+    let place = |rng: &mut Rng| match rng.below(8) {
+        0 => vec![0x60, rng.pick(&[0, 4, 0x24])],
+        1 => vec![0x36],
+        2 => [small(rng, 0x3f), vec![0x19]].concat(),
+        3 => vec![0x60, rng.pick(&[0, 3, 0x1f]), 0x19],
+        _ => small(rng, 0x3f),
     };
     let mut code = vec![0x60, 0x80, 0x60, 0x40, 0x52];
     // How often the rest runs, and the size of the return data at the end of each turn. Both stay on the stack.
@@ -1157,7 +1198,7 @@ fn copy_program(rng: &mut Rng) -> Vec<u8> {
                     _ if last_length == [0x3d] => (vec![0x5f], 0x3e),
                     0 => (small(rng, 0x3f), 0x39),
                     1 => (address(rng), 0x5e),
-                    _ => (small(rng, 0x3f), 0x37),
+                    _ => (place(rng), 0x37),
                 };
                 [&last_length[..], &from, &last_at, &[copy]].concat()
             }
@@ -1889,6 +1930,93 @@ fn what_a_loop_copied_is_what_was_there() {
         total.runs > 46_000 && known > 600 && starts > 200,
         "{total:?}"
     );
+}
+
+/// `code` with other words in every `PUSH32` that can run and in its last `behind` words, as if another constructor had
+/// written them. What begins with ones stays, and so does what may be the address of a function: solc keeps two of them
+/// in one word, each in 32 bits. Four bytes are a selector and stay one.
+fn redeployed(code: &[u8], claims: &Claims, behind: usize, rng: &mut Rng) -> Vec<u8> {
+    let mut code = code.to_vec();
+    let mut last = U256::ZERO;
+    let mut other = |rng: &mut Rng, word: U256| {
+        last = match rng.below(6) {
+            0 | 1 => U256::ZERO,
+            2 => 1.into(),
+            3 => last,
+            4 => (rng.below(300) as u64).into(),
+            _ => word,
+        };
+        last
+    };
+    let end = code.len();
+    for word in code[end - 32 * behind..].chunks_mut(32) {
+        word.copy_from_slice(&other(rng, U256::from_be(word)).to_be());
+    }
+    for block in &claims.from_start.0 {
+        let block = &claims.cfg.blocks[block];
+        for insn in &claims.insns[block.insn_start..block.insn_end] {
+            let Ok(word) = <[u8; 32]>::try_from(&insn.immediate[..]) else {
+                continue;
+            };
+            let is_target = |four: &[u8]| {
+                let pc = four.iter().fold(0, |pc, &byte| pc << 8 | usize::from(byte));
+                word[..24] == [0; 24] && claims.cfg.valid_jumpdests.contains(&pc)
+            };
+            if word[0] == 0xff || is_target(&word[24..28]) || is_target(&word[28..]) {
+                continue;
+            }
+            let is_selector = word[..4] != [0; 4] && word[4..] == [0; 28];
+            let new = match is_selector {
+                true => U256::from(rng.next() >> 32).shl(224),
+                false => other(rng, U256::from_be(&word)),
+            };
+            code[insn.pc + 1..insn.pc + 33].copy_from_slice(&new.to_be());
+        }
+    }
+    code
+}
+
+/// What was lifted from one deployment is right for every other one: an `immutable` decides no branch, and nothing
+/// is computed from it in advance.
+#[test]
+fn lifted_functions_are_right_whatever_the_constructor_wrote() {
+    let matrices = [
+        include_str!("../fixtures/immutable_branches/matrix.txt"),
+        include_str!("../fixtures/wide_immutables/matrix.txt"),
+    ];
+    let rows = matrices.iter().flat_map(|matrix| matrix.lines());
+    let contracts = parse(rows.filter(|row| !row.starts_with('#'))).into_iter();
+    // Vyper keeps them behind the code.
+    let words = |label: &str| if label.starts_with("vyper") { 4 } else { 0 };
+    let contracts = contracts.map(|(label, code)| (words(&label), label, code));
+    let others = compiled().into_iter();
+    let others = others.map(|(label, code)| (0, label, code));
+    let contracts: Vec<_> = contracts.chain(others).collect();
+    let results = in_parallel(&contracts, |(behind, label, code)| {
+        let claims = Claims::new(code);
+        let pool = claims.pool();
+        let mut tally = Tally::default();
+        let mut rng = Rng(code.len() as u64);
+        for (selector, mode) in selectors(code, &claims)
+            .into_iter()
+            .flat_map(|selector| MODES.map(|mode| (selector, mode)))
+        {
+            let Some(lifted) = tally.lift(code, selector, mode) else {
+                continue;
+            };
+            for _ in 0..16 {
+                let other = redeployed(code, &claims, *behind, &mut rng);
+                let input = Input::random(&mut rng, &[selector], &pool);
+                tally.compare(&other, &input, &lifted, CONTRACT_STEPS);
+            }
+        }
+        (label, tally)
+    });
+    for (label, tally) in &results {
+        assert_eq!(tally.differences, [""; 0], "{label}");
+    }
+    let total = Tally::sum(results.into_iter().map(|(_, tally)| tally));
+    assert!(total.runs > 25_000 && total.effects > 200_000, "{total:?}");
 }
 
 /// Compiled contracts with a few bytes changed: loops with several entries, stacks that do not fit, and jumps

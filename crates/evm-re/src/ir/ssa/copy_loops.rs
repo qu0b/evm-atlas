@@ -153,9 +153,13 @@ impl Values {
             let (old, last) = masked(old)?;
             let count = last.iter().take_while(|&&byte| byte == 0).count();
             let is_filled = |bytes: &[u8], with: u8| bytes.iter().all(|&byte| byte == with);
-            let new = match self.as_const(new) {
-                Some(word) => is_filled(&word[count..], 0).then_some(new)?,
-                None => {
+            let new = match self.get(new) {
+                Value::Const(word) => is_filled(&word[count..], 0).then_some(new)?,
+                // A selector. If the constructor wrote it, its type is `bytes4`, so zeros are always behind it.
+                Value::Deployed { word, .. } if count == 4 && word[..4] != [0; 4] => {
+                    is_filled(&word[4..], 0).then_some(new)?
+                }
+                _ => {
                     let (new, first) = masked(new)?;
                     let is_first =
                         is_filled(&first[..count], 0xff) && is_filled(&first[count..], 0);
@@ -301,7 +305,10 @@ impl Lifter<'_> {
                         return Ok(false);
                     }
                 }
-                Value::Const(_) | Value::Argument(_) | Value::ReturnAddress => {}
+                Value::Const(_)
+                | Value::Deployed { .. }
+                | Value::Argument(_)
+                | Value::ReturnAddress => {}
             }
         }
         Ok(true)

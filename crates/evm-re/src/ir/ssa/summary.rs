@@ -91,7 +91,9 @@ impl Values {
         let value = match self.get(id) {
             // What a function returned that was called here.
             Value::Returned { .. } => return self.collect(*self.same.get(&id)?, depth + 1, list),
-            value @ (Value::Const(_) | Value::Argument(_)) => value.clone(),
+            value @ (Value::Const(_) | Value::Deployed { .. } | Value::Argument(_)) => {
+                value.clone()
+            }
             Value::Op { op, args } => {
                 let args = args.iter().map(|&arg| self.collect(arg, depth + 1, list));
                 Value::Op {
@@ -125,7 +127,7 @@ impl Values {
         let mut found: Vec<ValueId> = Vec::with_capacity(formula.0.len());
         for value in &formula.0 {
             let id = match value {
-                Value::Const(word) => self.constant(*word),
+                Value::Const(_) | Value::Deployed { .. } => self.id(value.clone()),
                 Value::Argument(n) => args[*n],
                 Value::Op { op: 0x51, args } => {
                     let from = found[args[0].0 as usize];

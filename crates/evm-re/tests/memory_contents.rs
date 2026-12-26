@@ -32,11 +32,10 @@ const REVERT: u8 = 0xfd;
 
 /// Numbers are shown as they are, and arguments as `a0`, `a1`, and so on.
 fn show(function: &Function, id: ValueId) -> String {
+    if let Some(word) = function.word(id) {
+        return format!("0x{}", hex::encode(word).trim_start_matches('0'));
+    }
     match function.value(id) {
-        Value::Const(word) => {
-            let digits = hex::encode(word);
-            format!("0x{}", digits.trim_start_matches('0'))
-        }
         Value::Op {
             op: CALLDATALOAD,
             args,
@@ -67,8 +66,8 @@ fn bytes(function: &Function, data: &[Piece]) -> String {
     let mut is_part = false;
     for piece in data {
         let (first, end) = (piece.skip.into(), usize::from(piece.skip + piece.len));
-        match function.value(piece.value) {
-            Value::Const(word) if piece.len < 32 => {
+        match function.word(piece.value) {
+            Some(word) if piece.len < 32 => {
                 let digits = hex::encode(&word[first..end]);
                 match out.last_mut().filter(|_| is_part) {
                     Some(last) => last.push_str(&digits),
@@ -234,13 +233,11 @@ fn compiled_functions_read_what_their_source_says() {
 /// The first bytes that are read, up to the first one that is not constant.
 fn constant_start(function: &Function, data: &Data) -> Vec<u8> {
     let bytes = data.pieces.iter().map_while(|piece| {
-        let Value::Const(word) = function.value(piece.value) else {
-            return None;
-        };
+        let word = function.word(piece.value)?;
         let first = usize::from(piece.skip);
-        Some(&word[first..first + usize::from(piece.len)])
+        Some(word[first..first + usize::from(piece.len)].to_vec())
     });
-    bytes.flatten().copied().collect()
+    bytes.flatten().collect()
 }
 
 /// The start of `Error(text)`, without the bytes that fill the last word.
@@ -559,8 +556,10 @@ fn a_word_of_two_values_has_two_whole_parts() {
     };
     let selector = word(&|i| if i < 4 { 0x12 } else { 0 });
     let front = |mask: &[u8]| [&argument(0)[..], mask, &[AND]].concat();
-    let [first, last] =
+    let [first, wide] =
         [true, false].map(|is_first| word(&move |i| if (i < 4) == is_first { 0xff } else { 0 }));
+    // Compilers push no zeros in front.
+    let last = [&[0x7b][..], &[0xff; 28]].concat();
     let joined = |first: &[u8], last: &[u8]| {
         let store = [first, &argument(1), last, &[AND, OR, PUSH0, MSTORE]].concat();
         told(&[&store, &hash(0, 32)]).remove(0)
@@ -575,13 +574,16 @@ fn a_word_of_two_values_has_two_whole_parts() {
     let long = word(&|i| if i < 4 || i == 20 { 0x12 } else { 0 });
     let longer = word(&|i| if i < 4 || i == 20 { 0xff } else { 0 });
     let shorter = word(&|i| if i < 3 { 0xff } else { 0 });
-    let hole = word(&|i| if i < 4 || i == 20 { 0 } else { 0xff });
+    let hole = [&[0x7b][..], &[0xff; 16], &[0], &[0xff; 11]].concat();
     for (first, last) in [
         (&long, &last),
         (&front(&longer), &last),
         (&front(&shorter), &last),
         (&selector, &hole),
         (&front(&first), &hole),
+        // Another deployment may have another mask there, or more than nothing in front.
+        (&selector, &wide),
+        (&word(&|_| 0), &last),
     ] {
         let found = joined(first, last);
         assert!(!found.contains(known), "{found}");
@@ -591,8 +593,8 @@ fn a_word_of_two_values_has_two_whole_parts() {
 #[test]
 fn memory_that_was_never_written_is_zero_and_the_rest_unknown() {
     assert_eq!(told(&[&put(0, 0), &hash(0, 64)]), ["0x = keccak(a0,0x)"]);
-    // Nothing but the length is known about a copy.
-    let copy = |at, len| [0x60, len, PUSH0, 0x60, at, CALLDATACOPY];
+    // Nothing but the length is known about what another contract returned.
+    let copy = |at, len| [0x60, len, PUSH0, 0x60, at, RETURNDATACOPY];
     let copied = told(&[&put(0, 0), &copy(32, 32), &hash(0, 32), &hash(0, 64)]);
     assert_eq!(copied, ["0x = keccak(a0)", "0x = ?"]);
     // It can go anywhere, or be of any length.
@@ -606,6 +608,31 @@ fn memory_that_was_never_written_is_zero_and_the_rest_unknown() {
     let unknown_length = [&argument(1)[..], &[PUSH0, KECCAK256, PUSH0, SSTORE]].concat();
     assert_eq!(told(&[&unknown_length]), ["0x = ?"]);
     assert_eq!(told(&[&hash(7, 0)]), ["0x = keccak()"]);
+}
+
+/// Behind the calldata there are zeros for a copy as for `CALLDATALOAD`.
+#[test]
+fn copied_calldata_is_what_a_load_would_give() {
+    let found = |from: &[u8], len: u8| {
+        let copy = [&[0x60, len], from, &[PUSH0, CALLDATACOPY]].concat();
+        told(&[&copy, &hash(0, len)]).remove(0)
+    };
+    assert_eq!(found(&[0x60, 4], 64), "0x = keccak(a0,a1)");
+    assert_eq!(found(&[0x60, 36], 40), "0x = keccak(a1,a2[0..8])");
+    // The first four bytes are the selector. Only they are the same in every call.
+    assert_eq!(found(&[PUSH0], 3), "0x = keccak(000000)");
+    assert_eq!(found(&[PUSH0], 4), "0x = keccak(00000000)");
+    assert_eq!(found(&[PUSH0], 32), "0x = keccak(00000000,calldata[4..32])");
+    assert_eq!(found(&[0x60, 1], 3), "0x = keccak(calldata[0..3])");
+    // solc and Vyper clear memory like this.
+    assert_eq!(found(&[CALLDATASIZE], 64), "0x = keccak(0x,0x)");
+    // One word can come from any place. For a second one, the sum could start at 0 again, but no copy does.
+    let place = argument(1);
+    assert_eq!(found(&place, 32), "0x = keccak(calldata)");
+    assert_eq!(found(&place, 20), "0x = keccak(calldata[0..20])");
+    assert_eq!(found(&place, 33), "0x = ?");
+    let last = [PUSH0, 0x19];
+    assert_eq!(found(&last, 33), "0x = ?");
 }
 
 #[test]

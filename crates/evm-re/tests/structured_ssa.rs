@@ -7,13 +7,16 @@ use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::ssa::{Exit, Function, LiftError, Program, Value, ValueId, lift, lift_with_calls};
 use evm_re::ir::structure::{Condition, Statement, StructureError, structure};
+use std::collections::{BTreeMap, BTreeSet};
 
 const SELECTOR: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd];
 
 const ADD: u8 = 0x01;
 const LT: u8 = 0x10;
+const GT: u8 = 0x11;
 const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
+const AND: u8 = 0x16;
 const SHR: u8 = 0x1c;
 const CALLDATALOAD: u8 = 0x35;
 const CALLDATASIZE: u8 = 0x36;
@@ -25,6 +28,7 @@ const SSTORE: u8 = 0x55;
 const JUMP: u8 = 0x56;
 const JUMPI: u8 = 0x57;
 const JUMPDEST: u8 = 0x5b;
+const REVERT: u8 = 0xfd;
 const STOP: u8 = 0x00;
 const INVALID: u8 = 0xfe;
 
@@ -38,8 +42,12 @@ enum Part {
     To(&'static str),
     /// `JUMPDEST` with a name.
     At(&'static str),
+    /// `PUSH32`
+    Wide([u8; 32]),
+    /// `PUSH32` with the address of a label.
+    Pointer(&'static str),
 }
-use Part::{At, Number, Op, To};
+use Part::{At, Number, Op, Pointer, To, Wide};
 
 fn assemble(parts: &[Part]) -> Vec<u8> {
     let mut code = Vec::new();
@@ -52,6 +60,15 @@ fn assemble(parts: &[Part]) -> Vec<u8> {
             To(label) => {
                 uses.push((code.len() + 1, *label));
                 code.extend([0x61, 0, 0]);
+            }
+            Wide(word) => {
+                code.push(0x7f);
+                code.extend(word);
+            }
+            Pointer(label) => {
+                code.push(0x7f);
+                code.extend([0; 32]);
+                uses.push((code.len() - 2, *label));
             }
             At(label) => {
                 labels.push((*label, code.len()));
@@ -174,6 +191,262 @@ fn values_that_differ_between_the_arms_become_a_parameter() {
     for function in [function, lifted(&unused).unwrap()] {
         let mut edges = function.blocks.iter().flat_map(|b| b.exit.edges());
         assert!(edges.all(|edge| edge.assign.is_empty()));
+    }
+}
+
+/// What the constructor writes for this number.
+fn immutable(number: u8) -> Part {
+    let mut word = [0; 32];
+    word[31] = number;
+    Wide(word)
+}
+
+/// `if (condition) { stores 2 } else { stores 1 }`, and behind it a third store.
+fn either(condition: Vec<Part>) -> Vec<Part> {
+    program([
+        condition,
+        vec![To("yes"), Op(JUMPI)],
+        store(1, 1).into(),
+        vec![To("end"), Op(JUMP), At("yes")],
+        store(2, 2).into(),
+        vec![At("end")],
+        store(3, 3).into(),
+    ])
+}
+
+#[test]
+fn an_immutable_decides_no_branch() {
+    let stored = |condition: Vec<Part>| {
+        let slots = stores(&lifted(&either(condition)).unwrap());
+        let mut slots: Vec<_> = slots.iter().filter_map(|store| store.0).collect();
+        slots.sort();
+        slots
+    };
+    for word in [0, 1, 7] {
+        assert_eq!(stored(vec![immutable(word)]), [1, 2, 3], "{word}");
+        // solc masks what is shorter than a word, and a zero address is a condition like any other.
+        let masked = vec![immutable(word), Number(0xff), Op(AND), Op(ISZERO)];
+        assert_eq!(stored(masked), [1, 2, 3], "{word}");
+        let compared = vec![immutable(word), Number(7), Op(EQ)];
+        assert_eq!(stored(compared), [1, 2, 3], "{word}");
+        // A literal is the same in every deployment.
+        let side = if word == 0 { 1 } else { 2 };
+        assert_eq!(stored(vec![Number(word)]), [side, 3], "{word}");
+    }
+    // A short text fills the first bytes and looks like a hash.
+    let mut text = [0; 32];
+    text[..5].copy_from_slice(b"Atlas");
+    text[31] = 10;
+    let is_short = vec![Number(0x1f), Wide(text), Number(0xff), Op(AND), Op(GT)];
+    assert_eq!(stored(is_short), [1, 2, 3]);
+    // -1 and masks are literals. No deployment multiplies them with anything but zero to get zero.
+    assert_eq!(stored(vec![Wide([0xff; 32])]), [2, 3]);
+    assert_eq!(stored(vec![immutable(1), Number(0), Op(AND)]), [1, 3]);
+}
+
+#[test]
+fn immutables_that_are_equal_here_are_different_variables() {
+    // `if (a) { if (b) .. else .. }`, and the same with `a == b`.
+    let nested = |outer: Vec<Part>, inner: Vec<Part>| {
+        let code = [outer, vec![Op(ISZERO), To("out"), Op(JUMPI)], inner];
+        let code = program([program(code), either(Vec::new()), vec![At("out")]]);
+        stores(&lifted(&code).unwrap()).len()
+    };
+    assert_eq!(nested(vec![immutable(1)], vec![immutable(1)]), 3);
+    let equal = |other: Part| stores(&lifted(&either(vec![immutable(1), other, Op(EQ)])).unwrap());
+    assert_eq!(equal(immutable(1)).len(), 3);
+    // One that was read once is the same wherever it is used.
+    assert_eq!(nested(vec![immutable(1), Op(DUP1)], Vec::new()), 2);
+    assert_eq!(equal(Op(DUP1)).len(), 2);
+
+    // `calldataload(4) ? a : b`
+    let choice = program([
+        branch(4, "yes").into(),
+        vec![immutable(5), To("end"), Op(JUMP), At("yes"), immutable(5)],
+        vec![At("end"), Number(0), Op(SSTORE)],
+    ]);
+    let function = lifted(&choice).unwrap();
+    let edges = function.blocks.iter().flat_map(|b| b.exit.edges());
+    let new: Vec<_> = edges.flat_map(|e| &e.assign).map(|a| a.1).collect();
+    assert_eq!(new.len(), 2);
+    assert_ne!(new[0], new[1]);
+    for id in new {
+        assert_eq!(function.word(id).map(|word| word[31]), Some(5));
+    }
+}
+
+/// An `immutable` can be a pointer to an internal function, which may be shifted and masked.
+#[test]
+fn a_jump_to_an_immutable_leads_where_it_does_in_this_deployment() {
+    let jumps: [Vec<Part>; 3] = [
+        vec![Pointer("function"), Op(JUMP)],
+        vec![Pointer("function"), Number(0), Op(SHR), Op(JUMP)],
+        vec![Wide([0xff; 32]), Pointer("function"), Op(AND), Op(JUMP)],
+    ];
+    for (at, jump) in jumps.into_iter().enumerate() {
+        let code = program([jump, vec![At("other")], store(1, 1).into()]);
+        let code = program([code, vec![Op(STOP), At("function")], store(2, 2).into()]);
+        let function = lifted(&code).unwrap();
+        assert_eq!(stores(&function), [(Some(2), Some(2))], "{at}");
+    }
+    // What depends on the call is no such target.
+    let unknown = vec![
+        Number(4),
+        Op(CALLDATALOAD),
+        Pointer("at"),
+        Op(ADD),
+        Op(JUMP),
+    ];
+    let code = program([unknown, vec![At("at"), Op(STOP)]]);
+    assert_eq!(lifted(&code), Err(LiftError::UnknownJump(0)));
+}
+
+/// The words of the code that `functions` use, by their place.
+fn deployed(functions: &[Function]) -> BTreeMap<usize, [u8; 32]> {
+    let mut found = BTreeMap::new();
+    for function in functions {
+        let mut left = Vec::new();
+        for block in &function.blocks {
+            left.extend(block.effects.iter().flat_map(|effect| &effect.args));
+            left.extend(block.exit.edges().flat_map(|e| &e.assign).map(|(_, id)| id));
+            match &block.exit {
+                Exit::Halt { args, .. } | Exit::Call { args, .. } | Exit::Return(args) => {
+                    left.extend(args);
+                }
+                Exit::Branch { condition, .. } => left.push(condition),
+                Exit::Goto(_) => {}
+            }
+        }
+        while let Some(id) = left.pop() {
+            match function.value(*id) {
+                Value::Deployed { at, word } => {
+                    found.insert(*at, *word);
+                }
+                Value::Op { args, .. } => left.extend(args),
+                Value::Hash(pieces) => left.extend(pieces.iter().map(|piece| &piece.value)),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn immutable_branches(compiler: &str) -> Vec<(&'static str, Vec<u8>)> {
+    let rows = include_str!("fixtures/immutable_branches/matrix.txt").lines();
+    let rows = rows.filter(|row| row.starts_with(compiler));
+    let row = |row: &'static str| {
+        let (label, code) = row.rsplit_once(' ').expect("<label> <hex>");
+        (label, hex::decode(code).expect("hex"))
+    };
+    rows.map(row).collect()
+}
+
+#[test]
+fn compiled_branches_on_immutables_have_both_sides() {
+    let selectors: [(&str, [u8; 4]); 6] = [
+        ("trade", [0xdf, 0x1d, 0xd8, 0x26]),
+        ("fee", [0xf3, 0x4e, 0x6f, 0xaa]),
+        ("repeat", [0xaa, 0x85, 0x9f, 0xdf]),
+        ("split", [0xdb, 0xce, 0xb0, 0x05]),
+        ("collect", [0xe5, 0x22, 0x53, 0x81]),
+        ("never", [0xab, 0x05, 0x11, 0x39]),
+    ];
+    // `Bought`, `Sold`, and `Closed`. The optimizer can keep one `LOG1` for all of them.
+    let events: [&[u8]; 3] = [
+        &[0x4e, 0x08, 0xba, 0x89],
+        &[0x92, 0xf6, 0x4c, 0xa6],
+        &[0x6c, 0xc0, 0x9e, 0x7b],
+    ];
+    let rows = immutable_branches("solc");
+    assert_eq!(rows.len(), 16);
+    for (label, code) in rows {
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        for (name, selector) in selectors {
+            let copies = lift(&code, &insns, &cfg, selector).expect("lifts");
+            let calls = lift_with_calls(&code, &insns, &cfg, selector).expect("lifts");
+            for (functions, is_copied) in [(vec![copies], true), (calls.functions, false)] {
+                // Code from Yul without the optimizer has internal functions for everything.
+                let is_helped = !is_copied && label.ends_with("via-ir-unoptimized");
+                let blocks = || {
+                    functions
+                        .iter()
+                        .flat_map(|f| f.blocks.iter().map(move |b| (f, b)))
+                };
+                let effects = |op: u8| {
+                    let effects = blocks().flat_map(|(f, b)| b.effects.iter().map(move |e| (f, e)));
+                    effects.filter(move |(_, effect)| effect.op == op)
+                };
+                let words = deployed(&functions);
+                let topics = words.values().filter(|word| events.contains(&&word[..4]));
+                let topics: BTreeSet<_> = topics.collect();
+                let panics = blocks().filter(|(f, block)| match &block.exit {
+                    Exit::Halt {
+                        op: REVERT,
+                        data: Some(data),
+                        ..
+                    } => {
+                        let first = data.pieces.first().and_then(|piece| f.word(piece.value));
+                        first.is_some_and(|word| word[..4] == [0x4e, 0x48, 0x7b, 0x71])
+                    }
+                    _ => false,
+                });
+                let bodies = functions.iter().map(|f| outline(&structure(f).unwrap()));
+                let loops: usize = bodies.map(|body| body.matches('{').count()).sum();
+                let fees = words.values();
+                let fees = fees.filter(|word| word[..31] == [0; 31] && word[31] == 5);
+                let found = [
+                    topics.len(),
+                    effects(SSTORE).count(),
+                    loops,
+                    usize::from(panics.count() > 0),
+                    fees.count(),
+                ];
+                // Events, writes, loops, whether it can panic, and fees.
+                let expected = match name {
+                    "trade" => [3, 0, 0, 0, 0],
+                    "fee" => [0, 0, 0, 0, 2],
+                    "repeat" => [0, 1, 1, 0, 0],
+                    "split" => [0, 0, 0, 1, 0],
+                    // One function writes all numbers, and others clean them before they are compared.
+                    "collect" if is_helped => [0, 1, 0, 0, 0],
+                    "never" if is_helped => [1, 1, 0, 0, 0],
+                    "collect" => [0, 2, 0, 0, 0],
+                    _ => [0, 1, 0, 0, 0],
+                };
+                assert_eq!(found, expected, "{label} {name}");
+            }
+        }
+    }
+}
+
+/// Vyper keeps its immutables behind the code. They are the last four words of these contracts.
+#[test]
+fn branches_on_words_behind_the_code_have_both_sides() {
+    let rows = immutable_branches("vyper");
+    assert_eq!(rows.len(), 12);
+    for (label, code) in rows {
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        // Their slots and the words that are used, counted from the last one.
+        let functions: [([u8; 4], &[u8], &[usize]); 3] = [
+            ([0xdf, 0x1d, 0xd8, 0x26], &[0, 1, 2], &[4, 3]), // trade
+            ([0x6e, 0x8e, 0xb2, 0x22], &[], &[2]),           // rest
+            ([0xeb, 0x79, 0xac, 0x71], &[0, 1], &[1]),       // limited
+        ];
+        for (selector, slots, words) in functions {
+            let copies = lift(&code, &insns, &cfg, selector).expect("lifts");
+            let calls = lift_with_calls(&code, &insns, &cfg, selector).expect("lifts");
+            for functions in [vec![copies], calls.functions] {
+                let mut stored: Vec<_> = functions.iter().flat_map(stores).collect();
+                stored.sort();
+                let stored: Vec<_> = stored.iter().filter_map(|store| store.0).collect();
+                assert_eq!(stored, slots, "{label} {selector:x?}");
+                let used: Vec<usize> = deployed(&functions).into_keys().collect();
+                let expected = words.iter().map(|word| code.len() - 32 * word);
+                assert_eq!(used, expected.collect::<Vec<_>>(), "{label} {selector:x?}");
+            }
+        }
     }
 }
 
@@ -1188,8 +1461,9 @@ fn compiled_conditions_are_the_ones_of_the_source() {
             for function in &program.functions {
                 let is_selector = |id: &ValueId| {
                     let mut others = functions.iter().map(|(_, selector, _)| selector);
-                    matches!(function.value(*id), Value::Const(word) if word[..28] == [0; 28]
-                        && others.any(|other| word[28..] == *other))
+                    function.word(*id).is_some_and(|word| {
+                        word[..28] == [0; 28] && others.any(|other| word[28..] == *other)
+                    })
                 };
                 let compares = function.blocks.iter().any(|block| match block.exit {
                     Exit::Branch { condition, .. } => match function.value(condition) {

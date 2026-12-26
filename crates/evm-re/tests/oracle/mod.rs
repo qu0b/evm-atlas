@@ -115,6 +115,11 @@ impl<'a> Machine<'a> {
         Some(self.stack[idx])
     }
 
+    /// The 32 bytes of the code at `at`.
+    pub fn code_word(&self, at: usize) -> U256 {
+        U256::from_be(&padded(self.code, (at as u64).into(), 32))
+    }
+
     fn draw(&self, tag: u8, key: U256) -> U256 {
         let limbs = key.0.iter().fold(mix(self.input.seed), |h, &l| mix(h ^ l));
         let hash = mix(limbs ^ u64::from(tag));

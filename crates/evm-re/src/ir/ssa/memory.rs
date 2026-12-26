@@ -10,7 +10,7 @@
 use super::copy_loops::{Copy, Store};
 use super::free_pointer::POINTER;
 use super::summary::{Behind, MAX_PLACES};
-use super::{Copied, Data, Lifter, Piece, Rest, State, Value, ValueId, Values, number};
+use super::{Copied, Data, Lifter, Piece, Rest, State, Value, ValueId, Values, number, word};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -533,6 +533,7 @@ impl Values {
             Value::Const(word) => number(word).is_some(),
             // What was loaded may be the length of a string.
             Value::Param { .. }
+            | Value::Deployed { .. }
             | Value::Argument(_)
             | Value::Returned { .. }
             | Value::Result { .. } => true,
@@ -541,7 +542,7 @@ impl Values {
                 0x04 => self.seems_small(args[0], left),
                 0x16 => args.iter().any(|&id| self.seems_small(id, left)),
                 0x1b | 0x1c => self.seems_small(args[1], left),
-                0x35 | 0x36 | 0x38 => true,
+                0x35 | 0x36 => true,
                 _ => false,
             },
             _ => false,
@@ -908,7 +909,8 @@ impl Lifter<'_> {
                 let (value, skip, len) = (args[1], 31, 1);
                 memory.insert(own, lowest, Piece { value, skip, len });
             }
-            // Vyper since 0.3.10 looks up functions in a table behind the code.
+            // Vyper since 0.3.10 looks up functions in a table behind the code, with less than 32 bytes for each. Its
+            // immutables are there as well, and those are whole words.
             0x39 => {
                 let from = self.values.as_const(args[1]).and_then(number);
                 let len = len.filter(|&len| len <= MAX_READ);
@@ -923,8 +925,14 @@ impl Lifter<'_> {
                     for (to, &byte) in word[..count].iter_mut().zip(bytes.unwrap_or_default()) {
                         *to = byte;
                     }
+                    let at = from.saturating_add(done);
+                    let may_be_immutable =
+                        len % 32 == 0 && at.saturating_add(32) <= self.code.len();
                     let piece = Piece {
-                        value: self.values.constant(word),
+                        value: self.values.id(match may_be_immutable {
+                            true => Value::Deployed { at, word },
+                            false => Value::Const(word),
+                        }),
                         skip: 0,
                         len: count as u8,
                     };
@@ -945,8 +953,58 @@ impl Lifter<'_> {
                 };
                 memory.insert_all(own, lowest, pieces);
             }
-            0x37 | 0x3c | 0x3e => memory.region = Some(region),
+            0x37 => match len.and_then(|len| self.calldata(args[1], len)) {
+                Some(pieces) => memory.insert_all(own, lowest, &pieces),
+                None => memory.region = Some(region),
+            },
+            0x3c | 0x3e => memory.region = Some(region),
             _ => {}
         }
+    }
+
+    /// What a `CALLDATACOPY` of `len` bytes writes. Behind the calldata there are zeros for it as for a `CALLDATALOAD`.
+    fn calldata(&mut self, from: ValueId, len: usize) -> Option<Vec<Piece>> {
+        let is_end = matches!(self.values.get(from), Value::Op { op: 0x36, .. });
+        let first = self.values.as_const(from).and_then(number);
+        // The sum for a second word could be too large, and then it would be 0 again. A copy never starts again.
+        if len > MAX_READ || (len > 32 && first.is_none() && !is_end) {
+            return None;
+        }
+        let mut pieces = Vec::with_capacity(len / 32 + 2);
+        for done in (0..len).step_by(32) {
+            let len = (len - done).min(32) as u8;
+            let value = match first {
+                _ if is_end => self.values.constant([0; 32]),
+                Some(first) => {
+                    let at = self.values.constant(word(first.checked_add(done)?));
+                    self.values.op(0x35, vec![at])
+                }
+                None => self.values.op(0x35, vec![from]),
+            };
+            // Vyper 0.3.0 and 0.3.1 get the selector like this: `calldatacopy(28, 0, 4)`.
+            let known = match self.entry {
+                None if self.values.is_first_word(value) => len.min(4),
+                _ => 0,
+            };
+            if known > 0 {
+                let mut selector = [0; 32];
+                selector[..4].copy_from_slice(&self.values.selector);
+                let value = self.values.constant(selector);
+                pieces.push(Piece {
+                    value,
+                    skip: 0,
+                    len: known,
+                });
+            }
+            if len > known {
+                pieces.push(Piece {
+                    value,
+                    skip: known,
+                    len: len - known,
+                });
+            }
+        }
+        self.work += pieces.len();
+        Some(pieces)
     }
 }
