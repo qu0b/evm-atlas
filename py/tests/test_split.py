@@ -354,6 +354,18 @@ print(json.dumps({"errors": errors, "contracts": contracts}))""",
         assert compile_rate.compile_skeleton(str(solc), source).error == error
 
 
+def test_a_skeleton_without_an_end_is_a_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(compile_rate, "_EMIT_TIMEOUT_SECONDS", 1.0)
+    hangs = "import sys, time\nif int(sys.argv[3], 16) == 2: time.sleep(60)\n" + FAKE_EMIT
+    engine = write_exe(tmp_path / "engine", hangs)
+    solc = str(write_exe(tmp_path / "solc", FAKE_SOLC % "3546"))
+    for n in range(1, 4):
+        add_contract(tmp_path / "dev.db", n)
+    report = compile_rate.measure_compile_rate(tmp_path / "dev.db", engine, solc)
+    assert (report["compiled"], report["contracts"]) == (1, 3)
+    assert report["errors"] == {"EmitTimeout": 1, "EmitFailed": 1}
+
+
 def test_compile_rate_rejects_solc_that_cannot_satisfy_pragma(tmp_path):
     solc = str(write_exe(tmp_path / "solc", FAKE_SOLC % "5333"))
     engine = write_exe(tmp_path / "engine", FAKE_EMIT)

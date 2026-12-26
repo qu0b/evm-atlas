@@ -1,4 +1,4 @@
-"""CPU time and memory that analyzing each contract of a catalog takes, for one engine or two.
+"""CPU time and memory that each contract of a catalog takes, for one engine or two.
 
 Accuracy metrics cannot see an analysis that became slower, and a total hides the few contracts that
 cost a hundred times more than others of their size. Every contract gets a process of its own, so
@@ -24,6 +24,8 @@ from typing import Any
 from .split import decompress_code, is_blind
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
+# What can be measured. `emit` analyzes, too, and then writes the skeleton, without looking up names.
+COMMANDS = {"analyze": ("analyze",), "emit": ("emit", "--no-sigs", "--bytecode")}
 _FLOOR_RUNS = 5
 _SLOWEST = 20
 _MILLISECONDS = 1000
@@ -38,10 +40,15 @@ class Cost:
     failure: str | None = None
 
 
-def measure(cli_bin: Path, code_file: Path, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> Cost:
-    """Analyze the hex code in `code_file` and return what the whole process used."""
+def measure(
+    cli_bin: Path,
+    code_file: Path,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    command: str = "analyze",
+) -> Cost:
+    """Run `command` on the hex code in `code_file` and return what the whole process used."""
     process = subprocess.Popen(
-        [str(cli_bin), "analyze", f"@{code_file}"],
+        [str(cli_bin), *COMMANDS[command], f"@{code_file}"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -95,6 +102,7 @@ def measure_costs(
     *,
     jobs: int = 4,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    command: str = "analyze",
 ) -> dict[str, Any]:
     """Measure `cli_bin`, and `baseline` if given, on every contract of a catalog.
 
@@ -118,9 +126,9 @@ def measure_costs(
         stop.write_text("0x00")
         floors = {}
         for name, path in engines.items():
-            runs = [measure(path, stop, timeout) for _ in range(_FLOOR_RUNS)]
+            runs = [measure(path, stop, timeout, command) for _ in range(_FLOOR_RUNS)]
             if any(run.failure for run in runs):
-                raise ValueError(f"{path} cannot analyze a single STOP")
+                raise ValueError(f"{path} cannot {command} a single STOP")
             floors[name] = min(run.cpu_ms for run in runs)
 
         def measure_row(numbered: tuple[int, tuple[str, int, bytes]]) -> dict[str, Cost]:
@@ -129,7 +137,7 @@ def measure_costs(
             code_file.write_text("0x" + decompress_code(blob).hex())
             costs = {}
             for name, path in engines.items():
-                cost = measure(path, code_file, timeout)
+                cost = measure(path, code_file, timeout, command)
                 cpu = max(0.0, cost.cpu_ms - floors[name])
                 costs[name] = Cost(cpu, cost.peak_mb, cost.failure)
             code_file.unlink()
@@ -138,7 +146,7 @@ def measure_costs(
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             measured = list(pool.map(measure_row, enumerate(rows)))
 
-    report: dict[str, Any] = {"contracts": len(rows)}
+    report: dict[str, Any] = {"command": command, "contracts": len(rows)}
     for name in engines:
         report[name] = summarize_costs([costs[name] for costs in measured], blind=blind)
     if baseline and report["baseline"]["cpu_s"]:

@@ -9,7 +9,7 @@ import pytest
 from test_flow_truth import SOLC, A, B, catalog, frame
 from test_split import write_exe
 
-from evm_atlas import behavior_truth, cli
+from evm_atlas import behavior_truth, cli, compile_rate
 from evm_atlas.behavior_truth import (
     Execution,
     Outcome,
@@ -309,6 +309,19 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         "data": first[0]["data"],
     }
     assert first[0]["data"][10:] == second[0]["data"][10:] == "00" * 32
+
+
+@pytest.mark.parametrize(
+    "engine, outcome", [("time.sleep(60)", "EmitTimeout"), ("raise SystemExit(1)", "EmitFailed")]
+)
+def test_a_contract_without_a_skeleton_is_named(tmp_path, monkeypatch, engine, outcome):
+    db = tmp_path / "active.db"
+    catalog(db, [(B, b"\x02", 5)])
+    monkeypatch.setattr(compile_rate, "_EMIT_TIMEOUT_SECONDS", 1.0)
+    engine = write_exe(tmp_path / "evm-atlas", f"import time\n{engine}")
+    report = evaluate_behavior(db, engine, Node({5: [frame(to=B, data=SEL)]}, {}))
+    assert (report["contracts"], report["failed"]) == (1, 1)
+    assert report["not_compiled"] == {keccak_hex(b"\x02"): outcome}
 
 
 def test_a_contract_that_calls_itself_keeps_its_code(tmp_path):

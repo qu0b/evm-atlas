@@ -28,7 +28,7 @@ from typing import Any, NamedTuple
 from .abi_calls import MAX_TOGETHER, TOTAL_GAS, driver, is_address, make_calls, spoil, words_in
 from .activity_truth import CALLS, embedded_compiler, frames
 from .call_truth import Shape, shape
-from .compile_rate import Compiled, compile_skeleton, emit
+from .compile_rate import Compiled, EmitError, compile_skeleton, emit
 from .eval_loop import VIA_IR_SQL, as_hashed, compiler_stratum
 from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
@@ -583,10 +583,11 @@ def evaluate_behavior(
     names = nullcontext() if no_sigs else Lock()
 
     def compiled(codehash: str) -> Compiled:
-        with names:
-            source = emit(cli_bin, db_path, codehash, no_sigs)
-        if source is None:
-            return Compiled("EmitFailed")
+        try:
+            with names:
+                source = emit(cli_bin, db_path, codehash, no_sigs)
+        except EmitError as error:
+            return Compiled(str(error))
         blocks = [call.block for seen in calls[codehash].values() for call in seen]
         first = min(blocks or [block or 1])
         version = evm_version(first - 1)  # the state is that of the block before

@@ -11,14 +11,20 @@ from evm_atlas.cost import Cost, measure, measure_costs, summarize_costs
 from evm_atlas.split import mark_split
 
 SLOW, CRASH, HANG = b"\x01" * 40, b"\x02" * 40, b"\x03" * 40
-# Reads `analyze @file` and behaves as the first byte of the code says.
+HANG_IN_EMIT = b"\x04" * 40
+# Reads `analyze @file` or `emit --no-sigs --bytecode @file` and behaves as the first byte of the code says.
 ENGINE = """#!/bin/sh
-[ "$1" = analyze ] || exit 9
-code=$(cat "${2#@}")
+case "$1" in
+  analyze) file=$2 ;;
+  emit) [ "$2 $3" = "--no-sigs --bytecode" ] || exit 9; file=$4 ;;
+  *) exit 9 ;;
+esac
+code=$(cat "${file#@}")
 case "$code" in
   0x01*) i=0; while [ $i -lt SPIN ]; do i=$((i+1)); done ;;
   0x02*) kill -SEGV $$ ;;
   0x03*) exec sleep 60 ;;
+  0x04*) [ "$1" = analyze ] || exec sleep 60 ;;
 esac
 """
 
@@ -94,10 +100,20 @@ def test_compares_two_engines_and_names_the_slowest_contract(tmp_path, monkeypat
     assert report["failures"] == {"engine": crash, "baseline": crash}
 
 
+def test_a_skeleton_without_an_end_shows_when_emit_is_measured(tmp_path, monkeypatch, capsys):
+    db = catalog(tmp_path, [b"\x00", HANG_IN_EMIT])
+    monkeypatch.setenv("EVM_ATLAS_BIN", str(engine(tmp_path)))
+    for command, failures in (("analyze", {}), ("emit", {f"0x{1:064x}": "timeout"})):
+        args = ["cost-eval", "--db", str(db), "--command", command, "--timeout", "2"]
+        assert cli.main(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert (report["command"], report["failures"]) == (command, {"engine": failures})
+
+
 def test_holdout_reports_aggregates_only(tmp_path):
     db = catalog(tmp_path, [b"\x00", SLOW, CRASH], "holdout")
     report = measure_costs(db, engine(tmp_path))
-    assert set(report) == {"contracts", "engine", "blind"}
+    assert set(report) == {"command", "contracts", "engine", "blind"}
     assert report["engine"]["crashes"] == 1
     assert "0x" not in json.dumps(report)
 

@@ -9,7 +9,7 @@ import pytest
 from test_flow_truth import SOLC, A, B, catalog, frame
 from test_split import write_exe
 
-from evm_atlas import call_truth, cli
+from evm_atlas import call_truth, cli, compile_rate
 from evm_atlas.call_truth import (
     calls_in,
     compare,
@@ -254,3 +254,20 @@ def test_a_holdout_gives_totals_only(tmp_path, monkeypatch, capsys, split):
 def test_a_missing_catalog_is_an_error(tmp_path):
     with pytest.raises(FileNotFoundError):
         evaluate_calls(tmp_path / "none.db", tmp_path / "evm-atlas")
+
+
+def test_contracts_without_a_skeleton_are_counted(tmp_path, monkeypatch):
+    db = tmp_path / "active.db"
+    catalog(db, [(A, b"\x01" + SOLC, 5), (B, b"\x02", 5)])
+    good = frame(data=SEL + words(1).hex(), output="0x" + words(1).hex())
+    trace_calls(db, Node({5: [good, frame(to=B, data=SEL + words(1).hex())]}))
+    monkeypatch.setattr(compile_rate, "_EMIT_TIMEOUT_SECONDS", 1.0)
+    slow = keccak_hex(b"\x02")
+    hangs = f"import sys, time\nif sys.argv[3] == '{slow}': time.sleep(60)"
+    engine = write_exe(tmp_path / "evm-atlas", hangs)
+    skeleton = Compiled(None, [function("unresolved_11223344", ["uint256"], ["uint256"])])
+    monkeypatch.setattr(call_truth, "compile_skeleton", lambda *_, **__: skeleton)
+    report = evaluate_calls(db, engine, no_sigs=True)
+    assert (report["contracts"], report["failed"]) == (2, 1)
+    # As with calls that a proxy forwards, only functions that a skeleton declares are compared.
+    assert (report["parameters"]["seen"], report["parameters"]["fit"]) == (1, 1)

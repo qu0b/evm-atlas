@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .activity_truth import CALLS, embedded_compiler, frames
-from .compile_rate import compile_skeleton, emit
+from .compile_rate import EmitError, compile_skeleton, emit
 from .rpc import ArchiveRpcClient
 from .skeleton_abi import declared_types, elementary_type
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
@@ -282,8 +282,11 @@ def evaluate_calls(
         conn.close()
 
     def compiled(codehash: str) -> Any:
-        source = emit(cli_bin, db_path, codehash, no_sigs)
-        return None if source is None else compile_skeleton(solc, source, outputs=("abi",)).abi
+        try:
+            source = emit(cli_bin, db_path, codehash, no_sigs)
+        except EmitError:
+            return None
+        return compile_skeleton(solc, source, outputs=("abi",)).abi
 
     # Before #338, processes that look names up at the same time lose them.
     with ThreadPoolExecutor(max_workers=jobs if no_sigs else 1) as pool:

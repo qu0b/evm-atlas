@@ -17,7 +17,7 @@ from .behavior_truth import evaluate_behavior
 from .call_truth import evaluate_calls, trace_calls
 from .code_truth import OPERATIONS
 from .compile_rate import measure_compile_rate
-from .cost import DEFAULT_TIMEOUT_SECONDS, measure_costs
+from .cost import COMMANDS, DEFAULT_TIMEOUT_SECONDS, measure_costs
 from .dispatch_truth import evaluate_dispatch
 from .eval_loop import evaluate_store, fresh_catalog
 from .flow_truth import evaluate_flow, find_scorer, trace_flow
@@ -252,6 +252,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cost.add_argument("--jobs", type=int, default=4)
     p_cost.add_argument(
         "--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS, help="Seconds per contract"
+    )
+    p_cost.add_argument(
+        "--command", choices=COMMANDS, default="analyze", help="`emit` also writes the skeleton"
     )
 
     p_generate = sub.add_parser(
@@ -670,7 +673,12 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.cmd == "cost-eval":
         report = measure_costs(
-            args.db, find_rust_cli(), args.baseline, jobs=args.jobs, timeout=args.timeout
+            args.db,
+            find_rust_cli(),
+            args.baseline,
+            jobs=args.jobs,
+            timeout=args.timeout,
+            command=args.command,
         )
         print(json.dumps(report, indent=2))
         return 0

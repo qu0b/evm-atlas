@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 from collections import Counter
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,8 @@ from .skeleton_storage import (
 from .split import MIN_BLIND_STRATUM, blind_strata, decompress_code, is_blind
 
 _SOLC_TIMEOUT_SECONDS = 180
+# Real contracts take up to a second. A walk without an end also fills the memory until it is stopped.
+_EMIT_TIMEOUT_SECONDS = 30.0
 # The emitter says so in the header of a skeleton that the legacy code generator cannot compile.
 _NEEDS_VIA_IR = "// Compile with `solc --via-ir`"
 _MAX_DIFFERENCES = 30
@@ -42,6 +44,10 @@ class Compiled:
     storage_layout: Any = None
     runtime: bytes = b""
     ast: Any = None
+
+
+class EmitError(Exception):
+    """There is no skeleton to score. The text is the outcome, like `Compiled.error`."""
 
 
 def needs_via_ir(source: str) -> bool:
@@ -111,12 +117,20 @@ def compile_skeleton(
     )
 
 
-def emit(cli_bin: Path, db_path: Path, codehash: str, no_sigs: bool) -> str | None:
+def emit(cli_bin: Path, db_path: Path, codehash: str, no_sigs: bool) -> str:
+    """Return the skeleton of a stored contract, or raise `EmitError`."""
     command = [str(cli_bin), "emit", "--codehash", codehash, "--db", str(db_path)]
     if no_sigs:
         command.append("--no-sigs")
-    result = subprocess.run(command, capture_output=True, text=True)
-    return result.stdout if result.returncode == 0 else None
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, timeout=_EMIT_TIMEOUT_SECONDS
+        )
+    except subprocess.TimeoutExpired:
+        raise EmitError("EmitTimeout") from None
+    if result.returncode != 0:
+        raise EmitError("EmitFailed")
+    return result.stdout
 
 
 def measure_compile_rate(
@@ -145,13 +159,17 @@ def measure_compile_rate(
 
     # `sigs.redb` is exclusively locked and contention silently loses names, so emit serially.
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        pending = []
+        pending: list[Compiled | Future[Compiled]] = []
         via_ir = 0
         for row in rows:
-            source = emit(cli_bin, db_path, row[0], no_sigs)
-            via_ir += source is not None and needs_via_ir(source)
-            pending.append(None if source is None else pool.submit(compile_skeleton, solc, source))
-        skeletons = [Compiled("EmitFailed") if job is None else job.result() for job in pending]
+            try:
+                source = emit(cli_bin, db_path, row[0], no_sigs)
+            except EmitError as error:
+                pending.append(Compiled(str(error)))
+                continue
+            via_ir += needs_via_ir(source)
+            pending.append(pool.submit(compile_skeleton, solc, source))
+        skeletons = [job if isinstance(job, Compiled) else job.result() for job in pending]
     outcomes = [skeleton.error for skeleton in skeletons]
 
     if _PRAGMA_MISMATCH in outcomes:

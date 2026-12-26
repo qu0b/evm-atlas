@@ -209,6 +209,10 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   on 500 bytes of code as on 24,000, and hardly shows in a total. `max_peak_mb` is never less than what
   Python itself uses. `EVM_ATLAS_BIN` selects the engine; there is no `--fresh`, because stored analyses
   are not used.
+  - `--command emit` measures the analysis and the skeleton together, without names. Run it, too, when the
+    emitter changes: an endless loop there does not show in `analyze`.
+- Scores that need skeletons give up on `emit` after 30 seconds. `compile-rate` counts it as `EmitTimeout`,
+  `behavior-eval` and `call-eval` as `failed`. Look at such a contract with `cost-eval --command emit`.
 - Strata are compiler family, minor version, and pipeline (`solidity 0.8` vs `solidity 0.8 via-ir`).
 
 On a holdout these commands omit per-contract output and pool strata smaller than five contracts,
