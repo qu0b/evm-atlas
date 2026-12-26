@@ -29,7 +29,7 @@ from .abi_calls import MAX_TOGETHER, TOTAL_GAS, driver, is_address, make_calls, 
 from .activity_truth import CALLS, embedded_compiler, frames
 from .call_truth import Shape, shape
 from .compile_rate import Compiled, EmitError, compile_skeleton, emit
-from .eval_loop import VIA_IR_SQL, as_hashed, compiler_stratum
+from .eval_loop import VIA_IR_SQL, as_hashed, compiler_stratum, normalize_abi_mutability
 from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
@@ -426,6 +426,12 @@ def observe_executions(
     }
 
 
+def payable_functions(abi: Any) -> set[str]:
+    """Return the selectors of the functions that an ABI declares `payable`."""
+    entries = [item for item in abi if normalize_abi_mutability(item) == "payable"]
+    return set(declared_types(entries))
+
+
 def calls_from_abi(
     rpc: ArchiveRpcClient, contracts: dict[str, tuple[str, Any, bytes]], block: int
 ) -> dict[str, dict[str, list[Execution]]]:
@@ -458,7 +464,8 @@ def calls_from_abi(
                 calls = make_calls(selector, inputs, words, codehash)
             except ValueError:  # ABIs of libraries have types like `Set.Data storage`
                 continue
-            # Functions of a library accept ether, but none can be declared `payable`.
+            # Functions of a library accept ether, but none can be declared `payable`. Others that do,
+            # such as those of libraries built with via-IR, show it when they are called.
             made[selector] = [
                 Execution(block, address, sender, value, data)
                 for value, data in calls
@@ -636,6 +643,11 @@ def evaluate_behavior(
         if not made_up:
             return [(call, replay(rpc, call, code, other, own)) for call in seen], {}
         pairs = replay_together(rpc, seen, code, other, own)
+        if any(call.value and pair and pair[0].succeeded for call, pair in pairs):
+            # Without `payable` no declaration accepts ether, but functions of any library do.
+            if selector not in payable_functions(known[codehash][1]):
+                seen = [call for call in seen if not call.value]
+                pairs = replay_together(rpc, seen, code, other, own)
         members = [shape(param) for param in declared_types(known[codehash][1])[selector][0][1]]
         if body.has_condition:
             pairs += replay_steered(rpc, seen, members, code, other, own)

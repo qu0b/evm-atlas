@@ -167,6 +167,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     the verified ABI, on the state of one recent block (`--block` repeats an earlier run). This covers old
     contracts and Vyper, which real traffic hardly touches. Owners and tokens that the contract names in its
     own getters are callers and arguments. One call has data behind its arguments, and one sends ether.
+    If the original code accepts the ether although the ABI does not say `payable`, as functions of
+    libraries do, the calls are repeated without it: no declaration can match that.
   - Calls that only return zeros are repeated with something in the empty slots that the original code read,
     the same for both codes. Without this, nearly every mapping getter looks right, whatever it reads.
     `stored` in `failures` lists the slots that differ from the chain.

@@ -500,6 +500,45 @@ def test_a_library_is_not_sent_ether():
     assert values[1] == [*values[0], 1] and set(values[0]) == {0}
 
 
+class Ether(Node):
+    """The code `0x01` accepts ether, and `0xaa` does not."""
+
+    def __init__(self, accepts):
+        super().__init__({})
+        self.accepts = accepts
+
+    def run(self, method, params):
+        overrides = params[2]["stateOverrides"]
+        code = overrides[A]["code"]
+        made = run_driver(bytes.fromhex(overrides[params[0]["to"]]["code"][2:]), 1, 1)
+        refused = ("0x", {"error": "execution reverted"})
+        return together(
+            *(refused if value and code not in self.accepts else (WORD, {}) for _, value, _ in made)
+        )
+
+
+@pytest.mark.parametrize(
+    ("mutability", "accepts", "verdict"),
+    [
+        ("view", ["0x01"], "same"),  # a library, which no declaration can match
+        ("payable", ["0x01"], "wrong"),
+        ("view", ["0xaa"], "wrong"),
+        ("view", [], "same"),
+        ("payable", ["0x01", "0xaa"], "same"),
+    ],
+)
+def test_ether_only_counts_if_a_declaration_can_accept_it(
+    tmp_path, monkeypatch, mutability, accepts, verdict
+):
+    entry = {**ENTRIES["owner"], "stateMutability": mutability}
+    db = verified_catalog(tmp_path / "verified.db", [(b"\x01", [entry], "0.8.28")])
+    skeleton = Compiled(None, runtime=b"\xaa", ast=tree(function("owner", SELECTORS["owner"], 1)))
+    monkeypatch.setattr(behavior_truth, "emit", lambda *_: "source")
+    monkeypatch.setattr(behavior_truth, "compile_skeleton", lambda *_: skeleton)
+    report = behavior_truth.evaluate_behavior(db, tmp_path / "evm-atlas", Ether(accepts))
+    assert (report["functions"], report[verdict]) == (1, 1)
+
+
 def test_few_contracts_are_spread_over_all_compilers():
     strata = {f"{at:02}": "common" for at in range(8)} | {"08": "rare", "09": "rare"}
     assert behavior_truth.choose_evenly(strata, 4) == ["00", "08", "01", "09"]
