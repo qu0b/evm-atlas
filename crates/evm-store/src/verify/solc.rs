@@ -9,6 +9,7 @@ use super::compiler::{
     resolve_compiler, run_and_read, run_standard_json, solar_version, validate_source_path,
     wanted_contract,
 };
+use super::solc_before_json::is_before;
 use super::{ImmutableRange, SubmissionBundle, matches_bytecode, solc_before_json, used_settings};
 use anyhow::{Context, Result, bail};
 use evm_re::metadata::{ContractMetadata, find_all_metadata, parse_metadata};
@@ -192,6 +193,9 @@ fn compile(submission: &SubmissionBundle, solc: &Path, limits: Limits) -> Result
     )
 }
 
+/// The first version whose metadata names only the files that the contract uses, not all of the input.
+const FIRST_WITH_USED_SOURCES: [u64; 3] = [0, 4, 14];
+
 /// Bytes of the hash in the metadata. IPFS puts two bytes before it that say which hash it is.
 const DIGEST_LEN: usize = 32;
 const IPFS_PREFIX: &str = "0x1220";
@@ -314,12 +318,12 @@ pub(super) fn read_solc_output(
             (!object.is_empty()).then_some((contract, artifact, object))
         })
         .collect();
-    let (artifact, object) = match candidates.as_slice() {
+    let (contract, artifact, object) = match candidates.as_slice() {
         [] => bail!(
             "solc produced no non-empty deployedBytecode.object (contract_name={:?})",
             submission.contract_name
         ),
-        [(_, artifact, object)] => (*artifact, *object),
+        [(contract, artifact, object)] => (contract, *artifact, *object),
         many => {
             let names: Vec<&str> = many.iter().map(|(name, _, _)| name.as_str()).collect();
             bail!(
@@ -344,9 +348,19 @@ pub(super) fn read_solc_output(
     }
 
     let (runtime, open_ranges) = read_runtime(&artifact["evm"]["deployedBytecode"], object)?;
+    let file = contract.rsplit_once(':').map(|(file, _)| file);
+    let used = metadata["sources"]
+        .as_object()
+        .filter(|_| !is_before(compiler_version, FIRST_WITH_USED_SOURCES));
+    let may_be_unused = |name: &&String| match used {
+        Some(used) => !used.contains_key(*name),
+        None => Some(name.as_str()) != file,
+    };
+    let maybe_unused = submission.sources.keys().filter(may_be_unused);
     Ok(CompiledRuntime {
         runtime,
         open_ranges,
+        maybe_unused: maybe_unused.cloned().collect(),
         compiler_version: compiler_version.to_string(),
         embedded_digests: Vec::new(),
         // What looks like metadata at the end of the code is then a constant.

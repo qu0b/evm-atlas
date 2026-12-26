@@ -199,6 +199,7 @@ fn a_constant_that_looks_like_a_source_digest_must_match() {
         open_ranges: vec![],
         compiler_version: "0.4.3".into(),
         without_digest: true,
+        maybe_unused: vec![],
     };
     let report = verify_recompiled(&with_constant(0xbb), &compiled);
     assert!(!is_bytecode_match(&report), "{}", report.reason);
@@ -549,7 +550,9 @@ fn malformed_output_is_an_error_and_never_a_panic() {
 #[cfg(unix)]
 mod with_fake_compiler {
     use super::*;
-    use crate::verify::{Compilers, HostFault, keccak256_hex, verify_submission_with_compiler};
+    use crate::verify::{
+        Compilers, HostFault, NotChecked, keccak256_hex, verify_submission_with_compiler,
+    };
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -627,6 +630,19 @@ mod with_fake_compiler {
             label: None,
         }];
         assert!(verify_submission_with_compiler(&b, &target, &with_vyper()).is_err());
+    }
+
+    /// Vyper does not say which files a contract imports. The stand-in never needs another one.
+    #[test]
+    fn files_that_the_contract_does_not_use_are_found() {
+        for fixture in fixtures_with_immutables() {
+            let (mut b, target) = printing(&fixture, &fixture["output"]);
+            b.sources.insert("Vault.vy".into(), "# no owner".into());
+            let report = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap();
+            assert!(is_bytecode_match(&report));
+            assert_eq!(report.unused_files, ["Vault.vy"]);
+            assert_eq!(report.not_checked, [NotChecked::Constructor]);
+        }
     }
 
     #[test]

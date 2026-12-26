@@ -29,7 +29,7 @@ const STDIN: &str = "<stdin>";
 /// Bytes of an address.
 const ADDRESS_LEN: usize = 20;
 
-fn is_before(version: &str, first: [u64; 3]) -> bool {
+pub(super) fn is_before(version: &str, first: [u64; 3]) -> bool {
     let mut numbers = release(version).split(['.', '-']).map(str::parse::<u64>);
     let mut next = || numbers.next()?.ok();
     matches!((next(), next(), next()), (Some(a), Some(b), Some(c)) if [a, b, c] < first)
