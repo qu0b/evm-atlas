@@ -38,7 +38,16 @@ const FREE_EXPANSION_BYTES: u64 = FREE_BYTES;
 /// own, and 20 random bytes stay 20 bytes: half a million sorted addresses with one code need 23 for
 /// each row. Invented ones that count up need 2, while a rollup keeps about 300 bytes for each. So a
 /// small file would take all memory, also in every later rollup once it is promoted.
+///
+/// What counts is the content as [`promote_segment`] compresses it, see [`Origin`].
 const MIN_ROW_BYTES: u64 = 8;
+
+/// Level of the segments that we write.
+const LEVEL: i32 = 3;
+
+/// How many compressed bytes the encoder may still owe us. It holds back up to one block, 128 KiB of
+/// content, and that is about 800 of the shortest rows, which have 160 bytes.
+const HELD_BACK_BYTES: u64 = 8 << 10;
 
 /// How much compressed data may be read before its content appears, beyond twice the content so
 /// far. A skippable frame has up to 4 GiB without content, which need no space in a sparse file.
@@ -193,6 +202,39 @@ impl Read for HashingReader {
     }
 }
 
+/// Counts what is written to it.
+struct Length(u64);
+
+impl Write for Length {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_row_bytes(row_count: u64, compressed: u64) -> Result<()> {
+    ensure!(
+        MIN_ROW_BYTES * row_count <= compressed,
+        "rows take less than {MIN_ROW_BYTES} compressed bytes each, too few for an address or a \
+         codehash of their own"
+    );
+    Ok(())
+}
+
+/// Who compressed a segment, which decides how its rows are measured against [`MIN_ROW_BYTES`].
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    /// Anyone. The file can be padded with skippable frames or empty blocks, which cost nothing as
+    /// holes in a sparse file. So its content is compressed again, which takes as long as the rest.
+    Unverified,
+    /// We did, or the operator vouches for it. All of its bytes hold content.
+    Trusted,
+}
+
 enum Content {
     Plain(File),
     Zstd(zstd::stream::read::Decoder<'static, BufReader<HashingReader>>),
@@ -233,15 +275,30 @@ pub(crate) fn check_name(path: &Path, sha256: &str) -> Result<()> {
     Ok(())
 }
 
+/// Check a segment that anyone may have written, and describe the file. Accepts nothing that
+/// [`promote_segment`] refuses for its compression.
+pub(crate) fn verify_segment(path: &Path, kind: SegmentKind) -> Result<SegmentManifestEntry> {
+    read_named_segment(path, kind, Origin::Unverified, |_| {})
+}
+
 /// Check every row of a segment, pass it to `visit`, and describe the file. If this fails, what
 /// `visit` got must not be used: whether the file is damaged is only known at its end.
 pub(crate) fn read_segment(
     path: &Path,
     kind: SegmentKind,
+    visit: impl FnMut(Row),
+) -> Result<SegmentManifestEntry> {
+    read_named_segment(path, kind, Origin::Trusted, visit)
+}
+
+fn read_named_segment(
+    path: &Path,
+    kind: SegmentKind,
+    origin: Origin,
     mut visit: impl FnMut(Row),
 ) -> Result<SegmentManifestEntry> {
     let file = File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let entry = read_open_segment(file, is_compressed(path), path, kind, |row| {
+    let entry = read_open_segment(file, is_compressed(path), origin, path, kind, |row| {
         visit(row);
         Ok(())
     })?;
@@ -253,6 +310,7 @@ pub(crate) fn read_segment(
 fn read_open_segment(
     file: File,
     compressed: bool,
+    origin: Origin,
     shown: &Path,
     kind: SegmentKind,
     mut visit: impl FnMut(Row) -> Result<()>,
@@ -270,6 +328,10 @@ fn read_open_segment(
             Content::Plain(file)
         },
     );
+
+    let mut compressed_again = (compressed && origin == Origin::Unverified)
+        .then(|| zstd::stream::write::Encoder::new(Length(0), LEVEL))
+        .transpose()?;
 
     let mut hash = Sha256::new();
     let mut row_count = 0;
@@ -293,15 +355,19 @@ fn read_open_segment(
             at()
         );
         hash.update(&line);
+        let mut read = None;
         if let Content::Zstd(decoder) = content.get_mut() {
             let reader = decoder.get_mut().get_mut();
             reader.limit = FREE_OVERHEAD_BYTES + 2 * hash.len();
-            let read = reader.hash.len();
+            let read = *read.insert(reader.hash.len());
             ensure!(
                 hash.len() <= FREE_EXPANSION_BYTES + MAX_EXPANSION.saturating_mul(read),
                 "compressed segment expands more than {MAX_EXPANSION} times at {}",
                 at()
             );
+        }
+        if let Some(encoder) = &mut compressed_again {
+            encoder.write_all(&line)?;
         }
         let text = line.trim_ascii();
         if text.is_empty() {
@@ -321,16 +387,20 @@ fn read_open_segment(
             max_block = Some(max_block.map_or(b, |m| m.max(b)));
         }
         row_count += 1;
-        if let Content::Zstd(decoder) = content.get_ref() {
-            let read = decoder.get_ref().get_ref().hash.len();
-            ensure!(
-                MIN_ROW_BYTES * row_count <= read,
-                "rows take less than {MIN_ROW_BYTES} compressed bytes each, too few for an address \
-                 or a codehash of their own, at {}",
-                at()
-            );
+        let so_far = match &compressed_again {
+            Some(encoder) => Some(encoder.get_ref().0 + HELD_BACK_BYTES),
+            None => read,
+        };
+        if let Some(so_far) = so_far {
+            check_row_bytes(row_count, so_far)
+                .with_context(|| format!("refused rows up to {}", at()))?;
         }
         visit(row).with_context(|| format!("refused row at {}", at()))?;
+    }
+
+    if let Some(encoder) = compressed_again {
+        check_row_bytes(row_count, encoder.finish()?.0)
+            .with_context(|| format!("refused rows of {}", shown.display()))?;
     }
 
     let uncompressed_bytes = hash.len();
@@ -460,7 +530,7 @@ pub(crate) fn write_segment<T: Serialize>(
     let dir = if by_hash { path } else { parent_dir(path) };
     let (temp, mut file) = TempFile::create(dir)?;
     if compressed {
-        let mut encoder = zstd::stream::write::Encoder::new(&mut file, 3)?;
+        let mut encoder = zstd::stream::write::Encoder::new(&mut file, LEVEL)?;
         write_rows(&mut encoder, rows)?;
         encoder.finish()?;
     } else {
@@ -508,8 +578,14 @@ pub(crate) fn promote_segment(
     confirm: impl FnMut(Row) -> Result<()>,
 ) -> Result<Result<SegmentManifestEntry>> {
     let checked = open_staged(staging, staged).and_then(|file| {
-        let same_file = file.try_clone()?;
-        let entry = read_open_segment(same_file, is_compressed(staged), staged, kind, |_| Ok(()))?;
+        let entry = read_open_segment(
+            file.try_clone()?,
+            is_compressed(staged),
+            Origin::Unverified,
+            staged,
+            kind,
+            |_| Ok(()),
+        )?;
         check_name(staged, &entry.sha256)?;
         Ok((file, entry))
     });
@@ -529,7 +605,7 @@ pub(crate) fn promote_segment(
         error: None,
     };
     let (temp, mut copy) = TempFile::create(dest_dir)?;
-    zstd::stream::copy_encode(&mut source, &mut copy, 3)
+    zstd::stream::copy_encode(&mut source, &mut copy, LEVEL)
         .with_context(|| format!("failed to copy {}", staged.display()))?;
     if let Some(err) = source.error {
         return Ok(Err(err).with_context(|| format!("failed to read {}", staged.display())));
@@ -546,7 +622,8 @@ fn finish_segment(
     by_hash_in: Option<&Path>,
     visit: impl FnMut(Row) -> Result<()>,
 ) -> Result<SegmentManifestEntry> {
-    let mut entry = read_open_segment(File::open(&temp.0)?, compressed, shown, kind, visit)?;
+    let file = File::open(&temp.0)?;
+    let mut entry = read_open_segment(file, compressed, Origin::Trusted, shown, kind, visit)?;
     if let Some(dir) = by_hash_in {
         let path = dir.join(format!("{}.ndjson.zst", entry.sha256));
         entry.path = path.to_string_lossy().into_owned();
