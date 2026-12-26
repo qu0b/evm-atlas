@@ -16,27 +16,37 @@
 //!
 //! Unknown addresses may alias, so an unresolved write in between drops the candidate. Two facts
 //! about compiler output are assumed instead of proven: `mload(0x40)` is a heap pointer at or above
-//! `0x80`, and advancing a pointer by an unknown length does not wrap around.
+//! `0x80` in a contract that stores the start of a heap there, and advancing a pointer by an unknown length
+//! does not wrap around. The length may have been computed as a negative number, though: `index - 32` is at least -32,
+//! and nothing is known about `0 - index` and `not(index)`, which move a pointer back.
 
-use crate::cfa::{EntryConstants, EntryState, Word, fold_binary, fold_unary, private_memory};
+use crate::cfa::{ContractFacts, EntryState, Word, fold_binary, fold_unary, returns_data};
 use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 /// Blocks followed from one starting block.
 const MAX_TRACE_BLOCKS: usize = 64;
 /// Instructions stepped per contract over all traces.
 const MAX_TRACE_INSNS: usize = 500_000;
+/// Unknown words in one trace. One instruction can take seven that nothing is known about, and all are kept until
+/// the trace ends.
+const MAX_TRACE_SYMBOLS: usize = 1 << 19;
 /// Remembered memory accesses per path; forgetting the oldest only loses recall.
 const MAX_LOG: usize = 48;
 const MAX_STACK: usize = 128;
 /// Pointer offsets beyond this are not address arithmetic.
 const MAX_OFFSET: i64 = 1 << 32;
 const FREE_POINTER_SLOT: u64 = 0x40;
-/// solc reserves `[0, 0x80)` for scratch space, the free pointer, and the zero slot.
-const HEAP_START: u64 = 0x80;
+/// solc reserves `[0, 0x80)` for scratch space, the free pointer, and the zero slot. Before 0.4.22 there was no
+/// zero slot, and the heap began there.
+const RESERVED_MEMORY: u64 = 0x80;
+const FIRST_HEAP_START: u64 = 0x60;
+/// Old Vyper stores limits of its types in the same place, which are much larger.
+const MAX_HEAP_START: u64 = 0xffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Val {
@@ -57,12 +67,12 @@ struct Choice {
     words: [Word; 2],
 }
 
-/// An unknown word, bounded from below by `symbol >= root + floor` and `symbol >= min`.
+/// An unknown word, bounded from below by `symbol >= root + floor` and `symbol >= min`, both as signed numbers.
 #[derive(Clone, Copy)]
 struct Symbol {
     root: usize,
     floor: i64,
-    min: u64,
+    min: i64,
     kind: Kind,
 }
 
@@ -72,7 +82,7 @@ enum Kind {
     Word,
     /// Something was stored through it.
     Address,
-    /// Derived from `mload(0x40)`, so at least `HEAP_START`.
+    /// Derived from `mload(0x40)` in a contract with a heap, so not in front of it.
     Heap,
 }
 
@@ -106,13 +116,15 @@ struct Path {
     log: Vec<LogEntry>,
     /// Whether the oldest accesses were forgotten, so that memory known at the start may be stale.
     truncated: bool,
+    /// Whether nothing was called or created before, so that `RETURNDATASIZE` is 0.
+    nothing_returned: bool,
 }
 
 /// Recover the selectors of all errors whose encoding can be followed to a `REVERT`.
 pub(super) fn recover_revert_selectors(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
-    entry: &EntryConstants,
+    facts: &ContractFacts,
 ) -> Vec<String> {
     let mut tracer = Tracer {
         insns,
@@ -120,17 +132,38 @@ pub(super) fn recover_revert_selectors(
         symbols: Vec::new(),
         choices: Vec::new(),
         tests: 0,
-        private_memory: private_memory(insns),
+        private_memory: 0..0,
+        heap_start: heap_start(facts),
         budget: MAX_TRACE_INSNS,
         selectors: BTreeSet::new(),
-        entry_memory: &BTreeMap::new(),
+        entry_memory: BTreeMap::new(),
+        jump_targets: &facts.jump_targets,
+        only_mention: only_mentions(insns, cfg),
     };
-    let unknown = EntryState::default();
-    for &pc in cfg.blocks.keys() {
-        tracer.trace(pc, entry.get(&pc).unwrap_or(&unknown));
+    for constants in &facts.constants {
+        tracer.private_memory = constants.private_memory.clone();
+        tracer.budget = MAX_TRACE_INSNS;
+        for &pc in cfg.blocks.keys() {
+            let known = constants.at_entry.as_ref();
+            tracer.trace(
+                pc,
+                known.map_or_else(EntryState::default, |known| known.at(pc)),
+            );
+        }
     }
     let hex_selector = |s: &[u8; 4]| format!("0x{}", hex::encode(s));
     tracer.selectors.iter().map(hex_selector).collect()
+}
+
+/// Where the heap begins, if the contract has one: the code has to store a constant that can be the start of it
+/// where solc keeps the pointer, `0x60` before 0.4.22 and `0x80` or more since. Vyper has variables there, and
+/// what hand-written code has there is zero at first.
+///
+/// Smaller constants are no evidence against a heap. Hand-written code in Solidity borrows the slot for arguments
+/// of a call and puts the pointer back.
+fn heap_start(facts: &ContractFacts) -> Option<u64> {
+    let mut starts = facts.free_pointers.range(FIRST_HEAP_START..=MAX_HEAP_START);
+    starts.next().map(|&start| start.min(RESERVED_MEMORY))
 }
 
 struct Tracer<'a> {
@@ -140,34 +173,71 @@ struct Tracer<'a> {
     choices: Vec<Choice>,
     /// Number of comparisons seen.
     tests: usize,
-    /// Memory that no address reaches unless it is a literal.
+    /// Memory that is assumed to be out of reach of addresses that are no literals.
     private_memory: Range<u64>,
+    /// Where the memory begins that `mload(0x40)` points to, or `None` if that is a word like any other.
+    heap_start: Option<u64>,
     budget: usize,
     selectors: BTreeSet<[u8; 4]>,
     /// Memory at the start of the current trace, for example variables that via-IR moved there.
-    entry_memory: &'a BTreeMap<u64, Word>,
+    entry_memory: BTreeMap<u64, Word>,
+    /// Where jumps to computed addresses lead over all paths, by block.
+    jump_targets: &'a BTreeMap<usize, BTreeSet<usize>>,
+    /// The block with the only `PUSH` of the address of a block, if nothing falls through to that block.
+    /// `None` if there are several.
+    only_mention: BTreeMap<usize, Option<usize>>,
+}
+
+fn only_mentions(insns: &[Instruction], cfg: &ControlFlowGraph) -> BTreeMap<usize, Option<usize>> {
+    let mut only: BTreeMap<usize, Option<usize>> = BTreeMap::new();
+    for (&at, blk) in &cfg.blocks {
+        for insn in &insns[blk.insn_start..blk.insn_end] {
+            let pushed = insn.imm_as_word32().map(Val::Const);
+            let pushed = pushed.and_then(|v| usize::try_from(as_u64(&v)?).ok());
+            if let Some(to) = pushed.filter(|pc| cfg.valid_jumpdests.contains(pc)) {
+                only.entry(to)
+                    .and_modify(|from| *from = None)
+                    .or_insert(Some(at));
+            }
+        }
+    }
+    // Whoever falls through to a block does not mention it.
+    for blk in cfg.blocks.values() {
+        for edge in blk.edges.iter().filter(|e| {
+            matches!(
+                e.kind,
+                EdgeKind::Fallthrough | EdgeKind::ConditionalJumpFalse
+            )
+        }) {
+            only.insert(edge.target_pc, None);
+        }
+    }
+    only
 }
 
 impl<'a> Tracer<'a> {
-    fn trace(&mut self, start: usize, entry: &'a EntryState) {
+    fn trace(&mut self, start: usize, entry: EntryState) {
         self.symbols.clear();
         self.choices.clear();
-        self.entry_memory = &entry.memory;
+        self.entry_memory = entry.memory;
         let mut seeded = Vec::with_capacity(entry.stack.len() + 16);
-        for word in &entry.stack {
+        for word in entry.stack {
             seeded.push(word.map_or_else(|| self.fresh(), Val::Const));
         }
         let mut visits: BTreeMap<usize, usize> = BTreeMap::new();
         let mut work = vec![(
             start,
-            Path {
+            Rc::new(Path {
                 stack: seeded,
                 log: Vec::new(),
                 truncated: false,
-            },
+                nothing_returned: entry.nothing_returned,
+            }),
         )];
+        // Blocks that only run after the first one did.
+        let mut behind_start = BTreeSet::from([start]);
         for _ in 0..MAX_TRACE_BLOCKS {
-            let Some((pc, mut path)) = work.pop() else {
+            let Some((pc, path)) = work.pop() else {
                 return;
             };
             let Some(blk) = self.cfg.blocks.get(&pc) else {
@@ -178,10 +248,20 @@ impl<'a> Tracer<'a> {
                 return;
             };
             self.budget = left;
+            if self.symbols.len() > MAX_TRACE_SYMBOLS {
+                return;
+            }
             *visits.entry(pc).or_default() += 1;
+            let mut path = Rc::unwrap_or_clone(path);
             let branch = body.iter().fold(None, |_, insn| self.step(&mut path, insn));
             if self.carries_selector(&path) {
-                let mut next = self.successors(blk, branch, path);
+                let mut next = self.successors(blk, branch, path, behind_start.contains(&pc));
+                for &(to, _) in &next {
+                    let from = self.only_mention.get(&to).copied().flatten();
+                    if from.is_some_and(|from| behind_start.contains(&from)) {
+                        behind_start.insert(to);
+                    }
+                }
                 // Least visited first, so that copy loops are left after one round and an encoder
                 // shared by several arguments of one error can be entered again.
                 next.sort_by_key(|(pc, _)| Reverse(visits.get(pc).copied()));
@@ -190,17 +270,20 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    /// `branch` is the `(target, condition)` consumed by the block's final jump.
+    /// `branch` is the `(target, condition)` consumed by the block's final jump. `is_behind_start` tells
+    /// whether `blk` only runs after the block where the trace begins. The successors share one path, because there
+    /// may be thousands of them, and few are followed.
     fn successors(
         &self,
         blk: &BasicBlock,
         branch: Option<(Val, Val)>,
         path: Path,
-    ) -> Vec<(usize, Path)> {
+        is_behind_start: bool,
+    ) -> Vec<(usize, Rc<Path>)> {
         let Some((target, condition)) = branch else {
             // Only a fallthrough block has edges here.
-            let edges = blk.edges.iter();
-            return edges.map(|e| (e.target_pc, path.clone())).collect();
+            let (edges, path) = (blk.edges.iter(), Rc::new(path));
+            return edges.map(|e| (e.target_pc, Rc::clone(&path))).collect();
         };
         let known = |word: Word| Some(word != [0; 32]);
         let (if_false, if_true) = match condition {
@@ -218,7 +301,7 @@ impl<'a> Tracer<'a> {
             {
                 self.assume_all(&mut path, self.choices[i].test, if_true == Some(taken));
             }
-            path
+            Rc::new(path)
         };
         let may_be =
             |taken: bool| if_false.or(Some(taken)) == Some(taken) || if_true == Some(taken);
@@ -229,9 +312,17 @@ impl<'a> Tracer<'a> {
             next.extend(fallthrough.map(|e| (e.target_pc, decided(path.clone(), false))));
         }
         if may_be(true) {
-            let target = as_u64(&target).and_then(|pc| usize::try_from(pc).ok());
-            let target = target.filter(|pc| self.cfg.valid_jumpdests.contains(pc));
-            next.extend(target.map(|pc| (pc, decided(path, true))));
+            if let Val::Const(_) = target {
+                let target = as_u64(&target).and_then(|pc| usize::try_from(pc).ok());
+                let target = target.filter(|pc| self.cfg.valid_jumpdests.contains(pc));
+                next.extend(target.map(|pc| (pc, decided(path, true))));
+            } else if is_behind_start && let Some(targets) = self.jump_targets.get(&blk.start_pc) {
+                // Several callers share the code, so the return address is unknown, but every target has run the
+                // start of the trace. That is not so elsewhere: the end of a function may be shared with
+                // functions that never ran this start.
+                let path = decided(path, true);
+                next.extend(targets.iter().map(|&pc| (pc, Rc::clone(&path))));
+            }
         }
         next
     }
@@ -246,6 +337,7 @@ impl<'a> Tracer<'a> {
                     .map_or_else(|| self.fresh(), Val::Const);
                 path.push(word);
             }
+            0x3d if path.nothing_returned => path.push(constant(0)),
             0x80..=0x8f => {
                 let top = self.require(path, usize::from(op - 0x80) + 1);
                 path.push(path.stack[top - usize::from(op - 0x80)]);
@@ -301,6 +393,7 @@ impl<'a> Tracer<'a> {
                 if let Some((at, len)) = written {
                     path.record(at, as_u64(&len), Access::Write(None));
                 }
+                path.nothing_returned &= !returns_data(op);
                 let folded = match (inputs, args[0], args[1]) {
                     (1, a, _) => self.fold(&[a], |w| fold_unary(op, &w[0])),
                     (2, a, b) => self.fold(&[a, b], |w| fold_binary(op, &w[0], &w[1])),
@@ -308,7 +401,10 @@ impl<'a> Tracer<'a> {
                 };
                 for _ in 0..insn.opcode.outputs {
                     let value = folded.or_else(|| self.comparison(op));
-                    let value = value.unwrap_or_else(|| self.fresh());
+                    let value = value.unwrap_or_else(|| match op {
+                        0x19 => self.negative(),
+                        _ => self.fresh(),
+                    });
                     path.push(value);
                 }
             }
@@ -317,7 +413,8 @@ impl<'a> Tracer<'a> {
     }
 
     fn record_revert(&mut self, path: &Path, at: Val, len: Val) {
-        if self.min(len) < 4 {
+        // Nobody can pay for the memory of a longer one.
+        if !(4..=MAX_OFFSET).contains(&self.min(len)) {
             return;
         }
         let stored = self.lookup(path, at, 4);
@@ -432,11 +529,16 @@ impl<'a> Tracer<'a> {
         self.root(Kind::Word, 0)
     }
 
-    fn root(&mut self, kind: Kind, min: u64) -> Val {
+    /// What a negation leaves of an unknown word.
+    fn negative(&mut self) -> Val {
+        self.root(Kind::Word, i64::MIN)
+    }
+
+    fn root(&mut self, kind: Kind, min: i64) -> Val {
         self.symbol(self.symbols.len(), 0, min, kind)
     }
 
-    fn symbol(&mut self, root: usize, floor: i64, min: u64, kind: Kind) -> Val {
+    fn symbol(&mut self, root: usize, floor: i64, min: i64, kind: Kind) -> Val {
         self.symbols.push(Symbol {
             root,
             floor,
@@ -462,14 +564,18 @@ impl<'a> Tracer<'a> {
         path.stack.pop().unwrap_or_else(|| self.fresh())
     }
 
-    /// Lower bound of an unsigned word.
-    fn min(&self, v: Val) -> u64 {
+    /// Lower bound of a word as a signed number.
+    fn min(&self, v: Val) -> i64 {
+        let of_word = |word: &Word| {
+            let beyond = if word[0] < 0x80 { i64::MAX } else { i64::MIN };
+            as_offset(word).unwrap_or(beyond)
+        };
         match v {
-            Val::Const(_) => as_u64(&v).unwrap_or(u64::MAX),
-            Val::Sym { id, off } => self.symbols[id].min.saturating_add_signed(off),
+            Val::Const(word) => of_word(&word),
+            Val::Sym { id, off } => self.symbols[id].min.saturating_add(off),
             Val::Choice(i) => {
-                let words = self.choices[i].words.map(|w| as_u64(&Val::Const(w)));
-                words[0].min(words[1]).unwrap_or(0)
+                let [a, b] = &self.choices[i].words;
+                of_word(a).min(of_word(b))
             }
         }
     }
@@ -498,8 +604,8 @@ impl<'a> Tracer<'a> {
                     Ordering::Equal => return self.root(Kind::Word, min),
                 };
                 let (root, floor) = self.floor(id, off);
-                let advance = i64::try_from(self.min(index)).unwrap_or(MAX_OFFSET);
-                self.symbol(root, floor.saturating_add(advance), min, kind_x.max(kind_y))
+                let floor = floor.saturating_add(self.min(index));
+                self.symbol(root, floor, min, kind_x.max(kind_y))
             }
             _ => self.fresh(),
         }
@@ -513,15 +619,15 @@ impl<'a> Tracer<'a> {
             (Val::Sym { id, off }, Val::Const(c)) => self.shift(id, off, as_offset(&c).map(|c| -c)),
             (Val::Sym { id: x, off: dx }, Val::Sym { id: y, off: dy }) => {
                 let (root, floor) = self.floor(x, dx);
-                let least = |len: i64| u64::try_from(len).unwrap_or(0);
                 if x == y && dx >= dy {
-                    constant(least(dx - dy))
+                    constant(dx.abs_diff(dy))
                 } else if root == y {
-                    self.root(Kind::Word, least(floor.saturating_sub(dy)))
+                    self.root(Kind::Word, floor.saturating_sub(dy))
                 } else {
                     self.fresh()
                 }
             }
+            (Val::Const(word), _) if word == [0; 32] => self.negative(),
             _ => self.fresh(),
         }
     }
@@ -541,7 +647,7 @@ impl<'a> Tracer<'a> {
     }
 
     fn load(&mut self, path: &mut Path, at: Val) -> Val {
-        let free_pointer = as_u64(&at) == Some(FREE_POINTER_SLOT);
+        let free_pointer = self.heap_start.is_some() && as_u64(&at) == Some(FREE_POINTER_SLOT);
         let known = self.lookup(path, at, 32).map(|(value, _)| value);
         let known = known.filter(|value| match *value {
             // A new allocation is measured from its own start, not from the one before.
@@ -637,7 +743,7 @@ impl<'a> Tracer<'a> {
         let ends_by = |limit: u64| end.is_some_and(|end| end <= limit);
         let is_heap = matches!(other, Val::Sym { id, off } if self.is_heap(id, off));
         let is_private = start >= self.private_memory.start && ends_by(self.private_memory.end);
-        is_private || is_heap && ends_by(HEAP_START)
+        is_private || is_heap && self.heap_start.is_some_and(ends_by)
     }
 
     /// Whether any value that could still become an error selector is alive on this path.

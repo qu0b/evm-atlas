@@ -1,11 +1,12 @@
 use super::hash::Seeded;
+use super::hash_end::HashEnd;
 use super::values::{ValueId, Values};
 use super::word::{Word, fold_binary, keccak};
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU32;
-use std::ops::Range as MemoryRange;
+use std::ops::{Range as MemoryRange, RangeInclusive};
 use std::rc::Rc;
 
 /// solc's nested ABI encoders alone put nine return addresses on the stack.
@@ -51,6 +52,9 @@ pub(super) enum AbsVal {
     Top,
 }
 
+/// Length in bytes of the longest table of jumps that is followed. Solar's has five per entry.
+const MAX_JUMP_TABLE: u128 = 4096;
+
 /// Unaligned, so that `AbsVal` is hardly larger than a word and its tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(Rust, packed)]
@@ -60,7 +64,24 @@ pub(super) struct Number(u128);
 pub(super) struct Range {
     low: Number,
     high: Number,
+    /// What it is when the index in it is zero: the slot of the array, if it is the address of an element.
+    /// For `array[index + 1]`, that is less than `low`.
+    start: Number,
     origin: Origin,
+}
+
+/// A number as operand: a [`Range`] or a constant.
+#[derive(Clone, Copy)]
+struct Bounds {
+    low: u128,
+    high: u128,
+    start: u128,
+}
+
+impl Bounds {
+    fn is_constant(self) -> bool {
+        self.low == self.high
+    }
 }
 
 /// Why a number is known to be in a range, from the best evidence for an index to the worst.
@@ -103,9 +124,14 @@ pub(super) enum Layout {
 pub(super) struct HashedRange<'a> {
     pub(super) offset: AbsVal,
     pub(super) len: AbsVal,
-    /// Bytes from the start of the word stored last to the end of the range, if known.
-    pub(super) behind_last_store: &'a dyn Fn() -> Option<i64>,
+    /// Where the range ends, if anything is known about it.
+    pub(super) end: Option<HashEnd>,
+    /// Whether offset and length are literals of this instruction.
+    pub(super) is_literal: &'a dyn Fn() -> bool,
 }
+
+/// The word that was stored last ends the hashed range.
+const WORD_ENDS: HashEnd = HashEnd::Behind(0x20);
 
 /// In which order a compiler hashes the slot of a mapping and the key of an element.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -172,8 +198,8 @@ impl StorageAccess {
                 let is_mapping = matches!(r.layout, Layout::KeyThenSlot | Layout::SlotThenKey);
                 (r.root, is_mapping)
             }
-            // An element of an array in place, which starts at the lowest possible address.
-            AbsVal::Range(r) if r.is_element() => (word_from(r.low.0), false),
+            // An element of an array in place.
+            AbsVal::Range(r) if r.is_element() => (word_from(r.start.0), false),
             _ => (address.as_word32()?, false),
         };
         Some(Self {
@@ -189,7 +215,7 @@ impl Range {
     fn is_element(self) -> bool {
         match self.origin {
             Origin::Checked => true,
-            Origin::Masked => self.low.0 > 0,
+            Origin::Masked => self.start.0 > 0,
             Origin::Varying => false,
         }
     }
@@ -238,13 +264,18 @@ impl AbsVal {
             let shows_order = false;
             return AbsVal::Region(Region { shows_order, ..a });
         }
-        if range && let (Some(a), Some(b)) = (self.range(), other.range()) {
+        if range && let (Some(a), Some(b)) = (self.bounds(), other.bounds()) {
             let origin = |v: Self| match v {
                 AbsVal::Range(r) => r.origin,
                 _ => Origin::Varying,
             };
             let origin = origin(self).max(origin(other));
-            return AbsVal::between(a.0.min(b.0), a.1.max(b.1), origin);
+            return AbsVal::between(
+                a.low.min(b.low),
+                a.high.max(b.high),
+                a.start.min(b.start),
+                origin,
+            );
         }
         let was_constant = |v: Self| v.is_varying() || v.as_word32().is_some();
         if was_constant(self) || was_constant(other) {
@@ -285,9 +316,23 @@ impl AbsVal {
         self.as_word32().is_some() && self.range().is_some()
     }
 
-    fn between(low: u128, high: u128, origin: Origin) -> Self {
-        let (low, high) = (Number(low), Number(high));
-        AbsVal::Range(Range { low, high, origin })
+    fn between(low: u128, high: u128, start: u128, origin: Origin) -> Self {
+        AbsVal::Range(Range {
+            low: Number(low),
+            high: Number(high),
+            start: Number(start),
+            origin,
+        })
+    }
+
+    /// [`Self::range`], and what the number is when the index in it is zero.
+    fn bounds(&self) -> Option<Bounds> {
+        let (low, high) = self.range()?;
+        let start = match self {
+            AbsVal::Range(r) => r.start.0,
+            _ => low,
+        };
+        Some(Bounds { low, high, start })
     }
 
     /// The same number when it is known not to exceed `limit`.
@@ -304,7 +349,8 @@ impl AbsVal {
             } else {
                 Origin::Checked
             };
-            AbsVal::between(low, high, origin)
+            // An index is compared before the slot is added to it, so it counts from zero from here on.
+            AbsVal::between(low, high, 0, origin)
         } else {
             // This branch is never taken.
             self
@@ -320,18 +366,82 @@ impl AbsVal {
             _ => Origin::Checked,
         };
         let origin = origin(a).max(origin(b));
-        let (a, b) = (a.range()?, b.range()?);
+        let (a, b) = (a.bounds()?, b.bounds()?);
         let power = |n: u128| 1u128.checked_shl(u32::try_from(n).ok()?);
+        let apply = |a: u128, b: u128| match op {
+            0x01 => a.checked_add(b),
+            0x02 => a.checked_mul(b),
+            0x04 => a.checked_div(b),
+            0x1b => b.checked_mul(power(a)?),
+            0x1c => Some(b / power(a)?),
+            _ => None,
+        };
         let (low, high) = match op {
-            0x01 => (a.0.checked_add(b.0)?, a.1.checked_add(b.1)?),
-            0x02 => (a.0.checked_mul(b.0)?, a.1.checked_mul(b.1)?),
-            0x1b => (b.0.checked_mul(power(a.0)?)?, b.1.checked_mul(power(a.1)?)?),
             // A larger divisor or shift distance gives a smaller result.
-            0x04 => (a.0.checked_div(b.1)?, a.1.checked_div(b.0)?),
-            0x1c => (b.0 / power(a.1)?, b.1 / power(a.0)?),
+            0x04 => (apply(a.low, b.high)?, apply(a.high, b.low)?),
+            0x1c => (apply(a.high, b.low)?, apply(a.low, b.high)?),
+            _ => (apply(a.low, b.low)?, apply(a.high, b.high)?),
+        };
+        // Addresses of elements are an index times a constant and then plus one. Anything else that is
+        // computed from an index, such as `1 << index`, is another number that counts from zero.
+        let is_linear = match op {
+            0x01 => true,
+            0x02 => a.is_constant() || b.is_constant(),
+            0x04 => b.is_constant(),
+            _ => a.is_constant(),
+        };
+        Some(if is_linear {
+            AbsVal::between(low, high, apply(a.start, b.start)?, origin)
+        } else {
+            AbsVal::between(low, high, 0, origin.max(Origin::Masked))
+        })
+    }
+
+    /// The remainder of a division by a known number.
+    pub(super) fn remainder(self, divisor: Self) -> Option<Self> {
+        let last = divisor.as_word32().and(divisor.range())?.1.checked_sub(1)?;
+        let (high, origin) = match self {
+            AbsVal::Top => (last, Origin::Masked),
+            AbsVal::Varying => (last, Origin::Varying),
+            AbsVal::Range(r) => (last.min(r.high.0), r.origin.max(Origin::Masked)),
             _ => return None,
         };
-        Some(AbsVal::between(low, high, origin))
+        Some(AbsVal::between(0, high, 0, origin))
+    }
+
+    /// `BYTE(index, self)`: one of the bytes of a known word, which compilers use as a small table.
+    pub(super) fn byte_at(self, index: Self) -> Option<Self> {
+        let word = self.as_word32()?;
+        let (AbsVal::Range(r), Some((first, last))) = (index, index.range()) else {
+            return None;
+        };
+        let selected = word
+            .iter()
+            .zip(0..)
+            .filter(|(_, at)| (first..=last).contains(at));
+        // Behind the word are zeros.
+        let zero = (last > 31).then_some(0);
+        let bytes = || {
+            selected
+                .clone()
+                .map(|(&byte, _)| u128::from(byte))
+                .chain(zero)
+        };
+        let origin = r.origin.max(Origin::Masked);
+        Some(AbsVal::between(bytes().min()?, bytes().max()?, 0, origin))
+    }
+
+    /// The addresses in a table of jumps that this number was computed to choose from. Return addresses
+    /// that were joined also form a range, but do not lead to what lies between them.
+    pub(super) fn jump_table(&self) -> Option<RangeInclusive<usize>> {
+        let AbsVal::Range(r) = self else {
+            return None;
+        };
+        let (low, high) = (r.low.0, r.high.0);
+        if r.origin == Origin::Varying || high - low > MAX_JUMP_TABLE {
+            return None;
+        }
+        Some(usize::try_from(low).ok()?..=usize::try_from(high).ok()?)
     }
 
     /// A number of which `mask` clears some bits.
@@ -343,7 +453,21 @@ impl AbsVal {
             AbsVal::Range(r) => (limit.min(r.high.0), r.origin),
             _ => return None,
         };
-        Some(AbsVal::between(0, high, origin))
+        Some(AbsVal::between(0, high, 0, origin))
+    }
+
+    /// `SHR(distance, self)` of an unknown word: a number of the bits that are left, as after a mask.
+    /// `words[uint8(key) / 4]` with a `bytes1 key` is only shifted, never masked.
+    pub(super) fn upper_bits(self, distance: Self) -> Option<Self> {
+        let distance = u32::try_from(distance.as_word32().and(distance.range())?.1).ok()?;
+        let origin = match self {
+            AbsVal::Top => Origin::Masked,
+            AbsVal::Varying => Origin::Varying,
+            _ => return None,
+        };
+        // Bounds have 128 bits. From 256 on, nothing is left.
+        let high = u128::MAX.checked_shr(distance.checked_sub(128)?)?;
+        Some(AbsVal::between(0, high, 0, origin))
     }
 
     /// Sum of an index, or the offset of a member, and a slot that is a hash.
@@ -361,7 +485,7 @@ impl AbsVal {
             None => (base(b, a)?, a),
         };
         let offset = match offset {
-            AbsVal::Range(r) => word_from(r.low.0),
+            AbsVal::Range(r) => word_from(r.start.0),
             _ => offset.as_word32()?,
         };
         Some(AbsVal::Region(Region {
@@ -375,8 +499,8 @@ impl AbsVal {
     /// alone, with no slot added to it, may be any number that is hashed next to another one.
     fn element_base(self) -> Self {
         match self {
-            AbsVal::Range(r) if r.origin != Origin::Varying && r.low.0 > 0 => {
-                AbsVal::Const(word_from(r.low.0))
+            AbsVal::Range(r) if r.origin != Origin::Varying && r.start.0 > 0 => {
+                AbsVal::Const(word_from(r.start.0))
             }
             AbsVal::Region(r) if r.layout == Layout::InPlace => AbsVal::Const(r.root),
             _ => self,
@@ -491,12 +615,15 @@ pub(super) struct AbsState {
     last_store_at: Option<u64>,
     /// True if all paths reaching this state have already enforced `CALLVALUE == 0`.
     pub(super) callvalue_guarded: bool,
+    /// Whether no path to this state has made a call or a creation, so that `RETURNDATASIZE` is 0 (EIP-211).
+    pub(super) nothing_returned: bool,
     /// PC where the external function that was called starts. None before the dispatcher has found it, and
     /// where functions were joined.
     function: Option<NonZeroU32>,
 }
 
 impl AbsState {
+    /// Nothing is known, also not whether anything was called before.
     pub(super) fn new() -> Self {
         Self {
             stack: Vec::with_capacity(32),
@@ -505,7 +632,16 @@ impl AbsState {
             last_store: None,
             last_store_at: None,
             callvalue_guarded: false,
+            nothing_returned: false,
             function: None,
+        }
+    }
+
+    /// The state in which the contract starts to run.
+    pub(super) fn at_start() -> Self {
+        Self {
+            nothing_returned: true,
+            ..Self::new()
         }
     }
 
@@ -549,6 +685,10 @@ impl AbsState {
             self.function = None;
             changed = true;
         }
+        if self.nothing_returned && !other.nothing_returned {
+            self.nothing_returned = false;
+            changed = true;
+        }
         if self.const_mem.0 == other.const_mem.0 {
             return changed;
         }
@@ -578,6 +718,7 @@ impl AbsState {
             let word = values.word(a);
             word.is_some() && (a == b || word == values.word(b))
         };
+        self.nothing_returned &= other.nothing_returned;
         let extra = self.stack.len().saturating_sub(other.stack.len());
         self.stack.drain(..extra);
         for (mine, theirs) in self.stack.iter_mut().rev().zip(other.stack.iter().rev()) {
@@ -662,9 +803,9 @@ impl AbsState {
         // At an unknown offset, a range starts with the last word if it is as long as what follows its
         // start.
         let last_word = || {
-            let end = self.last_store.and_then(|_| (hashed.behind_last_store)())?;
-            let is_start = len < 0x20 && end.cast_unsigned() == len;
-            self.last_store.filter(|_| is_start)
+            let end = HashEnd::Behind(len.cast_signed());
+            let word = self.last_store.filter(|_| len < 0x20);
+            word.filter(|_| hashed.end == Some(end))
         };
         let mut bytes = [0; MAX_CONST_STRING as usize];
         let mut is_deploy_const = false;
@@ -692,8 +833,11 @@ impl AbsState {
     ) -> Option<Region> {
         let HashedRange { offset, len, .. } = *hashed;
         let at = |by: u64| {
-            let word = self.const_mem.get(offset.as_u64()?.checked_add(by)?)?;
-            Some(values.get(word))
+            let word = |offset: u64| self.const_mem.get(offset.checked_add(by)?);
+            // At an unknown offset, the last word of the range may be the one stored last.
+            let is_last = by.checked_add(0x20) == len.as_u64() && hashed.end == Some(WORD_ENDS);
+            let word = offset.as_u64().and_then(word);
+            Some(values.get(word.or_else(|| self.last_store.filter(|_| is_last))?))
         };
         let last_store = self.last_store.map(|word| values.get(word));
         let root = |word: Option<AbsVal>, layout: Layout, shows_order: bool| {
@@ -724,7 +868,11 @@ impl AbsState {
                 // Vyper numbers its variables, so a longer constant is a key next to a short one. In
                 // Solidity it may be a slot, but then its namespace is in the code.
                 let is_short = |word: Option<AbsVal>| word.is_some_and(|w| w.is_declared_slot());
-                let may_be_vyper = order == HashOrder::Unknown && is_short(first);
+                // Vyper hashes at a fixed address and pushes both operands. `abi.encode` of solc hashes at
+                // the pointer to free memory, and can start with a short constant, too: the offset 0x20 of
+                // a `string` or an array. If that is empty, only its length follows.
+                let may_be_vyper =
+                    order == HashOrder::Unknown && is_short(first) && (hashed.is_literal)();
                 let is_key = |w: &AbsVal| may_be_vyper && !is_slot(w);
                 // A hash that is ambiguous itself may be the address of an outer Vyper mapping.
                 let may_be_slot = is_short(first) || nested(first).is_some_and(|r| !r.shows_order);
@@ -740,28 +888,42 @@ impl AbsState {
                         root(slot, Layout::SlotThenKey, true)
                     })
             }
-            // Several whole words are the `abi.encode` of a custom address scheme.
-            Some(len) if len < 0x20 || len % 0x20 == 0 => None,
+            // Several whole words are often the `abi.encode` of a custom address scheme, which stores a length
+            // or a pointer afterwards. A key of this length has the slot right behind it, stored last.
+            Some(len) if len < 0x20 => None,
+            Some(len) if len % 0x20 == 0 && hashed.end != Some(WORD_ENDS) => None,
             // Vyper hashes a string on its own, and then the slot with that hash.
             _ if order == HashOrder::SlotFirst => None,
-            // A `string` or `bytes` key has any length, and solc stores the slot last, right behind
-            // it. Solady stores the slot of a set first, and a shorter seed behind it.
+            // A `string` or `bytes` key has any length, and solc stores the slot last, right behind it.
             length => {
-                let end = last_store.and_then(|_| (hashed.behind_last_store)());
-                // A slot is hashed as a whole. Constant strings are not, nor is the zero that
-                // terminates a copied string.
-                if end.is_some_and(|end| end < 0x20) {
-                    return None;
-                }
+                let end = last_store.and_then(|_| {
+                    let (start, at) = (offset.as_u64(), self.last_store_at);
+                    let known = || start?.checked_add(length?)?.checked_signed_diff(at?);
+                    hashed.end.or_else(|| known().map(HashEnd::Behind))
+                });
                 // The address of a slot behind a key is no better known than that of the key. The word
                 // stored last may be the pointer to free memory as well, which lies in front of it.
                 let is_behind = |at| offset.as_u64().is_some_and(|start| start <= at);
-                if !self.last_store_at.is_none_or(is_behind) {
+                // Nothing has to be known about the start if the word ends the range: after a loop that copies a
+                // key of more than two words, the pointer to free memory is no longer known.
+                let ends_there = end == Some(WORD_ENDS);
+                let may_end_there =
+                    end == Some(HashEnd::Difference) && self.last_store_at.is_none_or(is_behind);
+                // Solady hashes the slot of a set in front of a shorter seed.
+                let is_first = |len: u64| end == Some(HashEnd::Behind(len.cast_signed()));
+                if !ends_there && !may_end_there && !length.is_some_and(is_first) {
                     return None;
                 }
-                let may_be_zero = length.is_some() || end == Some(0x20);
+                let may_be_zero = length.is_some() || ends_there;
                 nested(last_store).or_else(|| {
-                    let slot = last_store.map(AbsVal::element_base).filter(is_slot);
+                    // `layout at` and diamonds place variables at any number. Then the word has to end the
+                    // hashed range, and it is not the end of a text of whole words.
+                    let is_text = |w: &AbsVal| {
+                        let printable = |b: &u8| matches!(b, 0x20..0x7f);
+                        w.as_word32().is_none_or(|w| w.iter().all(printable))
+                    };
+                    let slot = last_store.map(AbsVal::element_base);
+                    let slot = slot.filter(|w| is_slot(w) || (ends_there && !is_text(w)));
                     root(slot, Layout::KeyThenSlot, false)
                         .filter(|r| may_be_zero || r.root != [0; 32])
                 })
@@ -801,6 +963,9 @@ fn join_stack(
     stack.drain(..extra);
     let mut changed = extra > 0;
     for (mine, theirs) in stack.iter_mut().rev().zip(other.iter().rev()) {
+        if mine == theirs {
+            continue; // As for most values.
+        }
         let joined = values.join(*mine, *theirs, ranges);
         changed |= joined != *mine && !mine.is_unknown();
         *mine = joined;
@@ -843,10 +1008,34 @@ pub(crate) struct EntryState {
     pub(crate) stack: Vec<Option<Word>>,
     /// Constant 32-byte memory words by offset.
     pub(crate) memory: BTreeMap<u64, Word>,
+    /// Whether nothing was called or created before, so that `RETURNDATASIZE` is 0.
+    pub(crate) nothing_returned: bool,
 }
 
-/// `EntryState` by block PC.
-pub(crate) type EntryConstants = BTreeMap<usize, EntryState>;
+/// `EntryState` by block PC. There can be 24,000 blocks, each with a full stack, so the words are only written
+/// out for the block that is asked for.
+pub(crate) struct EntryConstants {
+    states: BTreeMap<usize, AbsState>,
+    values: Values,
+}
+
+impl EntryConstants {
+    /// Nothing is known about a block that was not reached.
+    pub(crate) fn at(&self, block_pc: usize) -> EntryState {
+        let Some(state) = self.states.get(&block_pc) else {
+            return EntryState::default();
+        };
+        let word = |v| self.values.word(v);
+        let memory = state.const_mem.iter();
+        EntryState {
+            stack: state.stack.iter().map(|&v| word(v)).collect(),
+            memory: memory
+                .filter_map(|(at, v)| Some((u64::from(at), word(v)?)))
+                .collect(),
+            nothing_returned: state.nothing_returned,
+        }
+    }
+}
 
 struct Seen {
     block_pc: usize,
@@ -935,18 +1124,24 @@ impl Frontier {
             Precision::Coarse => (MAX_COARSE_CALL_STRING, false),
         };
         // Repeats count: nested calls of one helper must not share a context. The limit bounds recursion.
-        let stack = state.stack.iter().rev().enumerate();
-        let returns = stack.filter_map(|(depth, &v)| {
+        let mut left = limit;
+        for (depth, &v) in state.stack.iter().rev().enumerate() {
+            // Most values are no return address.
+            let Some(pc) = values.return_pc(v) else {
+                continue;
+            };
             let depth = if is_fine {
                 depth as u64
             } else {
-                u64::from(u32::MAX)
+                u32::MAX.into()
             };
-            Some(entry(depth, values.return_pc(v)?))
-        });
-        let start = key.len();
-        key.extend(returns.take(limit));
-        if is_fine && key.len() - start < limit {
+            key.push(entry(depth, pc));
+            left -= 1;
+            if left == 0 {
+                break;
+            }
+        }
+        if is_fine && left > 0 {
             key.push(entry(state.stack.len() as u64, 0));
         }
         key.push(0);
@@ -1024,17 +1219,7 @@ impl Frontier {
                 }
             }
         }
-        let constants = |state: AbsState| EntryState {
-            stack: state.stack.iter().map(|&v| values.word(v)).collect(),
-            memory: {
-                let words = state.const_mem.iter();
-                words
-                    .filter_map(|(at, v)| Some((u64::from(at), values.word(v)?)))
-                    .collect()
-            },
-        };
-        let blocks = states.into_iter();
-        blocks.map(|(pc, state)| (pc, constants(state))).collect()
+        EntryConstants { states, values }
     }
 }
 
@@ -1049,7 +1234,8 @@ pub struct ResolvedLogTopic {
 pub struct CfaResult {
     /// Dynamic `JUMP`/`JUMPI` edges resolved by `RC-CFA`: `from_block_pc -> {target_pc, ...}`.
     pub resolved_dynamic_edges: BTreeMap<usize, BTreeSet<usize>>,
-    /// Block PCs where EVERY reaching path from PC 0 has enforced `CALLVALUE == 0`.
+    /// Block PCs where EVERY reaching path from PC 0 has enforced `CALLVALUE == 0`, as far as the targets of
+    /// its jumps are known. Paths that were not explored count, too.
     pub callvalue_guarded_blocks: BTreeSet<usize>,
     /// Exact `LOG1..LOG4` `topic0` values recovered from `stack[top - 2]` across basic blocks.
     pub resolved_log_topics: Vec<ResolvedLogTopic>,
@@ -1071,6 +1257,251 @@ mod tests {
 
     fn entries(map: &SlotMap<u32>) -> Vec<(u16, u32)> {
         map.iter().collect()
+    }
+
+    #[test]
+    fn a_joined_value_claims_only_what_holds_for_both() {
+        let number = AbsVal::from_u64;
+        let immutable = |n| AbsVal::DeployConst(number(n).as_word32().unwrap());
+        let region = |slot, layout, shows_order| {
+            let root = number(slot).as_word32().unwrap();
+            AbsVal::Region(Region {
+                root,
+                layout,
+                shows_order,
+            })
+        };
+        let (map, list) = (Layout::KeyThenSlot, Layout::Array);
+        let checked = |limit| AbsVal::Top.at_most(limit);
+        // With ranges, and without.
+        for (a, b, ranged, plain) in [
+            (number(5), number(5), number(5), number(5)),
+            (number(5), immutable(5), immutable(5), immutable(5)),
+            (
+                number(5),
+                number(9),
+                AbsVal::between(5, 9, 5, Origin::Varying),
+                AbsVal::Varying,
+            ),
+            (checked(3), checked(8), checked(8), AbsVal::Top),
+            (
+                checked(3),
+                number(8),
+                AbsVal::between(0, 8, 0, Origin::Varying),
+                AbsVal::Varying,
+            ),
+            (
+                region(1, map, true),
+                region(1, map, false),
+                region(1, map, false),
+                region(1, map, false),
+            ),
+            (
+                region(1, map, true),
+                region(2, map, true),
+                AbsVal::Top,
+                AbsVal::Top,
+            ),
+            (
+                region(1, map, true),
+                region(1, list, true),
+                AbsVal::Top,
+                AbsVal::Top,
+            ),
+            (
+                region(1, map, true),
+                number(1),
+                AbsVal::Varying,
+                AbsVal::Varying,
+            ),
+            (AbsVal::Top, number(1), AbsVal::Varying, AbsVal::Varying),
+            (
+                AbsVal::Top,
+                AbsVal::Varying,
+                AbsVal::Varying,
+                AbsVal::Varying,
+            ),
+            (AbsVal::Top, AbsVal::CallValue, AbsVal::Top, AbsVal::Top),
+        ] {
+            for (a, b) in [(a, b), (b, a)] {
+                assert_eq!(a.join(b, true), ranged, "{a:?} {b:?}");
+                assert_eq!(a.join(b, false), plain, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_range_is_never_upside_down_and_only_an_index_leads_to_an_array() {
+        let index = |low, high| AbsVal::between(low, high, 3, Origin::Checked);
+        // `x < 5` where `x` is at least 5 cannot hold, so that branch learns nothing.
+        for (limit, end) in [(4, 9), (5, 5), (6, 6), (9, 9), (12, 9)] {
+            let narrowed = index(5, 9).at_most(limit);
+            assert_eq!(narrowed.range(), Some((5, end)), "{limit}");
+        }
+        // A table of jumps has a limited length, wherever it is in the code.
+        let table = |low, high| index(low, high).jump_table();
+        assert_eq!(table(0x100, 0x110), Some(0x100..=0x110));
+        assert_eq!(table(9000, 9000 + MAX_JUMP_TABLE), Some(9000..=13096));
+        assert_eq!(table(9000, 9001 + MAX_JUMP_TABLE), None);
+        // The variable of a loop may start anywhere, so it shows neither a table nor an array.
+        let slot = AbsVal::from_u64(3);
+        let varying = AbsVal::between(5, 9, 3, Origin::Varying);
+        assert_eq!(
+            (index(5, 9).element_base(), varying.element_base()),
+            (slot, varying)
+        );
+        assert_eq!(varying.jump_table(), None);
+        let hash = AbsVal::Const([0x77; 32]);
+        assert!(AbsVal::fold_element(hash, index(5, 9)).is_some());
+        assert_eq!(AbsVal::fold_element(hash, varying), None);
+    }
+
+    /// Everything that a state can know, and the same with one thing changed or forgotten.
+    fn states(values: &mut Values) -> (AbsState, Vec<AbsState>) {
+        let nowhere = 0..0;
+        let mut known = AbsState::at_start();
+        known.stack = [1, 2].map(|n| values.id(AbsVal::from_u64(n))).into();
+        for (at, n) in [(0x20, 0x30), (0x60, 0x31), (0x100, 7)] {
+            let word = values.id(AbsVal::from_u64(n));
+            known.store_word(AbsVal::from_u64(at), word, values, &nowhere);
+        }
+        known.enter_function(0x50);
+        let word = values.id(AbsVal::from_u64(8));
+        let changes: [&dyn Fn(&mut AbsState); 11] = [
+            &|s| s.stack[0] = word,
+            &|s| s.stack[1] = ValueId::TOP,
+            &|s| s.stack = s.stack[1..].into(),
+            &|s| (s.const_mem, s.mem_returns) = (SlotMap::new(), SlotMap::new()),
+            &|s| {
+                s.const_mem.replace(0x20, 0x40, Some((0x20, word)), 9);
+                s.mem_returns.replace(0x20, 0x40, None, 9);
+            },
+            &|s| s.last_store = Some(word),
+            &|s| s.last_store = None,
+            &|s| s.last_store_at = Some(0x120),
+            &|s| s.last_store_at = None,
+            &|s| s.function = NonZeroU32::new(0x51),
+            &|s| s.nothing_returned = false,
+        ];
+        let changed = changes.map(|change| {
+            let mut state = known.clone();
+            change(&mut state);
+            state
+        });
+        (known, changed.into())
+    }
+
+    #[test]
+    fn a_joined_state_knows_only_what_both_know() {
+        // 0x30 and 0x31 are return addresses.
+        let mut values = Values::new([3 << 48].into(), BTreeSet::new());
+        let (known, others) = states(&mut values);
+        assert_eq!(known.mem_returns.iter().count(), 2);
+        let mut same = known.clone();
+        assert!(!same.join_from(&known, true, &mut values));
+        for (i, other) in others.iter().enumerate() {
+            for (mine, theirs) in [(&known, other), (other, &known)] {
+                let mut joined = mine.clone();
+                let lost = joined.join_from(theirs, false, &mut values);
+                // Another round changes nothing, whichever of the two arrives.
+                for state in [mine, theirs] {
+                    let mut again = joined.clone();
+                    assert!(!again.join_from(state, false, &mut values), "{i}");
+                }
+                let agree = |known: bool, equal: bool, kept: bool| {
+                    assert_eq!(kept, known && equal, "{i}");
+                };
+                agree(
+                    mine.last_store.is_some(),
+                    mine.last_store == theirs.last_store,
+                    joined.last_store.is_some(),
+                );
+                agree(
+                    mine.last_store_at.is_some(),
+                    mine.last_store_at == theirs.last_store_at,
+                    joined.last_store_at.is_some(),
+                );
+                agree(
+                    mine.function.is_some(),
+                    mine.function == theirs.function,
+                    joined.function.is_some(),
+                );
+                agree(
+                    mine.nothing_returned,
+                    theirs.nothing_returned,
+                    joined.nothing_returned,
+                );
+                for (at, word) in mine.const_mem.iter() {
+                    let equal = theirs.const_mem.get(at.into()) == Some(word);
+                    let kept = joined.const_mem.get(at.into()) == Some(word);
+                    assert_eq!(kept, equal, "{i}: {at:#x}");
+                }
+                for (at, _) in joined.mem_returns.iter() {
+                    let word = joined.const_mem.get(at.into()).expect("still known");
+                    assert!(!word.is_unknown(), "{i}: {at:#x}");
+                }
+                // What is lost is all that has to be explored again.
+                let knows_less = !std::ptr::eq(mine, &known);
+                let forgot = [1, 2, 3, 6, 8, 10].contains(&i);
+                assert_eq!(lost, !(knows_less && forgot), "{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_is_entered_with_the_constants_of_all_contexts() {
+        let word = |n: u64| AbsVal::from_u64(n).as_word32().unwrap();
+        let number = AbsVal::from_u64;
+        // Equal, equal but for this deployment, different, and unknown in one.
+        let immutable = AbsVal::DeployConst(word(2));
+        let contexts = [
+            [number(1), immutable, number(3), number(4)],
+            [number(1), number(2), number(5), AbsVal::Top],
+        ];
+        for order in [[0, 1], [1, 0]] {
+            let return_pcs = super::super::values::return_pcs(&BTreeSet::new());
+            let mut frontier = Frontier::new(100, 3, return_pcs, BTreeSet::new());
+            for i in order {
+                let mut state = AbsState::at_start();
+                state.callvalue_guarded = i == 1;
+                // One stack is deeper, and they are aligned at the top.
+                state.stack = vec![ValueId::ZERO; i];
+                for (at, value) in (0..).step_by(0x20).zip(contexts[i]) {
+                    let id = frontier.values.id(value);
+                    state.stack.push(id);
+                    state.store_word(number(at), id, &frontier.values, &(0..0));
+                }
+                frontier.push(0, 1, state);
+            }
+            let entry = &frontier.entry_constants().at(1);
+            assert_eq!(entry.stack, [Some(word(1)), Some(word(2)), None, None]);
+            let memory = [(0, word(1)), (0x20, word(2))];
+            assert_eq!(entry.memory, BTreeMap::from(memory));
+        }
+    }
+
+    #[test]
+    fn a_block_is_entered_with_no_return_data_only_if_every_context_says_so() {
+        let known = |called: &[bool]| {
+            let return_pcs = super::super::values::return_pcs(&BTreeSet::new());
+            let mut frontier = Frontier::new(100, 3, return_pcs, BTreeSet::new());
+            for (i, called) in called.iter().enumerate() {
+                let mut state = AbsState::at_start();
+                state.nothing_returned = !called;
+                // Two contexts.
+                state.callvalue_guarded = i % 2 == 1;
+                frontier.push(0, 1, state);
+            }
+            frontier.entry_constants().at(1).nothing_returned
+        };
+        assert!(known(&[false, false, false]));
+        for called in [
+            [true, false, false],
+            [false, true, false],
+            [false, false, true],
+        ] {
+            assert!(!known(&called), "{called:?}");
+        }
     }
 
     #[test]

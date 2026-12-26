@@ -3,13 +3,13 @@ use super::domain::{
     AbsState, AbsVal, HashOrder, HashedRange, Layout, MAX_STACK, OrderEvidence, ResolvedLogTopic,
     StorageAccess, is_likely_bitmask,
 };
-use super::hash_end::hash_ends;
+use super::hash_end::{Hashed, hash_ends};
 use super::values::{ValueId, Values, return_pcs};
 use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
 /// What a whole-contract exploration observes along the way.
@@ -21,19 +21,26 @@ pub(super) struct Facts {
     /// Words loaded from the code: literals that solc keeps behind it.
     pub(super) data_words: BTreeSet<Word>,
     pub(super) hash_order: OrderEvidence,
+    /// Where call data behind the selector is read, as far as the place is a constant.
+    pub(super) calldata_offsets: BTreeSet<u64>,
+    /// Constants that are stored where solc keeps the pointer to free memory.
+    pub(super) free_pointers: BTreeSet<u64>,
 }
+
+/// Bytes of call data that are recorded in `Facts`. Heads of arguments are shorter.
+const CALLDATA_ARGUMENTS: RangeInclusive<u64> = 4..=4096;
 
 /// A contract, and what is worked out about its code once because many states need it.
 pub(super) struct Program<'a> {
     insns: &'a [Instruction],
     code: OnceCell<Vec<u8>>,
     namespaces: OnceCell<BTreeSet<Word>>,
-    hash_ends: OnceCell<BTreeMap<usize, i64>>,
+    hash_ends: OnceCell<BTreeMap<usize, Hashed>>,
     /// By the index of the first instruction of a block.
     tests: RefCell<HashMap<usize, Rc<BlockTest>>>,
     hash_order: HashOrder,
     return_pcs: OnceCell<Rc<[u64]>>,
-    /// Memory that only literal addresses reach.
+    /// Memory that is assumed to be reached by literal addresses only.
     private_memory: Range<u64>,
 }
 
@@ -47,7 +54,15 @@ impl<'a> Program<'a> {
             tests: RefCell::new(HashMap::new()),
             hash_order,
             return_pcs: OnceCell::new(),
-            private_memory: private_memory(insns),
+            private_memory: 0..0,
+        }
+    }
+
+    /// The same contract, if no write to a computed address reaches this memory.
+    pub(super) fn assuming_private(self, private_memory: Range<u64>) -> Self {
+        Self {
+            private_memory,
+            ..self
         }
     }
 
@@ -90,8 +105,20 @@ impl<'a> Program<'a> {
         namespaces.contains(&base)
     }
 
-    /// Bytes from the start of the word stored last to the end of the range hashed at `pc`.
-    fn hash_end(&self, pc: usize) -> Option<i64> {
+    /// Whether the two instructions in front of `pc` push literals, which are the operands at `pc`.
+    fn has_literal_operands(&self, pc: usize) -> bool {
+        let at = self.insns.partition_point(|insn| insn.pc < pc);
+        let operands = at
+            .checked_sub(2)
+            .and_then(|start| self.insns.get(start..at));
+        operands.is_some_and(|two| {
+            two.iter()
+                .all(|insn| matches!(insn.opcode.byte, 0x5f..=0x7f))
+        })
+    }
+
+    /// What the block tells about the range hashed at `pc`.
+    fn hashed(&self, pc: usize) -> Option<Hashed> {
         let ends = self.hash_ends.get_or_init(|| hash_ends(self.insns));
         ends.get(&pc).copied()
     }
@@ -116,6 +143,9 @@ const FIRST_VARIABLE: u16 = 0x80;
 /// solc only moves variables there if it knows that inline assembly keeps to memory it allocated
 /// (`memoryguard`), and it addresses them by literals. So no write to an address that was computed
 /// reaches them. The heap begins behind them.
+///
+/// Other code can begin like this and write anywhere. So what follows from it may only add findings, and
+/// must not decide which code runs.
 pub(crate) fn private_memory(insns: &[Instruction]) -> Range<u64> {
     let start = heap_start(insns).unwrap_or(FIRST_VARIABLE);
     FIRST_VARIABLE.into()..start.max(FIRST_VARIABLE).into()
@@ -183,6 +213,12 @@ fn heap_start(insns: &[Instruction]) -> Option<u16> {
     None
 }
 
+/// Whether `RETURNDATASIZE` may change: at calls, and at creations, which return the data of a constructor
+/// that reverted.
+pub(crate) fn returns_data(op: u8) -> bool {
+    matches!(op, 0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xfa)
+}
+
 /// What a block computed to leave it.
 #[derive(Default)]
 pub(super) struct Exit {
@@ -236,6 +272,8 @@ pub(super) fn step_insn(
             state.pop();
         }
         0x34 => state.stack.push(ValueId::CALL_VALUE),
+        // Cheaper than `PUSH1 0`, so compilers and hand-written code use it as a zero.
+        0x3d if state.nothing_returned => state.stack.push(ValueId::ZERO),
         0x15 | 0x19 => {
             let result = match values.get(state.pop()) {
                 AbsVal::CallValue if b == 0x15 => AbsVal::CallValueIsZero,
@@ -248,7 +286,7 @@ pub(super) fn step_insn(
             };
             state.stack.push(values.id(result));
         }
-        0x01..=0x04 | 0x06 | 0x0a | 0x10..=0x14 | 0x16..=0x18 | 0x1b..=0x1d => {
+        0x01..=0x04 | 0x06 | 0x0a | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => {
             let a = values.get(state.pop());
             let c = values.get(state.pop());
             if matches!(b, 0x10 | 0x11) {
@@ -259,12 +297,25 @@ pub(super) fn step_insn(
             }
             state.stack.push(values.id(fold(b, a, c)));
         }
+        0x35 => {
+            let at = values.get(state.pop()).as_u64();
+            if let Some(facts) = facts {
+                let argument = at.filter(|at| CALLDATA_ARGUMENTS.contains(at));
+                facts.calldata_offsets.extend(argument);
+            }
+            state.stack.push(ValueId::TOP);
+        }
         0x58 => state
             .stack
             .push(values.id(AbsVal::from_u64(insn.pc as u64))),
         0x52 => {
             let off = values.get(state.pop());
             let val = state.pop();
+            if let Some(facts) = facts
+                && off.as_u64() == Some(FREE_POINTER_SLOT)
+            {
+                facts.free_pointers.extend(values.get(val).as_u64());
+            }
             state.store_word(off, val, values, &program.private_memory);
         }
         0x53 => {
@@ -281,11 +332,14 @@ pub(super) fn step_insn(
             let off = values.get(state.pop());
             let len = values.get(state.pop());
             let is_namespaced = |slot: &Word| program.is_namespaced(slot);
+            // Only storage accesses need it, and every function is explored with a `Program` of its own.
+            let known = facts.as_ref().and_then(|_| program.hashed(insn.pc));
+            let known_len = known.and_then(|known| known.len).map(AbsVal::from_u64);
             let hashed = HashedRange {
                 offset: off,
-                len,
-                // Only storage accesses need it, and every function is explored with a `Program` of its own.
-                behind_last_store: &|| facts.as_ref().and_then(|_| program.hash_end(insn.pc)),
+                len: known_len.unwrap_or(len),
+                end: known.and_then(|known| known.end),
+                is_literal: &|| program.has_literal_operands(insn.pc),
             };
             let constant = state.hash_of_string(&hashed, values);
             let address = constant.or_else(|| {
@@ -359,6 +413,7 @@ pub(super) fn step_insn(
                     None => state.clobber_memory(offset, len, &program.private_memory),
                 }
             }
+            state.nothing_returned &= !returns_data(b);
             for _ in 0..insn.opcode.inputs {
                 state.pop();
             }
@@ -393,6 +448,14 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
         {
             element
         }
+        // `slot + index` with a slot from 2^255 on. Solar subtracts the negated slot, which is shorter.
+        (AbsVal::Range(_), AbsVal::Const(w))
+            if op == 0x03
+                && let Some(slot) = fold_binary(0x03, &[0; 32], w)
+                && let Some(element) = AbsVal::fold_element(a, AbsVal::Const(slot)) =>
+        {
+            element
+        }
         (AbsVal::Region(_), AbsVal::Region(_)) => AbsVal::Top,
         (AbsVal::Region(r), _) | (_, AbsVal::Region(r)) if r.layout == Layout::InPlace => {
             AbsVal::Top
@@ -404,6 +467,21 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
         }
         _ if op == 0x16
             && let Some(number) = a.masked(c).or_else(|| c.masked(a)) =>
+        {
+            number
+        }
+        _ if op == 0x1c
+            && let Some(number) = c.upper_bits(a) =>
+        {
+            number
+        }
+        _ if op == 0x1a
+            && let Some(byte) = c.byte_at(a) =>
+        {
+            byte
+        }
+        _ if op == 0x06
+            && let Some(number) = a.remainder(c) =>
         {
             number
         }
@@ -453,6 +531,48 @@ mod tests {
             }
             assert_eq!(state.stack.len(), MAX_STACK, "{push}");
         }
+    }
+
+    /// `fold` for a dividend or index `n & mask` or `first + (n & mask)` must cover each result.
+    #[test]
+    fn remainders_and_bytes_of_words_are_bounded_by_every_result() {
+        let masked = |mask: u8| fold(0x16, AbsVal::Top, AbsVal::from_u64(mask.into()));
+        let covers = |claim: AbsVal, results: &[u64]| {
+            let (low, high) = claim.range().expect("a bounded number");
+            let (min, max) = (results.iter().min(), results.iter().max());
+            assert!(low <= u128::from(*min.unwrap()) && u128::from(*max.unwrap()) <= high);
+            high
+        };
+        for divisor in 1..40u64 {
+            let by = AbsVal::from_u64(divisor);
+            let unknown = covers(fold(0x06, AbsVal::Top, by), &[0, divisor - 1]);
+            assert_eq!(unknown, u128::from(divisor - 1));
+            for mask in [0, 1, 3, 7, 31, 255] {
+                let results: Vec<u64> = (0..=u64::from(mask)).map(|n| n % divisor).collect();
+                covers(fold(0x06, masked(mask), by), &results);
+            }
+            // The other way round, the result may be the known number or anything below it.
+            assert!(fold(0x06, by, AbsVal::Top).is_unknown());
+        }
+        assert!(fold(0x06, AbsVal::Top, AbsVal::from_u64(0)).is_unknown());
+
+        let bytes: Word = std::array::from_fn(|i| (i as u8).wrapping_mul(73) ^ 0x5a);
+        for first in 0..40u64 {
+            for mask in [0, 1, 3, 7] {
+                let index = fold(0x01, AbsVal::from_u64(first), masked(mask));
+                let byte = |n: u64| bytes.get(n as usize).map_or(0, |&b| u64::from(b));
+                let results: Vec<u64> = (first..=first + u64::from(mask)).map(byte).collect();
+                let claim = fold(0x1a, index, AbsVal::Const(bytes));
+                covers(claim, &results);
+                let exact = (
+                    *results.iter().min().unwrap(),
+                    *results.iter().max().unwrap(),
+                );
+                assert_eq!(claim.range(), Some((exact.0.into(), exact.1.into())));
+            }
+        }
+        assert!(fold(0x1a, AbsVal::Top, AbsVal::Const(bytes)).is_unknown());
+        assert!(fold(0x1a, masked(1), AbsVal::Top).is_unknown());
     }
 
     #[test]

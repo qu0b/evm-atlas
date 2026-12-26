@@ -29,6 +29,8 @@ impl ValueId {
     pub(super) const VARYING: Self = Self(1);
     pub(super) const CALL_VALUE: Self = Self(2);
     const CALL_VALUE_IS_ZERO: Self = Self(3);
+    /// The constant 0, see `inline`.
+    pub(super) const ZERO: Self = Self(INLINE);
 
     pub(super) fn is_unknown(self) -> bool {
         self == Self::TOP || self == Self::VARYING
@@ -160,6 +162,7 @@ impl Values {
     }
 
     /// The value as a `JUMPDEST` that can act as a return address.
+    #[inline]
     pub(super) fn return_pc(&self, id: ValueId) -> Option<u32> {
         let pc = match id.as_inline() {
             Some(n) => n,

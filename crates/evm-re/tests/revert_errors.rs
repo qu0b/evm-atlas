@@ -20,6 +20,8 @@ const SUB: u8 = 0x03;
 const LT: u8 = 0x10;
 const GT: u8 = 0x11;
 const ISZERO: u8 = 0x15;
+const NOT: u8 = 0x19;
+const CALLER: u8 = 0x33;
 const CALLDATALOAD: u8 = 0x35;
 const CALLDATASIZE: u8 = 0x36;
 const CALLDATACOPY: u8 = 0x37;
@@ -35,6 +37,7 @@ const JUMPDEST: u8 = 0x5b;
 const MCOPY: u8 = 0x5e;
 const DUP1: u8 = 0x80;
 const DUP2: u8 = 0x81;
+const DUP3: u8 = 0x82;
 const SWAP1: u8 = 0x90;
 const CALL: u8 = 0xf1;
 const RETURN: u8 = 0xf3;
@@ -62,9 +65,16 @@ fn left_aligned() -> Vec<u8> {
     code
 }
 
-/// `ptr = mload(0x40); mstore(ptr, SEL << 224)`, leaving `ptr` on the stack.
+/// `ptr = mload(0x40); mstore(ptr, SEL << 224)`, leaving `ptr` on the stack. A block before that stores the start of
+/// the heap, as in solc's contracts.
 fn build_error() -> Vec<u8> {
-    concat(&[&[0x60, 0x40, MLOAD], &left_aligned(), &[DUP2, MSTORE]])
+    let heap = [0x60, 0x80, 0x60, 0x40, MSTORE, JUMPDEST];
+    concat(&[
+        &heap,
+        &[0x60, 0x40, MLOAD],
+        &left_aligned(),
+        &[DUP2, MSTORE],
+    ])
 }
 
 /// solc's tail: `[end] -> revert(mload(0x40), end - mload(0x40))`.
@@ -253,6 +263,76 @@ fn a_pointer_that_was_moved_to_memory_is_known_in_later_blocks() {
 }
 
 #[test]
+fn only_a_contract_with_a_heap_has_a_pointer_to_it() {
+    // An error in scratch memory, mstore(mload(0x40), calldatasize()), revert(0, 4).
+    let program = |prologue: &[u8]| {
+        let build = [&[JUMPDEST][..], &left_aligned(), &[0x5f, MSTORE]].concat();
+        let write = [CALLDATASIZE, 0x60, 0x40, MLOAD, MSTORE];
+        concat(&[prologue, &build, &write, &[0x60, 4, 0x5f, REVERT]])
+    };
+    let store = |push: &[u8]| concat(&[push, &[0x60, 0x40, MSTORE]]);
+    // solc before and since 0.4.22, and via-IR with variables in memory.
+    for start in [&[0x60, 0x60][..], &[0x60, 0x80], &[0x61, 1, 0x40]] {
+        assert_eq!(errors(&program(&store(start))), [SEL], "{start:x?}");
+    }
+    // Whoever has a pointer may borrow its place for something else, as long as it is put back.
+    let heap = store(&[0x60, 0x80]);
+    let borrowed = concat(&[&heap, &store(&[0x5f]), &heap]);
+    assert_eq!(errors(&program(&borrowed)), [SEL]);
+
+    // Nothing is stored there, so the address is zero, and the write replaces the error.
+    assert!(errors(&program(&[])).is_empty());
+    assert!(errors(&program(&[0x60, 0x80, 0x60, 0x20, MSTORE])).is_empty());
+    // The same for a variable that is zero, also if it was a constant before that is no start of a heap: one that
+    // is too low, or a limit of old Vyper, 2**127 - 1.
+    let variable = store(&[0x5f, CALLDATALOAD]);
+    assert!(errors(&program(&variable)).is_empty());
+    let limit = [&[0x6f, 0x7f][..], &[0xff; 15]].concat();
+    for constant in [&[0x5f][..], &[0x60, 0x5f], &[0x62, 1, 0, 0], &limit] {
+        let code = program(&concat(&[&store(constant), &variable]));
+        assert!(errors(&code).is_empty(), "{constant:x?}");
+    }
+
+    // The heap began at 0x60 once, and what is there is not out of its reach then. A constant above 0x80 may be
+    // stored after something was allocated, so it does not say that all memory in front of it is out of reach.
+    let error_at = |at: u8, start: u8| {
+        let build = [&[JUMPDEST][..], &left_aligned(), &[0x60, at, MSTORE]].concat();
+        let write = [CALLDATASIZE, 0x60, 0x40, MLOAD, MSTORE];
+        let revert = [0x60, 4, 0x60, at, REVERT];
+        concat(&[&store(&[0x60, start]), &build, &write, &revert])
+    };
+    assert_eq!(errors(&error_at(0x60, 0x80)), [SEL]);
+    assert!(errors(&error_at(0x60, 0x60)).is_empty());
+    assert_eq!(errors(&error_at(0x60, 0xe0)), [SEL]);
+    assert!(errors(&error_at(0x80, 0xe0)).is_empty());
+}
+
+#[test]
+fn a_word_is_no_pointer_without_a_heap() {
+    // at = mload(0x40); next = at + 4 + calldataload(0); an error at `at`; mstore(next, 0); revert(at, 4).
+    // An unknown length leads further up from a pointer, but the sum of two words can be anything.
+    let program = |prologue: &[u8]| {
+        let next = [
+            0x60,
+            0x40,
+            MLOAD,
+            DUP1,
+            0x60,
+            4,
+            ADD,
+            0x5f,
+            CALLDATALOAD,
+            ADD,
+        ];
+        let build = concat(&[&left_aligned(), &[DUP3, MSTORE]]);
+        let end = [0x5f, SWAP1, MSTORE, 0x60, 4, SWAP1, REVERT];
+        concat(&[prologue, &[JUMPDEST], &next, &build, &end])
+    };
+    assert_eq!(errors(&program(&[0x60, 0x80, 0x60, 0x40, MSTORE])), [SEL]);
+    assert!(errors(&program(&[])).is_empty());
+}
+
+#[test]
 fn variables_in_memory_are_out_of_reach_of_computed_addresses() {
     // mstore(0x40, heap); mstore(0x140, 0); a write; then, in another block, build the error at
     // mload(0x140) and revert(0, 0x24). A second write is in between if `late`.
@@ -429,6 +509,22 @@ fn a_comparison_keeps_its_result_after_a_branch() {
 }
 
 #[test]
+fn a_branch_that_is_never_taken_reverts_with_nothing() {
+    // The error is reverted behind the jump, or in front of its target.
+    for condition in [0, 1] {
+        let revert = [&[0x60, 4, SWAP1, REVERT][..], &[JUMPDEST]].concat();
+        let error = concat(&[&build_error(), &[0x60, condition]]);
+        let target = (error.len() + 3 + revert.len() - 1) as u8;
+        let behind = concat(&[&error, &[0x60, target, JUMPI], &revert]);
+        assert_eq!(errors(&behind).len(), usize::from(condition == 0));
+
+        let target = (error.len() + 4) as u8;
+        let at_target = concat(&[&error, &[0x60, target, JUMPI, 0x00, JUMPDEST], &revert]);
+        assert_eq!(errors(&at_target).len(), usize::from(condition == 1));
+    }
+}
+
+#[test]
 fn arguments_of_unknown_length_follow_the_first_allocation() {
     // mstore(0x40, 0x80), so the free pointer is a known number in the next block, which builds an
     // error there and stores an argument at ptr + `offset` + calldataload(0).
@@ -505,6 +601,61 @@ fn overlapping_writes_drop_the_selector_and_adjacent_ones_do_not() {
         assert!(errors(&copy(0, &[CALLDATASIZE])).is_empty(), "{op:#x}");
         assert_eq!(errors(&copy(0, &[0x5f])), [SEL], "{op:#x} of nothing");
         assert!(errors(&copy(0, &[0x60, 1])).is_empty(), "{op:#x}");
+    }
+}
+
+/// An error at `ptr`, `mstore(ptr + distance + f(calldataload(4)), caller())`, and `revert(ptr, 4)`. The error survives in
+/// every run if `f` cannot be less than `4 - distance`.
+#[test]
+fn an_index_may_be_negative() {
+    let reported = |distance: u8, f: &[u8]| {
+        let write = [
+            &[CALLER, 0x60, 0x04, CALLDATALOAD],
+            f,
+            &[DUP3, ADD, 0x60, distance, ADD, MSTORE],
+        ];
+        let code = concat(&[
+            &build_error(),
+            &concat(&write),
+            &[0x60, 0x04, SWAP1, REVERT],
+        ]);
+        errors(&code) == [SEL]
+    };
+    let minus_32 = [0x60, 0x20, SWAP1, SUB];
+    let plus_word = concat(&[&minus_32, &[0x60, 0x24, CALLDATALOAD, ADD]]);
+    // `(ptr + index) - ptr`
+    let there_and_back = [DUP3, ADD, DUP3, SWAP1, SUB];
+
+    assert!(reported(0x04, &[]));
+    assert!(!reported(0x03, &[]));
+    assert!(reported(0x04, &there_and_back));
+    for f in [
+        minus_32.to_vec(),
+        plus_word,
+        concat(&[&minus_32, &there_and_back]),
+        concat(&[&there_and_back, &minus_32]),
+    ] {
+        assert!(reported(0x24, &f), "{f:02x?}");
+        assert!(!reported(0x23, &f), "{f:02x?}");
+    }
+    // `0 - index` and `not(index)` have no lower bound, but `64 - index` is what is left of 64 bytes.
+    assert!(!reported(0x7f, &[0x5f, SUB]));
+    assert!(!reported(0x7f, &[NOT]));
+    assert!(reported(0x04, &[0x60, 0x40, SUB]));
+}
+
+/// The same error is returned with a length that can be paid for, and with one that always runs out of gas.
+#[test]
+fn nobody_pays_for_an_endless_error() {
+    let revert = |len: &[u8]| concat(&[&build_error(), len, &[SWAP1, REVERT]]);
+    assert_eq!(errors(&revert(&[0x61, 0x10, 0x00])), [SEL]);
+    let long: [&[u8]; 3] = [
+        &[0x65, 0x01, 0, 0, 0, 0, 0],
+        &[0x5f, NOT],
+        &[0x60, 0x01, 0x5f, SUB],
+    ];
+    for len in long {
+        assert!(errors(&revert(len)).is_empty(), "{len:02x?}");
     }
 }
 
