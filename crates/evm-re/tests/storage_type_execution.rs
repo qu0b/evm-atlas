@@ -990,6 +990,13 @@ fn contradictions_are_not_declared() {
         lines(&format!("{read}4261ffff165f55")),
         ["uint16 internal slot_0", "uint8 internal slot_0_byte_16"]
     );
+
+    // A `bool` that is written next to other bytes, and then alone: `!!timestamp`, or `uint8(timestamp)`.
+    let packed = "5f805460ff1916421515179055";
+    for (stored, expected) in [("421515", "bool"), ("4260ff16", "uint8")] {
+        let expected = format!("{expected} internal slot_0");
+        assert_eq!(lines(&format!("{packed}{stored}5f55")), [expected]);
+    }
 }
 
 #[test]
