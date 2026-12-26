@@ -3,7 +3,10 @@ use anyhow::{Context, Result, bail};
 use evm_re::{ContractAnalysis, analyze_bytecode, emit::emit_solidity_skeleton};
 use evm_store::{
     AtlasStore,
-    sigs::{SigLookup, SigMap, SigsError, remove_false_names},
+    sigs::{
+        SigLookup, SigMap, SigsError, builtin_event_sig, builtin_function_sig,
+        put_standard_names_first, remove_false_names,
+    },
 };
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -18,13 +21,14 @@ pub struct Args {
     pub codehash: Option<String>,
     #[arg(long, default_value = "data/atlas.db")]
     pub db: PathBuf,
-    /// Optional path to a redb 4-byte/event signature database (`sigs.redb`)
+    /// Optional path to a redb 4-byte/event signature database (`sigs.redb`). Names of common
+    /// interfaces, such as ERC-20, are known without one
     #[arg(long, env = "EVM_ATLAS_SIGS_DB")]
     pub sigs_db: Option<PathBuf>,
     /// Write the generated Solidity skeleton to this file instead of stdout
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// Skip signature lookups and ignore `EVM_ATLAS_SIGS_DB` / `--sigs-db`
+    /// Name nothing: skip all signature lookups and ignore `EVM_ATLAS_SIGS_DB` / `--sigs-db`
     #[arg(long, default_value_t = false)]
     pub no_sigs: bool,
 }
@@ -45,9 +49,10 @@ pub fn run(args: Args) -> Result<()> {
         stored.context("contract not found in store")?.analysis
     };
 
-    let (fn_names, ev_names) = match args.sigs_db {
-        Some(path) if !args.no_sigs => resolve_names(&analysis, &path)?,
-        _ => Default::default(),
+    let (fn_names, ev_names) = if args.no_sigs {
+        Default::default()
+    } else {
+        resolve_names(&analysis, args.sigs_db.as_deref())?
     };
 
     let skeleton = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
@@ -59,17 +64,33 @@ pub fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-/// Look up the names of everything the skeleton declares, as `(functions and errors, events)`.
+/// Look up the names of everything the skeleton declares, as `(functions and errors, events)`:
+/// those of common interfaces, and those in the signature database if there is one.
+fn resolve_names(analysis: &ContractAnalysis, sigs_db: Option<&Path>) -> Result<(SigMap, SigMap)> {
+    let (selectors, topics) = signature_keys(analysis);
+    let (mut functions, mut events) = match sigs_db {
+        Some(path) => names_in_db(&selectors, &topics, path)?,
+        None => Default::default(),
+    };
+    put_standard_names_first(&mut functions, &selectors, builtin_function_sig);
+    put_standard_names_first(&mut events, &topics, builtin_event_sig);
+    Ok((functions, events))
+}
+
+/// The names that a signature database has, as `(functions and errors, events)`.
 ///
 /// An unusable database only costs the names, so it is a warning. A locked one is an error: the
 /// same command would name everything a moment later, and its output must not depend on timing.
 /// Names that do not hash to their selector or topic are left out, with a warning.
-fn resolve_names(analysis: &ContractAnalysis, sigs_db: &Path) -> Result<(SigMap, SigMap)> {
-    let (selectors, topics) = signature_keys(analysis);
+fn names_in_db(
+    selectors: &[String],
+    topics: &[String],
+    sigs_db: &Path,
+) -> Result<(SigMap, SigMap)> {
     let names = SigLookup::open(sigs_db).and_then(|sigs| {
         Ok((
-            sigs.try_lookup_functions(&selectors)?,
-            sigs.try_lookup_events(&topics)?,
+            sigs.try_lookup_functions(selectors)?,
+            sigs.try_lookup_events(topics)?,
         ))
     });
     match names {
@@ -90,7 +111,7 @@ fn resolve_names(analysis: &ContractAnalysis, sigs_db: &Path) -> Result<(SigMap,
         }
         Err(err @ SigsError::Locked { .. }) => Err(err.into()),
         Err(err) => {
-            eprintln!("warning: {err}; emitting without signature names");
+            eprintln!("warning: {err}; emitting without its names");
             Ok(Default::default())
         }
     }

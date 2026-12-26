@@ -440,6 +440,25 @@ pub fn remove_false_names(names: &mut SigMap) -> Vec<(String, String)> {
     removed
 }
 
+/// Put the name that `standard` knows for each of `keys` first, as [`builtin_function_sig`] and
+/// [`builtin_event_sig`] do for common interfaces. Other names stay as alternatives.
+///
+/// First, because collisions with well-known selectors are made on purpose: public lists have
+/// `many_msg_babbage(bytes1)` next to `transfer(address,uint256)`, and it sorts before it.
+pub fn put_standard_names_first(
+    names: &mut SigMap,
+    keys: &[String],
+    standard: fn(&str) -> Option<&'static str>,
+) {
+    for key in keys {
+        if let Some(name) = standard(key) {
+            let sigs = names.entry(output_key(key)).or_default();
+            sigs.retain(|sig| sig != name);
+            sigs.insert(0, name.to_string());
+        }
+    }
+}
+
 /// Every spelling of a key that databases use, the normalized one first.
 fn table_key_candidates(norm: &str) -> Vec<String> {
     let upper = norm.to_ascii_uppercase();

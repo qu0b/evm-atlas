@@ -439,7 +439,7 @@ fn emit_bytecode_prints_solidity_skeleton() {
     let dir = TempDir::new("emit");
     let output = run_in(
         dir.path(),
-        &["emit", "--bytecode", SAMPLE_SELECTOR_BYTECODE],
+        &["emit", "--bytecode", SAMPLE_SELECTOR_BYTECODE, "--no-sigs"],
         None,
     );
     assert_success(&output, "emit --bytecode");
@@ -642,7 +642,14 @@ fn offline_store_round_trip() {
 
     let emit = run_in(
         dir.path(),
-        &["emit", "--codehash", &codehash, "--db", &db_str],
+        &[
+            "emit",
+            "--codehash",
+            &codehash,
+            "--db",
+            &db_str,
+            "--no-sigs",
+        ],
         None,
     );
     assert_success(&emit, "emit --codehash");

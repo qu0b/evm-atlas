@@ -254,12 +254,14 @@ fn importing_nothing_is_an_error() {
 fn emit_leaves_out_names_that_do_not_hash_to_their_key() {
     let dir = TempDir::new("false-names");
     let path = dir.0.join("sigs.redb");
-    let topic = evm_re::keccak256_hex(TRANSFER.as_bytes());
-    let bytecode = token_bytecode();
-    let emit = |functions: &[&str], events: &[&str]| {
+    let transfer = evm_re::keccak256_hex(TRANSFER.as_bytes());
+    let emit = |selector: &str, topic: &str, functions: &[&str], events: &[&str]| {
         let _ = std::fs::remove_file(&path);
-        write_signatures(&path, &[("0x18160ddd", functions)], &[(&topic, events)])
+        write_signatures(&path, &[(selector, functions)], &[(topic, events)])
             .expect("write signature db");
+        let bytecode = token_bytecode()
+            .replace("18160ddd", &selector[2..])
+            .replace(&transfer[2..], &topic[2..]);
         let output = spawn_emit(&bytecode, &path)
             .wait_with_output()
             .expect("wait for evm-atlas");
@@ -269,6 +271,8 @@ fn emit_leaves_out_names_that_do_not_hash_to_their_key() {
     };
 
     let (stdout, stderr) = emit(
+        "0x18160ddd",
+        &transfer,
         &["claimReward()", "totalSupply( )", "totalSupply()"],
         &["Harmless(uint256)", TRANSFER],
     );
@@ -284,11 +288,46 @@ fn emit_leaves_out_names_that_do_not_hash_to_their_key() {
     );
 
     // Without a true name, the selector stays unresolved. The warning is printed to a terminal.
+    let unknown_topic = format!("0x{}", "ab".repeat(32));
     let hostile = format!("\u{1b}[2Jx{}", "y".repeat(5_000));
-    let (stdout, stderr) = emit(&[&hostile], &["Harmless(uint256)"]);
-    assert!(stdout.contains("unresolved_"), "{stdout}");
+    let (stdout, stderr) = emit(
+        "0x12345678",
+        &unknown_topic,
+        &[&hostile],
+        &["Harmless(uint256)"],
+    );
+    assert!(stdout.contains("unresolved_12345678"), "{stdout}");
     assert!(stdout.contains("UnknownEvent_"), "{stdout}");
     assert!(stderr.contains("ignored 2 names"), "{stderr}");
     assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
     assert!(stderr.len() < 1_000, "{} bytes", stderr.len());
+}
+
+/// `many_msg_babbage(bytes1)` was made to have the selector of `transfer`, and is in public lists.
+/// It must not name the function of every token, whatever the order in the database.
+#[test]
+fn a_collision_does_not_replace_a_standard_name() {
+    let dir = TempDir::new("collision");
+    let path = dir.0.join("sigs.redb");
+    let bytecode = token_bytecode().replace("18160ddd", "a9059cbb");
+    for list in [
+        "many_msg_babbage(bytes1)\ntransfer(address,uint256)\n",
+        "many_msg_babbage(bytes1)\n",
+    ] {
+        let _ = std::fs::remove_file(&path);
+        let import = run_import(&["-"], &path, list);
+        assert!(import.status.success(), "{import:?}");
+        let output = spawn_emit(&bytecode, &path)
+            .wait_with_output()
+            .expect("wait for evm-atlas");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+        let line = stdout
+            .lines()
+            .find(|line| line.contains("selector=0xa9059cbb"))
+            .unwrap_or_else(|| panic!("{stdout}"));
+        let (declaration, comment) = line.split_once("/*").expect("comment");
+        assert!(declaration.contains("function transfer(address"), "{line}");
+        assert!(comment.contains("alts: many_msg_babbage(bytes1"), "{line}");
+    }
 }

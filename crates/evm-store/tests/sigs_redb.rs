@@ -1,6 +1,6 @@
 use evm_store::sigs::{
     ImportReport, Placement, SigLookup, SigMap, SigsError, builtin_event_sig, builtin_function_sig,
-    import_signatures, remove_false_names, write_signatures,
+    import_signatures, put_standard_names_first, remove_false_names, write_signatures,
 };
 use redb::{Database, ReadableTableMetadata, TableDefinition};
 use std::collections::HashSet;
@@ -1223,4 +1223,44 @@ fn colliding_names_are_both_kept_in_order() {
     let before = names.clone();
     assert!(remove_false_names(&mut names).is_empty());
     assert_eq!(names, before);
+}
+
+#[test]
+fn standard_names_come_first_and_the_others_stay() {
+    let transfer = "0xa9059cbb".to_string();
+    let owner = " 0X8DA5CB5B ".to_string();
+    let unknown = "0x12345678".to_string();
+    let mut names = SigMap::from([
+        (
+            transfer.clone(),
+            vec_of(&[
+                "many_msg_babbage(bytes1)",
+                "transfer(address,uint256)",
+                "third()",
+            ]),
+        ),
+        (unknown.clone(), vec_of(&["b()", "a()"])),
+    ]);
+    let keys = [transfer.clone(), owner, unknown.clone()];
+    let expected = SigMap::from([
+        (
+            transfer,
+            vec_of(&[
+                "transfer(address,uint256)",
+                "many_msg_babbage(bytes1)",
+                "third()",
+            ]),
+        ),
+        ("0x8da5cb5b".to_string(), vec_of(&["owner()"])),
+        (unknown, vec_of(&["b()", "a()"])),
+    ]);
+    // Doing it twice changes nothing more, also when a key is asked for twice.
+    for _ in 0..2 {
+        put_standard_names_first(&mut names, &keys, builtin_function_sig);
+        assert_eq!(names, expected);
+    }
+
+    let mut empty = SigMap::new();
+    put_standard_names_first(&mut empty, &["0x".into(), "".into()], builtin_event_sig);
+    assert!(empty.is_empty());
 }
