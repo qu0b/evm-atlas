@@ -1346,3 +1346,42 @@ fn skipped(code: &[u8]) -> Vec<u8> {
     let branch = [0x60, 0x44, CALLDATALOAD, 0x60, distance, 0x58, ADD, JUMPI];
     [&branch[..], code, &[JUMPDEST]].concat()
 }
+
+/// Two blocks lead to each other on many ways and pass on 150 numbers each time, and each number is
+/// added to the free memory pointer in the end. Showing that one of them is small asks for all that it is set to.
+#[test]
+fn hostile_loops_do_not_take_long() {
+    const ITEMS: usize = 150;
+    const WAYS: u16 = 70;
+    let mut code = vec![Number(0x80), Number(0x40), Op(MSTORE)];
+    code.extend([Number(0), Op(CALLDATALOAD)]);
+    code.extend([To("other"), Op(JUMPI)]);
+    code.extend((0..ITEMS).map(|n| Number(n as u8)));
+    code.extend([To("first"), Op(JUMP), At("other")]);
+    code.extend((0..ITEMS).map(|n| Number(n as u8 + 32)));
+    code.extend([To("second"), Op(JUMP)]);
+    for (start, next) in [("first", "second"), ("second", "first")] {
+        code.push(At(start));
+        for n in 0..WAYS {
+            code.extend([Number(n as u8), Op(CALLDATALOAD), To(next), Op(JUMPI)]);
+        }
+        if start == "first" {
+            code.push(Op(STOP));
+        }
+    }
+    for _ in 0..ITEMS {
+        // MSTORE(pointer + number, 1)
+        code.extend([
+            Number(1),
+            Op(0x90),
+            Number(0x40),
+            Op(0x51),
+            Op(ADD),
+            Op(MSTORE),
+        ]);
+    }
+    code.push(Op(STOP));
+    let (took, writes) = time_to_lift(&assemble(&code));
+    assert_eq!(writes, ITEMS + 1);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}

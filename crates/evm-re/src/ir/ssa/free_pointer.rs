@@ -71,6 +71,10 @@ pub(super) fn doubtful(functions: &[Lifted], heap: usize) -> BTreeSet<usize> {
     let limits: Vec<Limits> = limits.collect();
     let mut checker = Checker {
         functions,
+        new_values: functions
+            .iter()
+            .map(|lifted| lifted.function.new_values())
+            .collect(),
         limits: &limits,
         heap,
         doubted: BTreeSet::new(),
@@ -229,6 +233,17 @@ impl Function {
         }
     }
 
+    /// All that edges set each parameter to, with the blocks where these edges start.
+    fn new_values(&self) -> BTreeMap<ValueId, Vec<(usize, ValueId)>> {
+        let mut assigned: BTreeMap<ValueId, Vec<(usize, ValueId)>> = BTreeMap::new();
+        for (from, block) in self.blocks.iter().enumerate() {
+            for &(param, new) in block.exit.edges().flat_map(|edge| &edge.assign) {
+                assigned.entry(param).or_default().push((from, new));
+            }
+        }
+        assigned
+    }
+
     /// This argument, if the function uses it.
     fn argument(&self, argument: usize) -> Option<ValueId> {
         let is_it = |value: &Value| *value == Value::Argument(argument);
@@ -248,6 +263,8 @@ impl Function {
 
 struct Checker<'a> {
     functions: &'a [Lifted],
+    /// See `Function::new_values`.
+    new_values: Vec<BTreeMap<ValueId, Vec<(usize, ValueId)>>>,
     /// What each of them tells about numbers.
     limits: &'a [Limits<'a>],
     heap: usize,
@@ -441,11 +458,8 @@ impl Checker<'_> {
 
     /// All that edges set a parameter to.
     fn push_new(&self, (n, id, place): Claim, waiting: &mut Vec<Claim>) {
-        for (from, block) in self.functions[n].function.blocks.iter().enumerate() {
-            let new = block.exit.edges().flat_map(|edge| &edge.assign);
-            let new = new.filter(|(param, _)| *param == id);
-            waiting.extend(new.map(|&(_, new)| (n, new, self.end(n, from, place))));
-        }
+        let new = self.new_values[n].get(&id).into_iter().flatten();
+        waiting.extend(new.map(|&(from, new)| (n, new, self.end(n, from, place))));
     }
 
     /// What all callers pass for this argument of function `n`.
