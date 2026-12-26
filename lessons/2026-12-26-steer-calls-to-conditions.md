@@ -3,11 +3,11 @@
 - Tried: scoring bodies that depend on conditions with `behavior-eval`, whose calls come from the ABI with
   plausible arguments, on real state, with empty slots filled.
 - Scope: emitted bodies with conditions on dev, 40 contracts for each kind of planted error.
-- Yield: "0 wrong" said little. With `<` planted in place of `<=` and the like, 1 of 16 wrong bodies was
+- Yield: "0 wrong" said little. With `<` planted in place of `<=` and the like, 1 of 15 wrong bodies was
   noticed; with `&&` in place of `||`, 10 of 16. `==` in place of `!=` shows anyway, 44 of 45.
 - What helped: trace what the original code compares, and write the value of one side into the argument or
-  the slot where the other came from. Then 12 of 15 and 16 of 16 are noticed, and two of the other three
-  are minimums, where `<` and `<=` give the same result.
+  the slot where the other came from. Then 12 of 15, 16 of 16, and 45 of 45 are noticed, and two of
+  the other three are minimums, where `<` and `<=` give the same result.
 - What did not help at first:
   - Breadth first. The limit was used up before any second condition was reached.
   - Going on with each new pair of operands. Changed values are compared at the same place again, without
