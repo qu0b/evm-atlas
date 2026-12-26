@@ -116,6 +116,99 @@ fn a_segment_can_be_withdrawn_with_either_command() {
     }
 }
 
+/// The other chain has its own numbers, and nothing in the old report is part of them.
+#[test]
+fn a_report_of_another_chain_is_not_replaced() {
+    let report_only = "progress rollup --indexed segments/indexed/ --out index/progress.json";
+    let rollup = format!("{ROLLUP} --sourcify segments/sourcify-refs/");
+    for (n, command) in [PROMOTE, &rollup, report_only].into_iter().enumerate() {
+        let bucket = Bucket::new(&format!("chain-{n}"));
+        bucket.succeeds(&format!("{PROMOTE} --chain-id 10"));
+        let new = bucket.0.join("staging/indexed/b.ndjson");
+        fs::write(&new, "").unwrap();
+        let segments = || fs::read_dir(bucket.0.join("segments/indexed")).unwrap();
+        let promoted = segments().count();
+        // Chain 1 is the default, so this is also what happens if the option is forgotten.
+        for chain in ["", " --chain-id 1", " --chain-id 100"] {
+            bucket.fails(&format!("{command}{chain}"), "the report of chain 10");
+        }
+        assert_eq!(segments().count(), promoted, "noticed too late");
+        bucket.succeeds(&format!("{command} --chain-id 10"));
+
+        // Reports of two chains can be next to each other, and a damaged one is written again.
+        let other = report_only.replace("progress.json", "chain-1.json");
+        bucket.succeeds(&other);
+        let report = bucket.0.join("index/progress.json");
+        let whole = fs::read(&report).unwrap();
+        fs::write(&report, &whole[..whole.len() / 2]).unwrap();
+        bucket.succeeds(&format!("{command} --chain-id 10"));
+        fs::remove_file(&report).unwrap();
+        bucket.succeeds(command);
+        assert!(bucket.index()[1].contains("\"chain_id\": 1,"));
+    }
+}
+
+/// The first promotion of another chain can end while this one compiles or waits.
+#[test]
+fn a_report_of_another_chain_is_noticed_after_waiting() {
+    let rollup = format!("{ROLLUP} --sourcify segments/sourcify-refs/");
+    for (n, command) in [PROMOTE, &rollup].into_iter().enumerate() {
+        let bucket = Bucket::new(&format!("chain-late-{n}"));
+        bucket.succeeds(PROMOTE);
+        let report = bucket.0.join("index/progress.json");
+        let other = bucket.index()[1].replace("\"chain_id\": 1,", "\"chain_id\": 10,");
+        fs::remove_file(&report).unwrap();
+        let lock = fs::File::open(bucket.0.join("index/.promote.lock")).unwrap();
+        lock.lock().unwrap();
+        let mut waiting = bucket.command(command);
+        let mut waiting = waiting.stderr(Stdio::null()).spawn().unwrap();
+        sleep(Duration::from_millis(300));
+        assert!(waiting.try_wait().unwrap().is_none(), "{command}");
+        fs::write(&report, &other).unwrap();
+        drop(lock);
+        assert!(!ends(waiting), "{command}");
+        assert_eq!(bucket.index()[1], other, "{command}");
+    }
+}
+
+/// The manifest is public, and its paths are those in the bucket, whatever the segments were called.
+#[test]
+fn a_rollup_lists_the_paths_in_the_bucket() {
+    let bucket = Bucket::new("paths");
+    bucket.succeeds(PROMOTE);
+    let [manifest, _] = bucket.index();
+    let rollup = format!("{ROLLUP} --sourcify segments/sourcify-refs/");
+    let root = bucket.0.to_str().unwrap();
+    for (from, to) in [
+        ("segments/", format!("{root}/segments/")),
+        ("segments/", "./segments/".to_string()),
+        ("segments/", "segments/../segments/".to_string()),
+        ("index/", format!("{root}/index/")),
+    ] {
+        fs::remove_dir_all(bucket.0.join("index")).unwrap();
+        bucket.succeeds(&rollup.replace(from, &to));
+        assert_eq!(bucket.index()[0], manifest, "{to}");
+    }
+
+    // What is not in `segments/` next to the index has no path in the bucket.
+    fs::create_dir(bucket.0.join("other")).unwrap();
+    for (from, to, listed) in [
+        ("index/", "other/deep/", "\"segments/indexed/"),
+        (
+            "index/manifest.json",
+            "manifest.json",
+            "\"segments/indexed/",
+        ),
+        ("segments/", "staging/", "\"staging/indexed/"),
+    ] {
+        let _ = fs::remove_dir_all(bucket.0.join("index"));
+        bucket.succeeds(&rollup.replace(from, to));
+        let path = "index/manifest.json".replace(from, to);
+        let manifest = fs::read_to_string(bucket.0.join(path)).unwrap();
+        assert!(manifest.contains(listed), "{to}: {manifest}");
+    }
+}
+
 /// Whether the process ended by itself, successfully.
 fn ends(mut child: Child) -> bool {
     let deadline = Instant::now() + Duration::from_secs(60);

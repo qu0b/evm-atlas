@@ -1,7 +1,9 @@
 use crate::util::{http_client, print, read_answer, without_credentials};
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
-use evm_store::dataset::{check_replaces, lock_indexes_of, write_json_atomic};
+use evm_store::dataset::{
+    check_chain, check_replaces, lock_indexes_of, use_bucket_paths, write_json_atomic,
+};
 use evm_store::progress::{ProgressReport, render_progress_summary, rollup_segments};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,14 +34,15 @@ pub struct RollupArgs {
     /// Optional .ndjson / .ndjson.zst files or directories of VerifiedSubmissionRecord rows.
     #[arg(long = "submissions")]
     pub submissions: Vec<PathBuf>,
-    /// Target EVM chain ID to aggregate.
+    /// Chain to aggregate. The report in --out must not be one of another chain
     #[arg(long, default_value_t = 1)]
     pub chain_id: u64,
     /// Optional output path for index/progress.json.
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// Optional output path for index/manifest.json. If the file exists, every segment that it lists
-    /// must be among the inputs, or nothing is written.
+    /// must be among the inputs, or nothing is written. Segments in ../segments/ of its directory are
+    /// listed by their path in the bucket (segments/...), others as they are given.
     #[arg(long)]
     pub manifest_out: Option<PathBuf>,
     /// SHA-256 of a segment that was removed on purpose and may be missing (repeatable).
@@ -80,7 +83,10 @@ fn run_rollup(args: RollupArgs) -> Result<()> {
         .map(PathBuf::as_path)
         .collect();
     let _locks = lock_indexes_of(&outputs)?;
-    let (report, manifest) = rollup_segments(
+    if let Some(out_path) = &args.out {
+        check_chain(out_path, args.chain_id)?;
+    }
+    let (report, mut manifest) = rollup_segments(
         &args.indexed,
         &args.sourcify,
         &args.submissions,
@@ -94,6 +100,7 @@ fn run_rollup(args: RollupArgs) -> Result<()> {
         write_json_atomic(out_path, &report)?;
     }
     if let Some(manifest_path) = &args.manifest_out {
+        use_bucket_paths(&mut manifest, manifest_path);
         write_json_atomic(manifest_path, &manifest)?;
     }
 

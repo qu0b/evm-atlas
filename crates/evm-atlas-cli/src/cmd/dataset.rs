@@ -122,6 +122,7 @@ pub struct PromoteArgs {
     /// segment that the manifest in --index lists must still be there.
     #[arg(long, value_name = "SHA256")]
     pub withdrawn: Vec<String>,
+    /// Chain that progress.json is about. The one in --index must not be about another chain.
     #[arg(long, default_value_t = 1)]
     pub chain_id: u64,
     #[arg(long, default_value_t = false)]

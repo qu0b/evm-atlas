@@ -164,3 +164,40 @@ fn statistics_describe_one_state_of_the_catalog() {
         assert!(seen.len() > 10, "read only {} states", seen.len());
     });
 }
+
+/// The report reads one table after the other. A contract that is only in a later one counts too, so
+/// numbers from several states would add up to a catalog that never existed.
+#[test]
+fn a_progress_report_describes_one_state_of_the_catalog() {
+    let dir = Dir::new("report");
+    let path = dir.file("atlas.db");
+    let mut writer = AtlasStore::open(&path).unwrap();
+    let reader = AtlasStore::open_existing(&path).unwrap();
+    let done = AtomicBool::new(false);
+    thread::scope(|s| {
+        s.spawn(|| {
+            // A contract without an address, then one with an address, and so on.
+            for id in 0..1000u16 {
+                let [hi, lo] = id.to_be_bytes();
+                let address = format!("0x{id:040x}");
+                for (last, address) in [(0x00, None), (0xfe, Some(address.as_str()))] {
+                    writer
+                        .upsert_bytecode(&[0x61, hi, lo, last], address, None, "test", None)
+                        .unwrap();
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        while !done.load(Ordering::Acquire) {
+            let totals = reader.progress_report().unwrap().totals;
+            let (contracts, addresses) = (totals.unique_codehashes, totals.total_addresses);
+            assert!(
+                contracts == 2 * addresses || contracts == 2 * addresses + 1,
+                "{contracts} contracts, {addresses} addresses"
+            );
+            seen.insert(contracts);
+        }
+        assert!(seen.len() > 10, "read only {} states", seen.len());
+    });
+}
