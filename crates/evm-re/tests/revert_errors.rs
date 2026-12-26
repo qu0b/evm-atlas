@@ -4,12 +4,14 @@
 //! Hand-assembled programs isolate one memory or control-flow rule each. Every rejection is paired
 //! with a near-identical accepted program, so a test cannot pass by recovering nothing.
 
+mod timing;
+
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::analyze_symbolic;
 use evm_re::keccak256_hex;
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const SEL: &str = "0xaabbccdd";
 
@@ -431,9 +433,7 @@ fn hostile_programs_stay_within_the_budget() {
     let limit = Duration::from_secs(4);
     let timed = |name: &str, code: &[u8]| {
         assert!(code.len() <= 24_576, "{name}");
-        let started = Instant::now();
-        let _ = errors(code);
-        let elapsed = started.elapsed();
+        let (_, elapsed) = timing::timed(|| errors(code));
         assert!(elapsed < limit, "{name} took {elapsed:?}");
     };
 

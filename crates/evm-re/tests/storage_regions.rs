@@ -4,12 +4,14 @@
 //! Hand-assembled programs isolate one rule each. Rejections are paired with a near-identical
 //! accepted program, so a test cannot pass by recovering nothing.
 
+mod timing;
+
 use evm_re::analyze_bytecode;
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::{StorageAccessKind, SymbolicSummary, analyze_symbolic};
 use evm_re::keccak256_hex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const ADD: u8 = 0x01;
 const MUL: u8 = 0x02;
@@ -1018,9 +1020,7 @@ fn hostile_literals_and_mappings_are_bounded() {
         code.extend(push32(keccak(&[word(i)])));
         code.extend([SLOAD, POP]);
     }
-    let started = Instant::now();
-    let slots = analyze(&code).storage_slots;
-    assert_eq!(slots.len(), 512);
-    let elapsed = started.elapsed();
+    let (sym, elapsed) = timing::timed(|| analyze(&code));
+    assert_eq!(sym.storage_slots.len(), 512);
     assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
 }

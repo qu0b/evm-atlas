@@ -1,6 +1,8 @@
 //! `lift` and `structure` on small programs. `execution_oracle` compares lifted contracts with their
 //! bytecode by running both.
 
+mod timing;
+
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::ssa::{Exit, Function, LiftError, Program, Value, ValueId, lift, lift_with_calls};
@@ -874,6 +876,20 @@ fn code_behind_a_call_that_never_returns_is_not_there() {
     assert!(!outline(&body).contains("leave"), "{body:?}");
 }
 
+/// The time limits in these tests mean something only if work counts, and waiting for a processor does not.
+#[test]
+fn work_takes_time_and_waiting_does_not() {
+    let (sum, worked) = timing::timed(|| (0..3_000_000u64).fold(1, |a, n| (a ^ n).rotate_left(7)));
+    assert!(
+        sum != 0 && worked > std::time::Duration::from_millis(1),
+        "{worked:?}"
+    );
+    let wait = std::time::Duration::from_millis(200);
+    let ((), waited) = timing::timed(|| std::thread::sleep(wait));
+    let is_counted = std::path::Path::new("/proc/thread-self/schedstat").exists();
+    assert!(!is_counted || waited < wait / 4, "{waited:?}");
+}
+
 /// Programs that make many functions, or many attempts at one, out of little code.
 #[test]
 fn hostile_calls_do_not_take_long() {
@@ -903,10 +919,10 @@ fn hostile_calls_do_not_take_long() {
         circle.extend([At(STAYS[n]), Op(JUMP)]);
     }
     for (code, functions) in [(attempts, 1), (assemble(&circle), 9)] {
-        let start = std::time::Instant::now();
-        let insns = disassemble(&code);
-        let program = lift_with_calls(&code, &insns, &ControlFlowGraph::build(&insns), SELECTOR);
-        let took = start.elapsed();
+        let (program, took) = timing::timed(|| {
+            let insns = disassemble(&code);
+            lift_with_calls(&code, &insns, &ControlFlowGraph::build(&insns), SELECTOR)
+        });
         assert_eq!(program.expect("lifts").functions.len(), functions);
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
