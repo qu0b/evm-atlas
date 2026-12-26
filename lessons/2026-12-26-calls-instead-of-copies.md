@@ -9,9 +9,11 @@
 - Yield: recursive functions are lifted. 6 of 34,502 functions on dev are left without a result (84 with
   copies alone), and 33 of 35,119 on the blind sets (189). Each of the others ran next to its bytecode on
   10 inputs, with the same effects. So did contracts with changed bytes and random programs.
-- Compared with `functionDebugData` of solc in 70 generated contracts, legacy and via-IR, optimized or not:
-  3,625 of 3,790 internal functions are found, all with the right number of arguments and results. The
-  others are entry points, panics, and reverts that code jumps to without an address to return to.
+- Compared with `functionDebugData` of solc 0.8.10 to 0.8.39 in 70 generated contracts, legacy and via-IR,
+  optimized or not: 3,525 of 3,790 internal functions are found, all with the right number of arguments and
+  results (solc says 0 and 0 for the 19 getters of legacy code, which is not what they do). 261 of the
+  others are entry points, panics, and reverts, which code can jump to without an address to return to. The
+  last 4 are not traced. 32 are found that solc gives no address for.
 - Retry of: -
 - Killed by: -
 - What it took to tell calls from other jumps, each found with that list:
