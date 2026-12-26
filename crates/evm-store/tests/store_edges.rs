@@ -2,7 +2,8 @@ use evm_re::ContractAnalysis;
 use evm_re::proxy::ProxyKind;
 use evm_re::selector::{EventTopic, FunctionEntry, Mutability};
 use evm_store::dataset::{ExportIndexedOptions, export_indexed_segment};
-use evm_store::{AtlasStore, StoreStats, normalize_address, normalize_hex_lower};
+use evm_store::{AtlasStore, MAX_BYTECODE_LEN, StoreStats, normalize_address, normalize_hex_lower};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
@@ -1148,6 +1149,36 @@ fn damaged_code_is_an_error_until_the_contract_is_added_again() {
     );
     let stats = store.stats().unwrap();
     assert_eq!(stats.raw_bytecode_bytes, code.len() as u64);
+}
+
+/// A few kB in a catalog can stand for any number of GB, and the hash is known only at the end.
+#[test]
+fn stored_code_is_not_decompressed_beyond_the_largest_size() {
+    let dir = TempStoreDir::new("expands");
+    let mut store = AtlasStore::open(&dir.db_path()).unwrap();
+    let mut analysis = store
+        .upsert_bytecode(&[0x60, 0x80], None, None, "rpc", None)
+        .unwrap();
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    let zeros = std::io::repeat(0).take(8 * MAX_BYTECODE_LEN as u64);
+    let blob = zstd::stream::encode_all(zeros, 3).unwrap();
+    assert!(blob.len() < 16_384);
+    conn.execute("UPDATE bytecodes SET bytecode_zstd = ?1", [&blob])
+        .unwrap();
+    let err = store.bytecode_by_codehash(&analysis.codehash).unwrap_err();
+    assert!(format!("{err:#}").contains("it has more than"), "{err:#}");
+
+    // What could not be read again is not stored.
+    let blob = zstd::stream::encode_all([0x60, 0x80].as_slice(), 3).unwrap();
+    analysis.raw_len = MAX_BYTECODE_LEN;
+    store
+        .upsert_preanalyzed(&analysis, &blob, None, None, "rpc", None)
+        .unwrap();
+    analysis.raw_len += 1;
+    let err = store
+        .upsert_preanalyzed(&analysis, &blob, None, None, "rpc", None)
+        .unwrap_err();
+    assert!(err.to_string().contains("a catalog takes at most"), "{err}");
 }
 
 #[test]

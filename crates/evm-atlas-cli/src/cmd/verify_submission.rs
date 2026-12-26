@@ -1,4 +1,4 @@
-use crate::util::{load_bytecode_arg, print};
+use crate::util::{load_bytecode_arg, print, printable};
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
 use evm_store::progress::VerifiedSubmissionRecord;
@@ -127,7 +127,7 @@ pub fn run(args: Args) -> Result<()> {
             .tier
             .map(|t| format!("{t:?}"))
             .unwrap_or_else(|| "None".to_string());
-        format!(
+        printable(&format!(
             "verify-submission: {status}\n\
              tier: {tier_label}\n\
              target_codehash: {}\n\
@@ -144,7 +144,7 @@ pub fn run(args: Args) -> Result<()> {
             report.selector_f1,
             report.recompiled_with.as_deref().unwrap_or("none"),
             report.reason
-        )
+        ))
     };
 
     print(&output)?;
