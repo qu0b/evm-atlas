@@ -227,6 +227,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     the verified ABI, on the state of one recent block (`--block` repeats an earlier run). This covers old
     contracts and Vyper, which real traffic hardly touches. Owners and tokens that the contract names in its
     own getters are callers and arguments. One call has data behind its arguments, and one sends ether.
+    It runs contracts from `generate-catalog` as well, although nobody deployed them, because the code is put in
+    place for each call. **Every new seed tests function bodies on programs that nobody has seen.**
     If the original code accepts the ether although the ABI does not say `payable`, as functions of
     libraries do, the calls are repeated without it: no declaration can match that.
   - Nobody verified most contracts from `sample-created`, so calls to them are made from the types that the
@@ -410,6 +412,7 @@ diagnose on dev.
 uv run evm-atlas-py generate-catalog --db "$GENERATED" --seed 1 --solc /path/to/solc-0.5.17 /path/to/solc-0.8.28
 uv run evm-atlas-py generate-catalog --db "$GENERATED_VYPER" --seed 1 --vyper /path/to/vyper-0.2.8 /path/to/vyper-0.4.3
 uv run evm-atlas-py eval --fresh --db "$GENERATED"
+uv run evm-atlas-py behavior-eval --fresh --no-sigs --db "$GENERATED"   # needs the node, and an engine that writes bodies
 ```
 
 `--solc` also takes [Solar](https://github.com/paradigmxyz/solar), another compiler for Solidity with its own code
