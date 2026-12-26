@@ -346,6 +346,44 @@ fn fallback_means_an_unmatched_call_can_succeed() {
     }
 }
 
+/// A fallback may want calls that are too short for a selector.
+#[test]
+fn a_fallback_for_a_few_bytes_is_one() {
+    // `aabbccdd` stops. All other calls get to `test`, and succeed if it leaves a one.
+    let accepts = |test: &str| {
+        let code = [
+            // 00: if there are four bytes, compare the selector.
+            "6004361060165760003560e01c63aabbccdd14602057",
+            // 16: JUMPDEST; test; PUSH1 20; JUMPI; revert
+            "5b",
+            test,
+            "602057600080fd",
+        ]
+        .concat();
+        let end = code.len() / 2;
+        // The jumps to 20 lead behind the code of the test.
+        let code = code.replace("602057", &format!("60{end:02x}57")) + "5b00";
+        let found = dispatch(&bytes(&code));
+        assert_eq!(found.functions.len(), 1, "{test}");
+        assert_eq!(found.functions[0].selector, "0xaabbccdd", "{test}");
+        found.has_fallback_or_receive
+    };
+    for (test, taken) in [
+        // `CALLDATASIZE == n`
+        ("36600014", true),
+        ("36600114", true),
+        ("36600214", true),
+        ("36600314", true),
+        // `CALLDATASIZE > 1`, and less than 4
+        ("6001361160043610 16", true),
+        // `CALLDATASIZE > 3`, and less than 4
+        ("6003361160043610 16", false),
+        ("6000", false),
+    ] {
+        assert_eq!(accepts(&test.replace(' ', "")), taken, "{test}");
+    }
+}
+
 #[test]
 fn truncated_and_corrupted_tables_never_panic() {
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
