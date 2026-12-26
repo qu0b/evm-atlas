@@ -8,7 +8,9 @@
   - 32 are never used after their declaration: 15 `__gap` arrays, and leftovers of copied token
     templates such as `_previousOwner`.
   - 16 belong to one contract that hands its structs to external libraries. Their code accesses them.
-  - 6 are the fallback strings of OpenZeppelin's EIP-712 base, which short names never reach.
+  - 6 are the fallback strings of OpenZeppelin's EIP-712 base, which short names never reach. **Corrected on
+    2026-12-26: this was an engine fault.** Only an immutable decides which way the code takes, and an analysis must not
+    decide by it. The engine did if the immutable filled a whole `PUSH32`. #352 fixes it.
   - 4 appear in the source, but the deployed code has no access to them.
 - Retry of: 2026-12-25-lost-items-can-be-dead-code.md
 - Killed by: `attainable` asks whether the slot number occurs in the code. For slot 1 it always does.

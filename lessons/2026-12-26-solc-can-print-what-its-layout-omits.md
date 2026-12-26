@@ -9,6 +9,8 @@
   could mistake for anything but a hash. **Look for rules that take the weak evidence and refuse the strong one.**
 - "Attainable" had meant that the number of a slot occurs in the code, which 1, 2, and 3 always do. Now a function that can run has to mention
   the variable. Of 17 dev contracts of the draw with missed variables, that leaves two, and both have one known reason: `_nameFallback`.
+  That reason was taken for harmless, and it was a fault of the engine: it treated an immutable like a literal and dropped one side of the
+  condition (#352 fixes it). **"This deployment never reads it" explains why nobody misses a slot, not why the engine does.**
   A list of misses that is short enough to read is worth more than another digit of recall.
 - The first versions of the truth were wrong, and each time a list of misses showed it, not a test:
   - solc names the most derived contract with each variable, not the one that declares it. Every variable looked unused.
