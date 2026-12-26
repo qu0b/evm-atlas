@@ -27,6 +27,18 @@ const functions = {
 module.exports = { cwrap: (name) => functions[name] };
 """
 
+# The same for later builds. `cwrap` fails for a function that they do not have.
+STANDARD = """
+const functions = {
+  %s: () => '0.5.3-nightly.2018.12.20+commit.245ec29c.Emscripten.clang',
+  %s: (input, callback) => JSON.stringify({ callback, sources: JSON.parse(input).sources }),
+};
+module.exports = {
+  cwrap: (name) => functions[name] || process.abort(),
+  ...Object.fromEntries(Object.entries(functions).map(([name, f]) => ['_' + name, f])),
+};
+"""
+
 
 class SolcFromSoljson(unittest.TestCase):
     def setUp(self) -> None:
@@ -68,6 +80,26 @@ class SolcFromSoljson(unittest.TestCase):
             out = self.run_solc(options, "A")
             self.assertEqual((out.returncode, out.stdout), (1, ""), options)
             self.assertIn("not supported", out.stderr)
+
+    def test_standard_json_of_both_interfaces(self) -> None:
+        sources = {"A.sol": {"content": "contract Ä {}\n" * 20_000}}
+        for names in (("version", "compileStandard"), ("solidity_version", "solidity_compile")):
+            (self.solc.parent / "soljson.js").write_text(STANDARD % names)
+            out = self.run_solc(["--standard-json"], json.dumps({"sources": sources}))
+            # Without a callback, a file that is missing is an error of the compiler.
+            self.assertEqual(json.loads(out.stdout), {"callback": 0, "sources": sources})
+            out = self.run_solc(["--version"])
+            self.assertIn("Version: 0.5.3-nightly.2018.12.20+commit.245ec29c", out.stdout)
+            out = self.run_solc(["--standard-json", "--allow-paths", "/"], "{}")
+            self.assertEqual((out.returncode, out.stdout), (1, ""))
+
+    def test_webassembly_starts_with_the_memory_that_the_verifier_allows(self) -> None:
+        # Usually, V8 reserves more addresses for each memory than the 4 GiB of `COMPILER_LIMITS`.
+        with (self.solc.parent / "soljson.js").open("a") as soljson:
+            soljson.write("new WebAssembly.Memory({ initial: 256, maximum: 32768 });")
+        limited = ["sh", "-c", 'ulimit -v 4194304 2>/dev/null; exec "$0" --version', self.solc]
+        out = subprocess.run(limited, capture_output=True, text=True)
+        self.assertEqual((out.returncode, out.stderr), (0, ""))
 
     def test_errors_of_the_compiler_are_shown(self) -> None:
         out = self.run_solc(ASK, "broken")

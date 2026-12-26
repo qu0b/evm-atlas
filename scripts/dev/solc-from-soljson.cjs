@@ -1,14 +1,20 @@
-#!/usr/bin/env node
-// Runs an old `soljson.js` with the options that the verifier uses for solc before 0.4.11.
+#!/usr/bin/env -S node --disable-wasm-trap-handler
+// Runs a `soljson.js` with the options that the verifier uses for solc.
 //
-// Before 0.4.0 there are no official solc binaries for Linux, only JavaScript builds. To verify a
-// contract compiled with 0.3.6, take `soljson-v0.3.6+commit.3fc68da5.js` from
-// https://binaries.soliditylang.org/bin/ and check it against the SHA-256 in `list.json` there:
+// Before 0.4.0 there are no official solc binaries for Linux, only JavaScript builds, and the same is
+// true for nightlies. To verify a contract compiled with 0.3.6, take
+// `soljson-v0.3.6+commit.3fc68da5.js` from https://binaries.soliditylang.org/bin/ and check it
+// against the SHA-256 in `list.json` there:
 //
 //     mkdir -p compilers/v0.3.6
 //     cp soljson-v0.3.6+commit.3fc68da5.js compilers/v0.3.6/soljson.js
 //     cp scripts/dev/solc-from-soljson.cjs compilers/v0.3.6/solc
 //     evm-atlas verify-submission --solc compilers ..
+//
+// The directory of a nightly has its whole version, such as `v0.4.18-nightly.2017.10.4`.
+//
+// Needs Node 20.15 or 22.2 for the option in the first line. Without it, V8 reserves more memory
+// addresses than the verifier allows, and builds with WebAssembly (since 0.6.2) do not start.
 //
 // 0.1.1 and 0.1.2 do not return the runtime code, so they cannot be used.
 'use strict';
@@ -41,10 +47,22 @@ function readOptions(options) {
 
 // Next to the path that was called, which can be a link to this file.
 const compiler = require(path.join(path.dirname(path.resolve(process.argv[1])), 'soljson.js'));
-const version = compiler.cwrap('version', 'string', [])();
+// Since 0.5.0, the functions have other names.
+const has = (name) => typeof compiler[`_${name}`] === 'function';
+const version = compiler.cwrap(has('solidity_version') ? 'solidity_version' : 'version', 'string', [])();
 const options = process.argv.slice(2);
 if (options.join(' ') === '--version') {
   fs.writeFileSync(1, `Version: ${version}\n`);
+  process.exit(0);
+}
+if (options.join(' ') === '--standard-json') {
+  const name = ['solidity_compile', 'compileStandard'].find(has);
+  if (!name) {
+    fail(`--standard-json is not supported by soljson ${version}`);
+  }
+  // No callback that reads files: all sources have to be in the input.
+  const compile = compiler.cwrap(name, 'string', ['string', 'number', 'number']);
+  fs.writeFileSync(1, compile(fs.readFileSync(0, 'utf8'), 0, 0));
   process.exit(0);
 }
 const optimize = readOptions(options);

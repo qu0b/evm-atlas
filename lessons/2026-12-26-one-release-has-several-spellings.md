@@ -23,4 +23,10 @@
   help 1 contract.
 - Killed by: n/a
 - Worth retrying: no
+- Nightlies: the list for Linux has 3, the one of JavaScript builds 2,014. The wrapper runs them, too, with
+  `--standard-json`. All 13 nightly contracts of the 2,466 cached dev inputs reach T1. As a control, 36
+  contracts of 0.5.17, 0.6.12, and 0.8.28 reach the same tier with the native and the JavaScript build.
+- That control found what the nightlies could not show, because they are all older: builds since 0.6.2
+  are WebAssembly, for which V8 reserves more addresses than the 4 GiB that the verifier allows. Node's
+  `--disable-wasm-trap-handler` avoids it. V8's flags have no effect when they are set by the script.
 - Not covered: 0.1.1 and 0.1.2, which do not return the runtime code. Fe has no runner.
