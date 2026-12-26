@@ -14,9 +14,12 @@
     `SLOAD`, so a zero is replaced where the code took it from.
   - Two checks that share their code, such as `isAdmin(msg.sender)` and `isAdmin(newAdmin)`. Each program counter was
     steered once, so the second check was never met. Now each time in a call counts, up to four.
-- What did not help: the second and third change without the first. More places used up the rounds, and one function
-  that had been seen writing was lost. Read the traced rounds, not only the bodies, before changing the search.
-- What stays unseen: functions that ask another contract for an answer that depends on their own address.
+- What stays unseen, 3 of 111 on dev: a function that wants another contract to answer with its own address, one that
+  clears an approval (not traced why no round had one stored for the right token), and one that writes only in some
+  blocks.
+- A wrong turn: that last one had been seen writing in the first run. I took it for a loss caused by the new search.
+  It writes if `block.number % 88 < 40`, and each run takes a recent block. Repeat a run with `--block` before
+  comparing two versions of the score.
 - Trap: a control that emits skeletons without names shows no writing body at all, because functions without a known
   signature declare no parameters. It agreed everywhere and showed nothing.
 - Evidence: `py/evm_atlas/behavior_truth.py`, `py/evm_atlas/steering.py`, and their tests
