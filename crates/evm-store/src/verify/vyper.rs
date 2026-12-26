@@ -7,8 +7,8 @@
 //! - Versions 0.3.4 to 0.3.7 do not always compile the same input to the same code.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, release, resolve_compiler,
-    run_and_read, run_standard_json, validate_source_path,
+    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, is_release, release, resolve_compiler,
+    run_and_read, run_standard_json, validate_source_path, wanted_contract,
 };
 use super::{ImmutableRange, SubmissionBundle, used_settings};
 use anyhow::{Context, Result, bail};
@@ -70,13 +70,7 @@ fn vyper_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
 
 /// The file to compile. A Vyper contract is a file, and its name is the file name without `.vy`.
 fn target_file(submission: &SubmissionBundle) -> Result<&str> {
-    let (want_file, want_name) = match submission.contract_name.as_deref() {
-        Some(name) => match name.rsplit_once(':') {
-            Some((file, name)) => (Some(file), Some(name)),
-            None => (None, Some(name)),
-        },
-        None => (None, None),
-    };
+    let (want_file, want_name) = wanted_contract(submission);
     let files: Vec<&str> = submission
         .sources
         .keys()
@@ -352,7 +346,7 @@ fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<Com
         .compiler
         .strip_prefix("vyper-")
         .context("vyper output has no compiler version")?;
-    if release(&submission.compiler_version) != release(compiler_version) {
+    if !is_release(compiler_version, &submission.compiler_version) {
         bail!(
             "submission compiler_version {:?} does not match vyper {compiler_version}",
             submission.compiler_version

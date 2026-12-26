@@ -370,11 +370,7 @@ impl Worker<'_> {
         let store = self.store.as_ref().ok_or_else(|| {
             not_configured("no --db store configured to resolve target runtime bytecode")
         })?;
-        self.compilers.select(&bundle).map_err(|option| {
-            not_configured(&format!(
-                "no {option} configured to recompile the submitted sources"
-            ))
-        })?;
+        self.compilers.select(&bundle)?;
         let target = store
             .lock()
             .unwrap()

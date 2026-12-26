@@ -5,8 +5,8 @@
 //! version is taken from the compiler's own output.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, release, resolve_compiler,
-    run_and_read, run_standard_json, validate_source_path,
+    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, is_release, resolve_compiler,
+    run_and_read, run_standard_json, solar_version, validate_source_path, wanted_contract,
 };
 use super::{ImmutableRange, SubmissionBundle, solc_before_json, used_settings};
 use anyhow::{Context, Result, bail};
@@ -135,7 +135,12 @@ pub fn compile_submission_with_solc(
     is_target: impl Fn(&CompiledRuntime) -> bool,
 ) -> Result<CompiledRuntime> {
     let started = Instant::now();
-    let solc = resolve_compiler(solc, "solc", &submission.compiler_version)?;
+    // A directory can have both for the same release.
+    let name = match solar_version(&submission.compiler_version) {
+        Some(_) => "solar",
+        None => "solc",
+    };
+    let solc = resolve_compiler(solc, name, &submission.compiler_version)?;
     let compiled = compile(submission, &solc, COMPILER_LIMITS)?;
     let candidates = digest_candidates(&compiled);
     if candidates.is_empty() || is_target(&compiled) {
@@ -259,14 +264,7 @@ pub(super) fn read_solc_output(
         bail!("solc used source {name:?}, which is not in the submission bundle");
     }
 
-    // `Name`, or `path/File.sol:Name` where several files declare the same name.
-    let (want_file, want_name) = match submission.contract_name.as_deref() {
-        Some(name) => match name.rsplit_once(':') {
-            Some((file, name)) => (Some(file), Some(name)),
-            None => (None, Some(name)),
-        },
-        None => (None, None),
-    };
+    let (want_file, want_name) = wanted_contract(submission);
     let contracts = output["contracts"]
         .as_object()
         .context("solc output missing `contracts` object")?;
@@ -316,7 +314,7 @@ pub(super) fn read_solc_output(
     let compiler_version = metadata["compiler"]["version"]
         .as_str()
         .context("solc metadata has no compiler version")?;
-    if release(&submission.compiler_version) != release(compiler_version) {
+    if !is_release(compiler_version, &submission.compiler_version) {
         bail!(
             "submission compiler_version {:?} does not match solc {compiler_version}",
             submission.compiler_version

@@ -23,7 +23,8 @@ pub struct Args {
     #[arg(long)]
     pub address: Option<String>,
     /// solc binary, or directory with one per version (as kept by solc-select or svm). Compiles
-    /// `submission.sources` instead of trusting `compiled_runtime_hex`.
+    /// `submission.sources` instead of trusting `compiled_runtime_hex`. For Solar, the directory
+    /// has v<solc-compatible version>/solar files.
     #[arg(long)]
     pub solc: Option<PathBuf>,
     /// Same as --solc for Vyper submissions (directory as kept by vvm, or with v<version>/vyper

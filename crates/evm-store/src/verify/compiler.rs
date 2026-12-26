@@ -1,6 +1,6 @@
 //! What the compiler runners share: finding the compiler, running it, and what it returns.
 
-use super::ImmutableRange;
+use super::{ImmutableRange, SubmissionBundle};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use std::fmt;
@@ -89,6 +89,19 @@ pub(super) fn validate_source_path(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The file and the name in `contract_name`: `Name`, or `path/File.sol:Name` where several files
+/// declare the same name. Sourcify has `:Name` for contracts compiled before solc 0.4.9, which did not
+/// know the file. No source can have an empty path, so this does not name one.
+pub(super) fn wanted_contract(submission: &SubmissionBundle) -> (Option<&str>, Option<&str>) {
+    match submission.contract_name.as_deref() {
+        Some(name) => match name.rsplit_once(':') {
+            Some((file, name)) => (Some(file).filter(|file| !file.is_empty()), Some(name)),
+            None => (None, Some(name)),
+        },
+        None => (None, None),
+    }
+}
+
 /// `X.Y.Z`, `X.Y.Z-<prerelease>` or `X.Y.Zb<n>` of a version string, without `v` prefix, commit and platform.
 ///
 /// The commit is not compared: official builds of one release for different platforms have
@@ -97,6 +110,44 @@ pub(super) fn release(version: &str) -> &str {
     let version = version.trim();
     let version = version.strip_prefix('v').unwrap_or(version);
     version.split('+').next().unwrap_or(version)
+}
+
+/// The version of Solar in one like `0.8.39+commit.a849fe3d.solar.0.3.1`, the form in its metadata.
+/// Solar is another compiler for Solidity. The release is that of the solc it is compatible with.
+pub(super) fn solar_version(version: &str) -> Option<&str> {
+    version.trim().split_once(".solar.").map(|(_, solar)| solar)
+}
+
+/// Whether a compiler that says it is `printed` is the one that a submission `wants`.
+///
+/// Tools write the same prerelease as `0.1.0-beta.17` (Sourcify, GitHub), `0.1.0beta17` (Vyper
+/// itself), and `0.1.0b17` (PyPI).
+pub(super) fn is_release(printed: &str, wants: &str) -> bool {
+    // solc before 0.4.0 prints `0.3.5-48238c9f/Release-Linux/g++/Interpreter`, also if it is a
+    // nightly. Then only the commit tells which one it is.
+    let old = printed.split_once('/').and_then(|(v, _)| v.split_once('-'));
+    if let Some((numbers, commit)) = old {
+        let (wanted, is_prerelease) = match release(wants).split_once('-') {
+            Some((wanted, _)) => (wanted, true),
+            None => (release(wants), false),
+        };
+        let wanted_commit = wants.trim().split_once("+commit.").map(|(_, c)| c);
+        return numbers == wanted
+            && (!is_prerelease
+                || wanted_commit.is_some_and(|c| c.len() > 6 && commit.starts_with(c)));
+    }
+    let parts = |version: &str| -> Vec<Vec<u8>> {
+        let version = release(version).replace("alpha", "a").replace("beta", "b");
+        let is_same = |a: &u8, b: &u8| {
+            a.is_ascii_digit() == b.is_ascii_digit()
+                && a.is_ascii_alphanumeric()
+                && b.is_ascii_alphanumeric()
+        };
+        let parts = version.as_bytes().chunk_by(is_same);
+        let parts = parts.filter(|part| part[0].is_ascii_alphanumeric());
+        parts.map(<[u8]>::to_vec).collect()
+    };
+    parts(printed) == parts(wants) && solar_version(printed) == solar_version(wants)
 }
 
 /// Find the compiler `name`: `path` itself, or the binary for `version` in a directory laid out like
@@ -377,13 +428,14 @@ pub(super) fn run_compiler(
     stdout.context("failed to read compiler output")
 }
 
-/// The release in the output of `--version`. solc prints `Version: 0.8.28+commit.7893614a.Linux.g++`
-/// after its name, Vyper only `0.3.10+commit.91361694`.
-fn printed_release(output: &str) -> Option<&str> {
-    let version = output.split_once("Version:").map_or(output, |(_, v)| v);
+/// The version in the output of `--version`. solc prints `Version: 0.8.28+commit.7893614a.Linux.g++`
+/// after its name, Vyper only `0.3.10+commit.91361694`. Solar prints that of Solidity first, and then
+/// `Solc-Compatible Version:`, the one in its metadata.
+fn printed_version(output: &str) -> Option<&str> {
+    let version = output.rsplit_once("Version:").map_or(output, |(_, v)| v);
     let version = version.split_whitespace().next()?;
     let is_version = version.starts_with(|c: char| c.is_ascii_digit()) && version.contains('.');
-    is_version.then(|| release(version))
+    is_version.then_some(version)
 }
 
 /// Run `compiler` for a submission that wants `version`, and `read` its output. If one of them fails,
@@ -426,10 +478,10 @@ fn whose_fault(
         Err(broken) => {
             anyhow!("{name} does not work, not even with --version: {broken:#}").context(HostFault)
         }
-        Ok(output) => match printed_release(&String::from_utf8_lossy(&output)) {
-            Some(other) if other != release(version) => anyhow!(
+        Ok(output) => match printed_version(&String::from_utf8_lossy(&output)) {
+            Some(other) if !is_release(other, version) => anyhow!(
                 "the submission needs {name} {}, and {} is {}",
-                release(version),
+                version.trim(),
                 compiler.display(),
                 shorten(other)
             )

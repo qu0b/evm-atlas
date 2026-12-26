@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::verify::{
-    Compilers, VerificationReport, VerificationTier, keccak256_hex, verify_recompiled,
+    Compilers, HostFault, VerificationReport, VerificationTier, keccak256_hex, verify_recompiled,
     verify_submission_with_compiler,
 };
 
@@ -330,6 +330,19 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
         assert_eq!(result.is_ok(), ok, "{claimed:?}");
     }
     assert!(read_changed(&|_, out| out["compiler"] = json!(null)).is_err());
+    // Vyper writes its prereleases in another way than Sourcify and the names of its binaries.
+    for (claimed, ok) in [
+        ("0.1.0-beta.17+commit.0671b7b", true),
+        ("0.1.0b17", true),
+        ("0.1.0-beta.16+commit.5e4a94a", false),
+        ("0.1.0", false),
+    ] {
+        let result = read_changed(&|b, out| {
+            b.compiler_version = claimed.into();
+            out["compiler"] = json!("vyper-0.1.0beta17");
+        });
+        assert_eq!(result.is_ok(), ok, "{claimed:?}");
+    }
 
     let err = read_changed(&|_, out| {
         let contract = out["contracts"][FILE].take();
@@ -604,9 +617,21 @@ mod with_fake_compiler {
         };
         // Never fall back to the bytecode of the submitter.
         let err = verify_submission_with_compiler(&b, &target, &only_solc).unwrap_err();
-        assert!(err.to_string().contains("--vyper"), "{err}");
+        assert!(format!("{err:#}").contains("--vyper"), "{err:#}");
+        assert!(err.is::<HostFault>());
         b.language = "solidity".into();
         let err = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap_err();
-        assert!(err.to_string().contains("--solc"), "{err}");
+        assert!(format!("{err:#}").contains("--solc"), "{err:#}");
+        assert!(err.is::<HostFault>());
+
+        // No option and no machine helps here, so the submission is refused.
+        for language in ["fe", "yul", "", "solidity ", "Vyper\n"] {
+            b.language = language.into();
+            for compilers in [&only_solc, &with_vyper()] {
+                let err = verify_submission_with_compiler(&b, &target, compilers).unwrap_err();
+                assert!(format!("{err:#}").contains("is not supported"), "{err:#}");
+                assert!(!err.is::<HostFault>(), "{language:?}");
+            }
+        }
     }
 }
