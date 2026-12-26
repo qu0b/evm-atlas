@@ -436,6 +436,10 @@ fn only_a_branch_on_the_call_value_itself_is_a_nonpayable_guard() {
         // if (msg.sender == msg.value) throw, and an unrelated check after reading msg.value
         &[0x33, 0x34, 0x14, 0x60, 0x0e, 0x57],
         &[0x34, 0x33, 0x60, 0x0e, 0x57],
+        // if (msg.value != 0 && caller) throw: passing it does not mean that there is no value
+        &[0x34, 0x33, 0x16, 0x60, 0x0e, 0x57],
+        // require(msg.value == 0 || caller): neither does this
+        &[0x34, 0x15, 0x33, 0x17, 0x15, 0x60, 0x0e, 0x57],
     ] {
         assert!(!rejects_value(payable), "{payable:02x?}");
     }
