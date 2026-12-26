@@ -123,7 +123,7 @@ fn describe_functions(
     dispatcher: &Dispatcher,
 ) -> Vec<FunctionEntry> {
     let vyper = compares_selectors_like_vyper(insns, cfg, &dispatcher.blocks);
-    let library = dispatcher::is_solidity_library(insns, cfg);
+    let library = dispatcher::library_check(insns, cfg).is_some();
     let effects_of = |blk: &BasicBlock, builtin_calls: &BTreeSet<usize>| {
         let block = &insns[blk.insn_start..blk.insn_end];
         let (writes, reads) = dispatcher::state_access(block, builtin_calls);
@@ -181,12 +181,12 @@ fn describe_functions(
 
     (dispatcher.entries.iter().zip(guards).zip(bodies))
         .map(|(((selector, entry), has_nonpayable_guard), body)| {
-            let body = body.unwrap_or_else(|_| explore(insns, cfg, entry, max_states, &behind));
-            let mut effects = body.effects.or(entry.before);
-            // solc makes each call of a library read `ADDRESS`, also those of `pure` functions.
-            if library {
-                effects.reads = body.effects.reads;
-            }
+            let body = body.unwrap_or_else(|unfollowed| {
+                let mut body = explore(insns, cfg, entry, max_states, &behind);
+                body.effects.writes |= unfollowed == Unfollowed::StoredJump;
+                body
+            });
+            let effects = body.effects.or(entry.before);
             // A library cannot declare `payable`, so solc emits no call-value check for it.
             let mutability = if !has_nonpayable_guard && !library {
                 Mutability::Payable
@@ -263,7 +263,7 @@ fn explore(
 ///
 /// A computed jump can only land where some code pointed it. Compilers write a return address in the
 /// caller, as a literal as wide as code addresses are, in the low bytes of a solc function pointer,
-/// or as `n + PC` in Vyper before 0.3. A pointer that was read from storage is not found.
+/// or as `n + PC` in Vyper before 0.3. The caller has to handle a pointer that was read from storage.
 fn effects_behind(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,

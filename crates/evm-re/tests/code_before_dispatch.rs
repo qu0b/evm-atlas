@@ -102,6 +102,26 @@ fn code_that_leaves_state_alone_on_the_way_to_a_function_changes_nothing() {
     }
 }
 
+/// Only the `ADDRESS` that solc itself writes is exempt, not whatever else a library reads there.
+#[test]
+fn what_a_library_reads_besides_its_check_counts() {
+    let check = "73111111111111111111111111111111111111111130145f52";
+    let checked_first = "30731111111111111111111111111111111111111111145f52";
+    for before in ["5f5450", "3350", "3050"] {
+        for code in [
+            format!("{check}{before}"),
+            format!("{checked_first}{before}"),
+            format!("{before}{check}"),
+        ] {
+            assert_eq!(mutability(&code), [Mutability::View; 2], "{code}");
+        }
+    }
+    for code in [check, checked_first] {
+        let found = mutability(code);
+        assert_eq!(found, [Mutability::View, Mutability::Pure], "{code}");
+    }
+}
+
 /// The proxy pattern in which only the admin gets to the functions: the write is on the other path.
 #[test]
 fn only_what_happens_on_the_path_to_a_function_counts() {
