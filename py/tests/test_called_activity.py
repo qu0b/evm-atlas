@@ -147,6 +147,12 @@ def test_a_node_that_runs_nothing_is_an_error(world, tmp_path):
         stored(db)  # nothing is stored that looks like a result
 
 
+def test_no_function_to_call_is_an_error(world, tmp_path):
+    # As with a solc that refuses the pragma of every skeleton.
+    with pytest.raises(ValueError, match="--solc"):
+        trace_activity(world(selectors=()), tmp_path, Node())
+
+
 @pytest.mark.parametrize("split", ["dev", "holdout"])
 def test_the_command_prints_counts_only(world, tmp_path, monkeypatch, capsys, split):
     db = world(split)

@@ -67,6 +67,10 @@ def trace_activity(
         db_path, cli_bin, rpc, solc, no_sigs=no_sigs, jobs=jobs, contracts=contracts, block=block
     )
     pending = [(c, seen) for c, functions in made.calls.items() for seen in functions.values()]
+    if made.codes and not pending:
+        raise ValueError(
+            "no ABI and no skeleton declares a function; is --solc a release that accepts the skeletons?"
+        )
     progress(f"{len(pending)} functions of {len(made.codes)} contracts to call")
     refused: Counter[str] = Counter()
     found = {codehash: Activity() for codehash in made.codes}
