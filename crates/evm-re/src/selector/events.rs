@@ -36,7 +36,8 @@ pub(super) fn runnable_blocks(
 /// `JUMPDEST`, and the instruction before it does not continue. It must be where data begins.
 ///
 /// Data can begin with the byte of a `JUMPDEST` too, such as a text with `[`. Then the constant names a
-/// block as well, and only a `CODECOPY` that is known to read there tells that it is data.
+/// block as well. It is data if a `CODECOPY` is known to read there and all code that is sure to be code
+/// lies before it.
 ///
 /// `CODECOPY` is the only way to read data from the code, so any other number that equals such an
 /// address, such as an amount, says nothing. Compilers can push the source blocks earlier, for example
@@ -49,12 +50,13 @@ fn data_start(
     cfg: &ControlFlowGraph,
     running: &BTreeSet<usize>,
 ) -> Option<usize> {
+    let last_jump = last_block_by_jumps(cfg);
     // This asks the instructions, because `cfg` may leave out blocks that cannot run.
     let nothing_runs_at =
         |pc: usize, is_read: bool| match insns.binary_search_by_key(&pc, |insn| insn.pc) {
             Ok(at) if at > 0 => {
                 let before = insns[at - 1].opcode;
-                (is_read || insns[at].opcode.byte != 0x5b)
+                (is_read && pc > last_jump || insns[at].opcode.byte != 0x5b)
                     && before.is_terminator
                     && before.byte != 0x57
             }
@@ -84,6 +86,20 @@ fn data_start(
         .filter(|&(named_at, pc)| pc > named_at && nothing_runs_at(pc, is_read))
         .map(|(_, pc)| pc)
         .min()
+}
+
+/// The last block that the code gets to from its start by jumps with a known target.
+fn last_block_by_jumps(cfg: &ControlFlowGraph) -> usize {
+    let mut reached = BTreeSet::from([0]);
+    let mut work = vec![0];
+    while let Some(block) = work.pop().map(|pc| cfg.blocks.get(&pc)) {
+        for edge in block.iter().flat_map(|block| &block.edges) {
+            if reached.insert(edge.target_pc) {
+                work.push(edge.target_pc);
+            }
+        }
+    }
+    reached.last().copied().unwrap_or(0)
 }
 
 /// What a block shows about a value: an address, and whether something is added to it that the call
@@ -256,24 +272,34 @@ mod tests {
 
     #[test]
     fn data_can_begin_with_the_byte_of_a_jumpdest() {
-        let found = |operands: [u8; 5], data: &[u8]| {
+        let program = |operands: [u8; 5], data: &[u8]| {
             // CODECOPY, PUSH0, SLOAD, PUSH1 13, JUMPI, PUSH0, STOP, JUMPDEST, JUMP
             let rest = [0x39, 0x5f, 0x54, 0x60, 13, 0x57, 0x5f, 0x00, 0x5b, 0x56];
-            let insns = disassemble(&[&operands[..], &rest, data].concat());
+            [&operands[..], &rest, data].concat()
+        };
+        let found = |code: &[u8]| {
+            let insns = disassemble(code);
             runnable_blocks(&insns, &ControlFlowGraph::build(&insns), &[])
         };
         // JUMPDEST, PUSH0, PUSH0, LOG0
         let data = [0x5b, 0x5f, 0x5f, 0xa0];
         // PUSH1 4, PUSH1 15, PUSH0
-        assert_eq!(found([0x60, 4, 0x60, 15, 0x5f], &data), [0, 11, 13].into());
-        // PUSH1 4, CALLDATASIZE, PUSH1 15: this only copies to 15, so 15 may be a function.
         assert_eq!(
-            found([0x60, 4, 0x36, 0x60, 15], &data),
+            found(&program([0x60, 4, 0x60, 15, 0x5f], &data)),
+            [0, 11, 13].into()
+        );
+        // The first block jumps to 16, which is behind the bytes that are read.
+        let mut jumps = program([0x60, 4, 0x60, 15, 0x5f], &[0x5b, 0x5b, 0x00]);
+        jumps[9] = 16;
+        assert_eq!(found(&jumps), [0, 11, 13, 15, 16].into());
+        // PUSH1 4, CALLVALUE, PUSH1 15: this only copies to 15, so 15 may be a function.
+        assert_eq!(
+            found(&program([0x60, 4, 0x34, 0x60, 15], &data)),
             [0, 11, 13, 15].into()
         );
         // PUSH1 14 reads from the last byte of a block that runs.
         assert_eq!(
-            found([0x60, 4, 0x60, 14, 0x5f], &data),
+            found(&program([0x60, 4, 0x60, 14, 0x5f], &data)),
             [0, 11, 13, 15].into()
         );
     }
