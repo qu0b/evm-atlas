@@ -1765,10 +1765,17 @@ impl Walker<'_> {
             .collect();
         // The walk also saw what the candidates do. It never misses a success, but may invent one.
         if self.found.accepts_unmatched_calls && !unmatched.succeeds {
-            self.found.accepts_unmatched_calls = (0..4).any(|len| {
-                self.follow_call(Call::Zeros(len), None, None, &mut budget)
+            let succeeds = |len, budget: &mut usize| {
+                self.follow_call(Call::Zeros(len), None, None, budget)
                     .is_none_or(|call| call.succeeds)
-            });
+            };
+            // Few contracts tell one to three bytes from none. Each of these calls has a budget of its own, so that
+            // they leave as much for the candidates as before.
+            self.found.accepts_unmatched_calls = succeeds(0, &mut budget)
+                || (1..4).any(|len| {
+                    let mut budget = MAX_CALL_INSTRUCTIONS;
+                    succeeds(len, &mut budget)
+                });
         }
         let mut decided = BTreeMap::new();
         for &selector in &candidates {

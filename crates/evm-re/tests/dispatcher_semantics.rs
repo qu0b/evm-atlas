@@ -353,16 +353,16 @@ fn a_fallback_for_a_few_bytes_is_one() {
     let accepts = |test: &str| {
         let code = [
             // 00: if there are four bytes, compare the selector.
-            "6004361060165760003560e01c63aabbccdd14602057",
-            // 16: JUMPDEST; test; PUSH1 20; JUMPI; revert
+            "6004361060175760003560e01c63aabbccdd1461002057",
+            // 17: JUMPDEST; test; PUSH2 20; JUMPI; revert
             "5b",
             test,
-            "602057600080fd",
+            "61002057600080fd",
         ]
         .concat();
         let end = code.len() / 2;
         // The jumps to 20 lead behind the code of the test.
-        let code = code.replace("602057", &format!("60{end:02x}57")) + "5b00";
+        let code = code.replace("61002057", &format!("61{end:04x}57")) + "5b00";
         let found = dispatch(&bytes(&code));
         assert_eq!(found.functions.len(), 1, "{test}");
         assert_eq!(found.functions[0].selector, "0xaabbccdd", "{test}");
@@ -381,6 +381,9 @@ fn a_fallback_for_a_few_bytes_is_one() {
         ("6000", false),
     ] {
         assert_eq!(accepts(&test.replace(' ', "")), taken, "{test}");
+        // Behind any number of PUSH0 and POP. Two of these calls take more than half of a budget.
+        let late = "5f50".repeat(7_000) + &test.replace(' ', "");
+        assert_eq!(accepts(&late), taken, "late: {test}");
     }
 }
 
