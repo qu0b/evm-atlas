@@ -114,19 +114,13 @@ fn a_catalog_is_created_completely_or_not_at_all() {
 
     conn.execute_batch("DROP VIEW selectors").unwrap();
     drop(conn);
-    AtlasStore::open(&path).unwrap();
-    let conn = Connection::open(&path).unwrap();
-    assert_eq!(
-        tables(&conn),
-        [
-            "addresses",
-            "bytecodes",
-            "decompilations",
-            "events",
-            "selectors",
-            "verified_ground_truth"
-        ]
-    );
+    let undisturbed = dir.file("other.db");
+    let [repaired, expected] = [&path, &undisturbed].map(|path| {
+        AtlasStore::open(path).unwrap();
+        tables(&Connection::open(path).unwrap())
+    });
+    assert_eq!(repaired, expected);
+    assert!(expected.contains(&"selectors".to_string()), "{expected:?}");
 }
 
 /// `ingest-jsonl` and others open the catalog that somebody else writes to.
