@@ -671,32 +671,58 @@ impl Finding {
             _ => Self::Unclear,
         }
     }
+
+    /// Unclear if one of `origins` is a literal that is no value of the type.
+    fn unless_a_literal_differs<'o>(self, mut origins: impl Iterator<Item = &'o Origin>) -> Self {
+        match self {
+            Self::Known(kind)
+                if origins
+                    .any(|origin| matches!(origin, Origin::Literal(word) if !kind.has(*word))) =>
+            {
+                Self::Unclear
+            }
+            found => found,
+        }
+    }
 }
 
 impl Program<'_> {
     /// The type of everything that something is known about.
     ///
     /// All types start out as nothing and only get wider, so this ends, whatever the order is and
-    /// however the variables depend on each other.
+    /// however the variables depend on each other. Only what changed is added to what the sources of a
+    /// variable are together: code can write thousands of sources to each of many variables.
     fn solve(&self) -> BTreeMap<Origin, Finding> {
         let mut found = BTreeMap::new();
         let mut users: BTreeMap<Origin, Vec<Origin>> = BTreeMap::new();
-        let mut work = Vec::new();
+        let mut unknown = Vec::new();
         for (&origin, facts) in &self.facts {
             let shown = self.shown(origin, facts);
             if shown.is_none() {
-                work.push(origin);
+                unknown.push(origin);
                 for &source in facts.sources.iter().filter(|&&source| source != origin) {
                     users.entry(source).or_default().push(origin);
                 }
             }
             found.insert(origin, shown.unwrap_or(Finding::Nothing));
         }
-        while let Some(origin) = work.pop() {
+        let sources = |origin: Origin| {
             let sources = self.facts[&origin].sources.iter();
-            let kind = self.kind(sources.filter(|&&source| source != origin), &found);
+            sources.filter(move |&&source| source != origin)
+        };
+        let together = |origin| (origin, self.together(sources(origin), &found));
+        let mut work: Vec<_> = unknown.into_iter().map(together).collect();
+        let mut all: BTreeMap<Origin, Finding> = BTreeMap::new();
+        while let Some((origin, new)) = work.pop() {
+            let known = all.entry(origin).or_insert(Finding::Nothing);
+            let joined = known.and(new);
+            if std::mem::replace(known, joined) == joined {
+                continue;
+            }
+            let kind = joined.unless_a_literal_differs(sources(origin));
             if found.insert(origin, kind) != Some(kind) {
-                work.extend(users.get(&origin).into_iter().flatten());
+                let users = users.get(&origin).into_iter().flatten();
+                work.extend(users.map(|&user| (user, kind)));
             }
         }
         found
@@ -743,19 +769,18 @@ impl Program<'_> {
         origins: impl Iterator<Item = &'o Origin> + Clone,
         known: &BTreeMap<Origin, Finding>,
     ) -> Finding {
-        let found = (origins.clone())
+        (self.together(origins.clone(), known)).unless_a_literal_differs(origins)
+    }
+
+    /// The type of what `origins` are written to, whatever literals are among them.
+    fn together<'o>(
+        &self,
+        origins: impl Iterator<Item = &'o Origin>,
+        known: &BTreeMap<Origin, Finding>,
+    ) -> Finding {
+        origins
             .map(|origin| (known.get(origin).copied()).unwrap_or_else(|| self.unchecked(*origin)))
-            .fold(Finding::Nothing, Finding::and);
-        let mut origins = origins;
-        match found {
-            Finding::Known(kind)
-                if origins
-                    .any(|origin| matches!(origin, Origin::Literal(word) if !kind.has(*word))) =>
-            {
-                Finding::Unclear
-            }
-            found => found,
-        }
+            .fold(Finding::Nothing, Finding::and)
     }
 
     /// The type of a result, if it is not one that may have been converted without a trace.
