@@ -1649,13 +1649,21 @@ impl Walker<'_> {
     fn stop_early(&mut self, path: Path) {
         let (insns, cfg) = (self.insns, self.cfg);
         let entries: BTreeSet<usize> = self.found.entries.values().map(|e| e.pc).collect();
+        // A number on the stack can be anything. Compilers push a return address at the width of an address,
+        // and not for the jump right behind it.
+        let width = super::address_width(insns);
+        let returns: BTreeSet<usize> = (insns.windows(2))
+            .filter(|w| w[0].immediate.len() >= width && !matches!(w[1].opcode.byte, 0x56 | 0x57))
+            .filter_map(|w| Word::from_be_bytes(w[0].imm_as_word32()?).as_usize())
+            .filter(|pc| cfg.valid_jumpdests.contains(pc))
+            .collect();
         let mut before: BTreeMap<usize, Effects> = BTreeMap::new();
         for path in [path].iter().chain(&self.queue).chain(&self.late) {
             let words = path.machine.stack.iter().filter_map(Value::as_word);
-            let returns = words
+            let addresses = words
                 .filter_map(|word| word.as_usize())
-                .filter(|pc| cfg.valid_jumpdests.contains(pc));
-            for pc in returns.chain([path.block_pc]) {
+                .filter(|pc| returns.contains(pc));
+            for pc in addresses.chain([path.block_pc]) {
                 let known = before.entry(pc).or_default();
                 *known = known.or(path.machine.effects);
             }

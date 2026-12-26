@@ -184,6 +184,9 @@ fn a_detour_that_is_not_followed_to_its_end_may_write() {
         let before = format!("5f54 @log 57 @back 56 log: {log} {elsewhere} 00 back:");
         assert_eq!(mutability(&before), [Mutability::View; 2], "{name}");
     }
+    // A number on the stack, `end + 2`, that is the address of the dispatcher by chance.
+    let before = format!("5f54 @log 57 @back 56 log: {log} @end 600201 {sled} end: 00 back:");
+    assert_eq!(mutability(&before), [Mutability::View; 2]);
 }
 
 #[test]
