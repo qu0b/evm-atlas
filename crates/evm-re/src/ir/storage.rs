@@ -1,13 +1,16 @@
 //! Storage slot, mapping layout, and ERC-7201 namespace recovery.
 
-use crate::cfa::{ContractFacts, StorageAccess, Word, fold_binary, is_namespace};
+use crate::cfa::{ContractFacts, StorageAccess, Word, fold_binary, is_namespace, keccak};
 use crate::disasm::Instruction;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use tiny_keccak::{Hasher, Keccak};
 
 /// Hashes spent per contract on recognizing precomputed mapping slots.
 const MAX_SLOT_HASHES: usize = 1 << 14;
+/// Mappings in each other whose keys are all constant.
+const MAX_NESTING: usize = 8;
+/// How far behind the last variable that was found others are looked for.
+const UNSEEN_SLOTS: u8 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,13 +33,17 @@ pub(super) fn summarize_storage(
     insns: &[Instruction],
     facts: &ContractFacts,
 ) -> (Vec<StorageSlotSummary>, Vec<String>) {
-    let literals: BTreeSet<Word> = insns
-        .iter()
-        .filter(|insn| matches!(insn.opcode.byte, 0x5f..=0x7f))
-        .filter_map(Instruction::imm_as_word32)
+    // An address that is pushed only to jump there is no key. Close to half of the literals are.
+    let next = insns.iter().skip(1).map(Some).chain([None]);
+    let is_used = |next: Option<&Instruction>| !next.is_some_and(|next| next.opcode.is_jump());
+    let literals: BTreeSet<Word> = (insns.iter().zip(next))
+        .filter(|(insn, next)| matches!(insn.opcode.byte, 0x5f..=0x7f) && is_used(*next))
+        .filter_map(|(insn, _)| insn.imm_as_word32())
         .chain(facts.data_words.iter().copied())
         .collect();
-    let accesses = resolve_precomputed(&facts.storage, &literals);
+    let jump_targets = insns.iter().filter(|insn| insn.opcode.byte == 0x5b);
+    let jump_targets: BTreeSet<Word> = jump_targets.map(|insn| number(insn.pc)).collect();
+    let accesses = resolve_precomputed(&facts.storage, &literals, &jump_targets);
     let mut merged: BTreeMap<(String, bool), StorageAccessKind> = BTreeMap::new();
     let mut namespaces: BTreeSet<String> = BTreeSet::new();
     let mut record = |slot: &Word, access: &StorageAccess| {
@@ -56,10 +63,7 @@ pub(super) fn summarize_storage(
     };
     for access in &accesses {
         record(&access.slot, access);
-        // The members of a namespaced struct follow its base, which must occur in the code.
-        let mut base = access.slot;
-        base[31] = 0;
-        if is_namespace(&base) && (base == access.slot || literals.contains(&base)) {
+        if let Some(base) = namespace_of(&access.slot, &literals) {
             namespaces.insert(format_slot(&base));
         }
     }
@@ -74,48 +78,129 @@ pub(super) fn summarize_storage(
 
 /// Replace slots whose hash the compiler evaluated by the variable they belong to.
 ///
-/// solc's optimizer turns `keccak256(slot)` and `keccak256(key . slot)` with a constant key into a
-/// literal, plus the offset of an element or struct member. Hashing the slots accessed elsewhere,
+/// The optimizer turns `keccak256(slot)` and, with a constant key, the hash of a mapping's element into a
+/// literal, plus the offset of a nested element or struct member. Hashing the slots accessed elsewhere,
 /// with the literals as keys, reproduces it; a match on more than 192 bits is not a coincidence.
 /// A key that occurs nowhere else in the code cannot be tried, so its slot stays a plain literal.
 fn resolve_precomputed(
     accesses: &BTreeSet<StorageAccess>,
     literals: &BTreeSet<Word>,
+    jump_targets: &BTreeSet<Word>,
 ) -> BTreeSet<StorageAccess> {
-    if accesses.iter().all(|a| is_u64(&a.slot)) {
+    // ERC-1967 takes the hash of a text for each of its slots, so none of them is the hash of a key.
+    let of_proxy = ["implementation", "admin", "beacon", "rollback"].map(|name| {
+        let hash = keccak(&[b"eip1967.proxy.", name.as_bytes()]);
+        fold_binary(0x03, &hash, &number(1)).unwrap_or(hash)
+    });
+    let may_be_hash = |a: &StorageAccess| is_like_a_hash(&a.slot) && !of_proxy.contains(&a.slot);
+    if !accesses.iter().any(may_be_hash) {
         return accesses.clone();
     }
-    let mut hashes: BTreeMap<Word, (Word, bool)> = BTreeMap::new();
+    let plain = accesses.iter().filter(|a| !a.is_mapping).map(|a| a.slot);
+    let plain: BTreeSet<Word> = plain.collect();
+    let hash = |slot: &Word| (keccak(&[slot]), (*slot, false));
+    let mut hashes: BTreeMap<Word, (Word, bool)> = plain.iter().map(hash).collect();
+    // The start of an array can show the variable of every slot. The many hashes of elements add nothing then.
+    let found = |a: &StorageAccess| resolve(a, &hashes).unwrap_or(*a);
+    let resolved: BTreeSet<StorageAccess> = accesses.iter().map(found).collect();
+    if !resolved.iter().any(may_be_hash) {
+        return resolved;
+    }
+
+    let zero = [[0; 32]];
+    let keys = || zero.iter().chain(literals);
     let mappings = accesses.iter().filter(|a| a.is_mapping).map(|a| a.slot);
     let mappings: BTreeSet<Word> = mappings.collect();
-    let zero = [[0; 32]];
-    let keyed = mappings.iter().flat_map(|slot| {
-        let keys = zero.iter().chain(literals);
-        keys.map(move |key| (hash(&[key, slot]), (*slot, true)))
-    });
-    hashes.extend(keyed.take(MAX_SLOT_HASHES));
-    let plain = accesses.iter().filter(|a| !a.is_mapping);
-    hashes.extend(plain.map(|a| (hash(&[&a.slot]), (a.slot, false))));
+    let element = |slot: Word, key: &Word| (keccak(&[key, &slot]), (slot, true));
+    let elements = mappings
+        .iter()
+        .flat_map(|slot| keys().map(|key| element(*slot, key)));
+    hashes.extend(elements.take(MAX_SLOT_HASHES));
 
-    let resolve = |access: &StorageAccess| {
-        let (base, &(slot, is_mapping)) = hashes.range(..=access.slot).next_back()?;
-        let offset = fold_binary(0x03, &access.slot, base)?;
-        is_u64(&offset).then_some(StorageAccess {
-            slot,
-            is_mapping,
-            is_write: access.is_write,
+    let mut resolved = BTreeSet::new();
+    let mut left = Vec::new();
+    for access in accesses {
+        match resolve(access, &hashes) {
+            Some(access) => drop(resolved.insert(access)),
+            None if !may_be_hash(access) || namespace_of(&access.slot, literals).is_some() => {
+                resolved.insert(*access);
+            }
+            None => left.push(access),
+        }
+    }
+    if left.is_empty() {
+        return resolved;
+    }
+
+    // Every access to a mapping may have a constant key, and then nothing else shows its slot. Compilers
+    // number variables without gaps, so it is close to the others, or else it was chosen by hand and is a
+    // long literal. The key of such a slot is tried if it is a small number. The slot of a mapping itself
+    // holds nothing, so one that is accessed belongs to something else.
+    let words = literals.difference(jump_targets);
+    let words = || zero.iter().chain(words.clone());
+    let numbered = accesses.iter().filter_map(|a| short_slot(&a.slot));
+    let last = numbered.max().unwrap_or(0).saturating_add(UNSEEN_SLOTS);
+    let is_unused = |slot: &Word| !plain.contains(slot);
+    let elements = (0..=last).flat_map(|number| {
+        let short = self::number(usize::from(number));
+        words().flat_map(move |word| {
+            let numbered = is_unused(&short).then(|| element(short, word));
+            let by_hand = (!is_u64(word) && is_unused(word)).then(|| element(*word, &short));
+            numbered.into_iter().chain(by_hand)
         })
-    };
-    let resolved = accesses.iter().map(|a| resolve(a).unwrap_or(*a));
-    resolved.collect()
+    });
+    let hashes: BTreeMap<_, _> = elements.take(MAX_SLOT_HASHES).collect();
+    resolved.extend(left.iter().map(|a| resolve(a, &hashes).unwrap_or(**a)));
+    resolved
 }
 
-fn hash(words: &[&Word]) -> Word {
-    let mut keccak = Keccak::v256();
-    words.iter().for_each(|word| keccak.update(*word));
-    let mut out = [0; 32];
-    keccak.finalize(&mut out);
-    out
+/// The same access to the variable whose hash, by `hashes`, is at its slot or shortly before it, or right
+/// behind it: the last element of an array is at `(hash - 1) + length`, where a compiler folds the difference.
+fn resolve(access: &StorageAccess, hashes: &BTreeMap<Word, (Word, bool)>) -> Option<StorageAccess> {
+    let mut found = None;
+    let mut access = *access;
+    for _ in 0..MAX_NESTING {
+        let Some(end) = fold_binary(0x01, &access.slot, &number(1)) else {
+            break;
+        };
+        let Some((base, &(slot, is_mapping))) = hashes.range(..=end).next_back() else {
+            break;
+        };
+        if !fold_binary(0x03, &end, base).is_some_and(|offset| is_u64(&offset)) {
+            break;
+        }
+        // The slot may be an element of another mapping.
+        access.slot = slot;
+        access.is_mapping = is_mapping;
+        found = Some(access);
+    }
+    found
+}
+
+/// The base of the namespace that `slot` belongs to. The members of a struct follow its base, which must
+/// occur in the code.
+fn namespace_of(slot: &Word, literals: &BTreeSet<Word>) -> Option<Word> {
+    let mut base = *slot;
+    base[31] = 0;
+    (is_namespace(&base) && (base == *slot || literals.contains(&base))).then_some(base)
+}
+
+fn number(n: usize) -> Word {
+    let mut word = [0; 32];
+    word[24..].copy_from_slice(&(n as u64).to_be_bytes());
+    word
+}
+
+/// A slot as compilers number them, as opposed to one that was chosen by hand.
+fn short_slot(slot: &Word) -> Option<u8> {
+    let (last, rest) = slot.split_last()?;
+    rest.iter().all(|&b| b == 0).then_some(*last)
+}
+
+/// Whether a hash, or a slot shortly before or behind one, can look like this. The first 8 bytes of a hash
+/// are not all zeros or ones by chance, as they are in small numbers and in differences below zero.
+fn is_like_a_hash(slot: &Word) -> bool {
+    ![[0; 8], [0xff; 8]].contains(&std::array::from_fn(|at| slot[at]))
 }
 
 fn is_u64(word: &Word) -> bool {

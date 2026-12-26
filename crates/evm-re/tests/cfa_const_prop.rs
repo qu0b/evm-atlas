@@ -3,12 +3,14 @@
 //! Hand-assembled programs end in a `LOG1` block on the path under test, so "that block is reached"
 //! is exactly "the analysis did not prune or lose that path".
 
+mod timing;
+
 use evm_re::cfa::{CfaResult, run_rc_cfa};
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::{analyze_bytecode, keccak256_hex};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const JUMPDEST: u8 = 0x5b;
 
@@ -114,8 +116,12 @@ fn compiled_mutability_and_events_match_source_across_solc_versions() {
         ("explain(address)", "nonpayable"),
         ("probe(address)", "view"),
     ];
+    let reserved: &[(&str, &str)] = &[(
+        "run(uint256,uint256,uint256,uint256,uint256[])",
+        "nonpayable",
+    )];
     let rows = matrix();
-    assert_eq!(rows.len(), 45);
+    assert_eq!(rows.len(), 49);
     for (contract, label, code) in rows {
         let (functions, events): (_, &[&str]) = match contract {
             "FlowProbe" => (
@@ -128,6 +134,8 @@ fn compiled_mutability_and_events_match_source_across_solc_versions() {
                 attempts,
                 &["Got(uint256)", "Failed(uint256)", "Refused(bytes)"],
             ),
+            "FallbackProbe" => (&[], &["Kept(uint256)", "Replaced(uint256)"]),
+            "ReservedProbe" => (reserved, &["Done(uint256)"]),
             _ => (immutable, &[]),
         };
         let analysis = analyze_bytecode(&hex::decode(code).expect("hex runtime")).0;
@@ -188,8 +196,13 @@ fn mask_that_changes_the_target_or_an_unknown_mask_does_not_resolve() {
     let (code, pc) = with_target(&[0x61, 0xff, 0x00], &[0x16, 0x56]);
     assert!(!reaches(&code, pc));
     assert!(has_unresolved_jump(&code));
-    // CALLDATASIZE as the mask: the target is input-dependent.
+    // CALLDATASIZE as the mask: the target is input-dependent. With as many bytes of call data as the
+    // address of the sink, this is where the jump goes.
     let (code, pc) = with_target(&[0x36], &[0x16, 0x56]);
+    assert!(reaches(&code, pc));
+    assert!(has_unresolved_jump(&code));
+    // The same with a word of call data added: nothing bounds the target.
+    let (code, pc) = with_target(&[0x36], &[0x16, 0x5f, 0x35, 0x01, 0x56]);
     assert!(!reaches(&code, pc));
     assert!(has_unresolved_jump(&code));
 }
@@ -369,6 +382,46 @@ fn unknown_length_or_offset_is_treated_as_possible_overwrite() {
     assert!(branch_after_writer(&[0x37]));
 }
 
+/// The start of a via-IR contract with one variable in memory, at 0x80: `mstore(64, 160)` and a test of the length of
+/// the call data. Then `mstore(slot, value); mstore(calldatasize(), 7); mload(slot)`.
+fn unknown_write_beside_variable(slot: u8, value: u8) -> Vec<u8> {
+    let mut code = vec![0x60, 0xa0, 0x60, 0x40, 0x52, 0x60, 4, 0x36, 0x10];
+    let too_short = code.len() as u8 + 6;
+    code.extend([0x60, too_short, 0x57, 0x60, too_short + 2, 0x56]);
+    code.extend([JUMPDEST, 0x00, JUMPDEST]);
+    code.extend([0x60, value, 0x60, slot, 0x52, 0x60, 7, 0x36, 0x52]);
+    code.extend([0x60, slot, 0x51]);
+    code
+}
+
+const BESIDE_VARIABLES: [u8; 9] = [0, 0x20, 0x60, 0x70, 0x7f, 0x81, 0x90, 0xa0, 0xc0];
+
+#[test]
+fn an_unknown_write_may_reach_all_memory() {
+    // solc would not write to its variables like this, but only the beginning looks like solc.
+    for slot in [&[0x80], &BESIDE_VARIABLES[..]].concat() {
+        let (code, pc) = with_target(&unknown_write_beside_variable(slot, 0), &[0x57]);
+        assert!(reaches(&code, pc), "{slot:#x}");
+    }
+}
+
+#[test]
+fn an_unknown_write_spares_only_variables_for_findings() {
+    // sstore(mload(slot), calldatasize())
+    let finds = |slot: u8| {
+        let mut code = unknown_write_beside_variable(slot, 5);
+        code.extend([0x36, 0x90, 0x55, 0]);
+        let analysis = analyze_bytecode(&code).0;
+        let mut slots = analysis.symbolic.storage_slots.iter();
+        slots.any(|s| s.slot == "0x5")
+    };
+    assert!(finds(0x80));
+    // Scratch space, words that begin or end in front of the heap, and the heap.
+    for slot in BESIDE_VARIABLES {
+        assert!(!finds(slot), "{slot:#x}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Constants in a data section
 // ---------------------------------------------------------------------------------------------
@@ -421,6 +474,25 @@ fn a_word_copied_from_the_code_never_prunes_a_branch() {
     // Known to be zero because memory was overwritten with a literal.
     let overwrite = [0x60, 0, 0x60, 0, 0x52, 0x60, 0, 0x51];
     let (code, pc) = with_target(&overwrite, &[0x57]);
+    assert!(!reaches(&code, pc));
+}
+
+#[test]
+fn the_hash_of_a_word_copied_from_the_code_never_prunes_a_branch() {
+    // if (keccak256(0, 19) == 0x1111..) { sink }
+    let compare = [&[0x60, 19, 0x60, 0, 0x20][..], &push32([0x11; 32]), &[0x14]].concat();
+    let program = |data: u8| {
+        let copy = [0x60, 0x20, 0x60, data, 0x60, 0, 0x39];
+        with_target(&[&copy[..], &compare].concat(), &[0x57])
+    };
+    let data = program(0).0.len() as u8;
+    let (mut code, pc) = program(data);
+    code.extend([0; 32]);
+    code.push(0xfe);
+    assert!(reaches(&code, pc));
+    // The same word as a literal has the same hash in every deployment.
+    let literal = [0x60, 0, 0x60, 0, 0x52];
+    let (code, pc) = with_target(&[&literal[..], &compare].concat(), &[0x57]);
     assert!(!reaches(&code, pc));
 }
 
@@ -785,12 +857,14 @@ fn a_checked_index_writes_only_within_its_array() {
     for base in [0x21, 0x40, 0x60, 0x80, 0x9f] {
         assert!(!survives(&BELOW_3, base), "array at {base:#x}");
     }
-    // No check, the opposite one, one that allows one more element, and one of another number.
+    // No check, the opposite one, one that allows one more element, one of another number, and one that allows one more
+    // and is followed by one of another number whose result is dropped.
     for check in [
         &[][..],
         &[0x60, 3, 0x81, 0x11],
         &[0x60, 4, 0x81, 0x10],
         &[0x60, 3, 0x36, 0x10],
+        &[0x60, 4, 0x81, 0x10, 0x60, 3, 0x36, 0x10, 0x50],
     ] {
         assert!(!survives(check, 0x20), "check {check:x?}");
     }
@@ -1003,9 +1077,7 @@ fn diverging_memory_joins_stay_bounded() {
     code.extend([JUMPDEST, 0x00]);
     let insns = disassemble(&code);
     let cfg = ControlFlowGraph::build(&insns);
-    let started = Instant::now();
-    let cfa = run_rc_cfa(&insns, &cfg, &[]);
-    let elapsed = started.elapsed();
+    let (cfa, elapsed) = timing::timed(|| run_rc_cfa(&insns, &cfg, &[]));
     eprintln!("{} states in {elapsed:?}", cfa.states_explored);
     assert!(!cfa.hit_state_cap, "joins must converge");
     assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");

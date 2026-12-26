@@ -1,6 +1,7 @@
 //! 256-bit constant folding with exact EVM semantics (RFC section 3.2).
 
 use std::collections::BTreeSet;
+use tiny_keccak::{Hasher, Keccak};
 
 pub(crate) type Word = [u8; 32];
 
@@ -58,6 +59,27 @@ fn pow(mut base: Halves, mut exponent: Halves) -> Halves {
     out
 }
 
+/// Quotient and remainder by long division, one bit at a time. `b` must not be zero.
+fn div_rem(a: Halves, b: Halves) -> (Halves, Halves) {
+    if a.0 == 0 && b.0 == 0 {
+        return ((0, a.1 / b.1), (0, a.1 % b.1));
+    }
+    let zeros = |v: Halves| match v {
+        (0, low) => 128 + low.leading_zeros(),
+        (high, _) => high.leading_zeros(),
+    };
+    let (mut quotient, mut rest) = ((0, 0), a);
+    // `b` shifted further than this is larger than `a`.
+    for n in (0..=zeros(b).saturating_sub(zeros(a))).rev() {
+        let part = shl(n, b);
+        if part <= rest {
+            rest = sub(rest, part);
+            quotient = add(quotient, shl(n, (0, 1)));
+        }
+    }
+    (quotient, rest)
+}
+
 fn shl(n: u32, v: Halves) -> Halves {
     match n {
         0 => v,
@@ -90,6 +112,14 @@ fn shift_amount(n: Halves) -> u32 {
     if n < (0, 256) { n.1 as u32 } else { 256 }
 }
 
+pub(crate) fn keccak(parts: &[&[u8]]) -> Word {
+    let mut keccak = Keccak::v256();
+    parts.iter().for_each(|part| keccak.update(part));
+    let mut out = [0; 32];
+    keccak.finalize(&mut out);
+    out
+}
+
 /// Fold a one-operand opcode, or `None` when it is not modeled.
 pub(crate) fn fold_unary(op: u8, a: &Word) -> Option<Word> {
     let a = split(a);
@@ -113,9 +143,9 @@ pub(crate) fn fold_binary(op: u8, a: &Word, b: &Word) -> Option<Word> {
         0x03 => sub(a, b),
         // EVM defines division and modulo by zero as zero.
         0x04 | 0x06 if b == (0, 0) => (0, 0),
-        // Wider division never feeds control flow in compiler output; leave it unmodeled.
-        0x04 if a.0 == 0 && b.0 == 0 => (0, a.1 / b.1),
-        0x06 if a.0 == 0 && b.0 == 0 => (0, a.1 % b.1),
+        0x04 => div_rem(a, b).0,
+        // `numbers[OWNER % 5]` with an immutable `OWNER` picks a slot.
+        0x06 => div_rem(a, b).1,
         0x0a => pow(a, b),
         0x10 => flag(a < b),
         0x11 => flag(a > b),
@@ -138,14 +168,40 @@ pub(crate) fn fold_binary(op: u8, a: &Word, b: &Word) -> Option<Word> {
 /// `keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~bytes32(uint256(0xff))`,
 /// so genuine namespace bases are full 256-bit, high-entropy words whose low byte is
 /// cleared. Requiring those properties keeps ordinary 32-byte constants (padded
-/// addresses, masks, sentinels, and non-ERC-7201 proxy slots) out of the list.
+/// addresses, masks, sentinels, and non-ERC-7201 proxy slots) out of the list. So does leaving out
+/// short strings, which are padded with zeros: 31 bytes of a hash are not all printable.
 pub(crate) fn is_namespace(word: &Word) -> bool {
-    word[0] != 0 && word[31] == 0 && word.iter().collect::<BTreeSet<_>>().len() >= 8
+    // Every position in the code is tried, so what is cheap comes first.
+    word[0] != 0
+        && word[31] == 0
+        && !is_padded_text(word)
+        && word.iter().collect::<BTreeSet<_>>().len() >= 8
+}
+
+fn is_padded_text(word: &Word) -> bool {
+    let is_printable = |b: &&u8| matches!(b, 0x20..=0x7e);
+    let len = word.iter().take_while(is_printable).count();
+    word[len..].iter().all(|&b| b == 0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_padded_string_is_no_namespace() {
+        let mut word = [0; 32];
+        word[..31].copy_from_slice(b"evm-atlas.vault.fee.collector.1");
+        assert!(!is_namespace(&word));
+        word[19..].fill(0);
+        assert!(!is_namespace(&word));
+        // One byte that is not printable, or one behind a zero, and it is no string.
+        for (at, byte) in [(7, 0x80), (7, 0), (25, 0x41)] {
+            let mut word = word;
+            word[at] = byte;
+            assert!(is_namespace(&word), "{at}");
+        }
+    }
 
     const ZERO: Word = [0; 32];
     const MAX: Word = [0xff; 32];
@@ -224,6 +280,29 @@ mod tests {
     }
 
     #[test]
+    fn division_inverts_multiplication() {
+        let mut words = samples();
+        words.extend([
+            w(2),
+            w(3),
+            w(5),
+            bit(127),
+            bit(254),
+            bin(0x03, bit(128), w(1)),
+        ]);
+        for a in &words {
+            for b in words.iter().filter(|b| **b != ZERO) {
+                let (quotient, rest) = (bin(0x04, *a, *b), bin(0x06, *a, *b));
+                assert!(rest < *b);
+                // Without an overflow, only one quotient has a remainder below the divisor.
+                assert_eq!(reference_add(&reference_mul(&quotient, b), &rest), *a);
+                let too_large = quotient != ZERO && bin(0x04, MAX, *b) < quotient;
+                assert!(!too_large, "the product overflows");
+            }
+        }
+    }
+
+    #[test]
     fn shifts_match_power_of_two_multiplication_and_bit_reference() {
         for v in samples() {
             for n in 0..256usize {
@@ -261,8 +340,10 @@ mod tests {
         assert_eq!(bin(0x06, w(7), w(4)), w(3));
         assert_eq!(bin(0x04, MAX, ZERO), ZERO);
         assert_eq!(bin(0x06, MAX, ZERO), ZERO);
-        assert_eq!(fold_binary(0x04, &MAX, &w(3)), None, "never approximate");
+        assert_eq!(bin(0x04, MAX, w(3)), [0x55; 32]);
         for a in samples() {
+            assert_eq!(bin(0x12, a, a), ZERO);
+            assert_eq!(bin(0x13, a, a), ZERO);
             assert_eq!(bin(0x16, a, MAX), a);
             assert_eq!(bin(0x17, a, ZERO), a);
             assert_eq!(bin(0x18, a, a), ZERO);
