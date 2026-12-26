@@ -186,17 +186,38 @@ pub(crate) fn is_compressed(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "zst")
 }
 
-/// Check every row of a segment, pass it to `visit`, and describe the file.
+/// The SHA-256 that a file is named after, as promoted files are and staged segments can be. Other
+/// names state none.
+fn digest_in_name(path: &Path) -> Option<&str> {
+    let digest = path.file_name()?.to_str()?.split('.').next()?;
+    let is_digit = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    (digest.len() == 64 && digest.bytes().all(is_digit)).then_some(digest)
+}
+
+/// Fail if the name states another digest. Most flipped bits leave valid rows that say something else.
+pub(crate) fn check_name(path: &Path, sha256: &str) -> Result<()> {
+    ensure!(
+        digest_in_name(path).is_none_or(|digest| digest == sha256),
+        "{} is damaged or was changed: the name states its SHA-256, but it is {sha256}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Check every row of a segment, pass it to `visit`, and describe the file. If this fails, what
+/// `visit` got must not be used: whether the file is damaged is only known at its end.
 pub(crate) fn read_segment(
     path: &Path,
     kind: SegmentKind,
     mut visit: impl FnMut(Row),
 ) -> Result<SegmentManifestEntry> {
     let file = File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
-    read_open_segment(file, is_compressed(path), path, kind, |row| {
+    let entry = read_open_segment(file, is_compressed(path), path, kind, |row| {
         visit(row);
         Ok(())
-    })
+    })?;
+    check_name(path, &entry.sha256)?;
+    Ok(entry)
 }
 
 /// `shown` is the name for messages and the manifest entry. An error of `visit` refuses the segment.
@@ -421,6 +442,7 @@ pub(crate) fn promote_segment(
     let checked = open_staged(staging, staged).and_then(|file| {
         let same_file = file.try_clone()?;
         let entry = read_open_segment(same_file, is_compressed(staged), staged, kind, |_| Ok(()))?;
+        check_name(staged, &entry.sha256)?;
         Ok((file, entry))
     });
     let (mut file, entry) = match checked {

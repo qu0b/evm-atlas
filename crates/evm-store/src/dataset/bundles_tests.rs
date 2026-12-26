@@ -531,6 +531,41 @@ fn accepted_bundles_are_kept_with_their_sources() {
     assert_eq!(setup.kept("1").0, expected);
 }
 
+/// Nobody can check the record of a damaged bundle, and as long as the bundle counts as published,
+/// staging it again would not replace it.
+#[test]
+fn a_damaged_bundle_is_reported_and_can_be_staged_again() {
+    let (x, y) = (dispatcher(1), dispatcher(2));
+    let setup = Setup::new("damaged", &[x.clone(), y.clone()]);
+    setup.stage("0", &x, &x, json!({}));
+    setup.promote("out", 1, Duration::MAX).unwrap();
+    let published = setup.published("0");
+    let digest = sha256_hex(&published);
+    let kept = kept_path(&setup.segments("out").join("bundles"), &digest);
+
+    let compiled = setup.root.join("compiled");
+    setup.stage("1", &y, &y, json!({"create": compiled}));
+    let renamed = String::from_utf8(published.clone())
+        .unwrap()
+        .replace(r#""submitter":"0""#, r#""submitter":"1""#);
+    assert_ne!(renamed.as_bytes(), published);
+    for damaged in [&b""[..], &published[1..], renamed.as_bytes()] {
+        fs::write(&kept, damaged).unwrap();
+        let err = format!("{:#}", setup.promote("out", 1, Duration::MAX).unwrap_err());
+        assert!(err.contains("delete it and stage it again"), "{err}");
+        assert!(err.contains(&digest), "{err}");
+        // It takes hours to compile many bundles, so this comes first.
+        assert!(!compiled.exists());
+    }
+
+    fs::remove_file(&kept).unwrap();
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(summary.bundles_accepted, 2);
+    assert_eq!(fs::read(&kept).unwrap(), published);
+    let again = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(again.bundles_skipped_duplicate, 2);
+}
+
 #[test]
 fn a_bundle_that_changes_while_it_is_checked_is_not_accepted() {
     let targets: Vec<Vec<u8>> = (0..2).map(dispatcher).collect();
