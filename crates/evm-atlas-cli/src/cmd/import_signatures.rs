@@ -11,7 +11,7 @@ pub struct Args {
     pub path: PathBuf,
     /// The redb signature database to create or extend. It is replaced at the end, so other
     /// processes can use it during the import. Needs free space for a copy in the same directory
-    #[arg(long, env = "EVM_ATLAS_SIGS_DB")]
+    #[arg(long, env = "EVM_ATLAS_SIGS_DB", hide_env_values = true)]
     pub sigs_db: PathBuf,
     /// Prefer the imported signatures over the ones already in the database
     #[arg(long, default_value_t = false)]

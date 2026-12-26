@@ -331,3 +331,18 @@ fn a_collision_does_not_replace_a_standard_name() {
         assert!(comment.contains("alts: many_msg_babbage(bytes1"), "{line}");
     }
 }
+
+/// People paste `--help` into public issues.
+#[test]
+fn help_names_the_variable_without_its_value() {
+    for command in ["emit", "import-signatures"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+            .args([command, "--help"])
+            .env("EVM_ATLAS_SIGS_DB", "/private/place/sigs.redb")
+            .output()
+            .expect("run evm-atlas");
+        let help = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+        assert!(help.contains("EVM_ATLAS_SIGS_DB"), "{help}");
+        assert!(!help.contains("/private/place"), "{help}");
+    }
+}

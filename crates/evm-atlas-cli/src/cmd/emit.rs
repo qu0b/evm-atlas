@@ -23,7 +23,7 @@ pub struct Args {
     pub db: PathBuf,
     /// Optional path to a redb 4-byte/event signature database (`sigs.redb`). Names of common
     /// interfaces, such as ERC-20, are known without one
-    #[arg(long, env = "EVM_ATLAS_SIGS_DB")]
+    #[arg(long, env = "EVM_ATLAS_SIGS_DB", hide_env_values = true)]
     pub sigs_db: Option<PathBuf>,
     /// Write the generated Solidity skeleton to this file instead of stdout
     #[arg(long)]
