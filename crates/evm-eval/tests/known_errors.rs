@@ -250,8 +250,15 @@ fn only_a_missed_item_may_get_another_error() {
 #[test]
 fn recording_only_shortens_the_list_of_a_known_contract() {
     let dir = copy_of_suite("record", 2, &SuiteErrors::new());
+    // No engine finds a function that is not there, so there is an error however good the engine gets.
+    let first = evaluate_suite(&dir).unwrap().into_keys().next().unwrap();
+    let path = dir.join(format!("contracts/{first}.json"));
+    let mut contract: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let absent =
+        json!({"type": "function", "name": "absent", "inputs": [], "stateMutability": "view"});
+    contract["abi"].as_array_mut().unwrap().push(absent);
+    fs::write(&path, contract.to_string()).unwrap();
     let current = evaluate_suite(&dir).unwrap();
-    let first = current.keys().next().unwrap().clone();
 
     // New contracts fail until they are recorded.
     let comparison = check_suite(&dir, false).unwrap();
@@ -278,8 +285,10 @@ fn recording_only_shortens_the_list_of_a_known_contract() {
     assert_eq!(read_known(&dir), current);
 
     // A new error is never recorded, not even next to a fixed one.
-    let abi_errors = |suite: &SuiteErrors| suite[&first].keys().next().cloned();
-    let lost = abi_errors(&current).expect("the first contract has a known error");
+    let missed = current[&first]
+        .iter()
+        .find(|(_, what)| what.contains("absent()"));
+    let lost = missed.expect("the absent function").0.clone();
     outdated = current.clone();
     outdated.get_mut(&first).unwrap().remove(&lost);
     write_known(&dir, &outdated);
