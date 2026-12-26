@@ -1236,6 +1236,98 @@ mod tests {
     use super::*;
     use crate::analyze_bytecode;
 
+    const NOTHING_KNOWN: Compiler = Compiler {
+        encoder_cleans: false,
+        cleans_elements: false,
+    };
+    const OLD: Compiler = Compiler {
+        encoder_cleans: true,
+        ..NOTHING_KNOWN
+    };
+
+    /// What only one of two paths shows still counts, whichever of them comes first.
+    #[test]
+    fn a_doubt_on_one_path_is_a_doubt_about_the_result() {
+        let byte = Evidence::cleaned(Cleanup::Uint(8));
+        let early = Evidence {
+            early: true,
+            ..byte
+        };
+        let copied = Evidence {
+            copied: true,
+            ..Evidence::NONE
+        };
+        let checked = Evidence {
+            checked: true,
+            ..Evidence::NONE
+        };
+        let mixed = byte.join(Evidence::cleaned(Cleanup::Uint(16)));
+        for (certain, name, doubt) in [
+            (byte, "uint8", early),
+            (byte, "uint8", mixed),
+            (byte, "uint8", Evidence::FULL),
+            (Evidence::FULL, "uint256", copied),
+            (Evidence::FULL, "uint256", checked),
+            (Evidence::FULL, "uint256", Evidence::NARROW),
+        ] {
+            let of = |evidence: Evidence| evidence.type_name(NOTHING_KNOWN);
+            assert_eq!(of(certain).as_deref(), Some(name));
+            assert_eq!(of(certain.join(certain)).as_deref(), Some(name));
+            assert_eq!(of(certain.join(doubt)), None, "{certain:?} {doubt:?}");
+            assert_eq!(of(doubt.join(certain)), None, "{doubt:?} {certain:?}");
+        }
+    }
+
+    /// An encoder that always cleans shows a whole word by not cleaning, unless there is another reason.
+    #[test]
+    fn a_missing_cleanup_is_a_whole_word_only_without_doubt() {
+        let early = Evidence {
+            early: true,
+            ..Evidence::cleaned(Cleanup::Uint(8))
+        };
+        let compared = Evidence {
+            checked: true,
+            ..early
+        };
+        for (evidence, expected) in [
+            (Evidence::NONE, Some("uint256")),
+            (early, Some("uint256")),
+            (compared, None),
+            (Evidence::NARROW, None),
+        ] {
+            let name = evidence.type_name(OLD);
+            assert_eq!(name.as_deref(), expected, "{evidence:?}");
+            assert_eq!(evidence.type_name(NOTHING_KNOWN), None, "{evidence:?}");
+        }
+    }
+
+    /// A constant without a cleanup has to be a value of the type that the other paths show.
+    #[test]
+    fn a_constant_must_fit_the_type() {
+        let bit = |n: u16| Word::apply(0x1b, Word::new(n.into()), Word::ONE).unwrap();
+        for (cleanup, name, highest, too_high) in [
+            (Cleanup::Bool, "bool", 0, 1),
+            (Cleanup::Uint(8), "uint8", 7, 8),
+            (Cleanup::Uint(160), "address", 159, 160),
+            // The highest bit of an `intN` is its sign.
+            (Cleanup::Int(24), "int24", 22, 23),
+            // Bytes are aligned to the left, so here a bit can be too low.
+            (Cleanup::Bytes(4), "bytes4", 224, 223),
+            (Cleanup::Bytes(20), "bytes20", 96, 95),
+        ] {
+            let with = |n: u16| {
+                let constant = Evidence {
+                    literals: bit(n),
+                    ..Evidence::NONE
+                };
+                let joined = Evidence::cleaned(cleanup).join(constant);
+                joined.type_name(NOTHING_KNOWN)
+            };
+            assert_eq!(with(highest).as_deref(), Some(name));
+            assert_eq!(with(too_high), None, "{name}");
+        }
+    }
+
     /// A contract in the manner of solc whose functions all run `body`, which starts at the returned PC.
     fn contract(functions: u32, body: impl Fn(u16) -> Vec<u8>) -> Vec<u8> {
         let mut code = hex::decode("60806040525f3560e01c").unwrap();
