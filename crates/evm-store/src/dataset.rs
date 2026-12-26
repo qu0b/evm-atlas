@@ -11,7 +11,7 @@ use crate::progress::{
 };
 use crate::segment::{
     Codehash, NO_ADDRESS, Row, TempFile, check_name, collect_segment_files, parent_dir,
-    promote_segment, read_segment, write_segment,
+    promote_segment, read_segment, remove_abandoned, write_segment,
 };
 use crate::verify::{
     Compilers, VerificationTier, sha256_hex, shorten, verify_submission_with_compiler,
@@ -286,6 +286,9 @@ pub fn verify_segment_file(path: &Path, kind: SegmentKind) -> Result<SegmentMani
 /// Step 2 can take hours. It saves its results every few minutes, and the next run does not repeat
 /// what was saved. Promotions into the same `segments/` may overlap; only step 3 waits for others.
 /// With more than one job, a result is saved once those of all earlier files are known.
+///
+/// A run that is killed can leave a temporary file (`.segment-*.tmp`) in `segments/` or `index/`.
+/// The first run that starts more than a day later removes it.
 pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     promote_staging_saving_every(opts, SAVE_INTERVAL)
 }
@@ -315,6 +318,15 @@ fn promote_staging_saving_every(
     fs::create_dir_all(&sourcify_dest)?;
     fs::create_dir_all(&submissions_dest)?;
     fs::create_dir_all(&opts.index_dir)?;
+    for dir in [
+        &indexed_dest,
+        &sourcify_dest,
+        &submissions_dest,
+        &bundles_dest,
+        &opts.index_dir,
+    ] {
+        remove_abandoned(dir);
+    }
 
     let mut segments_promoted = 0u64;
     let mut segments_rejected = 0u64;
@@ -1024,6 +1036,49 @@ mod tests {
                 );
             }
             assert_eq!(again.progress, at_the_end.progress);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `segments/` is public, and only promotions write there.
+    #[test]
+    fn a_promotion_removes_what_a_killed_one_left() {
+        let root = temp_dir("abandoned");
+        let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        let mut left = Vec::new();
+        for dir in [
+            "segments/indexed",
+            "segments/sourcify-refs",
+            "segments/submissions",
+            "segments/bundles",
+            "index",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            let old = root.join(dir).join(".segment-7-0.tmp");
+            let file = fs::File::create(&old).unwrap();
+            file.set_modified(two_days_ago).unwrap();
+            let in_use = root.join(dir).join(".segment-7-1.tmp");
+            fs::write(&in_use, b"half a segment").unwrap();
+            left.push((old, in_use));
+        }
+        promote_staging(&PromoteOptions {
+            staging_dir: root.join("staging"),
+            segments_dir: root.join("segments"),
+            index_dir: root.join("index"),
+            db_path: None,
+            compilers: Compilers {
+                solc: None,
+                vyper: None,
+            },
+            jobs: NonZeroUsize::MIN,
+            confirm_refs: false,
+            withdrawn: Vec::new(),
+            chain_id: 1,
+        })
+        .unwrap();
+        for (old, in_use) in left {
+            assert!(!old.exists(), "{}", old.display());
+            assert!(in_use.exists(), "{}", in_use.display());
         }
         let _ = fs::remove_dir_all(&root);
     }

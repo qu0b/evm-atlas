@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(crate) type Codehash = [u8; 32];
 pub(crate) type Address = [u8; 20];
@@ -359,6 +360,36 @@ impl Drop for TempFile {
             let _ = fs::remove_file(&self.0);
         }
     }
+}
+
+/// How long nobody has written to a temporary file that belongs to no running process any more. Its
+/// owner writes all the time, and then only reads it once more before it is renamed.
+const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Remove what killed processes left in `dir`, where nobody else would: `drop` does not run after a
+/// signal. Only the age tells, because a process id can belong to another host. A file that cannot be
+/// removed is no reason to fail, it is in nobody's way.
+pub(crate) fn remove_abandoned(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let is_abandoned = entry.file_name().to_str().is_some_and(is_temp_name)
+            && entry.metadata().is_ok_and(|metadata| {
+                // A time in the future has no age.
+                let age = metadata.modified().ok().and_then(|at| at.elapsed().ok());
+                age.is_some_and(|age| age > ABANDONED_AFTER)
+            });
+        if is_abandoned {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether [`TempFile::create`] gives names like this one.
+fn is_temp_name(name: &str) -> bool {
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    name.strip_prefix(".segment-")
+        .and_then(|name| name.strip_suffix(".tmp"))
+        .and_then(|numbers| numbers.split_once('-'))
+        .is_some_and(|(process, n)| is_number(process) && is_number(n))
 }
 
 pub(crate) fn parent_dir(path: &Path) -> &Path {
