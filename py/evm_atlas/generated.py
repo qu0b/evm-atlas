@@ -8,7 +8,8 @@ confirms. `generated_vyper` has the Vyper programs, this module the Solidity one
 For Solidity the layout also covers structs that assembly places (ERC-7201 and diamond storage),
 and says which variables some function writes.
 Some contracts use inline assembly the way gas-saving libraries do: errors, events, and mapping slots
-are built in scratch memory, and calls leave their selector there.
+are built in scratch memory, and calls leave their selector there. With rare settings, some keep two error
+selectors in one constant.
 Functions take and return values of many types, including enums, structs, and arrays, and variables
 have many types too. Unlike the rest, types are not always recoverable: the optimizer drops a cleanup
 that a narrower value makes redundant, and `delete` does not show what an array contains.
@@ -246,6 +247,7 @@ class _Generator:
         name: str = _CONTRACT,
         depth: int = 0,
         structured: bool = True,
+        rare: bool = False,
     ) -> None:
         self.rng = rng
         self.version = version
@@ -263,6 +265,7 @@ class _Generator:
                 name=f"{name}Child{n}",
                 depth=depth + 1,
                 structured=structured,
+                rare=rare,
             )
             for n in range(rng.choice(_CHILDREN[depth]))
         ]
@@ -299,6 +302,10 @@ class _Generator:
         self.errors = [
             self._signature(f"Error{n}") for n in range(rng.randint(1, size + 2) * has_errors)
         ]
+        # Two errors without arguments that are only raised together, from one constant with both selectors.
+        self.packed: list[_Signature] = []
+        if rare and self.uses_assembly and len(self.errors) > 1 and rng.random() < 0.7:
+            self.errors[:2] = self.packed = [_Signature(e.name, []) for e in self.errors[:2]]
         has_immutables = version >= (0, 6, 5)
         self.immutables = [
             (rng.choice(("address", "uint256")), f"IMMUTABLE{n}")
@@ -644,6 +651,18 @@ class _Generator:
             self.words(error), f"{' '.join(code)} revert({base.format(f'{start:#04x}')}, {size})"
         )
 
+    def raise_packed(self) -> str:
+        """Revert with one of the two `packed` errors, without a branch.
+
+        A parameter decides whether the word is stored at 0 or at 4, and thus which selector is at 0x1c.
+        """
+        there, front = self.packed if self.rng.random() < 0.5 else self.packed[::-1]
+        # `shl` came with the same fork as `create2`.
+        address = "shl(2, iszero(word0))" if self.create2 else "mul(4, iszero(word0))"
+        word = f"0x{front.hash[2:10]}{there.hash[2:10]}"
+        code = f"mstore({address}, {word}) revert(0x1c, 0x04)"
+        return self.assembly([self.parameter("uint256")], code)
+
     def log_by_hand(self, event: _Signature) -> str:
         data = [n for n in range(len(event.types)) if n not in event.indexed]
         topics = [event.hash, *(f"word{n}" for n in sorted(event.indexed))]
@@ -675,6 +694,8 @@ class _Generator:
     # Statements
 
     def raise_error(self, error: _Signature) -> str:
+        if error in self.packed:
+            return self.raise_packed()
         if "string" not in error.types and self.picks_assembly():
             return self.raise_by_hand(error)
         return f"revert {self.call(error)};"
@@ -1044,6 +1065,7 @@ def generate_contract(
         transient=can_tstore,
         create2=create2,
         structured=_picks_newer_coder(rng, compiler.version, settings),
+        rare=rare,
     )
     source = generator.source()
     outputs = ["abi", "evm.deployedBytecode"]

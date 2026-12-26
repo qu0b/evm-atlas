@@ -306,7 +306,8 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
   is stored in solc's format, with the lock slots that 0.2.16 and 0.3.0 leave out.
 - `--rare-settings` also draws revert strings (`debug` or `strip`), single optimizer steps, and from solc
   0.8.35 on the experimental SSA code generator. Hardly any contract uses these, but they lay out code and
-  data in ways that ordinary settings do not. Without the option, a seed gives the same contracts as before.
+  data in ways that ordinary settings do not. Some contracts also keep two error selectors in one constant and
+  choose one by where they store it, as Solady does. Without the option, a seed gives the same contracts as before.
 - After fixing what one seed shows, measure with a new seed.
 - The scores do not say how often a construct occurs on mainnet. Check that on dev before ranking
   causes, and use the holdout, not generated code, to judge whether a change generalizes.

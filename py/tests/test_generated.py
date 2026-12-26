@@ -100,6 +100,54 @@ def test_hand_written_errors_revert_with_the_abi_encoding():
     assert seen == {(False, "0x1c"), (False, "0x00"), (True, "0x00")}
 
 
+def rare_generator(seed, version=(0, 8, 28), *, create2=True):
+    return generated._Generator(random.Random(seed), version, create2=create2, rare=True)
+
+
+@pytest.mark.parametrize("create2", [True, False])
+def test_packed_errors_are_chosen_by_the_place_of_the_word(create2):
+    """Both are raised, each by one value of the parameter, and nothing else raises them."""
+    contracts = [rare_generator(seed, create2=create2) for seed in range(60)]
+    packed = [contract for contract in contracts if contract.packed]
+    assert len(packed) > 5
+    fronts = set()
+    for contract in packed:
+        selectors = [error.hash[2:10] for error in contract.packed]
+        assert contract.packed == contract.errors[:2]
+        text = body_of(contract.source())
+        for error in contract.packed:
+            assert f"error {error.name}();" in text
+            assert f"revert {error.name}(" not in text
+        raised = re.findall(
+            r"uint256 word0 = (free\d+); assembly [^{]*\{ "
+            r"mstore\((\w+)\((\d), iszero\(word0\)\), 0x(\w{16})\) revert\(0x1c, 0x04\)",
+            text,
+        )
+        assert raised
+        for _, operation, operand, word in raised:
+            assert operation == ("shl" if create2 else "mul")
+            seen = []
+            for parameter in (0, 1):
+                chosen = int(parameter == 0)
+                at = chosen << int(operand) if create2 else chosen * int(operand)
+                memory = bytearray(64)
+                memory[at : at + 32] = bytes.fromhex(word).rjust(32, b"\0")
+                seen.append(memory[0x1C:0x20].hex())
+            assert sorted(seen) == sorted(selectors)
+            fronts.add(seen.index(selectors[0]))
+    assert fronts == {0, 1}
+
+
+def test_packed_errors_need_the_option():
+    for seed in range(30):
+        assert not generator(seed).packed
+        # `rare` changes nothing where there is no assembly that could use it.
+        if not generator(seed, (0, 6, 0)).uses_assembly:
+            assert rare_generator(seed, (0, 6, 0), create2=False).source() == source(
+                seed, (0, 6, 0)
+            )
+
+
 def test_hand_written_logs_have_the_topics_of_the_event():
     event = generated._Signature("Moved", ["address", "uint256", "bool"], frozenset({0, 2}))
     code = by_hand().log(event)
