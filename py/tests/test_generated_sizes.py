@@ -49,6 +49,17 @@ def test_each_function_stands_next_to_one_without_its_condition():
     }
 
 
+def test_two_lengths_that_are_joined_are_not_the_same():
+    # One length is never 4 and 256, so the plain function would be right about it.
+    found = [
+        re.search(r"_both\((.+?), \d+, (.+?), \d+\)", forms["odd"][3])
+        for seed in range(200)
+        for forms in pairs(seed).values()
+        if forms["odd"][0] == "joined"
+    ]
+    assert len(found) > 20 and all(match[1] != match[2] for match in found)
+
+
 def test_a_contract_only_has_what_it_uses():
     for seed in range(60):
         source = SizeGenerator(random.Random(seed)).source()

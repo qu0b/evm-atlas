@@ -28,7 +28,7 @@ class SizeGenerator:
         self.functions = [self._pair(number) for number in range(functions)]
 
     def _condition(self, lengths: list[str], words: list[str], size: str) -> tuple[str, str]:
-        """Return the kind of a random condition, and an expression for it."""
+        """Return the kind of a random condition, and an expression for it that can be true and false."""
         rng, turn, other = self.rng, self.rng.choice(_TURNS), self.rng.choice(_TURNS)
         at = rng.choice(lengths)
         found = {
@@ -39,13 +39,13 @@ class SizeGenerator:
             "calldata": f"msg.data.length {rng.choice(('==', '>'))} {size} + {turn + 1}",
             "stored": f"bytes(text).length {rng.choice(('==', '<', '>'))} {turn}",
             "answer": f"said.length {rng.choice(('==', '<', '>'))} {turn}",
-            "joined": f"_both({at}, {turn}, {rng.choice(lengths)}, {other})",
         }
         if words:
             found["counted"] = f"{rng.choice(words)} == {at}"
         if len(lengths) > 1:
             one, two = rng.sample(lengths, 2)
             found["alike"] = f"{one} == {two}"
+            found["joined"] = f"_both({one}, {turn}, {two}, {other})"
             found["sum"] = f"{one} + {two} {rng.choice(('<=', '>'))} {turn}"
             found["then"] = f"{one} == {two} && {one} == {turn}"
             found["chain"] = f"_both({one}, {two}, {two}, {lengths[0]})"
