@@ -484,7 +484,7 @@ fn bundle_settings_reach_the_compiler_or_are_refused() {
     .unwrap();
     assert_eq!(input["settings"]["remappings"][0], "@lib/=lib/");
     assert!(input["settings"].get("compilationTarget").is_none());
-    let selected = input["settings"]["outputSelection"]["*"]["*"]
+    let selected = input["settings"]["outputSelection"]["*"]["Vault"]
         .as_array()
         .unwrap();
     assert!(!selected.contains(&json!("ir")));
@@ -536,6 +536,44 @@ fn bundle_settings_reach_the_compiler_or_are_refused() {
         "viaIR": true, "optimizer": {"enabled": true, "runs": 1}, "evmVersion": "paris",
     });
     assert_eq!(settings(&short), expected);
+}
+
+/// The others only cost time, and can fail where the submitted one compiles.
+#[test]
+fn only_the_submitted_contract_is_compiled() {
+    let fixture = fixtures().last().unwrap();
+    let selected = |version: &str, contract: Option<&str>| {
+        let mut b = bundle(&fixture, "");
+        b.compiler_version = version.into();
+        b.contract_name = contract.map(Into::into);
+        let input = build_solc_standard_json(&b).unwrap();
+        let files = input["settings"]["outputSelection"].as_object().unwrap();
+        // Any file, or a second contract of this name would not be noticed.
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["*"]);
+        let contracts: Vec<String> = files["*"].as_object().unwrap().keys().cloned().collect();
+        contracts.join(",")
+    };
+    for version in ["0.5.10", "v0.8.28+commit.7893614a", "0.10.0", "1.0.0"] {
+        for contract in [
+            "Vault",
+            ":Vault",
+            "src/Vault.sol:Vault",
+            "https://a/b.sol:Vault",
+        ] {
+            assert_eq!(selected(version, Some(contract)), "Vault", "{version}");
+        }
+        assert_eq!(selected(version, None), "*");
+    }
+    // These print nothing if a name is asked for.
+    for version in [
+        "0.4.11",
+        "0.4.26",
+        "0.5.0",
+        "0.5.9-nightly.2019.5.20",
+        "0.5.8",
+    ] {
+        assert_eq!(selected(version, Some("Vault")), "*", "{version}");
+    }
 }
 
 #[test]
@@ -677,6 +715,12 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
     assert!(read(&|_, _| {}).is_ok());
     assert!(read(&|b, _| b.contract_name = Some(format!("{FILE}:Vault"))).is_ok());
     assert!(read(&|b, _| b.contract_name = Some("Other.sol:Vault".into())).is_err());
+    let misspelled = read(&|b, output| {
+        b.contract_name = Some("Vualt".into());
+        // What solc prints if it was only asked for that one.
+        output.as_object_mut().unwrap().remove("contracts");
+    });
+    assert!(misspelled.unwrap_err().contains("Vualt"));
     assert!(
         read(&|b, _| b.contract_name = None)
             .unwrap_err()

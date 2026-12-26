@@ -18,6 +18,9 @@ use std::path::Path;
 const FIRST_WITH_JSON: [u64; 3] = [0, 4, 11];
 /// The first version that puts a digest of the source at the end of the code.
 const FIRST_WITH_DIGEST: [u64; 3] = [0, 4, 7];
+/// The first version that only compiles the contracts that are asked for, by their name in any file.
+/// Before, this form gives no output at all. 0.5.9 has it, too, but not each of its nightlies.
+const FIRST_WITH_SELECTION: [u64; 3] = [0, 5, 10];
 
 /// How these versions name the source they read from stdin.
 const STDIN: &str = "<stdin>";
@@ -33,6 +36,10 @@ fn is_before(version: &str, first: [u64; 3]) -> bool {
 
 pub(super) fn lacks_standard_json(version: &str) -> bool {
     is_before(version, FIRST_WITH_JSON)
+}
+
+pub(super) fn compiles_selected(version: &str) -> bool {
+    !is_before(version, FIRST_WITH_SELECTION)
 }
 
 /// The options for the settings of the bundle. A setting without an option is refused unless it is
