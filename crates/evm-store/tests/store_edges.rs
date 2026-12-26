@@ -1298,6 +1298,99 @@ fn preanalyzed_reupsert_refreshes_analysis_and_index_rows() {
     assert_analysis_eq(&stored.analysis, &updated);
 }
 
+/// All rows of a table except its times, in a fixed order.
+fn rows_of(db_path: &Path, table: &str) -> Vec<String> {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    let mut stmt = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+    let names: Vec<String> = stmt.column_names().iter().map(|n| n.to_string()).collect();
+    let mut rows: Vec<String> = stmt
+        .query_map([], |row| {
+            let mut text = String::new();
+            for (i, name) in names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| !n.ends_with("_at"))
+            {
+                text += &format!("{name}={:?} ", row.get_ref(i)?);
+            }
+            Ok(text)
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    rows.sort();
+    rows
+}
+
+#[test]
+fn analyzing_again_leaves_the_rows_of_a_new_catalog() {
+    let mut code = build_dispatcher(
+        &[SELECTOR_TOTAL_SUPPLY, SELECTOR_TRANSFER],
+        Some(topic_from_hex(TRANSFER_TOPIC_HEX)),
+    );
+    code.push(0xfe);
+    code.extend([0xa1, 0x64, b's', b'o', b'l', b'c', 0x43, 0, 8, 28, 0, 10]);
+    // Another contract with the same selector and event. Nothing may happen to it.
+    let mut other = code.clone();
+    let at = other.len() - 3;
+    other[at] = 27;
+    let pack = |code: &[u8]| zstd::stream::encode_all(code, 3).unwrap();
+    let right = evm_re::analyze_bytecode(&code).0;
+    assert!(right.metadata.as_ref().unwrap().compiler_version.is_some());
+
+    let new = TempStoreDir::new("analyzed-once");
+    let mut store = AtlasStore::open(&new.db_path()).unwrap();
+    for code in [&other, &code] {
+        store.upsert_bytecode(code, None, None, "", None).unwrap();
+    }
+
+    // What is stored for the first contract is wrong in every column.
+    let mut wrong = evm_re::analyze_bytecode(&minimal_proxy_bytecode([7; 20])).0;
+    wrong.codehash = right.codehash.clone();
+    wrong.dispatch = evm_re::analyze_bytecode(&build_dispatcher(
+        &[SELECTOR_TOTAL_SUPPLY, SELECTOR_APPROVE, SELECTOR_UNKNOWN],
+        None,
+    ))
+    .0
+    .dispatch;
+    let again = TempStoreDir::new("analyzed-again");
+    let mut store = AtlasStore::open(&again.db_path()).unwrap();
+    store.upsert_bytecode(&other, None, None, "", None).unwrap();
+    store
+        .upsert_preanalyzed(&wrong, &pack(&[0x00]), None, None, "", None)
+        .unwrap();
+    for table in ["bytecodes", "selectors", "events"] {
+        assert_ne!(
+            rows_of(&again.db_path(), table),
+            rows_of(&new.db_path(), table)
+        );
+    }
+    let conn = rusqlite::Connection::open(again.db_path()).unwrap();
+    conn.execute(
+        "UPDATE bytecodes SET analyzed_at = '2000-01-01 00:00:00'",
+        [],
+    )
+    .unwrap();
+
+    store
+        .upsert_preanalyzed(&right, &pack(&code), None, None, "", None)
+        .unwrap();
+    for table in ["bytecodes", "selectors", "events"] {
+        assert_eq!(
+            rows_of(&again.db_path(), table),
+            rows_of(&new.db_path(), table)
+        );
+    }
+    let analyzed_now: Vec<String> = conn
+        .prepare("SELECT codehash FROM bytecodes WHERE analyzed_at > '2001'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(analyzed_now, [right.codehash]);
+}
+
 #[test]
 fn concurrent_readers_observe_consistent_wal_database() {
     let tmp = TempStoreDir::new("concurrent");

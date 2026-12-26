@@ -1297,6 +1297,59 @@ mod tests {
     }
 
     #[test]
+    fn exports_do_not_depend_on_the_order_in_which_a_catalog_was_filled() {
+        let root = temp_dir("order");
+        // Two addresses share a contract, and neither the order of the addresses nor the one of the
+        // hashes is the order here or its reverse.
+        let rows = [(3, 1), (1, 2), (5, 3), (2, 1), (4, 4)];
+        let export = |name: &str, rows: &[(u8, u8)]| {
+            let mut store = AtlasStore::open_in_memory().unwrap();
+            for (address, code) in rows {
+                let address = format!("0x{}", hex::encode([*address; 20]));
+                let contract = store
+                    .upsert_bytecode(&[0x60, *code, 0x00], Some(&address), Some(7), "rpc", None)
+                    .unwrap();
+                store
+                    .conn
+                    .execute(
+                        "INSERT OR IGNORE INTO verified_ground_truth (codehash, source_provider, abi_json) \
+                         VALUES (?1, 'sourcify_v2', '[]')",
+                        [&contract.codehash],
+                    )
+                    .unwrap();
+            }
+            let (indexed, refs) = (
+                root.join(format!("{name}-i")),
+                root.join(format!("{name}-r")),
+            );
+            export_indexed_segment(&store, &indexed, &ExportIndexedOptions::default()).unwrap();
+            export_sourcify_refs_segment(&store, &refs, 1).unwrap();
+            [indexed, refs].map(|path| fs::read_to_string(path).unwrap())
+        };
+        let field = |text: &str, name: &str| -> Vec<String> {
+            text.lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()[name].to_string())
+                .collect()
+        };
+
+        let [indexed, refs] = export("first", &rows);
+        assert!(field(&indexed, "address").is_sorted());
+        let pairs = field(&refs, "codehash")
+            .into_iter()
+            .zip(field(&refs, "address"));
+        assert!(pairs.clone().is_sorted());
+        assert_eq!(pairs.count(), rows.len());
+        for start in 1..rows.len() {
+            let mut other = rows;
+            other.rotate_left(start);
+            assert_eq!(export("other", &other), [indexed.clone(), refs.clone()]);
+            other.reverse();
+            assert_eq!(export("other", &other), [indexed.clone(), refs.clone()]);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn only_ground_truth_from_sourcify_is_a_sourcify_reference() {
         let root = temp_dir("providers");
         let mut store = AtlasStore::open_in_memory().unwrap();
