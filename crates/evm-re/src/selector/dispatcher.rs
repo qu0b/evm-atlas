@@ -1509,9 +1509,12 @@ pub(super) fn unmatched_calls(
     let mut follow = |call| walker.follow_call(call, None, None, &mut budget);
     let data = follow(Call::Selector(unknown))?;
     let empty = follow(Call::Zeros(0))?;
-    let short: Vec<_> = (1..4)
-        .map(|len| follow(Call::Zeros(len)))
-        .collect::<Option<_>>()?;
+    let mut short = vec![follow(Call::Zeros(1))?];
+    // Few contracts tell two or three bytes from one. Where one byte fits into the budget, these do as well.
+    for len in 2..4 {
+        let mut budget = MAX_CALL_INSTRUCTIONS;
+        short.extend(walker.follow_call(Call::Zeros(len), None, None, &mut budget));
+    }
     let is_separate = !(short.iter()).any(|call| empty.blocks.is_subset(&call.blocks))
         || !(short.iter().chain([&data])).any(|call| call.accepts_value);
     // `receive` is always payable.
@@ -1826,10 +1829,17 @@ impl Walker<'_> {
             .collect();
         // The walk also saw what the candidates do. It never misses a success, but may invent one.
         if self.found.accepts_unmatched_calls && !unmatched.succeeds {
-            self.found.accepts_unmatched_calls = (0..4).any(|len| {
-                self.follow_call(Call::Zeros(len), None, None, &mut budget)
+            let succeeds = |len, budget: &mut usize| {
+                self.follow_call(Call::Zeros(len), None, None, budget)
                     .is_none_or(|call| call.succeeds)
-            });
+            };
+            // Few contracts tell one to three bytes from none. Each of these calls has a budget of its own, so that
+            // they leave as much for the candidates as before.
+            self.found.accepts_unmatched_calls = succeeds(0, &mut budget)
+                || (1..4).any(|len| {
+                    let mut budget = MAX_CALL_INSTRUCTIONS;
+                    succeeds(len, &mut budget)
+                });
         }
         let mut decided = BTreeMap::new();
         for &selector in &candidates {

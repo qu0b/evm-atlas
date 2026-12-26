@@ -11,6 +11,12 @@
   that treats missing data like an unknown selector has no `receive`. Only a call that differs in
   nothing but `CALLDATASIZE` shows whether the contract tells the two apart. It must be a zero byte,
   because Vyper picks a table bucket by `msg.sig`, and missing data reads as zero.
+- Since 2026-12-26 there are five calls: with zero to three bytes, and with the unknown selector. A fallback may want
+  exactly two bytes. A `receive` is also what alone may send value, because a call with two bytes can run all that
+  the one without data does, and then check the value.
+- The two new calls have budgets of their own. With one budget for five calls, a contract that three calls had been
+  enough for got the default for "cannot tell", a payable fallback. One contract of the blind set had shown that
+  something was wrong, and a program of 14,000 instructions in front of the check showed what.
 - Do not only run the unknown selector for `fallback`. A fallback may demand short calldata, and some
   Vyper releases check the value only after the test for four bytes, so that short calls can pay
   a fallback that the source declares as nonpayable.

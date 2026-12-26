@@ -127,6 +127,8 @@ fn code_that_takes_too_long_to_follow_keeps_a_payable_fallback() {
         code
     };
     assert_eq!(declared(&program(100)), [UNPAID]);
+    // Three of the five calls fit into one budget.
+    assert_eq!(declared(&program(7_000)), [UNPAID]);
     assert_eq!(declared(&program(10_000)), [PAYABLE]);
 }
 
