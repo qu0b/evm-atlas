@@ -280,7 +280,10 @@ fn a_submission_is_compiled_from_stdin() {
 
         b.sources.insert("Other.sol".into(), String::new());
         let err = compile_submission_with_solc(&b, &solc, &[]).unwrap_err();
-        assert!(err.to_string().contains("exactly one"), "{err}");
+        assert!(
+            err.to_string().contains("exactly one source file: join"),
+            "{err}"
+        );
         b.sources = BTreeMap::from([("../Vault.sol".into(), String::new())]);
         let err = compile_submission_with_solc(&b, &solc, &[]).unwrap_err();
         assert!(err.to_string().contains("invalid source path"), "{err}");
