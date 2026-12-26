@@ -19,7 +19,9 @@
 //!
 //! No tier says anything about the constructor. The target is the code that it returned, and one
 //! `codehash` can be the result of many: two tokens that share it can have given everything to two
-//! different owners. [`VerificationReport::not_checked`] says so in each report.
+//! different owners. And a tier is about the code: names and comments change nothing in it, so only a
+//! digest of the source in the code can confirm them, if there is one.
+//! [`VerificationReport::not_checked`] says so in each report.
 
 pub use crate::sha256::{sha256_bytes, sha256_hex};
 use anyhow::{Context, Result, bail};
@@ -268,6 +270,10 @@ pub enum NotChecked {
     Constructor,
     /// What the functions do. Only their selectors were compared.
     Functions,
+    /// What has no effect on the code: names, comments, and imported files that nothing uses. They are
+    /// those of the original if the digest that its compiler wrote into the code is the same. Vyper and
+    /// solc up to 0.4.6 write none, and solc can be told not to.
+    NamesAndComments,
     /// Whether all files belong to the contract. Some may not, but the code is another one without them.
     Files,
 }
@@ -280,14 +286,18 @@ impl NotChecked {
                 "the constructor, because the runtime code does not show what it did"
             }
             Self::Functions => "what the functions do, because only their selectors were compared",
+            Self::NamesAndComments => {
+                "names, comments, and imports without effect on the code, because no digest in the code \
+                 confirms them"
+            }
             Self::Files => {
                 "whether all files belong to the contract, because the code is another one without some"
             }
         }
     }
 
-    /// For an accepted submission. If the sources are not checked, neither is their constructor.
-    fn by(tier: VerificationTier, was_recompiled: bool) -> Vec<Self> {
+    /// For an accepted submission. If the sources are not checked, neither is anything in them.
+    fn by(tier: VerificationTier, was_recompiled: bool, has_same_digest: bool) -> Vec<Self> {
         let mut parts = vec![if was_recompiled {
             Self::Constructor
         } else {
@@ -295,6 +305,9 @@ impl NotChecked {
         }];
         if tier.rank() < VerificationTier::RevmEquivalent.rank() {
             parts.push(Self::Functions);
+        }
+        if was_recompiled && !has_same_digest {
+            parts.push(Self::NamesAndComments);
         }
         parts
     }
@@ -657,7 +670,8 @@ fn compare_runtime(
         unused_files: Vec::new(),
         not_checked: Vec::new(),
     };
-    let not_checked = |tier| NotChecked::by(tier, recompiled.is_some());
+    let not_checked = |tier, same_digest| NotChecked::by(tier, recompiled.is_some(), same_digest);
+    let digest_at_end = recompiled.and_then(solc::digest_at_end);
 
     // Tier 0: Exact bit-for-bit bytecode match (including metadata).
     if target_runtime == compiled_runtime && !target_runtime.is_empty() {
@@ -668,7 +682,7 @@ fn compare_runtime(
             selector_recall: 1.0,
             selector_f1: 1.0,
             reason: "exact runtime bytecode match (T0)".to_string(),
-            not_checked: not_checked(VerificationTier::BytecodeExact),
+            not_checked: not_checked(VerificationTier::BytecodeExact, digest_at_end.is_some()),
             ..rejected
         };
     }
@@ -689,7 +703,6 @@ fn compare_runtime(
         }
     };
     let masked_bytes = mask.iter().filter(|&&b| b).count();
-    let digest_at_end = recompiled.and_then(solc::digest_at_end);
     if let Some(digest) = digest_at_end.clone() {
         mask[digest].fill(true);
     }
@@ -741,10 +754,16 @@ fn compare_runtime(
         let ranges = recompiled.map_or(&[][..], |c| &c.open_ranges);
         match read_open_values(target_part, ranges) {
             Ok(immutable_values) => {
-                let mut reason = match (recompiled, &digest_at_end) {
+                let same = |digest: &Range<usize>| {
+                    target_part[digest.clone()] == compiled_part[digest.clone()]
+                };
+                let same_digest = digest_at_end.as_ref().map(same);
+                let mut reason = match (recompiled, same_digest) {
                     (None, _) => "executable bytecode match after CBOR metadata strip",
-                    (_, Some(_)) => "bytecode match except for the source digest in the metadata",
-                    (_, None) => "bytecode match",
+                    (_, Some(false)) => {
+                        "bytecode match except for the source digest in the metadata"
+                    }
+                    (_, None | Some(true)) => "bytecode match",
                 }
                 .to_string();
                 if masked_bytes > 0 {
@@ -765,7 +784,10 @@ fn compare_runtime(
                     reason: reason + " (T1)",
                     immutable_values,
                     source_digests: read_other_digests(target_part, compiled_part, digests),
-                    not_checked: not_checked(VerificationTier::BytecodeExecMatch),
+                    not_checked: not_checked(
+                        VerificationTier::BytecodeExecMatch,
+                        same_digest == Some(true),
+                    ),
                     ..rejected
                 };
             }
@@ -812,7 +834,8 @@ fn compare_runtime(
         accepted: abi_aligned,
         tier: abi_aligned.then_some(VerificationTier::CandidateCompiled),
         not_checked: if abi_aligned {
-            not_checked(VerificationTier::CandidateCompiled)
+            // The digest can be the same, but anybody can copy one into other code.
+            not_checked(VerificationTier::CandidateCompiled, false)
         } else {
             Vec::new()
         },

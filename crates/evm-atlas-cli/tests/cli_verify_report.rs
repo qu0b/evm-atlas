@@ -70,10 +70,16 @@ impl Bench {
         }
         if json {
             command.arg("--json");
+            command.arg("--record-out").arg(self.record());
         }
         let output = command.output().unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
         (output.status.success(), text)
+    }
+
+    /// Where the record of a report in JSON goes.
+    fn record(&self) -> PathBuf {
+        self.dir.join("record.ndjson")
     }
 
     /// The lines of the text report about what was left out.
@@ -86,6 +92,8 @@ impl Bench {
 
 const CONSTRUCTOR: &str =
     "not_checked: the constructor, because the runtime code does not show what it did";
+const TEXT: &str = "not_checked: names, comments, and imports without effect on the code, because no \
+                    digest in the code confirms them";
 
 #[test]
 fn a_report_lists_what_was_not_compared() {
@@ -103,13 +111,22 @@ fn a_report_lists_what_was_not_compared() {
     let expected = vec![immutable("aa"), CONSTRUCTOR.into()];
     assert_eq!(same_source, (true, expected));
     let other_comment = bench.left_out(&code(0xaa, 0xbb), None);
-    let expected = vec![immutable("aa"), digest("bb"), CONSTRUCTOR.into()];
+    let expected = vec![
+        immutable("aa"),
+        digest("bb"),
+        CONSTRUCTOR.into(),
+        TEXT.into(),
+    ];
     assert_eq!(other_comment, (true, expected));
 
     let (_, report) = bench.verify(&code(0xaa, 0xbb), None, true);
     let report: Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["tier"], "bytecode_exec_match");
-    assert_eq!(report["not_checked"], json!(["constructor"]));
+    let unknown = json!(["constructor", "names_and_comments"]);
+    assert_eq!(report["not_checked"], unknown);
+    // Of all this, only the record is published.
+    let record: Value = serde_json::from_slice(&fs::read(bench.record()).unwrap()).unwrap();
+    assert_eq!(record["not_checked"], unknown);
     let digests = BTreeMap::from([("33", format!("0x{}", "bb".repeat(32)))]);
     assert_eq!(report["source_digests"], json!(digests));
     fs::remove_dir_all(&bench.dir).unwrap();
