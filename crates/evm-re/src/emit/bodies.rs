@@ -1540,6 +1540,7 @@ impl<'a> Speller<'a> {
             return None;
         }
         let constant = known(&literals).filter(|&constant| constant != Word::ZERO);
+        let is_alone = pieces.len() == 1 && constant.is_none();
         // The last one is computed first, and waits for the others.
         let mut waiting = pieces.len() + usize::from(constant.is_some());
         let mut parts = Vec::new();
@@ -1555,6 +1556,7 @@ impl<'a> Speller<'a> {
             };
             parts.push(match at {
                 0 => expression,
+                _ if is_alone => format!("{expression} << {}", 8 * at),
                 _ => format!("({expression} << {})", 8 * at),
             });
         }
@@ -1702,7 +1704,10 @@ impl<'a> Speller<'a> {
                     _ => return None,
                 };
                 self.uses_state = true;
-                (run.at == 0 && run.from == 0 && run.len == if ty == "address" { 20 } else { 32 })
+                if ty == "uint256" {
+                    return part(run, expression.to_string());
+                }
+                (run.at == 0 && run.from == 0 && run.len == 20)
                     .then(|| (expression.to_string(), ty.to_string()))
             }
             Source::About(op, word) if run.at == 0 && run.len == 32 => {
@@ -2268,12 +2273,17 @@ mod tests {
         let some = |text: &str| Some(text.to_string());
         assert_eq!(spell(0, 0, 1, 0, "uint8"), some("v0"));
         assert_eq!(spell(0, 0, 1, 0, "uint256"), some("v0"));
-        assert_eq!(spell(0, 0, 1, 1, "uint256"), None);
+        // Moved to another place, it is another number.
+        assert_eq!(spell(0, 0, 1, 1, "uint8"), None);
+        assert_eq!(spell(0, 0, 1, 1, "uint256"), some("uint256(v0) << 8"));
         // More than the variable, and what is next to it, are read by the number of the slot.
         assert_eq!(spell(0, 0, 2, 0, "uint256"), some("uint16(_load(0))"));
         assert_eq!(spell(0, 1, 1, 0, "uint8"), some("uint8(_load(0) >> 8)"));
         assert_eq!(spell(0, 1, 2, 0, "uint8"), None);
-        assert_eq!(spell(0, 1, 1, 1, "uint256"), None);
+        assert_eq!(
+            spell(0, 1, 1, 1, "uint256"),
+            some("uint256(uint8(_load(0) >> 8)) << 8")
+        );
         // The number is not a flag, and a flag is not a number.
         assert_eq!(spell(0, 0, 1, 0, "bool"), None);
         assert_eq!(spell(1, 0, 32, 0, "uint256"), some("v1"));
@@ -2282,7 +2292,11 @@ mod tests {
         assert_eq!(spell(1, 0, 32, 0, "address"), None);
         assert_eq!(spell(1, 0, 20, 0, "address"), some("address(uint160(v1))"));
         assert_eq!(spell(1, 0, 8, 0, "uint64"), some("uint64(v1)"));
-        assert_eq!(spell(1, 0, 8, 1, "uint256"), None);
+        assert_eq!(spell(1, 0, 8, 1, "uint64"), None);
+        assert_eq!(
+            spell(1, 0, 8, 1, "uint256"),
+            some("uint256(uint64(v1)) << 8")
+        );
         // `bytes4` is at the low end in storage, and at the high end otherwise.
         assert_eq!(spell(2, 0, 4, 28, "bytes4"), some("v2"));
         assert_eq!(spell(2, 0, 4, 0, "bytes4"), None);
@@ -2305,7 +2319,7 @@ mod tests {
         let flag = argument(&mut speller.sources, 2, "bool").unwrap();
         assert_eq!(speller.spell(&flag, "bool").as_deref(), Some("arg2"));
         assert_eq!(speller.spell(&flag, "uint256"), None);
-        // A part of a number is a number, but only where it ends up at the end of the word.
+        // A part of a number is a number.
         let word = argument(&mut speller.sources, 3, "uint256").unwrap();
         let some = |text: &str| Some(text.to_string());
         let mut spell = |part: Bytes, ty: &str| speller.spell(&part, ty);
@@ -2319,7 +2333,11 @@ mod tests {
             spell(piece(&word, 4, 2, 0), "uint256"),
             some("uint16(arg3 >> 32)")
         );
-        assert_eq!(spell(piece(&word, 0, 1, 1), "uint256"), None);
+        assert_eq!(spell(piece(&word, 0, 1, 1), "uint16"), None);
+        assert_eq!(
+            spell(piece(&word, 0, 1, 1), "uint256"),
+            some("uint256(uint8(arg3)) << 8")
+        );
     }
 
     #[test]
@@ -3071,6 +3089,68 @@ mod tests {
         assert_eq!(spelled(0, 10, 5), None);
         assert!(spelled(4, 6, 4).is_some());
         assert_eq!(spelled(4, 6, 5), None);
+    }
+
+    /// Measured with solc 0.8.4 and 0.8.28: with one more parameter, both say "stack too deep".
+    #[test]
+    fn hashes_pieces_and_quotients_are_as_deep_in_the_stack_as_solc_makes_them() {
+        // The hash of `count` words, of which only the last one is the argument.
+        let hashed = |count: usize| {
+            let ones = (0..count - 1).map(|word| format!("6001 61{:04x} 52", 0x200 + 32 * word));
+            let last = 0x200 + 32 * (count - 1);
+            let len = 32 * count;
+            ones.collect::<String>() + &format!("6004 35 61{last:04x} 52 61{len:04x} 610200 20")
+        };
+        let rows = [
+            (hashed(2), "abi.encode(1, arg0)", 1),
+            (hashed(5), "abi.encode(1, 1, 1, 1, arg0)", 4),
+            (hashed(6), "abi.encode(1, 1, 1, 1, 1), abi.encode(arg0)", 1),
+            (hashed(8), "abi.encode(1, 1, arg0)", 3),
+            (hashed(11), "1), abi.encode(arg0)", 2),
+            (
+                "611901 6101e0 52 43 610200 52 6004 35 610220 52 6042 6101fe 20".to_string(),
+                "abi.encodePacked(hex\"1901\", block.number, arg0)",
+                1,
+            ),
+            (
+                "6004 35 6060 1b 611234 17".to_string(),
+                "(uint256(uint160(arg0)) << 96) | 4660",
+                2,
+            ),
+            (
+                "6004 35 60c0 1b 43 61ffff 16 17 62120000 17".to_string(),
+                "(uint256(uint64(arg0)) << 192) | uint256(uint16(block.number)) | 1179648",
+                3,
+            ),
+            ("43 6004 35 04".to_string(), "(arg0, block.number)", 1),
+            ("6004 35 43 04".to_string(), "(block.number, arg0)", 2),
+        ];
+        for (code, expected, waiting) in rows {
+            // Four constants are returned behind it.
+            let constants = (1..5).map(|word| format!("6007 60{:02x} 52", 32 * word));
+            let code = format!("{code} 5f 52 {} 60a0 5f f3", constants.collect::<String>());
+            let spelled = |params: usize| {
+                let params = vec!["uint256"; params];
+                body(&code, Mutability::View, Some(&params), &["uint256"; 5])
+            };
+            let found = spelled(11 - waiting).unwrap_or_default();
+            assert!(found.contains(expected), "{expected}: {found}");
+            assert_eq!(spelled(12 - waiting), None, "{expected}");
+        }
+    }
+
+    /// Hostile code can put any number of pieces together. Nobody could read that, and solc has no room for it.
+    #[test]
+    fn a_word_of_many_pieces_is_not_written() {
+        let pieces = |count: usize| {
+            // Every second byte is the lowest one of the block's number.
+            let each = (0..count).map(|piece| format!("43 60ff 16 60{:02x} 1b 17", 16 * piece));
+            let code = format!("5f {} 5f 52 6020 5f f3", each.collect::<String>());
+            body(&code, Mutability::View, Some(&[]), &["uint256"])
+        };
+        let written = pieces(MAX_PIECES).unwrap();
+        assert_eq!(written.matches("block.number").count(), MAX_PIECES);
+        assert_eq!(pieces(MAX_PIECES + 1), None);
     }
 
     #[test]

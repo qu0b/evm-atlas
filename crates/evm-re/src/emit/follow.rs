@@ -496,7 +496,9 @@ impl Sources {
                 Some(literal(Word::ZERO))
             }
             0x0b if self.is_extended(a, b) => Some(*b),
-            0x0b => (small(a).filter(|&last| last < 31)).map(|last| self.extended(b, last + 1)),
+            // From the last byte on there is nothing to fill.
+            0x0b if x >= Some(Word::new(31)) => Some(*b),
+            0x0b => small(a).map(|last| self.extended(b, last + 1)),
             0x10..=0x13 if a == b => Some(literal(Word::ZERO)),
             0x02 => (x.and_then(byte_shift).map(|by| shifted(b, by as isize)))
                 .or_else(|| y.and_then(byte_shift).map(|by| shifted(a, by as isize))),

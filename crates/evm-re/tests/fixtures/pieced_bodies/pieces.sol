@@ -43,6 +43,8 @@ contract Pieces {
     function marked(address who) external pure returns (uint256) {
         return uint256(uint160(who)) << 96 | 0x1234;
     }
+    function stampOf() external view returns (uint32) { return uint32(block.timestamp); }
+    function shifted(address who) external pure returns (uint256) { return uint256(uint160(who)) << 96; }
     // Numbers with a sign.
     function tickOf() external view returns (int24) { return tick; }
     function low(uint256 word) external pure returns (int256 result) { assembly { result := signextend(3, word) } }

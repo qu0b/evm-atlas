@@ -55,6 +55,14 @@ const PIECES: &[(&str, &[&str])] = &[
         "marked(address)",
         &["return (uint256(uint160(arg0)) << 96) | 4660;"],
     ),
+    ("stampOf()", &["return uint32(block.timestamp);"]),
+    (
+        "shifted(address)",
+        &[
+            "return uint256(uint160(arg0)) << 96;",
+            "uint256 word = uint256(uint160(arg0)) << 96; assembly { mstore(0, word) return(0, 32) }",
+        ],
+    ),
     (
         "tickOf()",
         &[
@@ -226,12 +234,14 @@ fn a_sign_is_only_extended_where_it_is() {
         found.contains("int16(uint16("),
         "the sign of the lowest two bytes: {found}"
     );
-    // From the last byte on there is nothing to extend.
-    let found = body_of(&format!("6004 35 601f 0b {RETURNED}"));
-    assert!(
-        found.contains("arg0") && !found.contains("int24"),
-        "{found}"
-    );
+    // From the last byte on there is nothing to extend, whatever the number is.
+    for last in ["601f".to_string(), format!("7f{}", "ff".repeat(32))] {
+        let found = body_of(&format!("6004 35 {last} 0b {RETURNED}"));
+        assert!(
+            found.contains("arg0") && !found.contains("int24"),
+            "{last}: {found}"
+        );
+    }
 }
 
 #[test]
