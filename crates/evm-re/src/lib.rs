@@ -194,6 +194,10 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
             *entered = true;
         }
     }
+    // Blocks that run if a computed jump lands at any `JUMPDEST`.
+    let every_jumpdest = cfg.valid_jumpdests.iter().copied().collect();
+    let landed = follow(insns, cfg, every_jumpdest, |_, _| {});
+
     // Data starts where nothing can run. Creation code that is taken for running code here has addresses
     // relative to its own start. They would point into the code before it, so those do not count.
     //
@@ -202,32 +206,48 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
     // other use than as the source of a copy.
     let is_gap = |pc: usize| entered.get(pc) == Some(&false) && cfg.blocks.contains_key(&pc);
     let data_starts = |mentioned: &[bool]| -> BTreeSet<usize> {
-        (cfg.blocks.values())
-            .filter(|block| mentioned[block.start_pc])
-            .flat_map(|block| {
-                let start = block.start_pc;
-                let block = block_insns(insns, block);
-                let mut gaps = mentioned_addresses(block, Instruction::imm_as_u64)
-                    .filter(move |&(_, pc)| pc > start && is_gap(pc))
-                    .peekable();
-                let uses = gaps.peek().map(|_| data_uses(block));
-                let jumpdests = &jumpdests;
-                gaps.filter(move |&(at, pc)| match uses.as_ref().map(|uses| uses[at]) {
-                    Some(DataUse::OnlyCopied) => !jumpdests[pc] || !mentioned[pc],
-                    Some(DataUse::Possible) => !jumpdests[pc],
-                    Some(DataUse::None) | None => false,
-                })
+        let starts_in = |block: &BasicBlock| -> Vec<usize> {
+            let start = block.start_pc;
+            let block = block_insns(insns, block);
+            let mut gaps = mentioned_addresses(block, Instruction::imm_as_u64)
+                .filter(|&(_, pc)| pc > start && is_gap(pc))
+                .peekable();
+            let uses = gaps.peek().map(|_| data_uses(block));
+            gaps.filter(|&(at, pc)| match uses.as_ref().map(|uses| uses[at]) {
+                Some(DataUse::OnlyCopied) => !jumpdests[pc] || !mentioned[pc],
+                Some(DataUse::Possible) => !jumpdests[pc],
+                Some(DataUse::None) | None => false,
             })
             .map(|(_, pc)| pc)
             .collect()
+        };
+        let blocks = cfg.blocks.values();
+        let mut starts: BTreeSet<usize> = (blocks.filter(|block| mentioned[block.start_pc]))
+            .flat_map(&starts_in)
+            .collect();
+        // Only the constructor may call the function that deploys a contract, and solc before 0.4.22 keeps it
+        // all the same. So code that nothing mentions can say that data starts earlier. From the front,
+        // because creation code further back names data relative to its own start.
+        for (&pc, block) in &cfg.blocks {
+            let first = starts.first().copied().unwrap_or(usize::MAX);
+            if first <= pc {
+                break;
+            }
+            if landed[pc] && !mentioned[pc] {
+                let earliest = starts_in(block).into_iter().min();
+                starts.extend(earliest.filter(|&start| start < first));
+            }
+        }
+        starts
     };
     let mentioned_outside = |data: &[bool]| follow_mentions(insns, cfg, |_, _, pc| !data[pc]);
     // A computed jump may land at a `JUMPDEST` before all data, so what the code there says about data counts
-    // as well. solc keeps internal functions that nothing calls, also those that deploy a contract.
+    // as well, also behind its branches. solc keeps internal functions that nothing calls, also those that
+    // deploy a contract.
     let stated_ranges = |mentioned: &[bool], starts: &BTreeSet<usize>, tables: bool| {
+        let first = starts.first().copied().unwrap_or(0);
         let mut code = mentioned.to_vec();
-        let before = cfg.valid_jumpdests.range(..starts.first().unwrap_or(&0));
-        before.for_each(|&pc| code[pc] = true);
+        (code.iter_mut().zip(&landed[..first])).for_each(|(code, &landed)| *code |= landed);
         stated_ranges(insns, cfg, &code, starts, tables)
     };
 

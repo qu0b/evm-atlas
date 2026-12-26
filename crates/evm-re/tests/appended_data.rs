@@ -8,11 +8,17 @@ use evm_re::proxy::ProxyKind;
 use evm_re::{analyze_bytecode, runnable_cfg};
 use std::time::{Duration, Instant};
 
+/// `Minted(uint256)`
+const MINTED: &str = "0x176b02bb2d12439ff7a20b59f402cca16c76f50508b13ef3166a600eb719354a";
+/// `Bought(uint256)`
+const BOUGHT: &str = "0x4e08ba899977cf7d4c2964bce71c6b9a7ef76ee5166a4c1249a1e08016e33ef1";
 const MATRIX: &str = include_str!("fixtures/appended_data/matrix.txt");
+const CONSTRUCTOR_ONLY: &str = include_str!("fixtures/appended_data/constructor_only.txt");
 
 /// `(compiler and mode, runtime)` of every build of a contract in the fixtures.
 fn builds(contract: &str) -> Vec<(String, Vec<u8>)> {
-    let rows = MATRIX.lines().filter(|line| !line.starts_with('#'));
+    let rows =
+        (MATRIX.lines().chain(CONSTRUCTOR_ONLY.lines())).filter(|line| !line.starts_with('#'));
     let builds: Vec<_> = rows
         .map(|line| line.split(' ').collect::<Vec<_>>())
         .filter(|row| row[0] == contract)
@@ -57,6 +63,18 @@ fn a_deployed_contract_is_not_reported_for_its_factory() {
         assert_eq!(analysis.proxy.kind, ProxyKind::None, "{build}");
         assert!(!analysis.proxy.has_delegatecall, "{build}");
         assert_eq!(analysis.block_count, cfg.blocks.len(), "{build}");
+    }
+}
+
+/// Nothing in the runtime code of `Crowdsale` calls the function that deploys `Token`, which has an event.
+#[test]
+fn a_contract_that_only_the_constructor_deploys_is_not_reported() {
+    for (build, code) in builds("Crowdsale") {
+        let minted = hex::decode(&MINTED[2..]).unwrap();
+        assert!(code.windows(32).any(|bytes| bytes == minted), "{build}");
+        let events = analyze_bytecode(&code).0.dispatch.events;
+        assert_eq!(events.len(), 1, "{build}: {events:?}");
+        assert_eq!(events[0].topic0, BOUGHT, "{build}");
     }
 }
 
@@ -671,6 +689,42 @@ fn a_function_that_nothing_mentions_states_where_data_is() {
     // The second data ends in front of the write, or does not follow the first.
     assert!(written(0x28, 0x08, "5f3556"));
     assert!(written(0x2a, 0x0c, "5f3556"));
+}
+
+/// The only copy can be in such a function, also behind a branch of it.
+#[test]
+fn a_function_that_nothing_mentions_can_state_all_data() {
+    // A computed jump; JUMPDEST; `branch`; CODECOPY(0, 0x20, `length`); `rest`
+    let written = |branch: &str, length: u8, rest: &str, data: &[u8]| {
+        let head = format!("5f35565b{branch}60{length:02x}60205f39{rest}");
+        write_behind(&head, data)
+    };
+    // The write is at 0x30.
+    let data = [0x00; 0x10];
+    // CALLER; PUSH1 0x0e; JUMPI
+    for (branch, rest) in [("", "5f3556"), ("33600e57", "5b5f3556")] {
+        assert!(!written(branch, 0x16, rest, &data));
+        assert!(written(branch, 0x10, rest, &data));
+    }
+    // The data has a copy of its own: JUMPDEST; CODECOPY(0, 0x28, 0x0e); STOP. Creation code counts from its
+    // own start, so this says nothing about the write at 0x28.
+    let creation = [0x5b, 0x60, 0x0e, 0x60, 0x28, 0x5f, 0x39, 0x00];
+    assert!(written("", 0x08, "5f3556", &creation));
+}
+
+/// Bytes that no jump can land at say nothing about data, whatever they read as.
+#[test]
+fn dead_bytes_state_no_data() {
+    // A computed jump; `dead`; JUMPDEST; CODECOPY(0, 0x20, 0x16); a computed jump. The write is at 0x30.
+    let written = |dead: &str| {
+        let head = format!("5f3556{dead}5b601660205f395f3556");
+        write_behind(&head, &[0x00; 0x10])
+    };
+    assert!(!written(""));
+    // CODECOPY(0, 0x0b, 1); STOP names the start of the function behind it as data.
+    assert!(!written("6001600b5f3900fe"));
+    // The same behind a JUMPDEST can run. Then the function is data, and nothing states the rest.
+    assert!(written("5b6001600c5f3900fe"));
 }
 
 /// The length of data that follows other data can come from the block before that of the copy, too.
