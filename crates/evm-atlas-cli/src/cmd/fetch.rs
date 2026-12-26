@@ -1,4 +1,4 @@
-use crate::util::{parse_block_num, rpc_call};
+use crate::util::{http_client, parse_block_num, printable, rpc_call};
 use anyhow::{Context, Result, bail};
 use evm_re::proxy::ProxyInfo;
 use evm_re::{analyze_bytecode, decode_hex_bytecode};
@@ -6,7 +6,6 @@ use evm_store::AtlasStore;
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Duration;
 
 const EIP1967_BEACON_SLOT: &str =
     "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
@@ -176,7 +175,8 @@ impl Fetcher<'_> {
         self.block_num = match parse_block_num(block) {
             Some(number) => Some(number),
             None => block_of_tag(self.client, self.rpc, block).unwrap_or_else(|err| {
-                eprintln!("warning: failed to look up block {block:?}: {err:#}");
+                let err = printable(&format!("{err:#}"));
+                eprintln!("warning: failed to look up block {block:?}: {err}");
                 None
             }),
         };
@@ -316,9 +316,7 @@ impl Fetcher<'_> {
 
 pub fn run(args: Args) -> Result<()> {
     let addresses = normalize_address_args(&args.addresses)?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
+    let client = http_client()?;
     let chain_id =
         chain_of_node(&client, &args.rpc).context("failed to look up the chain of the node")?;
     let mut store = AtlasStore::open(&args.db)?.on_chain(chain_id)?;
