@@ -166,6 +166,7 @@ pub fn run(args: Args) -> Result<()> {
             artifact_sha256: Some(sha256_hex(
                 &submission.without(&report.unused_files).published()?,
             )),
+            not_checked: Some(report.not_checked.clone()),
         };
         append_line(record_out, &serde_json::to_string(&rec)?)
             .with_context(|| format!("failed to write {}", record_out.display()))?;

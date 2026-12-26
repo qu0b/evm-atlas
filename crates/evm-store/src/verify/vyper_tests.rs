@@ -641,7 +641,9 @@ mod with_fake_compiler {
             let report = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap();
             assert!(is_bytecode_match(&report));
             assert_eq!(report.unused_files, ["Vault.vy"]);
-            assert_eq!(report.not_checked, [NotChecked::Constructor]);
+            // Vyper writes no digest of the source, so a comment in the one that is left can be false.
+            let unknown = [NotChecked::Constructor, NotChecked::NamesAndComments];
+            assert_eq!(report.not_checked, unknown);
         }
     }
 

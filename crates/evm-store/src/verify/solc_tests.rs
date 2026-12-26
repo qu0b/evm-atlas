@@ -18,6 +18,9 @@ const FIXTURES: &[&str] = &[
 ];
 const FILE: &str = "src/Vault.sol";
 
+/// What the report leaves open if the code matches, and no digest confirms the text of the sources.
+const OTHER_TEXT: [NotChecked; 2] = [NotChecked::Constructor, NotChecked::NamesAndComments];
+
 /// `Vault` has a constant that looks like metadata and contains the address of its owner.
 const CONSTANT: &str = include_str!("../../tests/fixtures/solc/constant-0.8.28.json");
 
@@ -157,6 +160,67 @@ fn every_byte_the_compiler_fixes_must_match() {
     }
 }
 
+/// Whether the text of the sources is the one that the contract was compiled from. The code is the same
+/// for any names and comments, so only its digest can tell.
+#[test]
+fn only_the_digest_confirms_names_and_comments() {
+    for fixture in fixtures() {
+        // `Vault` has immutables, so T1 is the best it can get, and `Child` has none.
+        for contract in ["Vault", "Child"] {
+            let compiled = compiled(&fixture, contract);
+            let (target, values) = deploy(&compiled);
+            let digest = digest_at_end(&compiled).unwrap();
+            let flipped = |i: usize| {
+                let mut code = target.clone();
+                code[i] ^= 1;
+                code
+            };
+            let same = verify_recompiled(&target, &compiled);
+            assert_eq!(same.not_checked, [NotChecked::Constructor], "{contract}");
+            assert!(!same.reason.contains("except for"), "{}", same.reason);
+
+            // Each byte of it counts.
+            for i in digest.clone() {
+                let other = verify_recompiled(&flipped(i), &compiled);
+                assert_eq!(other.tier, Some(VerificationTier::BytecodeExecMatch));
+                assert_eq!(other.not_checked, OTHER_TEXT, "{contract} {i}");
+                let except = "bytecode match except for the source digest in the metadata";
+                assert!(other.reason.starts_with(except), "{}", other.reason);
+            }
+
+            // The same code from a compiler that was told to write no digest, or no metadata at all.
+            let end = parse_metadata(&target).unwrap().offset;
+            let version = b"\xa1\x64solc\x43\x00\x08\x1c\x00\x0a";
+            for (metadata, without_digest) in [(&version[..], false), (&[][..], true)] {
+                let cut = |code: &[u8]| [&code[..end], metadata].concat();
+                let compiled = CompiledRuntime {
+                    runtime: cut(&compiled.runtime),
+                    without_digest,
+                    ..compiled.clone()
+                };
+                let report = verify_recompiled(&cut(&target), &compiled);
+                let best = if values.is_empty() {
+                    VerificationTier::BytecodeExact
+                } else {
+                    VerificationTier::BytecodeExecMatch
+                };
+                assert_eq!(report.tier, Some(best), "{contract}");
+                assert_eq!(report.not_checked, OTHER_TEXT, "{contract}");
+            }
+
+            // Anybody can copy a digest into other code.
+            let copied = verify_recompiled(&flipped(end - 1), &compiled);
+            assert_eq!(copied.tier, Some(VerificationTier::CandidateCompiled));
+            let unknown = [
+                NotChecked::Constructor,
+                NotChecked::Functions,
+                NotChecked::NamesAndComments,
+            ];
+            assert_eq!(copied.not_checked, unknown, "{contract}");
+        }
+    }
+}
+
 #[test]
 fn an_immutable_has_one_value() {
     for fixture in fixtures().skip(1) {
@@ -192,6 +256,7 @@ fn a_factory_matches_despite_the_source_digest_of_its_child() {
         for target in [changed, third] {
             let report = verify_recompiled(&target, &compiled);
             assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+            assert_eq!(report.not_checked, OTHER_TEXT);
             assert!(report.masked_bytes > 0 && report.masked_bytes <= 34);
             assert!(report.reason.contains("embedded metadata digest bytes"));
 
