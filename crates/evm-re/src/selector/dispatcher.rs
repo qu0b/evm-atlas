@@ -1078,11 +1078,6 @@ pub(super) fn is_patched_immutable(insn: &Instruction) -> bool {
     insn.opcode.byte == 0x7f && insn.immediate.len() == 32 && insn.immediate[0] == 0
 }
 
-/// `SLOAD` and `TLOAD`.
-const fn loads_from_storage(opcode: u8) -> bool {
-    matches!(opcode, 0x54 | 0x5c)
-}
-
 /// From `ADD` to `SAR`.
 const fn computes(opcode: u8) -> bool {
     matches!(opcode, 0x01..=0x1d)
@@ -1106,7 +1101,7 @@ fn execute_in_body(machine: &mut Machine, insn: &Instruction) -> Step {
         return Step::Next;
     }
     // What is computed from a stored word depends on storage.
-    let is_stored = loads_from_storage(insn.opcode.byte)
+    let is_stored = matches!(insn.opcode.byte, 0x54 | 0x5c)
         || computes(insn.opcode.byte)
             && (0..insn.opcode.inputs.into()).any(|n| machine.peek(n) == Some(&Value::Stored));
     let step = execute(&[], machine, insn);
@@ -1152,7 +1147,7 @@ struct UnknownJumps {
     stored: BTreeSet<usize>,
     /// The target was known on some path.
     known_elsewhere: BTreeSet<usize>,
-    /// The target of some jump was loaded from storage or computed from it directly in front of it.
+    /// The target of some jump was computed from a stored word directly in front of it.
     calls_stored: bool,
 }
 
@@ -1264,8 +1259,7 @@ pub(super) fn follow_all_paths(
                     Value::Stored => {
                         unknown.any = true;
                         unknown.stored.insert(insn.pc);
-                        unknown.calls_stored |= (at.checked_sub(1).map(|at| insns[at].opcode.byte))
-                            .is_some_and(|op| loads_from_storage(op) || computes(op));
+                        unknown.calls_stored |= at > 0 && computes(insns[at - 1].opcode.byte);
                     }
                     _ => unknown.any = true,
                 }
