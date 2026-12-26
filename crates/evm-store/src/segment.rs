@@ -34,6 +34,12 @@ const MAX_ROW_BYTES: usize = 64 * 1024;
 const MAX_EXPANSION: u64 = 200;
 const FREE_EXPANSION_BYTES: u64 = FREE_BYTES;
 
+/// Fewest bytes that a compressed row takes, on average. Rows have an address or a codehash of their
+/// own, and 20 random bytes stay 20 bytes: half a million sorted addresses with one code need 23 for
+/// each row. Invented ones that count up need 2, while a rollup keeps about 300 bytes for each. So a
+/// small file would take all memory, also in every later rollup once it is promoted.
+const MIN_ROW_BYTES: u64 = 8;
+
 /// How much compressed data may be read before its content appears, beyond twice the content so
 /// far. A skippable frame has up to 4 GiB without content, which need no space in a sparse file.
 const FREE_OVERHEAD_BYTES: u64 = FREE_BYTES;
@@ -315,6 +321,15 @@ fn read_open_segment(
             max_block = Some(max_block.map_or(b, |m| m.max(b)));
         }
         row_count += 1;
+        if let Content::Zstd(decoder) = content.get_ref() {
+            let read = decoder.get_ref().get_ref().hash.len();
+            ensure!(
+                MIN_ROW_BYTES * row_count <= read,
+                "rows take less than {MIN_ROW_BYTES} compressed bytes each, too few for an address \
+                 or a codehash of their own, at {}",
+                at()
+            );
+        }
         visit(row).with_context(|| format!("refused row at {}", at()))?;
     }
 
