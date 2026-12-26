@@ -1554,6 +1554,24 @@ impl Visits {
     }
 }
 
+/// What may have happened before each block, and the blocks where that is news.
+#[derive(Default)]
+struct Before {
+    known: BTreeMap<usize, Effects>,
+    work: Vec<usize>,
+}
+
+impl Before {
+    fn join(&mut self, pc: usize, effects: Effects) {
+        let known = self.known.get(&pc).copied();
+        let joined = known.unwrap_or_default().or(effects);
+        if known != Some(joined) {
+            self.known.insert(pc, joined);
+            self.work.push(pc);
+        }
+    }
+}
+
 impl Walker<'_> {
     fn enter(&mut self, pc: usize, machine: Machine, history: History) {
         if let Some(block) = self.cfg.blocks.get(&pc) {
@@ -1655,39 +1673,49 @@ impl Walker<'_> {
         let returns: BTreeSet<usize> = (insns.windows(2))
             .filter(|w| w[0].immediate.len() >= width && !matches!(w[1].opcode.byte, 0x56 | 0x57))
             .filter_map(|w| Word::from_be_bytes(w[0].imm_as_word32()?).as_usize())
+            .chain(super::relative_addresses(insns))
             .filter(|pc| cfg.valid_jumpdests.contains(pc))
             .collect();
-        let mut before: BTreeMap<usize, Effects> = BTreeMap::new();
+        // Addresses that are on the stack somewhere, and what has happened at any jump that may take one.
+        let mut open = BTreeSet::new();
+        let mut returning: Option<Effects> = None;
+        let mut before = Before::default();
         for path in [path].iter().chain(&self.queue).chain(&self.late) {
             let words = path.machine.stack.iter().filter_map(Value::as_word);
-            let addresses = words
-                .filter_map(|word| word.as_usize())
-                .filter(|pc| returns.contains(pc));
-            for pc in addresses.chain([path.block_pc]) {
-                let known = before.entry(pc).or_default();
-                *known = known.or(path.machine.effects);
-            }
+            open.extend(
+                (words.filter_map(|word| word.as_usize())).filter(|pc| returns.contains(pc)),
+            );
+            before.join(path.block_pc, path.machine.effects);
         }
-        let mut work: Vec<usize> = before.keys().copied().collect();
-        while let Some(pc) = work.pop() {
+        while let Some(pc) = before.work.pop() {
             let Some(block) = cfg.blocks.get(&pc).filter(|_| !entries.contains(&pc)) else {
                 continue;
             };
             let mut machine = Machine::anywhere();
-            machine.effects = before[&pc];
+            machine.effects = before.known[&pc];
             for at in block.insn_start..block.insn_end {
                 machine.note_effects(insns, block, at);
                 execute_in_body(&mut machine, &insns[at]);
             }
-            for next in super::may_run_next(insns, cfg, block) {
-                let known = before.get(&next).copied();
-                let joined = known.unwrap_or_default().or(machine.effects);
-                if known != Some(joined) {
-                    before.insert(next, joined);
-                    work.push(next);
+            for edge in &block.edges {
+                before.join(edge.target_pc, machine.effects);
+            }
+            for written in super::written_in(insns, block).filter(|pc| returns.contains(pc)) {
+                if open.insert(written)
+                    && let Some(effects) = returning
+                {
+                    before.join(written, effects);
+                }
+            }
+            if block.has_dynamic_jump {
+                let joined = returning.unwrap_or_default().or(machine.effects);
+                if returning != Some(joined) {
+                    returning = Some(joined);
+                    open.iter().for_each(|pc| before.join(*pc, joined));
                 }
             }
         }
+        let before = before.known;
         for entry in self.found.entries.values_mut() {
             let assumed = before.get(&entry.pc).copied().unwrap_or_default();
             entry.before = entry.before.or(assumed);
@@ -2129,6 +2157,7 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
         0x90..=0x9f => m.swap(usize::from(op - 0x8f)),
         0x50 => drop(m.pop()),
         0x5b => {}
+        0x58 => m.push(Value::constant(Word::new(insn.pc as u128))),
         0x01..=0x04 | 0x06 | 0x0a | 0x10 | 0x11 | 0x14 | 0x16..=0x18 | 0x1a..=0x1c => {
             let (a, b) = (m.pop(), m.pop());
             if let Some(fork) = table_index(op, &a, &b) {
@@ -2207,7 +2236,8 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
             for _ in 0..insn.opcode.inputs {
                 m.pop();
             }
-            for _ in 0..insn.opcode.outputs {
+            // `SWAPN` leaves more than are kept.
+            for _ in 0..usize::from(insn.opcode.outputs).min(MAX_STACK) {
                 m.push(Value::Unknown);
             }
             m.may_have_return_data |= matches!(op, 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa);
