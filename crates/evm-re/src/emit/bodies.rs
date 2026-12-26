@@ -1628,6 +1628,18 @@ impl<'a> Speller<'a> {
     /// An expression whose type has as many bytes as `piece`, and which is encoded as it without padding.
     fn packed(&mut self, piece: &[Byte]) -> Option<String> {
         let len = piece.len();
+        // All bytes of a number with a sign, without the copies of the sign.
+        let mut low = [ZERO; 32];
+        for (out, byte) in low.iter_mut().zip(piece.iter().rev()) {
+            *out = *byte;
+        }
+        if let Some(run) = self.sources.run(&low).filter(|run| run.from == 0)
+            && let Source::Signed(_, size) | Source::Extended(_, size) = run.source
+            && usize::from(size) == len
+        {
+            let word = self.sources.word(run.source, 32);
+            return Some(self.typed(&word)?.0);
+        }
         // A number is at the low end of its word, and `bytes4` at the high end.
         [0, 32 - len].into_iter().find_map(|at| {
             let mut word = [ZERO; 32];
@@ -1636,16 +1648,17 @@ impl<'a> Speller<'a> {
             }
             let before = self.reach;
             let (expression, ty) = self.typed(&word)?;
-            let is_left = ty.starts_with("bytes") && len < 32;
             let size = match ty.as_str() {
                 "bool" => 1,
                 "address" => 20,
-                _ if is_left => width(&ty, "bytes")?,
-                "bytes32" => 32,
-                _ => width_of(&ty)?.0,
+                _ => width(&ty, "bytes").or_else(|| Some(width_of(&ty)?.0))?,
             };
-            if size == len && is_left == (at > 0) {
+            if size == len {
                 return Some(expression);
+            }
+            // The copies of a sign are hashed as well.
+            if len == 32 {
+                return converted((expression, ty), "uint256");
             }
             self.reach = before;
             None
@@ -3108,9 +3121,10 @@ mod tests {
             (hashed(8), "abi.encode(1, 1, arg0)", 3),
             (hashed(11), "1), abi.encode(arg0)", 2),
             (
-                "611901 6101e0 52 43 610200 52 6004 35 610220 52 6042 6101fe 20".to_string(),
-                "abi.encodePacked(hex\"1901\", block.number, arg0)",
-                1,
+                "611901 6101e0 52 43 610200 52 42 610220 52 6004 35 610240 52 6062 6101fe 20"
+                    .to_string(),
+                "abi.encodePacked(hex\"1901\", block.number, block.timestamp, arg0)",
+                2,
             ),
             (
                 "6004 35 6060 1b 611234 17".to_string(),

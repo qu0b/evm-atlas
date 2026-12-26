@@ -26,6 +26,10 @@ contract Pieces {
     function narrow(uint16 a, address b, bytes4 c, bytes1 d) external pure returns (bytes32) {
         return keccak256(abi.encodePacked(a, b, c, d));
     }
+    // Without padding the first two are three bytes and one, and as words they have copies of the sign.
+    function signs(int24 a, int8 b, int24 c) external pure returns (bytes32) {
+        return keccak256(abi.encodePacked(a, b, int256(c)));
+    }
     function nested(uint256 a, address b, uint256 c) external pure returns (bytes32) {
         return keccak256(abi.encodePacked(hex"1901", keccak256(abi.encode(a, b, c))));
     }

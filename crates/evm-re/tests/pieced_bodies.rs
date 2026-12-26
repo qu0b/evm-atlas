@@ -36,6 +36,10 @@ const PIECES: &[(&str, &[&str])] = &[
         &["return uint256(keccak256(abi.encodePacked(arg0, arg1, arg2, arg3)));"],
     ),
     (
+        "signs(int24,int8,int24)",
+        &["return uint256(keccak256(abi.encodePacked(arg0, arg1, uint256(int256(arg2)))));"],
+    ),
+    (
         "nested(uint256,address,uint256)",
         &[
             "return uint256(keccak256(abi.encodePacked(hex\"1901\", uint256(keccak256(abi.encode(arg0, arg1, arg2))))));",
@@ -291,6 +295,14 @@ fn a_divisor_that_is_not_zero_needs_no_helper() {
     let checked = format!("{start}1f 57 6001 5f52 6020 5ff3 5b 6004 35 04 {RETURNED}");
     let checked = body_of(&checked);
     assert!(!checked.contains("_div("), "{checked}");
+    // `a / b == 7 || b == 0`, which the code computes in this order: the other one needs no helper either.
+    let either = body_of(&format!(
+        "6024 35 6004 35 04 6007 14 6024 35 15 17 {RETURNED}"
+    ));
+    assert!(
+        either.contains("arg1 == address(0) || ") && !either.contains("_div("),
+        "{either}"
+    );
 }
 
 /// Code that is cut off anywhere, or has another byte somewhere, is still only followed.
