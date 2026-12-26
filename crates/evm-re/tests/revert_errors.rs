@@ -278,8 +278,9 @@ fn only_a_contract_with_a_heap_has_a_pointer_to_it() {
     let borrowed = concat(&[&heap, &store(&[0x5f]), &heap]);
     assert_eq!(errors(&program(&borrowed)), [SEL]);
 
-    // Nothing is stored, so the address is zero, and the write replaces the error.
+    // Nothing is stored there, so the address is zero, and the write replaces the error.
     assert!(errors(&program(&[])).is_empty());
+    assert!(errors(&program(&[0x60, 0x80, 0x60, 0x20, MSTORE])).is_empty());
     // The same for a variable that is zero, also if it was a constant before that is no start of a heap: one that
     // is too low, or a limit of old Vyper, 2**127 - 1.
     let variable = store(&[0x5f, CALLDATALOAD]);
@@ -290,15 +291,18 @@ fn only_a_contract_with_a_heap_has_a_pointer_to_it() {
         assert!(errors(&code).is_empty(), "{constant:x?}");
     }
 
-    // The heap began at 0x60 once, and what is there is not out of its reach then.
-    let behind_scratch = |start: u8| {
-        let build = [&[JUMPDEST][..], &left_aligned(), &[0x60, 0x60, MSTORE]].concat();
+    // The heap began at 0x60 once, and what is there is not out of its reach then. A constant above 0x80 may be
+    // stored after something was allocated, so it does not say that all memory in front of it is out of reach.
+    let error_at = |at: u8, start: u8| {
+        let build = [&[JUMPDEST][..], &left_aligned(), &[0x60, at, MSTORE]].concat();
         let write = [CALLDATASIZE, 0x60, 0x40, MLOAD, MSTORE];
-        let revert = [0x60, 4, 0x60, 0x60, REVERT];
+        let revert = [0x60, 4, 0x60, at, REVERT];
         concat(&[&store(&[0x60, start]), &build, &write, &revert])
     };
-    assert_eq!(errors(&behind_scratch(0x80)), [SEL]);
-    assert!(errors(&behind_scratch(0x60)).is_empty());
+    assert_eq!(errors(&error_at(0x60, 0x80)), [SEL]);
+    assert!(errors(&error_at(0x60, 0x60)).is_empty());
+    assert_eq!(errors(&error_at(0x60, 0xe0)), [SEL]);
+    assert!(errors(&error_at(0x80, 0xe0)).is_empty());
 }
 
 #[test]
