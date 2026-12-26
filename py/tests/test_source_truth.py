@@ -42,12 +42,15 @@ SOURCES = Sources(
         struct Node { Node[] children; uint value; }
         event Tree(Node root);
         error Deep(Missing m);
+        function Encoded(uint a) internal pure returns (bytes memory) {
+            return abi.encodeWithSelector(hex"ENCODED", a);
+        }
         assembly {
             mstore(0, 0x1234567800000000000000000000000000000000000000000000000000000000)
             mstore(32, 0x82b42900) mstore(36, 0x7a_bb_cc_dd)
         }
         bytes constant RAW = hex"aabbccdd";
-        """,
+        """.replace("ENCODED", keccak_hex(b"Encoded(uint256)")[2:10]),
     ]
 )
 
@@ -85,6 +88,8 @@ def test_events(signature, place):
         (selector("Blocked()"), "absent"),
         # The selector of a call is not an error, wherever else it occurs.
         (selector("burn(uint256,address)"), "function"),
+        # Nobody can call an internal function, so this one encodes an error.
+        (selector("Encoded(uint256)"), "constant"),
         ("0x12345678", "constant"),
         ("0x82b42900", "constant"),
         ("0x7abbccdd", "constant"),
@@ -130,6 +135,7 @@ def verified(tmp_path, split=None, codes=(b"\x01", b"\x02", b"\x03"), own=None):
     ]
     events = [{"topic0": topic(s)} for s in ("Listed(uint256)", "Extra()")]
     errors = [selector(s) for s in ("Known()", "Wrong()")]
+    events[1]["pc"] = 1
     analysis = {"dispatch": {"events": events}, "symbolic": {"revert_selectors": errors}}
     conn.execute("UPDATE bytecodes SET analysis_json = ?", (json.dumps(analysis),))
     for code, compiler in zip(codes, ("solc", "solc", "vyper"), strict=True):
@@ -183,9 +189,9 @@ def test_declared_items_of_embedded_contracts_are_wrong(tmp_path):
     declared = payload("event Listed(uint); event Extra(); error Known(); error Wrong();")
     report = evaluate_sources(db, lambda _: declared)
     assert (report["errors"]["declared"], report["errors"]["embedded"]) == (1, 1)
-    assert [wrong["codehash"] for wrong in report["wrong"]] == [keccak_hex(factory)]
-    # Constants that occur nowhere were computed, which says nothing about their place.
-    assert (report["events"]["declared"], report["events"]["embedded"]) == (2, 0)
+    assert {wrong["codehash"] for wrong in report["wrong"]} == {keccak_hex(factory)}
+    # The analysis found the event at 1, which is behind the code of the factory only.
+    assert (report["events"]["declared"], report["events"]["embedded"]) == (1, 1)
 
 
 def test_items_pass_if_the_end_of_the_code_is_unknown(tmp_path):

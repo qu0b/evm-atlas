@@ -209,8 +209,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   is encoded by hand. So `eval` counts them as wrong although the authors wrote them down. **Judge the precision
   of errors by this score.** It covers Solidity only.
   - Right: `declared`, `text` (the signature is spelled out, as in `keccak256("E(uint256)")`), and `constant`.
-  - Wrong: `embedded` occurs only behind the contract's own code, so it belongs to a contract that this one
-    deploys. `function` is the selector of a function: a call taken for a revert. `absent` is nowhere.
+  - Wrong: `embedded` lies behind the contract's own code, so it belongs to a contract that this one deploys.
+    `function` is the selector of a function: a call taken for a revert. `absent` is nowhere.
   - `control` looks for the items that the ABI does list. As far as `declared` is below `listed` there, the
     parser misses declarations, and `absent` proves nothing. The ones that are `embedded` there show
     how often that rule hits an item that the ABI does list.

@@ -3,12 +3,13 @@
 ABIs omit things: solc lists the events of a library only since 0.8.20, and never an error that is
 encoded by hand, or that a called contract raised and this one passes on. So `eval` counts items as
 wrong that the authors wrote down. The sources decide: an item is right if they declare it, spell
-its signature in a text, or contain it as a constant. An error that is the selector of a declared
-function counts as wrong, because then the analysis most likely took a call for a revert.
+its signature in a text, or contain it as a constant. An error that is the selector of a function
+which can be called counts as wrong, because then the analysis most likely took a call for a revert.
 
-Sources also declare what other contracts use, such as those that this one deploys. So an item is
-wrong (`embedded`) if it occurs only behind the contract's own code, which ends where solc's source
-map does. Without a source map this is not known, and such an item passes.
+Sources also declare what other contracts use, such as those that this one deploys. The contract's own
+code ends where solc's source map does. An event is wrong (`embedded`) if the analysis found it behind
+that. Errors have no reported place, so there it counts whether their selector occurs only behind it.
+Without a source map this is not known, and such an item passes.
 
 `listed` is the control. It looks for what the ABI does list in the same sources. As far as that is
 not found, the parser here misses declarations, and an `absent` item may be right all the same.
@@ -50,7 +51,9 @@ _MAX_ADDRESSES = 3
 _COMMENT_OR_TEXT = re.compile(
     r"//[^\r\n]*|/\*.*?(?:\*/|\Z)|\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'", re.DOTALL
 )
-_DECLARATION = re.compile(r"\b(event|error|function)\s+([\w$]+)\s*\(([^()]*)\)\s*([\w;{]*)")
+_DECLARATION = re.compile(r"\b(event|error|function)\s+([\w$]+)\s*\(([^()]*)\)([^;{}]*)[;{]")
+# Early libraries name the internal function that encodes an error like the error itself.
+_WITHOUT_HASH = re.compile(r"\b(?:anonymous|internal|private)\b")
 _SIGNATURE = re.compile(r"[A-Za-z_$][\w$]*\([\w,\[\]()]*\)")
 _CONSTANT = re.compile(r"\b0x([0-9a-fA-F_]+)")
 _BYTES_TEXT = re.compile(r"\bhex\s*[\"']([0-9a-fA-F_]*)[\"']")
@@ -86,8 +89,8 @@ class Sources:
             self.structs.setdefault(name, set()).add(members)
         self.hashes = {"events": self._hash_texts(66), "errors": self._hash_texts(10)}
         self.declared: dict[str, set[str]] = {"events": set(), "errors": set(), "functions": set()}
-        for kind, name, parameters, then in _DECLARATION.findall(code):
-            if then.startswith("anonymous"):
+        for kind, name, parameters, modifiers in _DECLARATION.findall(code):
+            if _WITHOUT_HASH.search(modifiers):
                 continue
             hashes = (_hash(f"{name}({p})") for p in self._lists(parameters.split(","), ()))
             length = 66 if kind == "event" else 10
@@ -218,6 +221,7 @@ def evaluate_sources(
             compiler_version=version or "",
             compiler=compiler or "",
             code=code,
+            own_instructions=own_instructions,
         )
         extra = {"events": result.extra_events, "errors": result.extra_errors}
         totals["contracts"] += 1
@@ -225,8 +229,9 @@ def evaluate_sources(
             totals[f"listed_{kind}"] += getattr(result, f"tp_{kind}")
         if any(extra.values()):
             listed = _listed(abi)
-            items = {i for group in (*extra.values(), *listed.values()) for i in group}
-            embedded = _embedded(items, code, own_instructions)
+            embedded = _embedded({*extra["errors"], *listed["errors"]}, code, own_instructions)
+            if result.code:
+                embedded.update(result.code["misplaced"]["events"])
             open_items.append((codehash, name, listed, extra, embedded))
 
     def judge(codehash: str, fetch: Callable[[str], Any]) -> Sources | str:
