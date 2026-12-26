@@ -1,0 +1,96 @@
+{
+ "compiler_version": "0.8.28",
+ "settings": {
+  "optimizer": {
+   "enabled": true,
+   "runs": 200
+  }
+ },
+ "source": "// SPDX-License-Identifier: MIT\npragma solidity >=0.6.5;\n\nlibrary Doubler {\n    function double(uint256 x) external pure returns (uint256) {\n        return x * 2;\n    }\n}\n\ncontract Vault {\n    address public immutable owner;\n    uint256 public immutable cap;\n\n    constructor(address owner_, uint256 cap_) public {\n        owner = owner_;\n        cap = cap_;\n    }\n\n    function doubled() external view returns (uint256) {\n        return Doubler.double(cap);\n    }\n\n    function allowed(uint256 amount) external view returns (bool) {\n        return msg.sender == owner && amount <= cap;\n    }\n}\n\ncontract Child {\n    uint256 public value = 7;\n}\n\ncontract Factory {\n    function make() external returns (address) {\n        return address(new Child());\n    }\n}\n",
+ "output": {
+  "contracts": {
+   "src/Vault.sol": {
+    "Child": {
+     "evm": {
+      "deployedBytecode": {
+       "immutableReferences": {},
+       "linkReferences": {},
+       "object": "6080604052348015600e575f5ffd5b50600436106026575f3560e01c80633fa4f24514602a575b5f5ffd5b60315f5481565b60405190815260200160405180910390f3fea26469706673582212208aa3d49f4a269023aa4238bb593a0affb9f9bdfebadca420574f5904b336546d64736f6c634300081c0033"
+      }
+     },
+     "metadata": "{\"compiler\":{\"version\":\"0.8.28+commit.7893614a\"},\"language\":\"Solidity\",\"output\":{\"abi\":[{\"inputs\":[],\"name\":\"value\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"\",\"type\":\"uint256\"}],\"stateMutability\":\"view\",\"type\":\"function\"}],\"devdoc\":{\"kind\":\"dev\",\"methods\":{},\"version\":1},\"userdoc\":{\"kind\":\"user\",\"methods\":{},\"version\":1}},\"settings\":{\"compilationTarget\":{\"src/Vault.sol\":\"Child\"},\"evmVersion\":\"cancun\",\"libraries\":{},\"metadata\":{\"bytecodeHash\":\"ipfs\"},\"optimizer\":{\"enabled\":true,\"runs\":200},\"remappings\":[]},\"sources\":{\"src/Vault.sol\":{\"keccak256\":\"0x5b3a4a488637adb94aaa4cfa9bdfe0fbfb252a182e5565a7ee236f777c5bd7fc\",\"license\":\"MIT\",\"urls\":[\"bzz-raw://d1c3d3fc518179cba659f9f154c67c350d53e09cc93c0b19b5f99435a797c3c1\",\"dweb:/ipfs/QmZw88muLbnpMvuzkAhnBo4dGhgyh4JAirSC6CVYehw6DC\"]}},\"version\":1}"
+    },
+    "Doubler": {
+     "evm": {
+      "deployedBytecode": {
+       "immutableReferences": {},
+       "linkReferences": {},
+       "object": "73000000000000000000000000000000000000000030146080604052600436106032575f3560e01c8063eee97206146036575b5f5ffd5b604560413660046067565b6057565b60405190815260200160405180910390f35b5f6061826002607d565b92915050565b5f602082840312156076575f5ffd5b5035919050565b8082028115828204841417606157634e487b7160e01b5f52601160045260245ffdfea264697066735822122094f5c41779ba7c08a59f0a93593e633f0a07500fb95fc96e3f1dd53b47fa520164736f6c634300081c0033"
+      }
+     },
+     "metadata": "{\"compiler\":{\"version\":\"0.8.28+commit.7893614a\"},\"language\":\"Solidity\",\"output\":{\"abi\":[{\"inputs\":[{\"internalType\":\"uint256\",\"name\":\"x\",\"type\":\"uint256\"}],\"name\":\"double\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"\",\"type\":\"uint256\"}],\"stateMutability\":\"pure\",\"type\":\"function\"}],\"devdoc\":{\"kind\":\"dev\",\"methods\":{},\"version\":1},\"userdoc\":{\"kind\":\"user\",\"methods\":{},\"version\":1}},\"settings\":{\"compilationTarget\":{\"src/Vault.sol\":\"Doubler\"},\"evmVersion\":\"cancun\",\"libraries\":{},\"metadata\":{\"bytecodeHash\":\"ipfs\"},\"optimizer\":{\"enabled\":true,\"runs\":200},\"remappings\":[]},\"sources\":{\"src/Vault.sol\":{\"keccak256\":\"0x5b3a4a488637adb94aaa4cfa9bdfe0fbfb252a182e5565a7ee236f777c5bd7fc\",\"license\":\"MIT\",\"urls\":[\"bzz-raw://d1c3d3fc518179cba659f9f154c67c350d53e09cc93c0b19b5f99435a797c3c1\",\"dweb:/ipfs/QmZw88muLbnpMvuzkAhnBo4dGhgyh4JAirSC6CVYehw6DC\"]}},\"version\":1}"
+    },
+    "Factory": {
+     "evm": {
+      "deployedBytecode": {
+       "immutableReferences": {},
+       "linkReferences": {},
+       "object": "6080604052348015600e575f5ffd5b50600436106026575f3560e01c8063c6dad08214602a575b5f5ffd5b6030604c565b6040516001600160a01b03909116815260200160405180910390f35b5f6040516057906075565b604051809103905ff080158015606f573d5f5f3e3d5ffd5b50905090565b6097806100828339019056fe608060405260075f553480156012575f5ffd5b50607980601e5f395ff3fe6080604052348015600e575f5ffd5b50600436106026575f3560e01c80633fa4f24514602a575b5f5ffd5b60315f5481565b60405190815260200160405180910390f3fea26469706673582212208aa3d49f4a269023aa4238bb593a0affb9f9bdfebadca420574f5904b336546d64736f6c634300081c0033a2646970667358221220cc730f5dec7776482dde4ff6395118b66784716d96997b9b0e69843e42043e9464736f6c634300081c0033"
+      }
+     },
+     "metadata": "{\"compiler\":{\"version\":\"0.8.28+commit.7893614a\"},\"language\":\"Solidity\",\"output\":{\"abi\":[{\"inputs\":[],\"name\":\"make\",\"outputs\":[{\"internalType\":\"address\",\"name\":\"\",\"type\":\"address\"}],\"stateMutability\":\"nonpayable\",\"type\":\"function\"}],\"devdoc\":{\"kind\":\"dev\",\"methods\":{},\"version\":1},\"userdoc\":{\"kind\":\"user\",\"methods\":{},\"version\":1}},\"settings\":{\"compilationTarget\":{\"src/Vault.sol\":\"Factory\"},\"evmVersion\":\"cancun\",\"libraries\":{},\"metadata\":{\"bytecodeHash\":\"ipfs\"},\"optimizer\":{\"enabled\":true,\"runs\":200},\"remappings\":[]},\"sources\":{\"src/Vault.sol\":{\"keccak256\":\"0x5b3a4a488637adb94aaa4cfa9bdfe0fbfb252a182e5565a7ee236f777c5bd7fc\",\"license\":\"MIT\",\"urls\":[\"bzz-raw://d1c3d3fc518179cba659f9f154c67c350d53e09cc93c0b19b5f99435a797c3c1\",\"dweb:/ipfs/QmZw88muLbnpMvuzkAhnBo4dGhgyh4JAirSC6CVYehw6DC\"]}},\"version\":1}"
+    },
+    "Vault": {
+     "evm": {
+      "deployedBytecode": {
+       "immutableReferences": {
+        "16": [
+         {
+          "length": 32,
+          "start": 184
+         },
+         {
+          "length": 32,
+          "start": 254
+         }
+        ],
+        "18": [
+         {
+          "length": 32,
+          "start": 123
+         },
+         {
+          "length": 32,
+          "start": 296
+         },
+         {
+          "length": 32,
+          "start": 352
+         }
+        ]
+       },
+       "linkReferences": {
+        "src/Vault.sol": {
+         "Doubler": [
+          {
+           "length": 20,
+           "start": 392
+          }
+         ]
+        }
+       },
+       "object": "608060405234801561000f575f5ffd5b506004361061004a575f3560e01c8063214296e81461004e578063355274ea14610076578063425ece55146100ab5780638da5cb5b146100b3575b5f5ffd5b61006161005c3660046101e9565b6100f2565b60405190151581526020015b60405180910390f35b61009d7f000000000000000000000000000000000000000000000000000000000000000081565b60405190815260200161006d565b61009d610151565b6100da7f000000000000000000000000000000000000000000000000000000000000000081565b6040516001600160a01b03909116815260200161006d565b5f336001600160a01b037f00000000000000000000000000000000000000000000000000000000000000001614801561014b57507f00000000000000000000000000000000000000000000000000000000000000008211155b92915050565b604051637774b90360e11b81527f000000000000000000000000000000000000000000000000000000000000000060048201525f9073__$90dab3cd72aaad03424c05f189132565c5$__9063eee9720690602401602060405180830381865af41580156101c0573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906101e49190610200565b905090565b5f602082840312156101f9575f5ffd5b5035919050565b5f60208284031215610210575f5ffd5b505191905056fea26469706673582212205b284756ae20fd8cb0ee9069a3bb9465b5eba2dd22438e02b8e8bbd43e121c3d64736f6c634300081c0033"
+      }
+     },
+     "metadata": "{\"compiler\":{\"version\":\"0.8.28+commit.7893614a\"},\"language\":\"Solidity\",\"output\":{\"abi\":[{\"inputs\":[{\"internalType\":\"address\",\"name\":\"owner_\",\"type\":\"address\"},{\"internalType\":\"uint256\",\"name\":\"cap_\",\"type\":\"uint256\"}],\"stateMutability\":\"nonpayable\",\"type\":\"constructor\"},{\"inputs\":[{\"internalType\":\"uint256\",\"name\":\"amount\",\"type\":\"uint256\"}],\"name\":\"allowed\",\"outputs\":[{\"internalType\":\"bool\",\"name\":\"\",\"type\":\"bool\"}],\"stateMutability\":\"view\",\"type\":\"function\"},{\"inputs\":[],\"name\":\"cap\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"\",\"type\":\"uint256\"}],\"stateMutability\":\"view\",\"type\":\"function\"},{\"inputs\":[],\"name\":\"doubled\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"\",\"type\":\"uint256\"}],\"stateMutability\":\"view\",\"type\":\"function\"},{\"inputs\":[],\"name\":\"owner\",\"outputs\":[{\"internalType\":\"address\",\"name\":\"\",\"type\":\"address\"}],\"stateMutability\":\"view\",\"type\":\"function\"}],\"devdoc\":{\"kind\":\"dev\",\"methods\":{},\"version\":1},\"userdoc\":{\"kind\":\"user\",\"methods\":{},\"version\":1}},\"settings\":{\"compilationTarget\":{\"src/Vault.sol\":\"Vault\"},\"evmVersion\":\"cancun\",\"libraries\":{},\"metadata\":{\"bytecodeHash\":\"ipfs\"},\"optimizer\":{\"enabled\":true,\"runs\":200},\"remappings\":[]},\"sources\":{\"src/Vault.sol\":{\"keccak256\":\"0x5b3a4a488637adb94aaa4cfa9bdfe0fbfb252a182e5565a7ee236f777c5bd7fc\",\"license\":\"MIT\",\"urls\":[\"bzz-raw://d1c3d3fc518179cba659f9f154c67c350d53e09cc93c0b19b5f99435a797c3c1\",\"dweb:/ipfs/QmZw88muLbnpMvuzkAhnBo4dGhgyh4JAirSC6CVYehw6DC\"]}},\"version\":1}"
+    }
+   }
+  },
+  "sources": {
+   "src/Vault.sol": {
+    "id": 0
+   }
+  }
+ },
+ "other_comment_factory": "6080604052348015600e575f5ffd5b50600436106026575f3560e01c8063c6dad08214602a575b5f5ffd5b6030604c565b6040516001600160a01b03909116815260200160405180910390f35b5f6040516057906075565b604051809103905ff080158015606f573d5f5f3e3d5ffd5b50905090565b6097806100828339019056fe608060405260075f553480156012575f5ffd5b50607980601e5f395ff3fe6080604052348015600e575f5ffd5b50600436106026575f3560e01c80633fa4f24514602a575b5f5ffd5b60315f5481565b60405190815260200160405180910390f3fea2646970667358221220ac16836d362002f745e3faf5b7ed172e406b5391e3781aeda12b6011c77de36e64736f6c634300081c0033a2646970667358221220c1423ae9f6af7908e3be15d572cf036f810c3f7b2de6b304e41a6a54f56f297764736f6c634300081c0033"
+}

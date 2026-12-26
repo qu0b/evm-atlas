@@ -1,0 +1,503 @@
+use super::*;
+use crate::progress::{BytecodeRef, rollup_segments};
+use crate::sha256::{sha256_bytes, sha256_hex};
+use serde_json::{Value, json};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "evm_atlas_segment_test_{label}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn row(i: u32) -> IndexedContractRef {
+    let hash = |label: &str| hex::encode(sha256_bytes(format!("{label}{i}").as_bytes()));
+    IndexedContractRef {
+        chain_id: 1,
+        address: format!("0x{}", &hash("address")[..40]),
+        codehash: format!("0x{}", hash("code")),
+        block_number: Some(1000 + u64::from(i)),
+        bytecode_ref: BytecodeRef::Xatu {
+            network: "mainnet".into(),
+            table: "canonical_execution_contracts".into(),
+            partition: None,
+            url: None,
+        },
+    }
+}
+
+fn ndjson(rows: u32) -> Vec<u8> {
+    (0..rows)
+        .flat_map(|i| (serde_json::to_string(&row(i)).unwrap() + "\n").into_bytes())
+        .collect()
+}
+
+fn zstd(bytes: &[u8]) -> Vec<u8> {
+    zstd::stream::encode_all(bytes, 3).unwrap()
+}
+
+fn verify(path: &Path) -> Result<SegmentManifestEntry> {
+    read_segment(path, SegmentKind::Indexed, |_| {})
+}
+
+fn valid_row(kind: SegmentKind) -> Value {
+    let codehash = format!("0x{}", "ab".repeat(32));
+    let address = format!("0x{}", "cd".repeat(20));
+    match kind {
+        SegmentKind::Indexed => {
+            json!({"chain_id": 1, "address": address, "codehash": codehash, "bytecode_ref": {"kind": "rpc"}})
+        }
+        SegmentKind::SourcifyRefs => {
+            json!({"chain_id": 1, "address": address, "codehash": codehash, "match_type": "match"})
+        }
+        SegmentKind::Submissions => {
+            json!({"codehash": codehash, "tier": "bytecode_exact", "submitter": "a", "license": "MIT"})
+        }
+    }
+}
+
+#[test]
+fn the_entry_describes_the_file() {
+    let dir = TempDir::new("entry");
+    let body = [ndjson(40), b"\n  \r\n".to_vec(), ndjson(3)].concat();
+    let packed = zstd(&body);
+    for (name, bytes) in [("a.ndjson", &body), ("a.ndjson.zst", &packed)] {
+        let entry = verify(&dir.file(name, bytes)).unwrap();
+        assert_eq!(entry.sha256, sha256_hex(bytes));
+        assert_eq!(entry.content_sha256, sha256_hex(&body));
+        assert_eq!(entry.compressed_bytes, bytes.len() as u64);
+        assert_eq!(entry.uncompressed_bytes, body.len() as u64);
+        assert_eq!((entry.row_count, entry.unique_codehashes), (43, 40));
+        assert_eq!((entry.min_block, entry.max_block), (Some(1000), Some(1039)));
+    }
+    // The last row does not need a newline, and a file can consist of several frames.
+    let unterminated = &body[..body.len() - 1];
+    assert_eq!(
+        verify(&dir.file("b.ndjson", unterminated))
+            .unwrap()
+            .row_count,
+        43
+    );
+    let frames = [zstd(&ndjson(2)), zstd(&ndjson(5))].concat();
+    let entry = verify(&dir.file("c.ndjson.zst", &frames)).unwrap();
+    assert_eq!(entry.row_count, 7);
+    assert_eq!(entry.sha256, sha256_hex(&frames));
+}
+
+/// Whatever verification refuses must not reach `segments/`, where it would break every rollup.
+#[test]
+fn verification_promotion_and_rollup_refuse_the_same_rows() {
+    let codehash = "0x".to_string() + &"ab".repeat(32);
+    let address = "0x".to_string() + &"cd".repeat(20);
+    let (indexed, refs, submissions) = (
+        SegmentKind::Indexed,
+        SegmentKind::SourcifyRefs,
+        SegmentKind::Submissions,
+    );
+    let cases = [
+        (indexed, "address", json!("hello"), false),
+        (indexed, "address", json!(address[..41]), false),
+        (indexed, "address", json!(address.clone() + "00"), false),
+        (
+            indexed,
+            "address",
+            json!("0x+".to_string() + &address[3..]),
+            false,
+        ),
+        (indexed, "address", json!("é".repeat(20)), false),
+        (indexed, "address", json!(address.to_uppercase()), true),
+        (indexed, "address", json!(address[2..]), true),
+        (indexed, "codehash", json!(address), false),
+        (indexed, "codehash", json!(""), false),
+        (indexed, "codehash", json!(codehash.to_uppercase()), true),
+        (indexed, "codehash", json!(codehash[2..]), true),
+        (indexed, "codehash", json!(format!(" {codehash}\n")), true),
+        (indexed, "codehash", json!(format!("0x{codehash}")), false),
+        (
+            indexed,
+            "codehash",
+            json!(format!("0x{}", &codehash[4..])),
+            false,
+        ),
+        (
+            indexed,
+            "codehash",
+            json!(format!("0x{}é", &codehash[4..])),
+            false,
+        ),
+        (indexed, "block_number", json!(-1), false),
+        (indexed, "block_number", json!(u64::MAX), true),
+        (indexed, "bytecode_ref", json!({"kind": "guess"}), false),
+        // A row of another chain does not count, but has to be valid all the same.
+        (indexed, "chain_id", json!(10), true),
+        (refs, "address", json!("0x"), false),
+        (refs, "codehash", json!("0x12"), false),
+        (refs, "match_type", json!("exact_match"), true),
+        (refs, "match_type", json!("mismatch"), false),
+        (refs, "match_type", json!(""), false),
+        (refs, "match_type", Value::Null, false),
+        (submissions, "tier", json!("sourcify_ref"), false),
+        (submissions, "tier", json!("unresolved"), false),
+        (submissions, "license", json!("BUSL-1.1"), false),
+        (submissions, "codehash", json!("0x12"), false),
+    ];
+    let dir = TempDir::new("same_rows");
+    let dest = TempDir::new("same_rows_dest");
+    for (i, (kind, field, value, ok)) in cases.into_iter().enumerate() {
+        let mut row = valid_row(kind);
+        row[field] = value;
+        // The bad row is not the first one.
+        let path = dir.file(
+            &format!("{i}.ndjson"),
+            format!("{}\n{row}\n", valid_row(kind)).as_bytes(),
+        );
+        let before = dest.names();
+
+        let verified = read_segment(&path, kind, |_| {});
+        let promoted = promote_segment(&path, kind, &dest.0, |_| Ok(())).unwrap();
+        let mut inputs = [vec![], vec![], vec![]];
+        inputs[kind as usize] = vec![path];
+        let rolled_up = rollup_segments(&inputs[0], &inputs[1], &inputs[2], 1);
+
+        assert_eq!(verified.is_ok(), ok, "verify {row}");
+        assert_eq!(promoted.is_ok(), ok, "promote {row}");
+        assert_eq!(rolled_up.is_ok(), ok, "rollup {row}");
+        if let Err(err) = verified {
+            assert!(format!("{err:#}").contains(&format!("{i}.ndjson:2")));
+            assert_eq!(dest.names(), before, "{row}");
+        }
+    }
+}
+
+#[test]
+fn damaged_files_are_errors_and_never_a_panic() {
+    let dir = TempDir::new("damaged");
+    let packed = zstd(&ndjson(20));
+    for len in 0..packed.len() {
+        let cut = dir.file("cut.ndjson.zst", &packed[..len]);
+        assert!(verify(&cut).is_err(), "{len}");
+    }
+    let garbage = [packed.as_slice(), b"garbage"].concat();
+    assert!(verify(&dir.file("tail.ndjson.zst", &garbage)).is_err());
+    assert!(verify(&dir.file("plain.ndjson.zst", &ndjson(1))).is_err());
+    assert!(verify(&dir.file("packed.ndjson", &packed)).is_err());
+    assert!(verify(&dir.file("deep.ndjson", "[".repeat(50_000).as_bytes())).is_err());
+    assert!(verify(&dir.file("utf8.ndjson", b"{\"address\":\"\xff\"}\n")).is_err());
+    assert!(verify(&dir.0).is_err());
+    assert!(verify(&dir.0.join("missing.ndjson")).is_err());
+}
+
+#[test]
+fn rows_and_expansion_are_limited() {
+    let dir = TempDir::new("limits");
+    let mut long = ndjson(1);
+    long.pop();
+    long.resize(MAX_ROW_BYTES - 1, b' ');
+    long.push(b'\n');
+    assert_eq!(verify(&dir.file("a.ndjson", &long)).unwrap().row_count, 1);
+    long.insert(0, b' ');
+    let err = verify(&dir.file("b.ndjson", &long)).unwrap_err();
+    assert!(err.to_string().contains("row is longer"), "{err}");
+
+    let blank = [vec![b' '; 9_999], b"\n".to_vec()]
+        .concat()
+        .repeat(2 * FREE_EXPANSION_BYTES as usize / 10_000);
+    let packed = zstd(&blank);
+    assert!(packed.len() < 10_000);
+    let err = verify(&dir.file("c.ndjson.zst", &packed)).unwrap_err();
+    assert!(err.to_string().contains("expands more than"), "{err}");
+
+    // Real rows are far from the limit, even if they only differ in the address.
+    let mut rows = Vec::new();
+    for i in 0..5_000 {
+        let same_code = IndexedContractRef {
+            address: row(i).address,
+            ..row(0)
+        };
+        serde_json::to_writer(&mut rows, &same_code).unwrap();
+        rows.push(b'\n');
+    }
+    assert!((rows.len() / zstd(&rows).len()) as u64 * 10 < MAX_EXPANSION);
+}
+
+#[test]
+fn a_segment_gets_its_name_only_when_it_is_complete() {
+    let dir = TempDir::new("atomic");
+    let path = dir.file("out.ndjson.zst", b"previous");
+    let bad = IndexedContractRef {
+        address: "hello".into(),
+        ..row(1)
+    };
+    let failures: [Vec<Result<IndexedContractRef>>; 2] = [
+        vec![Ok(row(0)), Ok(bad)],
+        vec![Ok(row(0)), Err(anyhow::anyhow!("database error"))],
+    ];
+    for rows in failures {
+        assert!(write_segment(&path, SegmentKind::Indexed, rows.into_iter()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        assert_eq!(dir.names(), ["out.ndjson.zst"]);
+    }
+
+    let rows = || (0..9).map(|i| Ok(row(i)));
+    let entry = write_segment(&path, SegmentKind::Indexed, rows()).unwrap();
+    assert_eq!(verify(&path).unwrap(), entry);
+    let plain = write_segment(&dir.0.join("out.ndjson"), SegmentKind::Indexed, rows()).unwrap();
+    assert_eq!(fs::read(dir.0.join("out.ndjson")).unwrap(), ndjson(9));
+    assert_eq!(plain.content_sha256, entry.content_sha256);
+    let named = write_segment(&dir.0, SegmentKind::Indexed, rows()).unwrap();
+    assert_eq!(named.sha256, entry.sha256);
+    let name = format!("{}.ndjson.zst", entry.sha256);
+    assert_eq!(dir.names(), [&name, "out.ndjson", "out.ndjson.zst"]);
+}
+
+#[test]
+fn promotion_repairs_a_segment_that_an_earlier_run_left_incomplete() {
+    let staging = TempDir::new("repair_staging");
+    let dest = TempDir::new("repair_dest");
+    let packed = zstd(&ndjson(30));
+    let staged = staging.file("a.ndjson.zst", &packed);
+    let name = format!("{}.ndjson.zst", sha256_hex(&packed));
+    dest.file(&name, &packed[..packed.len() / 2]);
+
+    promote_segment(&staged, SegmentKind::Indexed, &dest.0, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(dest.names(), std::slice::from_ref(&name));
+    assert_eq!(fs::read(dest.0.join(&name)).unwrap(), packed);
+
+    // The same rows without compression.
+    let plain = staging.file("a.ndjson", &ndjson(30));
+    let entry = promote_segment(&plain, SegmentKind::Indexed, &dest.0, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(verify(Path::new(&entry.path)).unwrap(), entry);
+    assert_eq!(entry.content_sha256, sha256_hex(&ndjson(30)));
+}
+
+#[test]
+fn only_segment_files_are_collected() {
+    let dir = TempDir::new("collect");
+    fs::create_dir(dir.0.join("sub")).unwrap();
+    for name in [
+        "b.ndjson",
+        "a.jsonl.zst",
+        "sub/c.ndjson.zst",
+        "sub/d.jsonl",
+        "x.json",
+        "x.zst",
+        ".hidden.ndjson",
+        ".segment-1-0.tmp",
+        "ndjson",
+    ] {
+        dir.file(name, b"");
+    }
+    let files = collect_segment_files(&[dir.0.clone(), dir.0.join("b.ndjson")]).unwrap();
+    let names: Vec<_> = files
+        .iter()
+        .map(|f| f.strip_prefix(&dir.0).unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["a.jsonl.zst", "b.ndjson", "sub/c.ndjson.zst", "sub/d.jsonl"]
+    );
+    assert!(collect_segment_files(&[dir.0.join("missing")]).is_err());
+}
+
+/// Entries that no contributor may use to stop a promotion or to read other files.
+#[cfg(unix)]
+#[test]
+fn staged_links_and_special_files_are_listed_but_never_opened() {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    let root = TempDir::new("staged_links");
+    let root = &root.0;
+    let staged = root.join("staged");
+    fs::create_dir_all(staged.join("alice/2026")).unwrap();
+    fs::write(root.join("outside.ndjson"), "").unwrap();
+    fs::create_dir(root.join("elsewhere")).unwrap();
+    fs::write(root.join("elsewhere/hidden.ndjson"), "").unwrap();
+    for good in ["a.ndjson", "alice/2026/b.jsonl.zst"] {
+        fs::write(staged.join(good), "").unwrap();
+    }
+    for ignored in ["README.md", "alice/.hidden.ndjson"] {
+        fs::write(staged.join(ignored), "").unwrap();
+    }
+    // Two links to their own directory have 2^40 paths before the system gives up.
+    symlink(".", staged.join("loop1")).unwrap();
+    symlink(".", staged.join("loop2")).unwrap();
+    symlink("../elsewhere", staged.join("dir")).unwrap();
+    symlink("../outside.ndjson", staged.join("alice/file.ndjson")).unwrap();
+    symlink("/dev/zero", staged.join("zero.ndjson")).unwrap();
+    symlink("nowhere", staged.join("dangling")).unwrap();
+    let _socket = UnixListener::bind(staged.join("socket.ndjson")).unwrap();
+
+    let files = collect_staged_files(&staged, is_segment_name).unwrap();
+    let (good, bad): (Vec<_>, Vec<_>) = files.iter().partition(|f| open_staged(f).is_ok());
+    let names = |files: Vec<&PathBuf>| -> Vec<String> {
+        let name = |f: &PathBuf| f.strip_prefix(&staged).unwrap().display().to_string();
+        files.into_iter().map(name).collect()
+    };
+    assert_eq!(names(good), ["a.ndjson", "alice/2026/b.jsonl.zst"]);
+    assert_eq!(
+        names(bad),
+        [
+            "alice/file.ndjson",
+            "dangling",
+            "dir",
+            "loop1",
+            "loop2",
+            "socket.ndjson",
+            "zero.ndjson"
+        ]
+    );
+
+    // A path may be longer than the system accepts, if it was made step by step. A directory
+    // without permissions fails in the same way, but not for root.
+    let deep = root.join("deep");
+    fs::create_dir(&deep).unwrap();
+    fs::write(deep.join("good.ndjson"), "").unwrap();
+    let made = std::process::Command::new("sh")
+        .args([
+            "-c",
+            r#"for i in $(seq 25); do mkdir "$1" && cd -P "$1" || exit 1; done"#,
+            "sh",
+        ])
+        .arg("d".repeat(200))
+        .current_dir(&deep)
+        .status();
+    assert!(made.unwrap().success());
+    let files = collect_staged_files(&deep, is_segment_name).unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(open_staged(&files[0]).is_err());
+    assert_eq!(files[1], deep.join("good.ndjson"));
+    assert!(collect_segment_files(std::slice::from_ref(&deep)).is_err());
+
+    // The directory of a kind can be a link as well.
+    let link = root.join("indexed");
+    symlink("elsewhere", &link).unwrap();
+    assert_eq!(
+        collect_staged_files(&link, is_segment_name).unwrap(),
+        std::slice::from_ref(&link)
+    );
+    assert!(open_staged(&link).is_err());
+    assert!(
+        collect_staged_files(&root.join("missing"), is_segment_name)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Whoever runs a rollup chose its inputs, and may link them.
+    let linked = collect_segment_files(std::slice::from_ref(&link)).unwrap();
+    assert_eq!(linked, [link.join("hidden.ndjson")]);
+}
+
+/// Frame that a zstd decoder skips.
+fn skippable_header(len: u32) -> Vec<u8> {
+    [0x184D_2A50_u32.to_le_bytes(), len.to_le_bytes()].concat()
+}
+
+#[test]
+fn nothing_is_copied_before_the_staged_segment_passed_every_check() {
+    let staging = TempDir::new("sparse_staging");
+    let row = ndjson(1);
+    let packed = zstd(&row);
+    let limit = FREE_OVERHEAD_BYTES as usize;
+    let skipped = [skippable_header(2 * limit as u32), vec![0; 2 * limit]].concat();
+    // The files get a hole of 1 GiB at the end, which needs no space.
+    for (name, start, reason) in [
+        ("zeros.ndjson", Vec::new(), "row is longer"),
+        ("row.ndjson", row.clone(), "row is longer"),
+        ("zeros.ndjson.zst", Vec::new(), "failed to read"),
+        ("row.ndjson.zst", packed.clone(), "failed to read"),
+        ("skipped.ndjson.zst", skipped, "without content"),
+        (
+            "row_skipped.ndjson.zst",
+            [packed.clone(), skippable_header(u32::MAX)].concat(),
+            "without content",
+        ),
+    ] {
+        let staged = staging.file(name, &start);
+        let file = File::options().write(true).open(&staged).unwrap();
+        file.set_len(1 << 30).unwrap();
+        let dest = staging.0.join("dest");
+        let err = promote_segment(&staged, SegmentKind::Indexed, &dest, |_| Ok(()))
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(reason), "{name}: {err:#}");
+        assert!(!dest.exists(), "{name}");
+        fs::remove_file(staged).unwrap();
+    }
+}
+
+#[test]
+fn unusual_but_honest_compression_is_accepted() {
+    let dir = TempDir::new("frames");
+    // One frame per row costs the most, and tools like `pzstd` write small skippable frames.
+    let mut packed = Vec::new();
+    for i in 0..500 {
+        packed.extend(skippable_header(4));
+        packed.extend([0; 4]);
+        packed.extend(zstd(
+            &(serde_json::to_string(&row(i)).unwrap() + "\n").into_bytes(),
+        ));
+    }
+    assert!(packed.len() < ndjson(500).len());
+    let staged = dir.file("a.ndjson.zst", &packed);
+    let dest = dir.0.join("dest");
+    let entry = promote_segment(&staged, SegmentKind::Indexed, &dest, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.content_sha256, sha256_hex(&ndjson(500)));
+    assert_eq!(fs::read(&entry.path).unwrap(), packed);
+}
+
+#[test]
+fn the_limit_on_overhead_grows_with_the_content() {
+    let dir = TempDir::new("large");
+    let mut state = 1u64;
+    let mut noise = || {
+        state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+        char::from(b'0' + (state >> 58) as u8)
+    };
+    // Text that hardly compresses, so that few rows are enough.
+    let mut rows = Vec::new();
+    for i in 0..400 {
+        let mut row = serde_json::to_value(row(i)).unwrap();
+        let url: String = (0..60_000).map(|_| noise()).collect();
+        row["bytecode_ref"]["url"] = url.into();
+        rows.extend((row.to_string() + "\n").into_bytes());
+    }
+    let packed = zstd(&rows);
+    assert!(packed.len() as u64 > FREE_OVERHEAD_BYTES + (1 << 20));
+    let entry = verify(&dir.file("a.ndjson.zst", &packed)).unwrap();
+    assert_eq!(entry.row_count, 400);
+}

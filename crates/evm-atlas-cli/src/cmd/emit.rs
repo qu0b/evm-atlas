@@ -28,20 +28,21 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let analysis = if let Some(hex_str) = args.bytecode {
-        let bytes = load_bytecode_arg(&hex_str)?;
-        analyze_bytecode(&bytes).0
+    let code = if let Some(hex_str) = args.bytecode {
+        load_bytecode_arg(&hex_str)?
     } else {
-        let store = AtlasStore::open(&args.db)?;
+        let store = AtlasStore::open_existing(&args.db)?;
         let stored = if let Some(addr) = args.address {
-            store.get_by_address(&addr)?
+            store.bytecode_by_address(&addr)?
         } else if let Some(ch) = args.codehash {
-            store.get_by_codehash(&ch)?
+            store.bytecode_by_codehash(&ch)?
         } else {
             bail!("provide one of --bytecode, --address, or --codehash");
         };
-        stored.context("contract not found in store")?.analysis
+        stored.context("contract not found in store")?
     };
+    // Not the stored analysis: an older engine may have written it.
+    let analysis = analyze_bytecode(&code).0;
 
     let (fn_names, ev_names) = if args.no_sigs {
         (BTreeMap::new(), BTreeMap::new())

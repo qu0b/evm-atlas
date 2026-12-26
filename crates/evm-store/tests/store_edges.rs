@@ -2,7 +2,7 @@ use evm_re::ContractAnalysis;
 use evm_re::proxy::ProxyKind;
 use evm_re::selector::{EventTopic, FunctionEntry, Mutability};
 use evm_store::{AtlasStore, StoreStats, normalize_address, normalize_hex_lower};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -898,6 +898,141 @@ fn updates_block_number_proxy_impl_and_codehash_on_reupsert() {
         .unwrap()
         .expect("old codehash remains stored");
     assert_eq!(old.raw_bytecode, code_a);
+}
+
+type Link = (String, Option<i64>, String, Option<String>);
+
+/// Codehash, block, source, and implementation of the only address in a catalog.
+fn only_link(db_path: &Path) -> Link {
+    rusqlite::Connection::open(db_path)
+        .unwrap()
+        .query_row(
+            "SELECT codehash, block_number, source, proxy_impl_addr FROM addresses",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn the_newest_block_decides_in_every_order() {
+    let address = "0x00000000000000000000000000000000000000d1";
+    // The first code comes back at the end, as after a delegation that was withdrawn.
+    let rows: [(u8, u64); 4] = [(1, 10), (2, 20), (3, 30), (1, 40)];
+    let mut orders = 0;
+    for order in 0..4usize.pow(4) {
+        let picks: Vec<usize> = (0..4).map(|i| order / 4usize.pow(i) % 4).collect();
+        if (0..4).any(|i| !picks.contains(&i)) {
+            continue;
+        }
+        orders += 1;
+        let tmp = TempStoreDir::new("block-order");
+        let mut store = AtlasStore::open(&tmp.db_path()).unwrap();
+        let mut newest = 0;
+        for i in picks {
+            let (code, block) = rows[i];
+            store
+                .upsert_bytecode(
+                    &[0x60, code, 0x00],
+                    Some(address),
+                    Some(block),
+                    "test",
+                    None,
+                )
+                .unwrap();
+            // It holds after every row, not only at the end.
+            newest = newest.max(i);
+            let (code, block) = rows[newest];
+            let expected = evm_re::keccak256_hex(&[0x60, code, 0x00]);
+            assert_eq!(
+                store.code_at(address).unwrap(),
+                Some((expected, Some(block)))
+            );
+        }
+        // Superseded code stays available by its hash.
+        assert_eq!(store.stats().unwrap().unique_bytecodes, 3);
+    }
+    assert_eq!(orders, 24);
+}
+
+#[test]
+fn source_and_implementation_belong_to_the_stored_code() {
+    let tmp = TempStoreDir::new("link-facts");
+    let db_path = tmp.db_path();
+    let mut store = AtlasStore::open(&db_path).unwrap();
+    let address = "0x00000000000000000000000000000000000000d2";
+    let (one, two) = (
+        "0x00000000000000000000000000000000000000a1".to_string(),
+        "0x00000000000000000000000000000000000000a2".to_string(),
+    );
+    let hash = |code: u8| evm_re::keccak256_hex(&[0x60, code, 0x00]);
+    let mut link = |code: u8, block, source, implementation: Option<&String>| {
+        let implementation = implementation.map(String::as_str);
+        store
+            .upsert_bytecode(
+                &[0x60, code, 0x00],
+                Some(address),
+                block,
+                source,
+                implementation,
+            )
+            .unwrap();
+        only_link(&db_path)
+    };
+
+    let first = (hash(1), Some(20), "xatu".to_string(), Some(one.clone()));
+    assert_eq!(link(1, Some(20), "xatu", Some(&one)), first);
+    // An older row changes nothing, not even the implementation.
+    assert_eq!(link(2, Some(19), "rpc", Some(&two)), first);
+    assert_eq!(link(1, Some(19), "rpc", Some(&two)), first);
+    // The same code later: the implementation stays until another one is known.
+    let later = (hash(1), Some(30), "xatu".to_string(), Some(one.clone()));
+    assert_eq!(link(1, Some(30), "rpc", None), later);
+    // Other code in a later block has its own source, and no implementation if none is given.
+    let other = (hash(2), Some(31), "rpc".to_string(), None);
+    assert_eq!(link(2, Some(31), "rpc", None), other);
+    // In the same block, the last row counts.
+    let same = (hash(1), Some(31), "xatu".to_string(), Some(two.clone()));
+    assert_eq!(link(1, Some(31), "xatu", Some(&two)), same);
+    // Without a block, a row cannot be older. It replaces the code and its source.
+    let (codehash, _, source, _) = link(2, None, "sourcify", None);
+    assert_eq!((codehash, source), (hash(2), "sourcify".to_string()));
+}
+
+#[test]
+fn rows_that_no_export_could_hold_are_refused_as_a_whole() {
+    let mut store = AtlasStore::open_in_memory().unwrap();
+    let good = "0x00000000000000000000000000000000000000d3";
+    let code = [0x60, 0x01, 0x00];
+    let short = &good[..41];
+    let long = format!("{good}0");
+    for (address, block, implementation) in [
+        ("hello", Some(1), None),
+        ("", Some(1), None),
+        (short, Some(1), None),
+        (long.as_str(), Some(1), None),
+        (good, Some(1), Some("hello")),
+        (good, Some(1), Some("")),
+        (good, Some(1 << 63), None),
+        (good, Some(u64::MAX), None),
+    ] {
+        store
+            .upsert_bytecode(&code, Some(address), block, "test", implementation)
+            .unwrap_err();
+        let stats = store.stats().unwrap();
+        assert_eq!((stats.unique_bytecodes, stats.total_addresses), (0, 0));
+    }
+
+    // Every form that worked before still does.
+    let mixed = " 0X00000000000000000000000000000000000000D3\n";
+    for address in [good, &good[2..], mixed] {
+        let block = Some(i64::MAX as u64);
+        store
+            .upsert_bytecode(&code, Some(address), block, "test", Some(mixed))
+            .unwrap();
+        assert_eq!(store.code_at(good).unwrap().unwrap().1, block);
+    }
+    assert_eq!(store.stats().unwrap().total_addresses, 1);
 }
 
 #[test]

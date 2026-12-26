@@ -1,0 +1,489 @@
+//! Reading and writing segment files (`.ndjson`, `.ndjson.zst`) in constant memory.
+//!
+//! Export, verification, promotion and rollup all read segments through [`read_segment`]. What one
+//! of them accepts, the others accept too, so a promoted segment cannot break a later rollup.
+
+use crate::progress::{
+    IndexedContractRef, SegmentKind, SegmentManifestEntry, SourcifyRef, VerifiedSubmissionRecord,
+};
+use crate::sha256::Sha256;
+use crate::verify::{VerificationTier, is_allowed_submission_license};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(crate) type Codehash = [u8; 32];
+pub(crate) type Address = [u8; 20];
+
+/// Address in a [`SourcifyRef`] whose contract has no known address.
+pub(crate) const NO_ADDRESS: Address = [0; 20];
+
+/// Longest line. Real rows have a few hundred bytes.
+const MAX_ROW_BYTES: usize = 64 * 1024;
+
+/// How far a file may expand, beyond the first [`FREE_EXPANSION_BYTES`]. Every row has a hash or an
+/// address of its own, which do not compress, so real segments stay below 20. A file of blank lines
+/// reaches 30,000.
+const MAX_EXPANSION: u64 = 200;
+const FREE_EXPANSION_BYTES: u64 = 16 << 20;
+
+/// How much compressed data may be read before its content appears, beyond twice the content so
+/// far. A skippable frame has up to 4 GiB without content, which need no space in a sparse file.
+const FREE_OVERHEAD_BYTES: u64 = 16 << 20;
+
+/// Sourcify's names for a verified contract.
+const SOURCIFY_MATCH_TYPES: &[&str] = &["exact_match", "match"];
+
+/// A row that passed all checks, with its keys decoded.
+pub(crate) enum Row {
+    Indexed {
+        chain_id: u64,
+        address: Address,
+        codehash: Codehash,
+        block_number: Option<u64>,
+        source: &'static str,
+    },
+    Sourcify {
+        chain_id: u64,
+        address: Address,
+        codehash: Codehash,
+    },
+    Submission {
+        codehash: Codehash,
+        record: VerifiedSubmissionRecord,
+    },
+}
+
+fn parse_hex<const N: usize>(what: &str, text: &str) -> Result<[u8; N]> {
+    let mut out = [0; N];
+    let digits = text.trim();
+    let digits = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+        .unwrap_or(digits);
+    hex::decode_to_slice(digits, &mut out)
+        .map_err(|_| anyhow::anyhow!("invalid {what} {text:?}"))?;
+    Ok(out)
+}
+
+pub(crate) fn parse_codehash(text: &str) -> Result<Codehash> {
+    parse_hex("codehash", text)
+}
+
+pub(crate) fn parse_address(text: &str) -> Result<Address> {
+    parse_hex("address", text)
+}
+
+fn parse_json<T: DeserializeOwned>(name: &str, line: &[u8]) -> Result<T> {
+    serde_json::from_slice(line).with_context(|| format!("invalid {name}"))
+}
+
+fn parse_row(kind: SegmentKind, line: &[u8]) -> Result<Row> {
+    Ok(match kind {
+        SegmentKind::Indexed => {
+            let row: IndexedContractRef = parse_json("IndexedContractRef", line)?;
+            Row::Indexed {
+                chain_id: row.chain_id,
+                address: parse_address(&row.address)?,
+                codehash: parse_codehash(&row.codehash)?,
+                block_number: row.block_number,
+                source: row.bytecode_ref.source_name(),
+            }
+        }
+        SegmentKind::SourcifyRefs => {
+            let row: SourcifyRef = parse_json("SourcifyRef", line)?;
+            ensure!(
+                SOURCIFY_MATCH_TYPES.contains(&row.match_type.as_str()),
+                "invalid match_type {:?} (expected one of {SOURCIFY_MATCH_TYPES:?})",
+                row.match_type
+            );
+            Row::Sourcify {
+                chain_id: row.chain_id,
+                address: parse_address(&row.address)?,
+                codehash: parse_codehash(&row.codehash)?,
+            }
+        }
+        SegmentKind::Submissions => {
+            let record: VerifiedSubmissionRecord = parse_json("VerifiedSubmissionRecord", line)?;
+            ensure!(
+                is_allowed_submission_license(&record.license),
+                "disallowed license {:?}",
+                record.license
+            );
+            ensure!(
+                !matches!(
+                    record.tier,
+                    VerificationTier::Unresolved | VerificationTier::SourcifyRef
+                ),
+                "invalid submission tier {:?} (submissions must be T0..T3)",
+                record.tier
+            );
+            Row::Submission {
+                codehash: parse_codehash(&record.codehash)?,
+                record,
+            }
+        }
+    })
+}
+
+/// Hashes what is read through it, and fails after `limit` bytes.
+struct HashingReader {
+    file: File,
+    hash: Sha256,
+    limit: u64,
+}
+
+impl Read for HashingReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.hash.update(&buf[..n]);
+        if self.hash.len() > self.limit {
+            return Err(io::Error::other("too much compressed data without content"));
+        }
+        Ok(n)
+    }
+}
+
+enum Content {
+    Plain(File),
+    Zstd(zstd::stream::read::Decoder<'static, BufReader<HashingReader>>),
+}
+
+impl Read for Content {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(file) => file.read(buf),
+            Self::Zstd(decoder) => decoder.read(buf),
+        }
+    }
+}
+
+pub(crate) fn is_compressed(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "zst")
+}
+
+/// Check every row of a segment, pass it to `visit`, and describe the file.
+pub(crate) fn read_segment(
+    path: &Path,
+    kind: SegmentKind,
+    mut visit: impl FnMut(Row),
+) -> Result<SegmentManifestEntry> {
+    let file = File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
+    read_open_segment(file, is_compressed(path), path, kind, |row| {
+        visit(row);
+        Ok(())
+    })
+}
+
+/// `shown` is the name for messages and the manifest entry. An error of `visit` refuses the segment.
+fn read_open_segment(
+    file: File,
+    compressed: bool,
+    shown: &Path,
+    kind: SegmentKind,
+    mut visit: impl FnMut(Row) -> Result<()>,
+) -> Result<SegmentManifestEntry> {
+    let mut content = BufReader::with_capacity(
+        1 << 16,
+        if compressed {
+            let reader = HashingReader {
+                file,
+                hash: Sha256::new(),
+                limit: FREE_OVERHEAD_BYTES,
+            };
+            Content::Zstd(zstd::stream::read::Decoder::new(reader).context("failed to start zstd")?)
+        } else {
+            Content::Plain(file)
+        },
+    );
+
+    let mut hash = Sha256::new();
+    let mut row_count = 0;
+    let mut codehashes = HashSet::new();
+    let (mut min_block, mut max_block) = (None::<u64>, None::<u64>);
+    let mut line = Vec::new();
+    for line_number in 1u64.. {
+        let at = || format!("{}:{line_number}", shown.display());
+        line.clear();
+        content
+            .by_ref()
+            .take(MAX_ROW_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .with_context(|| format!("failed to read {}", at()))?;
+        if line.is_empty() {
+            break;
+        }
+        ensure!(
+            line.len() <= MAX_ROW_BYTES,
+            "row is longer than {MAX_ROW_BYTES} bytes at {}",
+            at()
+        );
+        hash.update(&line);
+        if let Content::Zstd(decoder) = content.get_mut() {
+            let reader = decoder.get_mut().get_mut();
+            reader.limit = FREE_OVERHEAD_BYTES + 2 * hash.len();
+            let read = reader.hash.len();
+            ensure!(
+                hash.len() <= FREE_EXPANSION_BYTES + MAX_EXPANSION.saturating_mul(read),
+                "compressed segment expands more than {MAX_EXPANSION} times at {}",
+                at()
+            );
+        }
+        let text = line.trim_ascii();
+        if text.is_empty() {
+            continue;
+        }
+        let row = parse_row(kind, text).with_context(|| format!("invalid row at {}", at()))?;
+        let (Row::Indexed { codehash, .. }
+        | Row::Sourcify { codehash, .. }
+        | Row::Submission { codehash, .. }) = row;
+        codehashes.insert(codehash);
+        if let Row::Indexed {
+            block_number: Some(b),
+            ..
+        } = row
+        {
+            min_block = Some(min_block.map_or(b, |m| m.min(b)));
+            max_block = Some(max_block.map_or(b, |m| m.max(b)));
+        }
+        row_count += 1;
+        visit(row).with_context(|| format!("refused row at {}", at()))?;
+    }
+
+    let uncompressed_bytes = hash.len();
+    let content_sha256 = hash.finish_hex();
+    let (compressed_bytes, sha256) = match content.into_inner() {
+        Content::Plain(_) => (uncompressed_bytes, content_sha256.clone()),
+        Content::Zstd(decoder) => {
+            let hash = decoder.finish().into_inner().hash;
+            (hash.len(), hash.finish_hex())
+        }
+    };
+    Ok(SegmentManifestEntry {
+        kind,
+        path: shown.to_string_lossy().into_owned(),
+        sha256,
+        content_sha256,
+        compressed_bytes,
+        uncompressed_bytes,
+        row_count,
+        unique_codehashes: codehashes.len() as u64,
+        min_block,
+        max_block,
+        cid: None,
+    })
+}
+
+/// A file that is removed unless [`TempFile::rename`] gives it its final name, so that no reader
+/// ever sees an incomplete file. The name does not look like one of a segment.
+pub(crate) struct TempFile(PathBuf);
+
+impl TempFile {
+    pub(crate) fn create(dir: &Path) -> Result<(Self, File)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".segment-{}-{n}.tmp", std::process::id()));
+        let file =
+            File::create(&path).with_context(|| format!("failed to write {}", path.display()))?;
+        Ok((Self(path), file))
+    }
+
+    pub(crate) fn rename(self, to: &Path) -> Result<()> {
+        fs::rename(&self.0, to).with_context(|| format!("failed to replace {}", to.display()))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        // Fails after `rename`, when there is nothing left to remove.
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+pub(crate) fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn write_rows<T: Serialize>(out: impl Write, rows: impl Iterator<Item = Result<T>>) -> Result<()> {
+    let mut out = BufWriter::new(out);
+    for row in rows {
+        serde_json::to_writer(&mut out, &row?)?;
+        out.write_all(b"\n")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// Write rows to `path`, or to a file named after its hash if `path` is a directory. The segment
+/// gets its name only after it was read back and passed every check.
+pub(crate) fn write_segment<T: Serialize>(
+    path: &Path,
+    kind: SegmentKind,
+    rows: impl Iterator<Item = Result<T>>,
+) -> Result<SegmentManifestEntry> {
+    let by_hash = path.is_dir();
+    let compressed = by_hash || is_compressed(path);
+    let dir = if by_hash { path } else { parent_dir(path) };
+    let (temp, mut file) = TempFile::create(dir)?;
+    if compressed {
+        let mut encoder = zstd::stream::write::Encoder::new(&mut file, 3)?;
+        write_rows(&mut encoder, rows)?;
+        encoder.finish()?;
+    } else {
+        write_rows(&mut file, rows)?;
+    }
+    let by_hash_in = by_hash.then_some(path);
+    finish_segment(temp, compressed, path, kind, by_hash_in, |_| Ok(()))
+}
+
+/// Copy an untrusted segment into `dest_dir`, compressed and named after its hash, if it passes
+/// every check, `confirm` included.
+///
+/// It is checked twice. The first check comes before anything is written, because a sparse file of
+/// any size costs its owner nothing, but its copy would fill our disk. The second one reads the
+/// copy, so changing the staged file meanwhile has no effect.
+///
+/// The inner error is the fault of the segment, the outer one is not.
+pub(crate) fn promote_segment(
+    staged: &Path,
+    kind: SegmentKind,
+    dest_dir: &Path,
+    confirm: impl FnMut(Row) -> Result<()>,
+) -> Result<Result<SegmentManifestEntry>> {
+    let checked = open_staged(staged).and_then(|file| {
+        let same_file = file.try_clone()?;
+        let entry = read_open_segment(same_file, is_compressed(staged), staged, kind, |_| Ok(()))?;
+        Ok((file, entry.compressed_bytes))
+    });
+    let (mut source, size) = match checked {
+        Ok(checked) => checked,
+        Err(err) => return Ok(Err(err)),
+    };
+    source.rewind()?;
+    let mut source = source.take(size);
+    let (temp, mut file) = TempFile::create(dest_dir)?;
+    if is_compressed(staged) {
+        io::copy(&mut source, &mut file)
+    } else {
+        zstd::stream::copy_encode(&mut source, &mut file, 3).map(|()| 0)
+    }
+    .with_context(|| format!("failed to copy {}", staged.display()))?;
+    let dest_dir = Some(dest_dir);
+    Ok(finish_segment(temp, true, staged, kind, dest_dir, confirm))
+}
+
+fn finish_segment(
+    temp: TempFile,
+    compressed: bool,
+    shown: &Path,
+    kind: SegmentKind,
+    by_hash_in: Option<&Path>,
+    visit: impl FnMut(Row) -> Result<()>,
+) -> Result<SegmentManifestEntry> {
+    let mut entry = read_open_segment(File::open(&temp.0)?, compressed, shown, kind, visit)?;
+    if let Some(dir) = by_hash_in {
+        let path = dir.join(format!("{}.ndjson.zst", entry.sha256));
+        entry.path = path.to_string_lossy().into_owned();
+        temp.rename(&path)?;
+    } else {
+        temp.rename(shown)?;
+    }
+    Ok(entry)
+}
+
+/// Segment files among `inputs` and in directories below them, sorted.
+pub(crate) fn collect_segment_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for input in inputs {
+        if input.is_file() {
+            files.push(input.clone());
+        } else if input.is_dir() {
+            collect_files(input, false, &is_segment_name, &mut files)?;
+        } else {
+            bail!("segment path does not exist: {}", input.display());
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// Files that a contributor staged at `path` or below, sorted. Links are listed instead of followed,
+/// because they can form cycles and lead out of the staging directory. Directories that cannot be
+/// read are listed as well. [`open_staged`] refuses both, so each of them is one rejection.
+pub(crate) fn collect_staged_files(
+    path: &Path,
+    wanted: impl Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => collect_files(path, true, &wanted, &mut files)?,
+        Ok(_) => files.push(path.to_path_buf()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Open a staged file, unless reading it could block, never end, or show a file from elsewhere.
+/// Does not protect against an owner who replaces the file between the check and the opening.
+pub(crate) fn open_staged(path: &Path) -> Result<File> {
+    // Checked before opening: opening a FIFO would block.
+    let file_type = fs::symlink_metadata(path)?.file_type();
+    ensure!(!file_type.is_symlink(), "symbolic links cannot be staged");
+    ensure!(!file_type.is_dir(), "the directory cannot be read");
+    ensure!(file_type.is_file(), "not a regular file");
+    Ok(File::open(path)?)
+}
+
+fn collect_files(
+    dir: &Path,
+    staged: bool,
+    wanted: &impl Fn(&Path) -> bool,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let context = || format!("failed to read directory {}", dir.display());
+    let entries = match fs::read_dir(dir) {
+        Err(_) if staged => {
+            out.push(dir.to_path_buf());
+            return Ok(());
+        }
+        entries => entries.with_context(context)?,
+    };
+    for entry in entries {
+        let entry = entry.with_context(context)?;
+        let path = entry.path();
+        let file_type = entry.file_type().with_context(context)?;
+        let refused = staged && file_type.is_symlink();
+        if file_type.is_dir() || (!refused && path.is_dir()) {
+            collect_files(&path, staged, wanted, out)?;
+        } else if refused || wanted(&path) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_segment_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let name_or_stem = name.strip_suffix(".zst").unwrap_or(name);
+            !name.starts_with('.')
+                && (name_or_stem.ends_with(".ndjson") || name_or_stem.ends_with(".jsonl"))
+        })
+}
+
+#[cfg(test)]
+#[path = "segment_tests.rs"]
+mod tests;

@@ -703,3 +703,64 @@ fn query_selector_handles_empty_db_and_malformed_input() {
         "malformed selector must fail before opening the db"
     );
 }
+
+#[test]
+fn reading_commands_do_not_create_a_database() {
+    let dir = TempDir::new("missing-db");
+    let bundle = r#"{"schema_version": 1, "codehash": "0x00", "submitter": "a", "license": "MIT",
+        "language": "solidity", "compiler": "solc", "compiler_version": "0.8.28"}"#;
+    std::fs::write(dir.path().join("bundle.json"), bundle).unwrap();
+    let hash = format!("0x{}", "11".repeat(32));
+    for command in [
+        vec!["disasm", "--codehash", &hash],
+        vec!["emit", "--codehash", &hash],
+        vec!["progress", "show"],
+        vec!["verify-submission", "--submission", "bundle.json"],
+        vec!["dataset", "export-indexed", "--out", "out.ndjson"],
+        vec!["dataset", "export-sourcify-refs", "--out", "out.ndjson"],
+        vec![
+            "dataset",
+            "promote",
+            "--staging",
+            "a",
+            "--segments",
+            "b",
+            "--index",
+            "c",
+        ],
+    ] {
+        let args = [command.as_slice(), &["--db", "no/such.db"]].concat();
+        let output = run_in(dir.path(), &args, None);
+        let err = assert_failure(&output, &command.join(" "));
+        assert!(err.contains("no database at no/such.db"), "{err}");
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(files, ["bundle.json"], "{command:?}");
+    }
+}
+
+/// `stats` and `query-selector` create a missing database, but must not add tables to another one.
+#[test]
+fn reading_commands_refuse_a_file_that_is_not_a_catalog() {
+    let dir = TempDir::new("not-a-catalog");
+    let notes = dir.path().join("notes.txt");
+    let text = "not a database, ".repeat(100);
+    std::fs::write(&notes, &text).unwrap();
+    std::fs::write(dir.path().join("empty.db"), "").unwrap();
+    for command in [
+        vec!["stats"],
+        vec!["query-selector", "0xa9059cbb"],
+        vec!["progress", "show"],
+        vec!["emit", "--codehash", "0x00"],
+    ] {
+        for db in ["notes.txt", "empty.db"] {
+            let args = [command.as_slice(), &["--db", db]].concat();
+            let err = assert_failure(&run_in(dir.path(), &args, None), &args.join(" "));
+            assert!(err.contains("as an evm-atlas database"), "{err}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), text);
+    assert_eq!(std::fs::read(dir.path().join("empty.db")).unwrap(), b"");
+}

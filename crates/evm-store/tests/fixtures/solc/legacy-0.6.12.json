@@ -1,0 +1,104 @@
+{
+ "compiler_version": "0.6.12",
+ "settings": {
+  "optimizer": {
+   "enabled": true,
+   "runs": 200
+  }
+ },
+ "source": "// SPDX-License-Identifier: MIT\npragma solidity >=0.6.5;\n\nlibrary Doubler {\n    function double(uint256 x) external pure returns (uint256) {\n        return x * 2;\n    }\n}\n\ncontract Vault {\n    address public immutable owner;\n    uint256 public immutable cap;\n\n    constructor(address owner_, uint256 cap_) public {\n        owner = owner_;\n        cap = cap_;\n    }\n\n    function doubled() external view returns (uint256) {\n        return Doubler.double(cap);\n    }\n\n    function allowed(uint256 amount) external view returns (bool) {\n        return msg.sender == owner && amount <= cap;\n    }\n}\n\ncontract Child {\n    uint256 public value = 7;\n}\n\ncontract Factory {\n    function make() external returns (address) {\n        return address(new Child());\n    }\n}\n",
+ "output": {
+  "contracts": {
+   "src/Vault.sol": {
+    "Child": {
+     "evm": {
+      "deployedBytecode": {
+       "immutableReferences": {},
+       "linkReferences": {},
+       "object": "6080604052348015600f57600080fd5b506004361060285760003560e01c80633fa4f24514602d575b600080fd5b60336045565b60408051918252519081900360200190f35b6000548156fea264697066735822122022fb6d1d442c0c05c907dda0cd3b16d852368c189fdfaa6b1e58e6f9367af41964736f6c634300060c0033",
+       "opcodes": "PUSH1 0x80 PUSH1 0x40 MSTORE CALLVALUE DUP1 ISZERO PUSH1 0xF JUMPI PUSH1 0x0 DUP1 REVERT JUMPDEST POP PUSH1 0x4 CALLDATASIZE LT PUSH1 0x28 JUMPI PUSH1 0x0 CALLDATALOAD PUSH1 0xE0 SHR DUP1 PUSH4 0x3FA4F245 EQ PUSH1 0x2D JUMPI JUMPDEST PUSH1 0x0 DUP1 REVERT JUMPDEST PUSH1 0x33 PUSH1 0x45 JUMP JUMPDEST PUSH1 0x40 DUP1 MLOAD SWAP2 DUP3 MSTORE MLOAD SWAP1 DUP2 SWAP1 SUB PUSH1 0x20 ADD SWAP1 RETURN JUMPDEST PUSH1 0x0 SLOAD DUP2 JUMP INVALID LOG2 PUSH5 0x6970667358 0x22 SLT KECCAK256 0x22 0xFB PUSH14 0x1D442C0C05C907DDA0CD3B16D852 CALLDATASIZE DUP13 XOR SWAP16 0xDF 0xAA PUSH12 0x1E58E6F9367AF41964736F6C PUSH4 0x4300060C STOP CALLER ",
+       "sourceMap": "596:48:0:-:0;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;617:24;;;:::i;:::-;;;;;;;;;;;;;;;;;;;;:::o"
+      }
+     },
+     "metadata": "{\"compiler\":{\"version\":\"0.6.12+commit.27d51765\"},\"language\":\"Solidity\",\"output\":{\"abi\":[{\"inputs\":[],\"name\":\"value\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"\",\"type\":\"uint256\"}],\"stateMutability\":\"view\",\"type\":\"function\"}],\"devdoc\":{\"kind\":\"dev\",\"methods\":{},\"version\":1},\"userdoc\":{\"kind\":\"user\",\"methods\":{},\"version\":1}},\"settings\":{\"compilationTarget\":{\"src/Vault.sol\":\"Child\"},\"evmVersion\":\"istanbul\",\"libraries\":{},\"metadata\":{\"bytecodeHash\":\"ipfs\"},\"optimizer\":{\"enabled\":true,\"runs\":200},\"remappings\":[]},\"sources\":{\"src/Vault.sol\":{\"keccak256\":\"0x5b3a4a488637adb94aaa4cfa9bdfe0fbfb252a182e5565a7ee236f777c5bd7fc\",\"license\":\"MIT\",\"urls\":[\"bzz-raw://d1c3d3fc518179cba659f9f154c67c350d53e09cc93c0b19b5f99435a797c3c1\",\"dweb:/ipfs/QmZw88muLbnpMvuzkAhnBo4dGhgyh4JAirSC6CVYehw6DC\"]}},\"version\":1}"
+    },
+    "Doubler": {
+     "evm": {
+      "deployedBytecode": {
+       "immutableReferences": {},
+       "linkReferences": {},
+       "object": "730000000000000000000000000000000000000000301460806040526004361060335760003560e01c8063eee97206146038575b600080fd5b605260048036036020811015604c57600080fd5b50356064565b60408051918252519081900360200190f35b6002029056fea2646970667358221220d9cf13d8aa38f5b4fae850e6397c5e090087ef9caf64dc8de8f0248aa4cc26ff64736f6c634300060c0033",
+       "opcodes": "PUSH20 0x0 ADDRESS EQ PUSH1 0x80 PUSH1 0x40 MSTORE PUSH1 0x4 CALLDATASIZE LT PUSH1 0x33 JUMPI PUSH1 0x0 CALLDATALOAD PUSH1 0xE0 SHR DUP1 PUSH4 0xEEE97206 EQ PUSH1 0x38 JUMPI JUMPDEST PUSH1 0x0 DUP1 REVERT JUMPDEST PUSH1 0x52 PUSH1 0x4 DUP1 CALLDATASIZE SUB PUSH1 0x20 DUP2 LT ISZERO PUSH1 0x4C JUMPI PUSH1 0x0 DUP1 REVERT JUMPDEST POP CALLDATALOAD PUSH1 0x64 JUMP JUMPDEST PUSH1 0x40 DUP1 MLOAD SWAP2 DUP3 MSTORE MLOAD SWAP1 DUP2 SWAP1 SUB PUSH1 0x20 ADD SWAP1 RETURN JUMPDEST PUSH1 0x2 MUL SWAP1 JUMP INVALID LOG2 PUSH5 0x6970667358 0x22 SLT KECCAK256 0xD9 0xCF SGT 0xD8 0xAA CODESIZE CREATE2 0xB4 STATICCALL 0xE8 POP 0xE6 CODECOPY PUSH29 0x5E090087EF9CAF64DC8DE8F0248AA4CC26FF64736F6C634300060C0033 ",
+       "sourceMap": "58:112:0:-:0;;;;;;;;;;;;;;;;;;;;;;;;80:88;;;;;;;;;;;;;;;;-1:-1:-1;80:88:0;;:::i;:::-;;;;;;;;;;;;;;;;;160:1;156:5;;80:88::o"
+      }
+     },
+     "metadata": "{\"compiler\":{\"version\":\"0.6.12+commit.27d51765\"},\"language\":\"Solidity\",\"output\":{\"abi\":[{\"inputs\":[{\"internalType\":\"uint256\",\"name\":\"x\",\"type\":\"uint256\"}],\"name\":\"double\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"\",\"type\":\"uint256\"}],\"stateMutability\":\"pure\",\"type\":\"function\"}],\"devdoc\":{\"kind\":\"dev\",\"methods\":{},\"version\":1},\"userdoc\":{\"kind\":\"user\",\"methods\":{},\"version\":1}},\"settings\":{\"compilationTarget\":{\"src/Vault.sol\":\"Doubler\"},\"evmVersion\":\"istanbul\",\"libraries\":{},\"metadata\":{\"bytecodeHash\":\"ipfs\"},\"optimizer\":{\"enabled\":true,\"runs\":200},\"remappings\":[]},\"sources\":{\"src/Vault.sol\":{\"keccak256\":\"0x5b3a4a488637adb94aaa4cfa9bdfe0fbfb252a182e5565a7ee236f777c5bd7fc\",\"license\":\"MIT\",\"urls\":[\"bzz-raw://d1c3d3fc518179cba659f9f154c67c350d53e09cc93c0b19b5f99435a797c3c1\",\"dweb:/ipfs/QmZw88muLbnpMvuzkAhnBo4dGhgyh4JAirSC6CVYehw6DC\"]}},\"version\":1}"
+    },
+    "Factory": {
+     "evm": {
+      "deployedBytecode": {
+       "immutableReferences": {},
+       "linkReferences": {},
+       "object": "608060405234801561001057600080fd5b506004361061002b5760003560e01c8063c6dad08214610030575b600080fd5b610038610054565b604080516001600160a01b039092168252519081900360200190f35b600060405161006290610084565b604051809103906000f08015801561007e573d6000803e3d6000fd5b50905090565b60a4806100918339019056fe60806040526007600055348015601457600080fd5b506081806100236000396000f3fe6080604052348015600f57600080fd5b506004361060285760003560e01c80633fa4f24514602d575b600080fd5b60336045565b60408051918252519081900360200190f35b6000548156fea264697066735822122022fb6d1d442c0c05c907dda0cd3b16d852368c189fdfaa6b1e58e6f9367af41964736f6c634300060c0033a26469706673582212200142cbc531482f23813958a26e92d6c663b3916736a29d2845a956ca02b568c164736f6c634300060c0033",
+       "opcodes": "PUSH1 0x80 PUSH1 0x40 MSTORE CALLVALUE DUP1 ISZERO PUSH2 0x10 JUMPI PUSH1 0x0 DUP1 REVERT JUMPDEST POP PUSH1 0x4 CALLDATASIZE LT PUSH2 0x2B JUMPI PUSH1 0x0 CALLDATALOAD PUSH1 0xE0 SHR DUP1 PUSH4 0xC6DAD082 EQ PUSH2 0x30 JUMPI JUMPDEST PUSH1 0x0 DUP1 REVERT JUMPDEST PUSH2 0x38 PUSH2 0x54 JUMP JUMPDEST PUSH1 0x40 DUP1 MLOAD PUSH1 0x1 PUSH1 0x1 PUSH1 0xA0 SHL SUB SWAP1 SWAP3 AND DUP3 MSTORE MLOAD SWAP1 DUP2 SWAP1 SUB PUSH1 0x20 ADD SWAP1 RETURN JUMPDEST PUSH1 0x0 PUSH1 0x40 MLOAD PUSH2 0x62 SWAP1 PUSH2 0x84 JUMP JUMPDEST PUSH1 0x40 MLOAD DUP1 SWAP2 SUB SWAP1 PUSH1 0x0 CREATE DUP1 ISZERO DUP1 ISZERO PUSH2 0x7E JUMPI RETURNDATASIZE PUSH1 0x0 DUP1 RETURNDATACOPY RETURNDATASIZE PUSH1 0x0 REVERT JUMPDEST POP SWAP1 POP SWAP1 JUMP JUMPDEST PUSH1 0xA4 DUP1 PUSH2 0x91 DUP4 CODECOPY ADD SWAP1 JUMP INVALID PUSH1 0x80 PUSH1 0x40 MSTORE PUSH1 0x7 PUSH1 0x0 SSTORE CALLVALUE DUP1 ISZERO PUSH1 0x14 JUMPI PUSH1 0x0 DUP1 REVERT JUMPDEST POP PUSH1 0x81 DUP1 PUSH2 0x23 PUSH1 0x0 CODECOPY PUSH1 0x0 RETURN INVALID PUSH1 0x80 PUSH1 0x40 MSTORE CALLVALUE DUP1 ISZERO PUSH1 0xF JUMPI PUSH1 0x0 DUP1 REVERT JUMPDEST POP PUSH1 0x4 CALLDATASIZE LT PUSH1 0x28 JUMPI PUSH1 0x0 CALLDATALOAD PUSH1 0xE0 SHR DUP1 PUSH4 0x3FA4F245 EQ PUSH1 0x2D JUMPI JUMPDEST PUSH1 0x0 DUP1 REVERT JUMPDEST PUSH1 0x33 PUSH1 0x45 JUMP JUMPDEST PUSH1 0x40 DUP1 MLOAD SWAP2 DUP3 MSTORE MLOAD SWAP1 DUP2 SWAP1 SUB PUSH1 0x20 ADD SWAP1 RETURN JUMPDEST PUSH1 0x0 SLOAD DUP2 JUMP INVALID LOG2 PUSH5 0x6970667358 0x22 SLT KECCAK256 0x22 0xFB PUSH14 0x1D442C0C05C907DDA0CD3B16D852 CALLDATASIZE DUP13 XOR SWAP16 0xDF 0xAA PUSH12 0x1E58E6F9367AF41964736F6C PUSH4 0x4300060C STOP CALLER LOG2 PUSH5 0x6970667358 0x22 SLT KECCAK256 ADD TIMESTAMP 0xCB 0xC5 BALANCE 0x48 0x2F 0x23 DUP2 CODECOPY PC LOG2 PUSH15 0x92D6C663B3916736A29D2845A956CA MUL 0xB5 PUSH9 0xC164736F6C63430006 0xC STOP CALLER ",
+       "sourceMap": "646:112:0:-:0;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;669:87;;;:::i;:::-;;;;-1:-1:-1;;;;;669:87:0;;;;;;;;;;;;;;;703:7;737:11;;;;;:::i;:::-;;;;;;;;;;;;;;;;;;;;;;;;722:27;;669:87;:::o;-1:-1:-1:-;;;;;;;;:::o"
+      }
+     },
+     "metadata": "{\"compiler\":{\"version\":\"0.6.12+commit.27d51765\"},\"language\":\"Solidity\",\"output\":{\"abi\":[{\"inputs\":[],\"name\":\"make\",\"outputs\":[{\"internalType\":\"address\",\"name\":\"\",\"type\":\"address\"}],\"stateMutability\":\"nonpayable\",\"type\":\"function\"}],\"devdoc\":{\"kind\":\"dev\",\"methods\":{},\"version\":1},\"userdoc\":{\"kind\":\"user\",\"methods\":{},\"version\":1}},\"settings\":{\"compilationTarget\":{\"src/Vault.sol\":\"Factory\"},\"evmVersion\":\"istanbul\",\"libraries\":{},\"metadata\":{\"bytecodeHash\":\"ipfs\"},\"optimizer\":{\"enabled\":true,\"runs\":200},\"remappings\":[]},\"sources\":{\"src/Vault.sol\":{\"keccak256\":\"0x5b3a4a488637adb94aaa4cfa9bdfe0fbfb252a182e5565a7ee236f777c5bd7fc\",\"license\":\"MIT\",\"urls\":[\"bzz-raw://d1c3d3fc518179cba659f9f154c67c350d53e09cc93c0b19b5f99435a797c3c1\",\"dweb:/ipfs/QmZw88muLbnpMvuzkAhnBo4dGhgyh4JAirSC6CVYehw6DC\"]}},\"version\":1}"
+    },
+    "Vault": {
+     "evm": {
+      "deployedBytecode": {
+       "immutableReferences": {
+        "16": [
+         {
+          "length": 32,
+          "start": 213
+         },
+         {
+          "length": 32,
+          "start": 496
+         }
+        ],
+        "18": [
+         {
+          "length": 32,
+          "start": 255
+         },
+         {
+          "length": 32,
+          "start": 298
+         },
+         {
+          "length": 32,
+          "start": 362
+         }
+        ]
+       },
+       "linkReferences": {
+        "src/Vault.sol": {
+         "Doubler": [
+          {
+           "length": 20,
+           "start": 336
+          }
+         ]
+        }
+       },
+       "object": "608060405234801561001057600080fd5b506004361061004c5760003560e01c8063214296e814610051578063355274ea14610082578063425ece551461009c5780638da5cb5b146100a4575b600080fd5b61006e6004803603602081101561006757600080fd5b50356100c8565b604080519115158252519081900360200190f35b61008a610128565b60408051918252519081900360200190f35b61008a61014c565b6100ac6101ee565b604080516001600160a01b039092168252519081900360200190f35b6000336001600160a01b037f00000000000000000000000000000000000000000000000000000000000000001614801561012257507f00000000000000000000000000000000000000000000000000000000000000008211155b92915050565b7f000000000000000000000000000000000000000000000000000000000000000081565b600073__$90dab3cd72aaad03424c05f189132565c5$__63eee972067f00000000000000000000000000000000000000000000000000000000000000006040518263ffffffff1660e01b81526004018082815260200191505060206040518083038186803b1580156101bd57600080fd5b505af41580156101d1573d6000803e3d6000fd5b505050506040513d60208110156101e757600080fd5b5051905090565b7f00000000000000000000000000000000000000000000000000000000000000008156fea26469706673582212200f296cbaccacf6b157524074821e712751a1dbe7e8e61c485c053feb0b5b3c5864736f6c634300060c0033",
+       "opcodes": "PUSH1 0x80 PUSH1 0x40 MSTORE CALLVALUE DUP1 ISZERO PUSH2 0x10 JUMPI PUSH1 0x0 DUP1 REVERT JUMPDEST POP PUSH1 0x4 CALLDATASIZE LT PUSH2 0x4C JUMPI PUSH1 0x0 CALLDATALOAD PUSH1 0xE0 SHR DUP1 PUSH4 0x214296E8 EQ PUSH2 0x51 JUMPI DUP1 PUSH4 0x355274EA EQ PUSH2 0x82 JUMPI DUP1 PUSH4 0x425ECE55 EQ PUSH2 0x9C JUMPI DUP1 PUSH4 0x8DA5CB5B EQ PUSH2 0xA4 JUMPI JUMPDEST PUSH1 0x0 DUP1 REVERT JUMPDEST PUSH2 0x6E PUSH1 0x4 DUP1 CALLDATASIZE SUB PUSH1 0x20 DUP2 LT ISZERO PUSH2 0x67 JUMPI PUSH1 0x0 DUP1 REVERT JUMPDEST POP CALLDATALOAD PUSH2 0xC8 JUMP JUMPDEST PUSH1 0x40 DUP1 MLOAD SWAP2 ISZERO ISZERO DUP3 MSTORE MLOAD SWAP1 DUP2 SWAP1 SUB PUSH1 0x20 ADD SWAP1 RETURN JUMPDEST PUSH2 0x8A PUSH2 0x128 JUMP JUMPDEST PUSH1 0x40 DUP1 MLOAD SWAP2 DUP3 MSTORE MLOAD SWAP1 DUP2 SWAP1 SUB PUSH1 0x20 ADD SWAP1 RETURN JUMPDEST PUSH2 0x8A PUSH2 0x14C JUMP JUMPDEST PUSH2 0xAC PUSH2 0x1EE JUMP JUMPDEST PUSH1 0x40 DUP1 MLOAD PUSH1 0x1 PUSH1 0x1 PUSH1 0xA0 SHL SUB SWAP1 SWAP3 AND DUP3 MSTORE MLOAD SWAP1 DUP2 SWAP1 SUB PUSH1 0x20 ADD SWAP1 RETURN JUMPDEST PUSH1 0x0 CALLER PUSH1 0x1 PUSH1 0x1 PUSH1 0xA0 SHL SUB PUSH32 0x0 AND EQ DUP1 ISZERO PUSH2 0x122 JUMPI POP PUSH32 0x0 DUP3 GT ISZERO JUMPDEST SWAP3 SWAP2 POP POP JUMP JUMPDEST PUSH32 0x0 DUP2 JUMP JUMPDEST PUSH1 0x0 PUSH20 0x0 PUSH4 0xEEE97206 PUSH32 0x0 PUSH1 0x40 MLOAD DUP3 PUSH4 0xFFFFFFFF AND PUSH1 0xE0 SHL DUP2 MSTORE PUSH1 0x4 ADD DUP1 DUP3 DUP2 MSTORE PUSH1 0x20 ADD SWAP2 POP POP PUSH1 0x20 PUSH1 0x40 MLOAD DUP1 DUP4 SUB DUP2 DUP7 DUP1 EXTCODESIZE ISZERO DUP1 ISZERO PUSH2 0x1BD JUMPI PUSH1 0x0 DUP1 REVERT JUMPDEST POP GAS DELEGATECALL ISZERO DUP1 ISZERO PUSH2 0x1D1 JUMPI RETURNDATASIZE PUSH1 0x0 DUP1 RETURNDATACOPY RETURNDATASIZE PUSH1 0x0 REVERT JUMPDEST POP POP POP POP PUSH1 0x40 MLOAD RETURNDATASIZE PUSH1 0x20 DUP2 LT ISZERO PUSH2 0x1E7 JUMPI PUSH1 0x0 DUP1 REVERT JUMPDEST POP MLOAD SWAP1 POP SWAP1 JUMP JUMPDEST PUSH32 0x0 DUP2 JUMP INVALID LOG2 PUSH5 0x6970667358 0x22 SLT KECCAK256 0xF 0x29 PUSH13 0xBACCACF6B157524074821E7127 MLOAD LOG1 0xDB 0xE7 0xE8 0xE6 SHR 0x48 0x5C SDIV EXTCODEHASH 0xEB SIGNEXTEND JUMPDEST EXTCODECOPY PC PUSH5 0x736F6C6343 STOP MOD 0xC STOP CALLER ",
+       "sourceMap": "172:422:0:-:0;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;470:122;;;;;;;;;;;;;;;;-1:-1:-1;470:122:0;;:::i;:::-;;;;;;;;;;;;;;;;;;229:28;;;:::i;:::-;;;;;;;;;;;;;;;;370:94;;;:::i;193:30::-;;;:::i;:::-;;;;-1:-1:-1;;;;;193:30:0;;;;;;;;;;;;;;470:122;526:4;549:10;-1:-1:-1;;;;;563:5:0;549:19;;:36;;;;;582:3;572:6;:13;;549:36;542:43;470:122;-1:-1:-1;;470:122:0:o;229:28::-;;;:::o;370:94::-;412:7;438;:14;453:3;438:19;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;-1:-1:-1;438:19:0;;-1:-1:-1;370:94:0;:::o;193:30::-;;;:::o"
+      }
+     },
+     "metadata": "{\"compiler\":{\"version\":\"0.6.12+commit.27d51765\"},\"language\":\"Solidity\",\"output\":{\"abi\":[{\"inputs\":[{\"internalType\":\"address\",\"name\":\"owner_\",\"type\":\"address\"},{\"internalType\":\"uint256\",\"name\":\"cap_\",\"type\":\"uint256\"}],\"stateMutability\":\"nonpayable\",\"type\":\"constructor\"},{\"inputs\":[{\"internalType\":\"uint256\",\"name\":\"amount\",\"type\":\"uint256\"}],\"name\":\"allowed\",\"outputs\":[{\"internalType\":\"bool\",\"name\":\"\",\"type\":\"bool\"}],\"stateMutability\":\"view\",\"type\":\"function\"},{\"inputs\":[],\"name\":\"cap\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"\",\"type\":\"uint256\"}],\"stateMutability\":\"view\",\"type\":\"function\"},{\"inputs\":[],\"name\":\"doubled\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"\",\"type\":\"uint256\"}],\"stateMutability\":\"view\",\"type\":\"function\"},{\"inputs\":[],\"name\":\"owner\",\"outputs\":[{\"internalType\":\"address\",\"name\":\"\",\"type\":\"address\"}],\"stateMutability\":\"view\",\"type\":\"function\"}],\"devdoc\":{\"kind\":\"dev\",\"methods\":{},\"version\":1},\"userdoc\":{\"kind\":\"user\",\"methods\":{},\"version\":1}},\"settings\":{\"compilationTarget\":{\"src/Vault.sol\":\"Vault\"},\"evmVersion\":\"istanbul\",\"libraries\":{},\"metadata\":{\"bytecodeHash\":\"ipfs\"},\"optimizer\":{\"enabled\":true,\"runs\":200},\"remappings\":[]},\"sources\":{\"src/Vault.sol\":{\"keccak256\":\"0x5b3a4a488637adb94aaa4cfa9bdfe0fbfb252a182e5565a7ee236f777c5bd7fc\",\"license\":\"MIT\",\"urls\":[\"bzz-raw://d1c3d3fc518179cba659f9f154c67c350d53e09cc93c0b19b5f99435a797c3c1\",\"dweb:/ipfs/QmZw88muLbnpMvuzkAhnBo4dGhgyh4JAirSC6CVYehw6DC\"]}},\"version\":1}"
+    }
+   }
+  },
+  "sources": {
+   "src/Vault.sol": {
+    "id": 0
+   }
+  }
+ },
+ "other_comment_factory": "608060405234801561001057600080fd5b506004361061002b5760003560e01c8063c6dad08214610030575b600080fd5b610038610054565b604080516001600160a01b039092168252519081900360200190f35b600060405161006290610084565b604051809103906000f08015801561007e573d6000803e3d6000fd5b50905090565b60a4806100918339019056fe60806040526007600055348015601457600080fd5b506081806100236000396000f3fe6080604052348015600f57600080fd5b506004361060285760003560e01c80633fa4f24514602d575b600080fd5b60336045565b60408051918252519081900360200190f35b6000548156fea264697066735822122081d309869cae95a69af13a567aff6e1fb7b9c8f8b322a6e35fa89527d89c81db64736f6c634300060c0033a2646970667358221220327450bc5a6900c15c3701c6d209418c22a54725ebe1c765c13d7c95b47472c664736f6c634300060c0033"
+}

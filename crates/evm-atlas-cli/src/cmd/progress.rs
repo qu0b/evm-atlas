@@ -1,9 +1,13 @@
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
+use evm_store::dataset::write_json_atomic;
 use evm_store::progress::{ProgressReport, render_progress_summary, rollup_segments};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
+
+/// Largest report that is read from a URL. Real ones stay below 1 MB.
+const MAX_REPORT_BYTES: u64 = 16 << 20;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -114,11 +118,18 @@ fn run_show(args: ShowArgs) -> Result<()> {
             .with_context(|| format!("failed to fetch {url}"))?
             .error_for_status()
             .with_context(|| format!("HTTP error fetching {url}"))?;
-        resp.json::<ProgressReport>()
+        let mut raw = Vec::new();
+        resp.take(MAX_REPORT_BYTES + 1)
+            .read_to_end(&mut raw)
+            .with_context(|| format!("failed to read {url}"))?;
+        if raw.len() as u64 > MAX_REPORT_BYTES {
+            bail!("the report at {url} is larger than {MAX_REPORT_BYTES} bytes");
+        }
+        serde_json::from_slice(&raw)
             .with_context(|| format!("invalid ProgressReport JSON from {url}"))?
     } else {
         let db_path = args.db.unwrap_or_else(|| PathBuf::from("data/atlas.db"));
-        let store = AtlasStore::open(&db_path)?;
+        let store = AtlasStore::open_existing(&db_path)?;
         store.progress_report()?
     };
 
@@ -128,19 +139,6 @@ fn run_show(args: ShowArgs) -> Result<()> {
         render_progress_summary(&report)
     };
     write_stdout_ignore_broken_pipe(&output)
-}
-
-fn write_json_atomic<T: serde::Serialize>(path: &PathBuf, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let body = format!("{}\n", serde_json::to_string_pretty(value)?);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, body).with_context(|| format!("failed to write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))?;
-    Ok(())
 }
 
 fn write_stdout_ignore_broken_pipe(output: &str) -> Result<()> {

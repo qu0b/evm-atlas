@@ -14,7 +14,7 @@ pub struct Args {
 
 pub fn run(args: Args) -> Result<()> {
     let selector = normalize_selector(&args.selector)?;
-    let store = AtlasStore::open(&args.db)?;
+    let store = AtlasStore::open_existing_or_empty(&args.db)?;
     let rows = store.find_by_selector(&selector, args.limit)?;
     for (ch, addr) in rows {
         println!("{ch}\t{addr}");

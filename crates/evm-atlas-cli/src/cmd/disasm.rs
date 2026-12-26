@@ -35,17 +35,15 @@ pub fn run(args: Args) -> Result<()> {
     let bytes = if let Some(bc) = args.bytecode {
         load_bytecode_arg(&bc)?
     } else {
-        let store = AtlasStore::open(&args.db)?;
+        let store = AtlasStore::open_existing(&args.db)?;
         if let Some(addr) = args.address {
             store
-                .get_by_address(&addr)?
+                .bytecode_by_address(&addr)?
                 .with_context(|| format!("contract not found in store for address {addr}"))?
-                .raw_bytecode
         } else if let Some(ch) = args.codehash {
             store
-                .get_by_codehash(&ch)?
+                .bytecode_by_codehash(&ch)?
                 .with_context(|| format!("contract not found in store for codehash {ch}"))?
-                .raw_bytecode
         } else {
             bail!("provide bytecode, --address, or --codehash");
         }

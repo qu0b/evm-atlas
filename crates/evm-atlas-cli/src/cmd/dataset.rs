@@ -5,7 +5,9 @@ use evm_store::dataset::{
     promote_staging, verify_segment_file,
 };
 use evm_store::progress::{SegmentKind, render_progress_summary};
+use evm_store::verify::Compilers;
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -97,9 +99,22 @@ pub struct PromoteArgs {
     /// Optional local SQLite DB used to look up target runtime bytecode for staged SubmissionBundles.
     #[arg(long)]
     pub db: Option<PathBuf>,
-    /// Optional solc binary path for live deterministic recompilation of staged SubmissionBundles.
+    /// solc binary, or directory with one per version (as kept by solc-select or svm), used to
+    /// recompile staged Solidity bundles. Without it they are rejected.
     #[arg(long)]
     pub solc: Option<PathBuf>,
+    /// Same as --solc for Vyper bundles (directory as kept by vvm, or with v<version>/vyper files).
+    #[arg(long)]
+    pub vyper: Option<PathBuf>,
+    /// How many bundles to compile at once. Each compiler process can take up to 4 GiB of memory,
+    /// although most need far less. The result does not depend on this number.
+    #[arg(long, default_value = "1")]
+    pub jobs: NonZeroUsize,
+    /// Reject staged indexed and sourcify-refs segments that contain a row which --db does not
+    /// confirm: other code, a later block, or no Sourcify match. Without this, any contributor can
+    /// state that a contract is verified. Segments that are already promoted are not checked again.
+    #[arg(long, requires = "db", default_value_t = false)]
+    pub confirm_refs: bool,
     #[arg(long, default_value_t = 1)]
     pub chain_id: u64,
     #[arg(long, default_value_t = false)]
@@ -109,7 +124,7 @@ pub struct PromoteArgs {
 pub fn run(args: Args) -> Result<()> {
     match args.action {
         DatasetAction::ExportIndexed(a) => {
-            let store = AtlasStore::open(&a.db)?;
+            let store = AtlasStore::open_existing(&a.db)?;
             let entry = export_indexed_segment(
                 &store,
                 &a.out,
@@ -135,7 +150,7 @@ pub fn run(args: Args) -> Result<()> {
             write_stdout_ignore_broken_pipe(&out)
         }
         DatasetAction::ExportSourcifyRefs(a) => {
-            let store = AtlasStore::open(&a.db)?;
+            let store = AtlasStore::open_existing(&a.db)?;
             let entry = export_sourcify_refs_segment(&store, &a.out, a.chain_id)?;
             let out = if a.json {
                 format!("{}\n", serde_json::to_string_pretty(&entry)?)
@@ -174,7 +189,12 @@ pub fn run(args: Args) -> Result<()> {
                 segments_dir: a.segments,
                 index_dir: a.index,
                 db_path: a.db,
-                solc_bin: a.solc,
+                compilers: Compilers {
+                    solc: a.solc,
+                    vyper: a.vyper,
+                },
+                jobs: a.jobs,
+                confirm_refs: a.confirm_refs,
                 chain_id: a.chain_id,
             })?;
             let out = if a.json {
