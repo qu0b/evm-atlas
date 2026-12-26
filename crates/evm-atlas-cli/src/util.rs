@@ -225,15 +225,6 @@ mod tests {
     }
 
     #[test]
-    fn printable_text_keeps_lines_and_loses_control_characters() {
-        assert_eq!(printable("a\n\tb é 0x1f"), "a\n\tb é 0x1f");
-        assert_eq!(
-            printable("\u{1b}[2J\r\u{7}\u{7f}\u{9b}\0"),
-            "\u{fffd}[2J\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}"
-        );
-    }
-
-    #[test]
     fn without_credentials_keeps_what_finds_the_file() {
         for (url, shown) in [
             ("https://a.org/x/p.json", "https://a.org/x/p.json"),
@@ -308,5 +299,14 @@ mod tests {
                 "input {bad:?} produced unexpected error: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn printable_text_keeps_lines_and_loses_control_characters() {
+        assert_eq!(printable("a\n\tb é 0x1f"), "a\n\tb é 0x1f");
+        assert_eq!(
+            printable("\u{1b}[2J\r\u{7}\u{7f}\u{9b}\0"),
+            "\u{fffd}[2J\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}"
+        );
     }
 }
