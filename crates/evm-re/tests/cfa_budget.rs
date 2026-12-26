@@ -287,7 +287,8 @@ fn the_code_is_not_searched_once_per_function() {
         assert_eq!(report.dispatch.functions.len(), 200);
         time
     });
-    assert!(hashes < 4 * adds, "{hashes:?} and {adds:?}");
+    // One search takes about three times as long as everything else here, and 200 of them 180 times.
+    assert!(hashes < 20 * adds, "{hashes:?} and {adds:?}");
 }
 
 /// Stores a text of `len` bytes in slot 0x2a, behind branches that take more states than the dispatcher run
