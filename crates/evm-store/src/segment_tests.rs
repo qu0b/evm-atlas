@@ -313,6 +313,83 @@ fn damaged_files_are_errors_and_never_a_panic() {
     assert!(verify(&dir.0.join("missing.ndjson")).is_err());
 }
 
+/// Every bit of a file with this content, flipped one at a time: how many variants are accepted.
+fn accepted_with_a_flipped_bit(path: &Path, content: &[u8]) -> usize {
+    let mut damaged = content.to_vec();
+    (0..content.len() * 8)
+        .filter(|bit| {
+            damaged[bit / 8] ^= 1 << (bit % 8);
+            fs::write(path, &damaged).unwrap();
+            damaged[bit / 8] ^= 1 << (bit % 8);
+            verify(path).is_ok()
+        })
+        .count()
+}
+
+#[test]
+fn a_file_named_after_its_hash_is_only_read_with_that_content() {
+    let dir = TempDir::new("named");
+    let plain = ndjson(3);
+    let packed = zstd(&plain);
+    for (content, extension) in [
+        (&plain, "ndjson"),
+        (&plain, "jsonl"),
+        (&packed, "ndjson.zst"),
+    ] {
+        // Rows and frames have no checksum, so only the name shows the damage.
+        let other_name = dir.0.join(format!("batch.{extension}"));
+        assert!(accepted_with_a_flipped_bit(&other_name, content) > content.len());
+        let named = dir.0.join(format!("{}.{extension}", sha256_hex(content)));
+        assert_eq!(accepted_with_a_flipped_bit(&named, content), 0);
+        fs::write(&named, content).unwrap();
+        assert_eq!(verify(&named).unwrap().sha256, sha256_hex(content));
+    }
+
+    // All rows are valid, but one is missing, or somebody added one.
+    for rows in [2, 4] {
+        let name = format!("{}.ndjson", sha256_hex(&plain));
+        let err = verify(&dir.file(&name, &ndjson(rows))).unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("is damaged") && err.contains(&name), "{err}");
+    }
+
+    // These do not state a digest.
+    let digest = sha256_hex(b"something else");
+    for name in [
+        &digest[1..],
+        &format!("{digest}0"),
+        &digest.replace(|c: char| c.is_ascii_digit(), "g"),
+        &format!("batch-{digest}"),
+    ] {
+        verify(&dir.file(&format!("{name}.ndjson"), &plain)).unwrap();
+    }
+}
+
+/// An upload that ends between two rows, or a mirror with a damaged file.
+#[test]
+fn promotion_and_rollup_refuse_a_file_with_the_hash_of_another() {
+    let (staging, dest) = (TempDir::new("hash_staging"), TempDir::new("hash_dest"));
+    let name = format!("{}.ndjson", sha256_hex(&ndjson(5)));
+    let promote = |rows| {
+        let staged = staging.file(&name, &ndjson(rows));
+        promote_segment(&staging.0, &staged, SegmentKind::Indexed, &dest.0, |_| {
+            Ok(())
+        })
+        .unwrap()
+    };
+    assert!(promote(4).unwrap_err().to_string().contains("is damaged"));
+    assert!(dest.names().is_empty());
+    let entry = promote(5).unwrap();
+
+    let rollup = || rollup_segments(std::slice::from_ref(&dest.0), &[], &[], 1);
+    assert_eq!(rollup().unwrap().0.totals.total_addresses, 5);
+    fs::write(&entry.path, zstd(&ndjson(4))).unwrap();
+    assert!(rollup().unwrap_err().to_string().contains("is damaged"));
+    // Staging it again repairs it.
+    promote(5).unwrap();
+    assert_eq!(rollup().unwrap().0.totals.total_addresses, 5);
+}
+
 #[test]
 fn rows_and_expansion_are_limited() {
     let dir = TempDir::new("limits");

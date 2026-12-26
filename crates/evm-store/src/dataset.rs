@@ -10,10 +10,12 @@ use crate::progress::{
     SegmentManifestEntry, SourcifyRef, VerifiedSubmissionRecord, rollup_segments,
 };
 use crate::segment::{
-    NO_ADDRESS, Row, TempFile, collect_segment_files, parent_dir, promote_segment, read_segment,
-    write_segment,
+    Codehash, NO_ADDRESS, Row, TempFile, check_name, collect_segment_files, parent_dir,
+    promote_segment, read_segment, write_segment,
 };
-use crate::verify::{Compilers, VerificationTier, shorten, verify_submission_with_compiler};
+use crate::verify::{
+    Compilers, VerificationTier, sha256_hex, shorten, verify_submission_with_compiler,
+};
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
 use anyhow::{Context, Result, bail};
 use bundles::{BundleQueue, Promoted, kept_path};
@@ -407,6 +409,18 @@ fn is_proven(tier: VerificationTier) -> bool {
     tier.rank() >= VerificationTier::BytecodeExecMatch.rank()
 }
 
+/// Whether a published bundle is there. One that is damaged is an error: nobody would notice it
+/// otherwise, and staging the same bundle again would be skipped as a duplicate.
+fn is_kept(path: &Path) -> Result<bool> {
+    match fs::read(path) {
+        Ok(json) => check_name(path, &sha256_hex(&json))
+            .context("restore this bundle, or delete it and stage it again")
+            .map(|()| true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
 fn load_existing_submissions(
     sourcify_dir: &Path,
     submissions_dir: &Path,
@@ -415,40 +429,42 @@ fn load_existing_submissions(
 ) -> Result<Promoted> {
     let mut tiers = BTreeMap::new();
     let mut proven_artifacts = BTreeSet::new();
+    let mut records = Vec::new();
+    let mut see = |codehash: Codehash, tier: VerificationTier| {
+        let best = tiers
+            .entry(format!("0x{}", hex::encode(codehash)))
+            .or_insert(tier);
+        if tier.rank() > best.rank() {
+            *best = tier;
+        }
+    };
     for (dir, kind) in [
         (sourcify_dir, SegmentKind::SourcifyRefs),
         (submissions_dir, SegmentKind::Submissions),
     ] {
         for path in collect_segment_files(&[dir.to_path_buf()])? {
-            read_segment(&path, kind, |row| {
-                let (codehash, tier) = match row {
-                    Row::Sourcify {
-                        chain_id: chain,
-                        codehash,
-                        ..
-                    } if chain == chain_id => (codehash, VerificationTier::SourcifyRef),
-                    Row::Submission { codehash, record } => {
-                        let Some(artifact) = record.artifact_sha256 else {
-                            return;
-                        };
-                        if !kept_path(bundles_dir, &artifact).is_file() {
-                            return;
-                        }
-                        if is_proven(record.tier) {
-                            proven_artifacts.insert(artifact);
-                        }
-                        (codehash, record.tier)
-                    }
-                    _ => return,
-                };
-                let best = tiers
-                    .entry(format!("0x{}", hex::encode(codehash)))
-                    .or_insert(tier);
-                if tier.rank() > best.rank() {
-                    *best = tier;
+            read_segment(&path, kind, |row| match row {
+                Row::Sourcify {
+                    chain_id: chain,
+                    codehash,
+                    ..
+                } if chain == chain_id => see(codehash, VerificationTier::SourcifyRef),
+                Row::Submission { codehash, record } => {
+                    let artifact = record.artifact_sha256;
+                    records.extend(artifact.map(|artifact| (codehash, record.tier, artifact)));
                 }
+                _ => {}
             })?;
         }
+    }
+    for (codehash, tier, artifact) in records {
+        if !is_kept(&kept_path(bundles_dir, &artifact))? {
+            continue;
+        }
+        if is_proven(tier) {
+            proven_artifacts.insert(artifact);
+        }
+        see(codehash, tier);
     }
     Ok(Promoted {
         tiers,
