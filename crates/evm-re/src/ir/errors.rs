@@ -17,7 +17,8 @@
 //! Unknown addresses may alias, so an unresolved write in between drops the candidate. Two facts
 //! about compiler output are assumed instead of proven: `mload(0x40)` is a heap pointer at or above
 //! `0x80` in a contract that stores the start of a heap there, and advancing a pointer by an unknown length
-//! does not wrap around.
+//! does not wrap around. The length may have been computed as a negative number, though: `index - 32` is at least -32,
+//! and nothing is known about `0 - index` and `not(index)`, which move a pointer back.
 
 use crate::cfa::{ContractFacts, EntryState, Word, fold_binary, fold_unary, returns_data};
 use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
@@ -66,12 +67,12 @@ struct Choice {
     words: [Word; 2],
 }
 
-/// An unknown word, bounded from below by `symbol >= root + floor` and `symbol >= min`.
+/// An unknown word, bounded from below by `symbol >= root + floor` and `symbol >= min`, both as signed numbers.
 #[derive(Clone, Copy)]
 struct Symbol {
     root: usize,
     floor: i64,
-    min: u64,
+    min: i64,
     kind: Kind,
 }
 
@@ -400,7 +401,10 @@ impl<'a> Tracer<'a> {
                 };
                 for _ in 0..insn.opcode.outputs {
                     let value = folded.or_else(|| self.comparison(op));
-                    let value = value.unwrap_or_else(|| self.fresh());
+                    let value = value.unwrap_or_else(|| match op {
+                        0x19 => self.negative(),
+                        _ => self.fresh(),
+                    });
                     path.push(value);
                 }
             }
@@ -409,7 +413,8 @@ impl<'a> Tracer<'a> {
     }
 
     fn record_revert(&mut self, path: &Path, at: Val, len: Val) {
-        if self.min(len) < 4 {
+        // Nobody can pay for the memory of a longer one.
+        if !(4..=MAX_OFFSET).contains(&self.min(len)) {
             return;
         }
         let stored = self.lookup(path, at, 4);
@@ -524,11 +529,16 @@ impl<'a> Tracer<'a> {
         self.root(Kind::Word, 0)
     }
 
-    fn root(&mut self, kind: Kind, min: u64) -> Val {
+    /// What a negation leaves of an unknown word.
+    fn negative(&mut self) -> Val {
+        self.root(Kind::Word, i64::MIN)
+    }
+
+    fn root(&mut self, kind: Kind, min: i64) -> Val {
         self.symbol(self.symbols.len(), 0, min, kind)
     }
 
-    fn symbol(&mut self, root: usize, floor: i64, min: u64, kind: Kind) -> Val {
+    fn symbol(&mut self, root: usize, floor: i64, min: i64, kind: Kind) -> Val {
         self.symbols.push(Symbol {
             root,
             floor,
@@ -554,14 +564,18 @@ impl<'a> Tracer<'a> {
         path.stack.pop().unwrap_or_else(|| self.fresh())
     }
 
-    /// Lower bound of an unsigned word.
-    fn min(&self, v: Val) -> u64 {
+    /// Lower bound of a word as a signed number.
+    fn min(&self, v: Val) -> i64 {
+        let of_word = |word: &Word| {
+            let beyond = if word[0] < 0x80 { i64::MAX } else { i64::MIN };
+            as_offset(word).unwrap_or(beyond)
+        };
         match v {
-            Val::Const(_) => as_u64(&v).unwrap_or(u64::MAX),
-            Val::Sym { id, off } => self.symbols[id].min.saturating_add_signed(off),
+            Val::Const(word) => of_word(&word),
+            Val::Sym { id, off } => self.symbols[id].min.saturating_add(off),
             Val::Choice(i) => {
-                let words = self.choices[i].words.map(|w| as_u64(&Val::Const(w)));
-                words[0].min(words[1]).unwrap_or(0)
+                let [a, b] = &self.choices[i].words;
+                of_word(a).min(of_word(b))
             }
         }
     }
@@ -590,8 +604,8 @@ impl<'a> Tracer<'a> {
                     Ordering::Equal => return self.root(Kind::Word, min),
                 };
                 let (root, floor) = self.floor(id, off);
-                let advance = i64::try_from(self.min(index)).unwrap_or(MAX_OFFSET);
-                self.symbol(root, floor.saturating_add(advance), min, kind_x.max(kind_y))
+                let floor = floor.saturating_add(self.min(index));
+                self.symbol(root, floor, min, kind_x.max(kind_y))
             }
             _ => self.fresh(),
         }
@@ -605,15 +619,15 @@ impl<'a> Tracer<'a> {
             (Val::Sym { id, off }, Val::Const(c)) => self.shift(id, off, as_offset(&c).map(|c| -c)),
             (Val::Sym { id: x, off: dx }, Val::Sym { id: y, off: dy }) => {
                 let (root, floor) = self.floor(x, dx);
-                let least = |len: i64| u64::try_from(len).unwrap_or(0);
                 if x == y && dx >= dy {
-                    constant(least(dx - dy))
+                    constant(dx.abs_diff(dy))
                 } else if root == y {
-                    self.root(Kind::Word, least(floor.saturating_sub(dy)))
+                    self.root(Kind::Word, floor.saturating_sub(dy))
                 } else {
                     self.fresh()
                 }
             }
+            (Val::Const(word), _) if word == [0; 32] => self.negative(),
             _ => self.fresh(),
         }
     }

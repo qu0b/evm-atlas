@@ -18,6 +18,7 @@ const ADD: u8 = 0x01;
 const SUB: u8 = 0x03;
 const LT: u8 = 0x10;
 const AND: u8 = 0x16;
+const NOT: u8 = 0x19;
 const SHL: u8 = 0x1b;
 const CALLDATALOAD: u8 = 0x35;
 const CALLDATACOPY: u8 = 0x37;
@@ -39,6 +40,14 @@ enum Word {
     Anywhere,
     /// Less than 256.
     Small,
+    /// Between -256 and 255, so a pointer plus this may be in front of the pointer.
+    Signed,
+}
+
+impl Word {
+    fn is_address(self) -> bool {
+        matches!(self, Self::Heap | Self::Anywhere)
+    }
 }
 
 #[derive(Default)]
@@ -78,7 +87,7 @@ impl Program {
     /// Push an address: a literal, or a copy of a pointer plus a constant.
     fn address(&mut self, rng: &mut Rng, extra: usize) {
         let offset = rng.pick(&[0, 0, 0, 1, 4, 0x1c, 0x1f, 0x20, 0x21, 0x24, 0x40, -4, -0x20]);
-        match self.find(rng, |w| w != Word::Small) {
+        match self.find(rng, Word::is_address) {
             Some(at) if rng.below(5) > 0 => {
                 self.copy(at, extra);
                 if offset != 0 {
@@ -109,9 +118,28 @@ impl Program {
         }
     }
 
+    /// Push `index - 32`, `0 - index`, or `not(index)` for an unknown byte.
+    fn signed(&mut self, rng: &mut Rng) {
+        self.push(32 * rng.below(4) as i64);
+        self.ops(&[CALLDATALOAD]);
+        self.push(0xff);
+        self.ops(&[AND]);
+        match rng.below(3) {
+            0 => {
+                self.push(-rng.pick(&[4, 0x20, 0x40]));
+                self.ops(&[ADD]);
+            }
+            1 => {
+                self.push(0);
+                self.ops(&[SUB]);
+            }
+            _ => self.ops(&[NOT]),
+        }
+    }
+
     fn statement(&mut self, rng: &mut Rng) {
         let may_grow = self.stack.len() < 10;
-        match rng.below(17) {
+        match rng.below(24) {
             0..=6 => {
                 self.value(rng, 0);
                 self.address(rng, 1);
@@ -183,6 +211,21 @@ impl Program {
                     None => self.stack.push(Word::Small),
                 }
             }
+            17 | 18 if may_grow => {
+                self.signed(rng);
+                self.stack.push(Word::Signed);
+            }
+            19..=23 if may_grow => {
+                // A pointer that was moved by it, which may be in front of the heap now.
+                let heap = self.find(rng, |w| w == Word::Heap);
+                let by = self.find(rng, |w| w == Word::Signed);
+                if let (Some(heap), Some(by)) = (heap, by) {
+                    self.copy(heap, 0);
+                    self.copy(by, 1);
+                    self.ops(&[ADD]);
+                    self.stack.push(Word::Anywhere);
+                }
+            }
             _ => {}
         }
     }
@@ -190,7 +233,7 @@ impl Program {
     /// Store an error, do something else, and `revert(address, len)` with a constant length or the distance to another
     /// pointer. The address is a pointer or a literal, and sometimes not the one of the error.
     fn finish(mut self, rng: &mut Rng) -> (Vec<u8>, bool) {
-        let start = self.find(rng, |w| w != Word::Small);
+        let start = self.find(rng, Word::is_address);
         let start = start.filter(|_| rng.below(5) > 0);
         let literal = rng.pick(&[0, 4, 0x20, 0x60, 0x80]);
         let push_start = |program: &mut Self| match start {
@@ -201,10 +244,18 @@ impl Program {
         self.ops(&[0; 28]);
         push_start(&mut self);
         self.ops(&[MSTORE]);
+        if let (Some(start), 0) = (start, rng.below(4)) {
+            // Behind the error, unless the index is negative.
+            self.value(rng, 0);
+            self.signed(rng);
+            self.copy(start, 2);
+            self.push(rng.pick(&[4, 0x20, 0x24, 0x40]));
+            self.ops(&[ADD, ADD, MSTORE]);
+        }
         for _ in 0..rng.below(5) {
             self.statement(rng);
         }
-        let end = self.find(rng, |w| w != Word::Small);
+        let end = self.find(rng, Word::is_address);
         match (start, end) {
             (Some(start), Some(end)) if rng.below(3) == 0 => {
                 self.copy(start, 0);
