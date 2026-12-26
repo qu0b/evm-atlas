@@ -613,6 +613,64 @@ mod tests {
         assert!(zeros(MAX_BYTECODE_LEN + 1).is_err());
     }
 
+    /// Other programs write to a catalog as well, so the schema has to refuse what makes no sense.
+    #[test]
+    fn the_schema_keeps_the_tables_consistent() {
+        let mut store = AtlasStore::open_in_memory().unwrap();
+        let mut add = |code| {
+            let code = [0x60, code, 0x00];
+            store
+                .upsert_bytecode(&code, None, None, "", None)
+                .unwrap()
+                .codehash
+        };
+        let (one, two) = (add(1), add(2));
+        let conn = &store.conn;
+        // A row for each table, its key, and the same with another last part of the key.
+        let inserts = [
+            "INSERT INTO selectors VALUES (?1, ?2, 0, 'view', 0)",
+            "INSERT INTO events VALUES (?1, ?2, 1)",
+            "INSERT INTO decompilations (codehash, pass_name, model, source_code) VALUES (?1, 'p', ?2, '')",
+        ];
+        for sql in inserts {
+            conn.execute(sql, [&one, "a"]).unwrap();
+            conn.execute(sql, [&one, "b"]).unwrap();
+            conn.execute(sql, [&two, "a"]).unwrap();
+            conn.execute(sql, [&one, "a"]).expect_err(sql);
+            conn.execute(sql, ["0x00", "a"]).expect_err(sql);
+        }
+        let truth = "INSERT INTO verified_ground_truth (codehash, source_provider, abi_json) VALUES (?1, 'sourcify', '[]')";
+        conn.execute(truth, [&one]).unwrap();
+        conn.execute(truth, [&one]).unwrap_err();
+        conn.execute(truth, ["0x00"]).unwrap_err();
+        let address = "INSERT INTO addresses (address, codehash) VALUES (?1, ?2)";
+        conn.execute(address, ["0x01", &two]).unwrap();
+        conn.execute(address, ["0x01", &two]).unwrap_err();
+        conn.execute(address, ["0x02", "0x00"]).unwrap_err();
+        let defaults: (i64, String) = conn
+            .query_row("SELECT chain_id, source FROM addresses", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(defaults, (1, "rpc".to_string()));
+
+        // A contract goes with everything that is known about it, unless an address has its code.
+        let delete = "DELETE FROM bytecodes WHERE codehash = ?1";
+        conn.execute(delete, [&two]).unwrap_err();
+        conn.execute(delete, [&one]).unwrap();
+        for (table, left) in [
+            ("bytecodes", 1),
+            ("selectors", 1),
+            ("events", 1),
+            ("decompilations", 1),
+            ("verified_ground_truth", 0),
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            let rows: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, left, "{table}");
+        }
+    }
+
     #[test]
     fn deduplicates_identical_bytecode_across_addresses() {
         let mut store = AtlasStore::open_in_memory().unwrap();
