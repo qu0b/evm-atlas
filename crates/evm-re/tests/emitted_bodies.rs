@@ -202,6 +202,12 @@ const CONDITIONS: &[(&str, &[&str], usize)] = &[
            result2 = 1; result3 = 2; result4 = 3; result5 = false; } else { \
            result0 = mapping_slot_5[arg0].word_0; result1 = mapping_slot_5[arg0].word_0_byte_20; \
            result2 = mapping_slot_5[arg0].word_1; result3 = 4; result4 = 5; result5 = true; }",
+            "if (mapping_slot_5[arg0].word_0 == address(0)) { \
+             bytes memory words = abi.encode(slot_0, 0, 1, 2, 3, 0); \
+             assembly { return(add(words, 32), mload(words)) } } \
+             bytes memory words = abi.encode(mapping_slot_5[arg0].word_0, \
+             mapping_slot_5[arg0].word_0_byte_20, mapping_slot_5[arg0].word_1, 4, 5, 1); \
+             assembly { return(add(words, 32), mload(words)) }",
         ],
         7,
     ),
@@ -296,6 +302,16 @@ const BY_NUMBER: &[(&str, &str)] = &[
         "wide(uint256)",
         "result0 = _load(uint256(keccak256(abi.encode(arg0, 7)))); result1 = _load(uint256(keccak256(abi.encode(arg0, 7))) + 1); result2 = _load(uint256(keccak256(abi.encode(arg0, 7))) + 2); result3 = uint128(_load(uint256(keccak256(abi.encode(arg0, 7))) + 3)); result4 = uint128(_load(uint256(keccak256(abi.encode(arg0, 7))) + 3) >> 128); result5 = address(uint160(_load(uint256(keccak256(abi.encode(arg0, 7))) + 4)));",
     ),
+    (
+        "details(uint256)",
+        "if (uint160(_load(uint256(keccak256(abi.encode(arg0, 5))))) == 0) { \
+         bytes memory words = abi.encode(uint160(_load(0)), 0, 1, 2, 3, 0); \
+         assembly { return(add(words, 32), mload(words)) } } \
+         bytes memory words = abi.encode(uint160(_load(uint256(keccak256(abi.encode(arg0, 5))))), \
+         uint64(_load(uint256(keccak256(abi.encode(arg0, 5)))) >> 160), \
+         _load(uint256(keccak256(abi.encode(arg0, 5))) + 1), 4, 5, 1); \
+         assembly { return(add(words, 32), mload(words)) }",
+    ),
 ];
 
 /// Whether `body` is what [`BY_NUMBER`] has for `signature`.
@@ -344,10 +360,29 @@ fn typed_body(skeleton: &str, signature: &str) -> String {
     (body.replace("assembly { mstore(0, ", "return ")).replace(") return(0, 32) }", ";")
 }
 
+/// What `body`, which returns several values, looks like if the types of some are not known.
+fn without_types(body: &str) -> String {
+    let values = match body.strip_prefix("return (") {
+        Some(values) => values.strip_suffix(");").unwrap().to_string(),
+        None => (body.split_terminator(';').enumerate())
+            .map(|(i, assigned)| {
+                assigned
+                    .trim()
+                    .strip_prefix(&format!("result{i} = "))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    format!(
+        "bytes memory words = abi.encode({values}); assembly {{ return(add(words, 32), mload(words)) }}"
+    )
+}
+
 #[test]
 fn functions_that_only_return_something_get_a_body() {
     let signatures: Vec<&str> = RETURNERS.iter().map(|(signature, _)| *signature).collect();
-    let (mut builds, mut bodies, mut words) = (0, 0, 0);
+    let (mut builds, mut bodies, mut words, mut several) = (0, 0, 0, 0);
     for (compiler, code) in rows("Returners") {
         builds += 1;
         let skeleton = skeleton(&code, &analyze_bytecode(&code).0, &signatures);
@@ -357,6 +392,11 @@ fn functions_that_only_return_something_get_a_body() {
             let is_found = (expected.split(['[', ' ']))
                 .filter(|word| word.starts_with("mapping_slot_"))
                 .all(|mapping| skeleton.contains(&format!(" internal {mapping};")));
+            if !is_typed && is_found && body.starts_with("bytes memory words") {
+                assert_eq!(body, without_types(expected), "{compiler}");
+                several += 1;
+                continue;
+            }
             if !is_typed && is_found && body.contains("assembly") {
                 // Nothing shows the type of this word, so none is declared.
                 let word = body.strip_suffix("assembly { mstore(0, word) return(0, 32) }");
@@ -386,7 +426,7 @@ fn functions_that_only_return_something_get_a_body() {
     }
     assert_eq!(builds, 12);
     assert!(bodies >= 259, "{bodies}");
-    assert!(words >= 1, "{words}");
+    assert!(words >= 1 && several >= 1, "{words} {several}");
 }
 
 #[test]
@@ -478,6 +518,23 @@ const WORDS: &[(&str, &[&str])] = &[
             "uint256 word = slot_1; assembly { mstore(0, word) return(0, 32) }",
         ],
     ),
+    (
+        "both()",
+        &[
+            "if (slot_1_byte_28) { return (1, 2); } return (3, 4);",
+            "if (!slot_1_byte_28) { return (3, 4); } return (1, 2);",
+            "if (slot_1_byte_28) { bytes memory words = abi.encode(1, 2); \
+             assembly { return(add(words, 32), mload(words)) } } \
+             bytes memory words = abi.encode(3, 4); \
+             assembly { return(add(words, 32), mload(words)) }",
+            "if (!slot_1_byte_28) { bytes memory words = abi.encode(3, 4); \
+             assembly { return(add(words, 32), mload(words)) } } \
+             bytes memory words = abi.encode(1, 2); \
+             assembly { return(add(words, 32), mload(words)) }",
+        ],
+    ),
+    // Three words that are the encoding of a text as well.
+    ("text()", &[r#"return "no";"#]),
     // A remainder, a part of a word, and no result on one of two ways.
     ("odd()", &[""]),
     ("part()", &[""]),

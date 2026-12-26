@@ -122,8 +122,8 @@ type Typed = (String, String);
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Results {
     Types(Vec<AbiType>),
-    /// One word of a type that nothing shows.
-    Word,
+    /// So many words, of which at least one has a type that nothing shows. None is declared.
+    Words(usize),
 }
 
 impl Results {
@@ -238,7 +238,7 @@ impl<'a> Bodies<'a> {
                         let results = speller.results(&returned, returns)?;
                         let found = match &results {
                             Results::Types(types) => Some(types.clone()),
-                            Results::Word => None,
+                            Results::Words(_) => None,
                         };
                         (results, found)
                     }
@@ -247,13 +247,10 @@ impl<'a> Bodies<'a> {
         };
         let returns = match &results {
             Results::Types(types) => &types[..],
-            Results::Word => &[],
+            Results::Words(_) => &[],
         };
         let is_text = matches!(returns, [ty] if ty.canonical() == "string");
-        speller.results = match results {
-            Results::Types(_) => returns.len(),
-            Results::Word => 1,
-        };
+        speller.results = returns.len();
         let is_too_wide = speller.params.len() > MAX_PARAMETERS
             || speller.results > MAX_RESULTS
             || speller.params.len() + speller.results > MAX_REACH;
@@ -694,7 +691,7 @@ impl<'a> Speller<'a> {
         });
         match types.collect() {
             Some(types) => Some(Results::Types(types)),
-            None => (len == 32).then_some(Results::Word),
+            None => (len <= 32 * MAX_RESULTS).then_some(Results::Words(len / 32)),
         }
     }
 
@@ -724,7 +721,7 @@ impl<'a> Speller<'a> {
     fn returned(&mut self, data: &[Byte], returns: &Results) -> Option<Ending> {
         let returns = match returns {
             Results::Types(types) => &types[..],
-            Results::Word => return self.returned_word(data),
+            Results::Words(count) => return self.returned_words(data, *count),
         };
         if returns.is_empty() && data.is_empty() {
             return Some(Ending::Other("return;".to_string()));
@@ -769,29 +766,33 @@ impl<'a> Speller<'a> {
         }))
     }
 
+    /// Returns `count` words without their types.
+    fn returned_words(&mut self, data: &[Byte], count: usize) -> Option<Ending> {
+        if data.len() != 32 * count {
+            return None;
+        }
+        if count == 1 {
+            return self.returned_word(data);
+        }
+        let words: Option<Vec<String>> = (0..count)
+            .map(|number| {
+                let word = word_at(data, 32 * number)?;
+                self.inside(1 + number, |speller| speller.word(&word))
+            })
+            .collect();
+        Some(Ending::Other(format!(
+            "bytes memory words = abi.encode({}); \
+             assembly {{ return(add(words, 32), mload(words)) }}",
+            words?.join(", ")
+        )))
+    }
+
     /// Returns words that are not known to be values of the types `returns`. Vyper returns what is in a slot,
     /// and solc would clean it first.
     fn returned_as_is(&mut self, data: &[Byte], returns: &[AbiType]) -> Option<Ending> {
-        if data.len() != 32 * returns.len() || !returns.iter().all(|ty| elementary(ty).is_some()) {
-            return None;
-        }
-        match returns.len() {
-            1 => self.returned_word(data),
-            2..=MAX_RETURNED_AT_ONCE => {
-                let words: Option<Vec<String>> = (0..returns.len())
-                    .map(|number| {
-                        let word = word_at(data, 32 * number)?;
-                        self.inside(1 + number, |speller| speller.word(&word))
-                    })
-                    .collect();
-                Some(Ending::Other(format!(
-                    "bytes memory words = abi.encode({}); \
-                     assembly {{ return(add(words, 32), mload(words)) }}",
-                    words?.join(", ")
-                )))
-            }
-            _ => None,
-        }
+        let are_words = returns.iter().all(|ty| elementary(ty).is_some());
+        (are_words && (1..=MAX_RETURNED_AT_ONCE).contains(&returns.len()))
+            .then(|| self.returned_words(data, returns.len()))?
     }
 
     /// Expressions of the types `types` that are encoded as `data`. Each of them waits on the stack for the
@@ -1349,7 +1350,8 @@ mod tests {
                     .collect()
             });
             Some(match speller.results(&data, known.as_deref())? {
-                Results::Word => "a word".to_string(),
+                Results::Words(1) => "a word".to_string(),
+                Results::Words(count) => format!("{count} words"),
                 Results::Types(types) => super::super::types::canonical_list(&types),
             })
         };
@@ -1387,7 +1389,9 @@ mod tests {
         assert_eq!(both(two(None, None), [owner, flag]), some("address,bool"));
         let given = two(Some("uint8"), None);
         assert_eq!(both(given, [zero, owner]), some("uint8,address"));
-        assert_eq!(both(given, [owner, zero]), None);
+        // An address is no `uint8`, so nothing but the words is certain.
+        assert_eq!(both(given, [owner, zero]), some("2 words"));
+        assert_eq!(both(two(None, None), [owner, sum]), some("2 words"));
         let one: &[Option<&str>] = &[None];
         assert_eq!(found(&[&[owner, flag]], Some(one)), None);
     }
@@ -1587,6 +1591,17 @@ mod tests {
         body_with(code, mutability, params, returns, &[])
     }
 
+    fn entry(mutability: Mutability) -> FunctionEntry {
+        FunctionEntry {
+            selector: "0x12345678".to_string(),
+            entry_pc: 0,
+            mutability,
+            reachable_blocks: 1,
+            has_dynamic_jumps: false,
+            has_nonpayable_guard: false,
+        }
+    }
+
     fn body_with(
         code: &str,
         mutability: Mutability,
@@ -1596,14 +1611,7 @@ mod tests {
     ) -> Option<String> {
         let code = hex::decode(code.replace(' ', "")).unwrap();
         let analysis = analyze_bytecode(&code).0;
-        let function = FunctionEntry {
-            selector: "0x12345678".to_string(),
-            entry_pc: 0,
-            mutability,
-            reachable_blocks: 1,
-            has_dynamic_jumps: false,
-            has_nonpayable_guard: false,
-        };
+        let function = entry(mutability);
         let params = params.map(types);
         let mut bodies = Bodies::new(
             &code,
@@ -1665,6 +1673,40 @@ mod tests {
         let params = vec!["address"; 14];
         let reverted = body("5f 5f fd", Mutability::View, Some(&params), &["uint256"]);
         assert_eq!(reverted.as_deref(), Some("revert();"));
+    }
+
+    /// The number of the results is known, and the types of some are not.
+    #[test]
+    fn words_without_types_are_returned_together() {
+        // Returns the first argument, `count` times.
+        let returned = |params: usize, count: usize, len: usize| {
+            let store = (0..count).map(|i| format!("6004 35 61{:04x} 52", 32 * i));
+            let code = format!("{} 61{len:04x} 5f f3", store.collect::<String>());
+            let code = hex::decode(code.replace(' ', "")).unwrap();
+            let analysis = analyze_bytecode(&code).0;
+            let function = entry(Mutability::View);
+            let mut bodies =
+                Bodies::new(&code, &analysis, &[], std::iter::empty(), &BTreeSet::new());
+            let params = types(&vec!["uint256"; params]);
+            let body = bodies.body(&function, Some(&params), Some(&vec![None; count]))?;
+            assert!(body.returns.is_none() && !body.names_results);
+            Some(body.text)
+        };
+        assert_eq!(
+            returned(1, 2, 64).as_deref(),
+            Some(
+                "bytes memory words = abi.encode(arg0, arg0); \
+                 assembly { return(add(words, 32), mload(words)) }"
+            )
+        );
+        // At the limits of solc 0.8.4 and 0.8.28.
+        assert!(returned(1, 12, 384).is_some() && returned(1, 13, 416).is_none());
+        assert!(returned(8, 8, 256).is_some() && returned(8, 9, 288).is_none());
+        assert!(returned(10, 6, 192).is_some() && returned(10, 7, 224).is_none());
+        // More or less than that number of words.
+        for len in [0, 32, 63, 65, 96] {
+            assert_eq!(returned(1, 2, len), None, "{len}");
+        }
     }
 
     /// As in Vyper, where a slot is returned without a mask.
