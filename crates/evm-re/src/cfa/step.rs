@@ -23,6 +23,8 @@ pub(super) struct Facts {
     pub(super) hash_order: OrderEvidence,
     /// Where call data behind the selector is read, as far as the place is a constant.
     pub(super) calldata_offsets: BTreeSet<u64>,
+    /// Constants that are stored where solc keeps the pointer to free memory.
+    pub(super) free_pointers: BTreeSet<u64>,
 }
 
 /// Bytes of call data that are recorded in `Facts`. Heads of arguments are shorter.
@@ -309,6 +311,11 @@ pub(super) fn step_insn(
         0x52 => {
             let off = values.get(state.pop());
             let val = state.pop();
+            if let Some(facts) = facts
+                && off.as_u64() == Some(FREE_POINTER_SLOT)
+            {
+                facts.free_pointers.extend(values.get(val).as_u64());
+            }
             state.store_word(off, val, values, &program.private_memory);
         }
         0x53 => {

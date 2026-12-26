@@ -35,6 +35,7 @@ const JUMPDEST: u8 = 0x5b;
 const MCOPY: u8 = 0x5e;
 const DUP1: u8 = 0x80;
 const DUP2: u8 = 0x81;
+const DUP3: u8 = 0x82;
 const SWAP1: u8 = 0x90;
 const CALL: u8 = 0xf1;
 const RETURN: u8 = 0xf3;
@@ -62,9 +63,16 @@ fn left_aligned() -> Vec<u8> {
     code
 }
 
-/// `ptr = mload(0x40); mstore(ptr, SEL << 224)`, leaving `ptr` on the stack.
+/// `ptr = mload(0x40); mstore(ptr, SEL << 224)`, leaving `ptr` on the stack. A block before that stores the start of
+/// the heap, as in solc's contracts.
 fn build_error() -> Vec<u8> {
-    concat(&[&[0x60, 0x40, MLOAD], &left_aligned(), &[DUP2, MSTORE]])
+    let heap = [0x60, 0x80, 0x60, 0x40, MSTORE, JUMPDEST];
+    concat(&[
+        &heap,
+        &[0x60, 0x40, MLOAD],
+        &left_aligned(),
+        &[DUP2, MSTORE],
+    ])
 }
 
 /// solc's tail: `[end] -> revert(mload(0x40), end - mload(0x40))`.
@@ -250,6 +258,72 @@ fn a_pointer_that_was_moved_to_memory_is_known_in_later_blocks() {
     for at in [&[0x61, 1, 0x40][..], &[0x61, 1, 0x21], &unknown] {
         assert!(errors(&program(&store(4, at))).is_empty(), "{at:x?}");
     }
+}
+
+#[test]
+fn only_a_contract_with_a_heap_has_a_pointer_to_it() {
+    // An error in scratch memory, mstore(mload(0x40), calldatasize()), revert(0, 4).
+    let program = |prologue: &[u8]| {
+        let build = [&[JUMPDEST][..], &left_aligned(), &[0x5f, MSTORE]].concat();
+        let write = [CALLDATASIZE, 0x60, 0x40, MLOAD, MSTORE];
+        concat(&[prologue, &build, &write, &[0x60, 4, 0x5f, REVERT]])
+    };
+    let store = |push: &[u8]| concat(&[push, &[0x60, 0x40, MSTORE]]);
+    // solc before and since 0.4.22, and via-IR with variables in memory.
+    for start in [&[0x60, 0x60][..], &[0x60, 0x80], &[0x61, 1, 0x40]] {
+        assert_eq!(errors(&program(&store(start))), [SEL], "{start:x?}");
+    }
+    // Whoever has a pointer may borrow its place for something else, as long as it is put back.
+    let heap = store(&[0x60, 0x80]);
+    let borrowed = concat(&[&heap, &store(&[0x5f]), &heap]);
+    assert_eq!(errors(&program(&borrowed)), [SEL]);
+
+    // Nothing is stored, so the address is zero, and the write replaces the error.
+    assert!(errors(&program(&[])).is_empty());
+    // The same for a variable that is zero, also if it was a constant before that is no start of a heap: one that
+    // is too low, or a limit of old Vyper, 2**127 - 1.
+    let variable = store(&[0x5f, CALLDATALOAD]);
+    assert!(errors(&program(&variable)).is_empty());
+    let limit = [&[0x6f, 0x7f][..], &[0xff; 15]].concat();
+    for constant in [&[0x5f][..], &[0x60, 0x5f], &[0x62, 1, 0, 0], &limit] {
+        let code = program(&concat(&[&store(constant), &variable]));
+        assert!(errors(&code).is_empty(), "{constant:x?}");
+    }
+
+    // The heap began at 0x60 once, and what is there is not out of its reach then.
+    let behind_scratch = |start: u8| {
+        let build = [&[JUMPDEST][..], &left_aligned(), &[0x60, 0x60, MSTORE]].concat();
+        let write = [CALLDATASIZE, 0x60, 0x40, MLOAD, MSTORE];
+        let revert = [0x60, 4, 0x60, 0x60, REVERT];
+        concat(&[&store(&[0x60, start]), &build, &write, &revert])
+    };
+    assert_eq!(errors(&behind_scratch(0x80)), [SEL]);
+    assert!(errors(&behind_scratch(0x60)).is_empty());
+}
+
+#[test]
+fn a_word_is_no_pointer_without_a_heap() {
+    // at = mload(0x40); next = at + 4 + calldataload(0); an error at `at`; mstore(next, 0); revert(at, 4).
+    // An unknown length leads further up from a pointer, but the sum of two words can be anything.
+    let program = |prologue: &[u8]| {
+        let next = [
+            0x60,
+            0x40,
+            MLOAD,
+            DUP1,
+            0x60,
+            4,
+            ADD,
+            0x5f,
+            CALLDATALOAD,
+            ADD,
+        ];
+        let build = concat(&[&left_aligned(), &[DUP3, MSTORE]]);
+        let end = [0x5f, SWAP1, MSTORE, 0x60, 4, SWAP1, REVERT];
+        concat(&[prologue, &[JUMPDEST], &next, &build, &end])
+    };
+    assert_eq!(errors(&program(&[0x60, 0x80, 0x60, 0x40, MSTORE])), [SEL]);
+    assert!(errors(&program(&[])).is_empty());
 }
 
 #[test]

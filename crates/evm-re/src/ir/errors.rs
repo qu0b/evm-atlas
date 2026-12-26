@@ -16,7 +16,8 @@
 //!
 //! Unknown addresses may alias, so an unresolved write in between drops the candidate. Two facts
 //! about compiler output are assumed instead of proven: `mload(0x40)` is a heap pointer at or above
-//! `0x80`, and advancing a pointer by an unknown length does not wrap around.
+//! `0x80` in a contract that stores the start of a heap there, and advancing a pointer by an unknown length
+//! does not wrap around.
 
 use crate::cfa::{ContractFacts, EntryState, Word, fold_binary, fold_unary, returns_data};
 use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
@@ -39,8 +40,12 @@ const MAX_STACK: usize = 128;
 /// Pointer offsets beyond this are not address arithmetic.
 const MAX_OFFSET: i64 = 1 << 32;
 const FREE_POINTER_SLOT: u64 = 0x40;
-/// solc reserves `[0, 0x80)` for scratch space, the free pointer, and the zero slot.
-const HEAP_START: u64 = 0x80;
+/// solc reserves `[0, 0x80)` for scratch space, the free pointer, and the zero slot. Before 0.4.22 there was no
+/// zero slot, and the heap began there.
+const RESERVED_MEMORY: u64 = 0x80;
+const FIRST_HEAP_START: u64 = 0x60;
+/// Old Vyper stores limits of its types in the same place, which are much larger.
+const MAX_HEAP_START: u64 = 0xffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Val {
@@ -76,7 +81,7 @@ enum Kind {
     Word,
     /// Something was stored through it.
     Address,
-    /// Derived from `mload(0x40)`, so at least `HEAP_START`.
+    /// Derived from `mload(0x40)` in a contract with a heap, so not in front of it.
     Heap,
 }
 
@@ -127,6 +132,7 @@ pub(super) fn recover_revert_selectors(
         choices: Vec::new(),
         tests: 0,
         private_memory: 0..0,
+        heap_start: heap_start(facts),
         budget: MAX_TRACE_INSNS,
         selectors: BTreeSet::new(),
         entry_memory: BTreeMap::new(),
@@ -148,6 +154,17 @@ pub(super) fn recover_revert_selectors(
     tracer.selectors.iter().map(hex_selector).collect()
 }
 
+/// Where the heap begins, if the contract has one: the code has to store a constant that can be the start of it
+/// where solc keeps the pointer, `0x60` before 0.4.22 and `0x80` or more since. Vyper has variables there, and
+/// what hand-written code has there is zero at first.
+///
+/// Smaller constants are no evidence against a heap. Hand-written code in Solidity borrows the slot for arguments
+/// of a call and puts the pointer back.
+fn heap_start(facts: &ContractFacts) -> Option<u64> {
+    let mut starts = facts.free_pointers.range(FIRST_HEAP_START..=MAX_HEAP_START);
+    starts.next().map(|&start| start.min(RESERVED_MEMORY))
+}
+
 struct Tracer<'a> {
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
@@ -157,6 +174,8 @@ struct Tracer<'a> {
     tests: usize,
     /// Memory that is assumed to be out of reach of addresses that are no literals.
     private_memory: Range<u64>,
+    /// Where the memory begins that `mload(0x40)` points to, or `None` if that is a word like any other.
+    heap_start: Option<u64>,
     budget: usize,
     selectors: BTreeSet<[u8; 4]>,
     /// Memory at the start of the current trace, for example variables that via-IR moved there.
@@ -614,7 +633,7 @@ impl<'a> Tracer<'a> {
     }
 
     fn load(&mut self, path: &mut Path, at: Val) -> Val {
-        let free_pointer = as_u64(&at) == Some(FREE_POINTER_SLOT);
+        let free_pointer = self.heap_start.is_some() && as_u64(&at) == Some(FREE_POINTER_SLOT);
         let known = self.lookup(path, at, 32).map(|(value, _)| value);
         let known = known.filter(|value| match *value {
             // A new allocation is measured from its own start, not from the one before.
@@ -710,7 +729,7 @@ impl<'a> Tracer<'a> {
         let ends_by = |limit: u64| end.is_some_and(|end| end <= limit);
         let is_heap = matches!(other, Val::Sym { id, off } if self.is_heap(id, off));
         let is_private = start >= self.private_memory.start && ends_by(self.private_memory.end);
-        is_private || is_heap && ends_by(HEAP_START)
+        is_private || is_heap && self.heap_start.is_some_and(ends_by)
     }
 
     /// Whether any value that could still become an error selector is alive on this path.

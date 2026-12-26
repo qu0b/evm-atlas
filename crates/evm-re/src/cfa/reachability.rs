@@ -316,6 +316,8 @@ pub(crate) struct ContractFacts {
     pub(crate) log_topics: Vec<ResolvedLogTopic>,
     /// Where call data behind the selector is read, as far as the place is a constant.
     pub(crate) calldata_offsets: BTreeSet<u64>,
+    /// Constants that are stored where solc keeps the pointer to free memory.
+    pub(crate) free_pointers: BTreeSet<u64>,
     /// Where jumps to computed addresses lead, by the block that ends with one.
     pub(crate) jump_targets: BTreeMap<usize, BTreeSet<usize>>,
 }
@@ -403,6 +405,7 @@ fn facts_in_order(
         data_words: facts.data_words,
         log_topics,
         calldata_offsets: facts.calldata_offsets,
+        free_pointers: facts.free_pointers,
         jump_targets: result.resolved_dynamic_edges,
     };
     (known, facts.hash_order)
