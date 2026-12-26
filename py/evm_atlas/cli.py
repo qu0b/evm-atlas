@@ -22,6 +22,7 @@ from .dispatch_truth import evaluate_dispatch
 from .eval_loop import evaluate_store, fresh_catalog
 from .flow_truth import evaluate_flow, find_scorer, trace_flow
 from .generated import generate_catalog, load_compiler
+from .layout_truth import refine_layouts
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
 from .mutability_truth import evaluate_mutability, load_releases
 from .proxy_truth import evaluate_proxies
@@ -302,6 +303,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Leave out what names the compiler (solc 0.8.18, Solar), with the same other settings",
     )
+
+    p_refine = sub.add_parser(
+        "refine-layouts",
+        help="Complete the storage layouts of a catalog: structs in diamond storage, unused variables",
+    )
+    p_refine.add_argument("--db", type=Path, required=True)
+    p_refine.add_argument(
+        "--solc",
+        dest="compilers",
+        nargs="+",
+        required=True,
+        help="Compilers. Each contract gets its own release, or else the next one of its line",
+    )
+    p_refine.add_argument("--jobs", type=int, default=4)
 
     p_suite = sub.add_parser(
         "generate-suite",
@@ -633,6 +648,11 @@ def _dispatch(args: argparse.Namespace) -> int:
             metadata=not args.no_metadata,
         )
         print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.cmd == "refine-layouts":
+        compilers = [load_compiler(path) for path in args.compilers]
+        print(json.dumps(refine_layouts(args.db, compilers, jobs=args.jobs), indent=2))
         return 0
 
     if args.cmd == "generate-suite":

@@ -69,7 +69,23 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   kinds up in the sources.
 - Do not aim for a storage `attainable_recall` of 1.0. Small numbers occur in any code, so it still counts
   low slots that no deployed code accesses: unused variables, those that only the constructor sets,
-  and those that are only handed to external libraries. Take recall from `activity-eval`.
+  and those that are only handed to external libraries. Take recall from `activity-eval`, or run `refine-layouts`.
+- **`refine-layouts` completes the layouts of a real catalog** from the syntax trees of its sources (solc 0.6 on). It
+  changes the catalog, so use a copy if others compare scores on it:
+
+```bash
+uv run evm-atlas-py refine-layouts --db "$COPY" --solc /path/to/solc-0.6.* /path/to/solc-0.7.* /path/to/solc-0.8.*
+uv run evm-atlas-py eval --fresh --db "$COPY"
+```
+
+  - It adds the structs that assembly places at a constant slot, as diamonds and ERC-7201 do. solc prints their layouts
+    for a small contract that declares them. Then each member counts, and an undeclared slot up to 255 behind the start
+    of such a struct is wrong. This is the only score of real contracts that notices a wrong or a missed member.
+  - It marks variables and members that no function mentions which the contract can run. They no longer count as
+    attainable, so **read each miss that is left.** Some are still no fault: the optimizer removes an access behind a
+    constant condition, and `roles[ROLE]` may be hashed in advance.
+  - Places that are no constant are counted as `slots_not_constant` and left out. It prints totals only, so it can run on
+    a blind holdout. Each contract needs its own release of solc, or a later one of the same line.
 - A deployed library has no variables. The small slots it reads belong to its callers, so `activity-eval`
   lists them as observed but not as attainable. Libraries built with via-IR are not recognized.
 - Layouts of generated Solidity contracts list every slot, so there undeclared hashes are wrong too. They
@@ -277,7 +293,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     up to 255 slots behind. Without a layout, only slots that must be hashes are judged. An element behind two such
     keys, `allowance[address(0)][address(0)]`, is not recognized and counts as `absent`.
   - Measured on generated contracts, whose layouts list all: every one of 559 right slots was found, and 452 of
-    502 wrong ones were `absent`. The other 50 were near a real hash, so **a wrong member of a struct passes.**
+    502 wrong ones were `absent`. The other 50 were near a real hash, so **a wrong member of a struct passes** here. `eval` notices it after
+    `refine-layouts`.
   - Right: `declared`, `text` (the signature is spelled out, as in `keccak256("E(uint256)")`), and `constant`.
   - Wrong: `embedded` lies behind the contract's own code, so it belongs to a contract that this one deploys.
     `function` is the selector of a function: a call taken for a revert. `absent` is nowhere.
