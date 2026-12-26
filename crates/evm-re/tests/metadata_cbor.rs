@@ -206,14 +206,21 @@ fn extra_compiler_keys() {
             "0.3.0",
         ),
         ("huff", cbor_bytes(&[0, 3, 2]), "0.3.2"),
+        ("solar", cbor_bytes(&[0, 3, 1]), "0.3.1"),
     ];
     for (key, value, expected_version) in cases {
-        let cbor = cbor_map(&[(key, value)]);
+        let cbor = cbor_map(&[(key, value.clone())]);
         let meta =
             parse_metadata(&with_code(&[0x60, 0x00], &cbor)).expect("known key should parse");
         assert_eq!(meta.compiler.as_deref(), Some(key));
         assert_eq!(meta.compiler_version.as_deref(), Some(expected_version));
         assert_eq!(meta.keys, vec![key]);
+        // The digest of the source next to it does not make this solc.
+        let digest = cbor_bytes(&[0x11; 34]);
+        let cbor = cbor_map(&[("ipfs", digest), (key, value)]);
+        let meta = parse_metadata(&with_code(&[0x60, 0x00], &cbor)).expect("known keys");
+        assert_eq!(meta.compiler.as_deref(), Some(key));
+        assert_eq!(meta.compiler_version.as_deref(), Some(expected_version));
     }
 }
 

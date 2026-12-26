@@ -2,45 +2,135 @@
 //!
 //! The public entrypoint [`emit_solidity_skeleton`] is split across focused submodules:
 //! - [`header`]: SPDX + NatSpec metadata/proxy header and contract name
-//! - [`storage`]: flat and mapping storage slot declarations
+//! - [`storage`]: storage declarations laid out at the recovered slots
+//! - [`structs`]: structs synthesized for ABI tuples
 //! - [`events`]: resolved and unresolved event topic declarations
+//! - [`errors`]: resolved and unresolved custom error declarations
 //! - [`functions`]: resolved and unresolved external function stubs + fallback
+//! - [`returns`]: return types, read from how the code encodes its results
+//! - [`types`] and [`abicoder`]: the ABI type tree and the parameter decoding plan
+//!
+//! The output is meant to compile. Solidity puts functions, events, errors, structs, and state
+//! variables in one namespace, so names are planned first (functions, then events, then errors) and
+//! rendered afterwards. Whatever cannot be declared is kept as a comment.
 
+mod abicoder;
+mod errors;
 mod events;
 mod functions;
 mod header;
+mod returns;
+mod solar;
 mod storage;
+mod structs;
+mod types;
 
 use crate::ContractAnalysis;
-use std::collections::BTreeMap;
+use abicoder::AbiCoder;
+pub use returns::return_types;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use structs::StructRegistry;
+use types::{AbiType, TypeBase, canonical_list};
 
 /// Emit a Solidity-like reverse-engineered interface & storage skeleton for a contract.
-/// `fn_names` maps `0x12345678` -> candidate signature (e.g. `transfer(address,uint256)`).
+/// `fn_names` maps `0x12345678` -> candidate signature (e.g. `transfer(address,uint256)`), for
+/// function selectors and for the custom error selectors in `analysis.symbolic.revert_selectors`.
 /// `ev_names` maps `0x<64-hex>` -> candidate event signature (e.g. `Transfer(address,address,uint256)`).
 ///
 /// Candidate signatures may come from untrusted external 4-byte/event databases, so they are
 /// parsed and re-rendered as canonical Solidity declarations instead of being interpolated raw.
+///
+/// Functions are declared without return types, which the analysis does not hold. Use
+/// [`emit_solidity_skeleton_with_code`] if the bytecode is at hand.
 pub fn emit_solidity_skeleton(
     analysis: &ContractAnalysis,
     fn_names: &BTreeMap<String, Vec<String>>,
     ev_names: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "// SPDX-License-Identifier: UNLICENSED");
-    let _ = writeln!(out, "pragma solidity ^0.8.0;");
-    let _ = writeln!(out);
-    header::write_header(&mut out, analysis);
-    let _ = writeln!(
-        out,
-        "contract Contract_{} {{",
+    emit(analysis, &BTreeMap::new(), fn_names, ev_names)
+}
+
+/// Like [`emit_solidity_skeleton`], with the return types that the bytecode shows. `code` is the
+/// runtime that `analysis` describes.
+pub fn emit_solidity_skeleton_with_code(
+    code: &[u8],
+    analysis: &ContractAnalysis,
+    fn_names: &BTreeMap<String, Vec<String>>,
+    ev_names: &BTreeMap<String, Vec<String>>,
+) -> String {
+    emit(analysis, &return_types(code, analysis), fn_names, ev_names)
+}
+
+fn emit(
+    analysis: &ContractAnalysis,
+    returns: &BTreeMap<String, Vec<String>>,
+    fn_names: &BTreeMap<String, Vec<String>>,
+    ev_names: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let contract_name = format!(
+        "Contract_{}",
         header::contract_short_hash(&analysis.codehash)
     );
+    let functions = functions::plan(analysis, fn_names, &contract_name);
+    let mut taken: BTreeSet<String> = functions.iter().map(|f| f.name.clone()).collect();
+    taken.insert(contract_name.clone());
+    let events = events::plan(analysis, ev_names, &mut taken);
+    let errors = errors::plan(analysis, fn_names, &mut taken);
 
-    storage::write_storage(&mut out, analysis);
-    events::write_events(&mut out, analysis, ev_names);
-    functions::write_functions(&mut out, analysis, fn_names);
+    let fn_params: Vec<&[AbiType]> = functions
+        .iter()
+        .filter_map(|f| f.sig.as_ref())
+        .map(|sig| sig.params.as_slice())
+        .collect();
+    let error_sigs = errors.iter().filter_map(|(_, decl)| decl.declared());
+    let other_params: Vec<&[AbiType]> = events
+        .iter()
+        .filter_map(|(_, decl)| match decl {
+            events::EventDecl::Declared(sig, _) => Some(sig),
+            _ => None,
+        })
+        .chain(error_sigs.clone())
+        .map(|sig| sig.params.as_slice())
+        .collect();
+    let coder = AbiCoder::select(&fn_params, &other_params);
 
+    let mut structs = StructRegistry::new(&taken);
+    let mut body = String::new();
+    events::write_events(&mut body, &events, &mut structs);
+    errors::write_errors(&mut body, &errors, &mut structs);
+    functions::write_functions(
+        &mut body,
+        analysis,
+        &functions,
+        returns,
+        coder,
+        &mut structs,
+    );
+
+    let mut out = String::new();
+    let _ = writeln!(out, "// SPDX-License-Identifier: UNLICENSED");
+    // `error` declarations were added in 0.8.4.
+    let min_patch = if error_sigs.count() > 0 { 4 } else { 0 };
+    let _ = writeln!(out, "pragma solidity ^0.8.{min_patch};");
+    match coder {
+        AbiCoder::V2 => {}
+        AbiCoder::V1 => {
+            let _ = writeln!(out, "pragma abicoder v1;");
+        }
+        AbiCoder::ViaIr => {
+            let _ = writeln!(
+                out,
+                "// Compile with `solc --via-ir`: a signature is too wide for the legacy code generator."
+            );
+        }
+    }
+    let _ = writeln!(out);
+    header::write_header(&mut out, analysis);
+    let _ = writeln!(out, "contract {contract_name} {{");
+    storage::write_storage(&mut out, analysis, &taken);
+    structs.write(&mut out);
+    out.push_str(&body);
     let _ = writeln!(out, "}}");
     out
 }
@@ -67,12 +157,33 @@ pub(crate) fn sanitize_block_comment(text: &str) -> String {
     out
 }
 
-/// Parse a candidate function/event signature and re-render it as a canonical Solidity declaration.
+/// Lowercase identifier fragment for a selector, safe for malformed or hostile input.
+pub(crate) fn selector_identifier(selector: &str) -> String {
+    let ident: String = selector
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if ident.is_empty() {
+        "unknown".to_string()
+    } else {
+        ident
+    }
+}
+
+/// Parse a candidate function/event/error signature into a canonical name and ABI type list.
 ///
 /// Accepts canonical ABI type lists, optional `tuple(...)` prefixes, optional parameter names,
-/// data-location/indexed annotations (which are stripped and re-added according to `kind`), and
-/// arbitrary ASCII whitespace. Anything that is not a well-formed Solidity type list is rejected
-/// (`None`) rather than interpolated into the emitted source.
+/// data-location/indexed annotations (which are stripped), and arbitrary ASCII whitespace. Anything
+/// that solc would not accept as a declaration of `kind` is rejected (`None`) rather than
+/// interpolated into the emitted source.
 pub(crate) fn parse_signature(raw: &str, kind: SigKind) -> Option<ParsedSig> {
     // Bound parser work and recursion so hostile signature-database entries cannot cause
     // pathological allocations or stack exhaustion.
@@ -81,40 +192,28 @@ pub(crate) fn parse_signature(raw: &str, kind: SigKind) -> Option<ParsedSig> {
     }
     let mut parser = Parser::new(raw);
     parser.skip_ws();
-    let first = parser.parse_ident()?;
-    let name = if (kind == SigKind::Function && first == "function")
-        || (kind == SigKind::Event && first == "event")
+    let mut name = parser.parse_ident()?;
+    if name == kind.keyword()
+        && let Some((ident, end)) = parser.peek_ident()
     {
-        parser.parse_ident()?
-    } else {
-        first
-    };
-    if is_reserved_keyword(&name) {
+        name = ident;
+        parser.pos = end;
+    }
+    if is_reserved_keyword(&name) || kind.forbids_name(&name) {
         return None;
     }
     parser.expect_char('(')?;
-    let params = parser.parse_params(kind)?;
+    let (params, indexed) = parser.parse_params(kind)?;
     parser.expect_char(')')?;
     parser.skip_ws();
-    if parser.pos != parser.chars.len() {
+    if parser.pos != parser.chars.len() || !params.iter().all(AbiType::fits_solc_size_limit) {
         return None;
     }
-
-    let mut canonical_types = Vec::with_capacity(params.len());
-    let mut rendered_params = Vec::with_capacity(params.len());
-    for param in params {
-        if kind == SigKind::Function && param.needs_location {
-            rendered_params.push(format!("{} calldata", param.ty));
-        } else {
-            rendered_params.push(param.ty.clone());
-        }
-        canonical_types.push(param.ty);
-    }
-    let canonical_args = canonical_types.join(",");
-    let rendered_args = rendered_params.join(",");
     Some(ParsedSig {
-        canonical: format!("{name}({canonical_args})"),
-        declaration: format!("{name}({rendered_args})"),
+        canonical: format!("{name}({})", canonical_list(&params)),
+        name,
+        params,
+        indexed,
     })
 }
 
@@ -122,19 +221,54 @@ pub(crate) fn parse_signature(raw: &str, kind: SigKind) -> Option<ParsedSig> {
 pub(crate) enum SigKind {
     Function,
     Event,
+    Error,
+}
+
+impl SigKind {
+    fn keyword(self) -> &'static str {
+        match self {
+            Self::Function => "function",
+            Self::Event => "event",
+            Self::Error => "error",
+        }
+    }
+
+    /// Names that are valid identifiers in general but that solc rejects for this declaration kind.
+    fn forbids_name(self, name: &str) -> bool {
+        match self {
+            Self::Function => false,
+            Self::Event => matches!(name, "fallback" | "receive"),
+            Self::Error => matches!(
+                name,
+                "fallback" | "receive" | "this" | "super" | "_" | "Error" | "Panic"
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedSig {
+    pub(crate) name: String,
+    pub(crate) params: Vec<AbiType>,
+    /// Which parameters the source text marked `indexed` (events only).
+    pub(crate) indexed: Vec<bool>,
     /// Canonical ABI signature (`name(type,type)`, no data locations).
     pub(crate) canonical: String,
-    /// Solidity declaration name+params (`name(type calldata,type)` for functions).
-    pub(crate) declaration: String,
 }
 
-struct ParsedType {
-    ty: String,
-    needs_location: bool,
+impl ParsedSig {
+    /// Declaration-like text with inline tuples and data locations, for use in comments only.
+    fn inline_declaration(&self) -> String {
+        let params: Vec<String> = self
+            .params
+            .iter()
+            .map(|ty| {
+                let location = if ty.is_reference() { " calldata" } else { "" };
+                ty.canonical() + location
+            })
+            .collect();
+        format!("{}({})", self.name, params.join(","))
+    }
 }
 
 const MAX_TYPE_DEPTH: usize = 32;
@@ -197,15 +331,18 @@ impl Parser {
         }
     }
 
-    fn parse_params(&mut self, kind: SigKind) -> Option<Vec<ParsedType>> {
+    /// Parameter types, and for each whether it was marked `indexed`.
+    fn parse_params(&mut self, kind: SigKind) -> Option<(Vec<AbiType>, Vec<bool>)> {
         let mut params = Vec::new();
+        let mut indexed = Vec::new();
         self.skip_ws();
         if self.peek() == Some(')') {
-            return Some(params);
+            return Some((params, indexed));
         }
         loop {
             self.skip_ws();
             let ty = self.parse_type()?;
+            let mut is_indexed = false;
 
             // Strip accepted data-location/indexed annotations and an optional parameter name.
             while let Some((tok, end)) = self.peek_ident() {
@@ -214,6 +351,7 @@ impl Parser {
                         self.pos = end;
                     }
                     "indexed" if kind == SigKind::Event => {
+                        is_indexed = true;
                         self.pos = end;
                     }
                     _ if !is_reserved_keyword(&tok) => {
@@ -225,6 +363,7 @@ impl Parser {
             }
 
             params.push(ty);
+            indexed.push(is_indexed);
             self.skip_ws();
             match self.peek() {
                 Some(',') => {
@@ -234,18 +373,15 @@ impl Parser {
                         return None;
                     }
                 }
-                Some(')') => return Some(params),
+                Some(')') => return Some((params, indexed)),
                 _ => return None,
             }
         }
     }
 
-    fn parse_type(&mut self) -> Option<ParsedType> {
+    fn parse_type(&mut self) -> Option<AbiType> {
         self.skip_ws();
-        let ParsedType {
-            mut ty,
-            mut needs_location,
-        } = if self.peek() == Some('(') {
+        let base = if self.peek() == Some('(') {
             self.parse_tuple()?
         } else {
             let save = self.pos;
@@ -265,6 +401,7 @@ impl Parser {
             }
         };
 
+        let mut dims = Vec::new();
         loop {
             self.skip_ws();
             if self.peek() != Some('[') {
@@ -286,19 +423,19 @@ impl Parser {
                 return None;
             }
             self.pos += 1;
-            if !digits.is_empty() && (digits.len() > 78 || digits.starts_with('0')) {
+            if digits.is_empty() {
+                dims.push(None);
+            } else if digits.starts_with('0') {
                 return None;
+            } else {
+                dims.push(Some(digits.parse().ok()?));
             }
-            ty.push('[');
-            ty.push_str(&digits);
-            ty.push(']');
-            needs_location = true;
         }
 
-        Some(ParsedType { ty, needs_location })
+        Some(AbiType { base, dims })
     }
 
-    fn parse_tuple(&mut self) -> Option<ParsedType> {
+    fn parse_tuple(&mut self) -> Option<TypeBase> {
         if self.peek() != Some('(') || self.depth >= MAX_TYPE_DEPTH {
             return None;
         }
@@ -312,7 +449,7 @@ impl Parser {
                 break;
             }
             let component = self.parse_type()?;
-            components.push(component.ty);
+            components.push(component);
             self.skip_ws();
             match self.peek() {
                 Some(',') => {
@@ -333,32 +470,18 @@ impl Parser {
         if components.is_empty() {
             return None;
         }
-        Some(ParsedType {
-            ty: format!("({})", components.join(",")),
-            needs_location: true,
-        })
+        Some(TypeBase::Tuple(components))
     }
 
-    fn parse_named_base(&mut self) -> Option<ParsedType> {
+    fn parse_named_base(&mut self) -> Option<TypeBase> {
         let base = self.parse_ident()?;
-        if base == "address" {
-            let save = self.pos;
-            self.skip_ws();
-            if let Some((tok, end)) = self.peek_ident()
-                && tok == "payable"
-            {
-                self.pos = end;
-            } else {
-                self.pos = save;
-            }
-        } else if is_reserved_keyword(&base) && !is_elementary_type(&base) {
-            return None;
+        if base == "address"
+            && let Some((tok, end)) = self.peek_ident()
+            && tok == "payable"
+        {
+            self.pos = end;
         }
-        let needs_location = base_type_needs_location(&base)?;
-        Some(ParsedType {
-            ty: base,
-            needs_location,
-        })
+        canonical_elementary_type(&base).map(TypeBase::Elementary)
     }
 }
 
@@ -389,125 +512,145 @@ fn is_valid_bytes_width(rest: &str) -> bool {
     is_decimal(rest) && rest.parse::<u32>().is_ok_and(|n| (1..=32).contains(&n))
 }
 
-fn is_elementary_type(base: &str) -> bool {
-    matches!(
-        base,
-        "address" | "bool" | "string" | "bytes" | "byte" | "uint" | "int" | "fixed" | "ufixed"
-    ) || base
-        .strip_prefix("uint")
-        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
-        || base
-            .strip_prefix("int")
-            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
-        || base
-            .strip_prefix("bytes")
-            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+/// Canonical name of an elementary type that solc can encode. User-defined names are rejected: they
+/// never appear in a canonical signature and could not be declared faithfully. So are fixed-point
+/// types, which solc does not implement.
+fn canonical_elementary_type(base: &str) -> Option<String> {
+    let canonical = match base {
+        "uint" => "uint256",
+        "int" => "int256",
+        "address" | "bool" | "string" | "bytes" => base,
+        _ if is_sized_elementary_type(base) => base,
+        _ => return None,
+    };
+    Some(canonical.to_string())
 }
 
-fn base_type_needs_location(base: &str) -> Option<bool> {
-    if matches!(
-        base,
-        "address" | "bool" | "byte" | "uint" | "int" | "fixed" | "ufixed"
-    ) {
-        return Some(false);
+fn is_sized_elementary_type(base: &str) -> bool {
+    if let Some(width) = base.strip_prefix("bytes") {
+        return is_valid_bytes_width(width);
     }
-    if matches!(base, "string" | "bytes") {
-        return Some(true);
-    }
-    if let Some(rest) = base.strip_prefix("bytes")
-        && !rest.is_empty()
-        && rest.chars().all(|c| c.is_ascii_digit())
-    {
-        return is_valid_bytes_width(rest).then_some(false);
-    }
-    if let Some(rest) = base.strip_prefix("uint")
-        && !rest.is_empty()
-        && rest.chars().all(|c| c.is_ascii_digit())
-    {
-        return is_valid_int_width(rest).then_some(false);
-    }
-    if let Some(rest) = base.strip_prefix("int")
-        && !rest.is_empty()
-        && rest.chars().all(|c| c.is_ascii_digit())
-    {
-        return is_valid_int_width(rest).then_some(false);
-    }
-    if is_reserved_keyword(base) {
-        return None;
-    }
-    // Custom struct/contract/enum/UDVT type name; keep bare (data location depends on the
-    // concrete definition, which is not available in a skeleton).
-    Some(false)
+    base.strip_prefix("uint")
+        .or_else(|| base.strip_prefix("int"))
+        .is_some_and(is_valid_int_width)
 }
 
+fn is_fixed_point_type(word: &str) -> bool {
+    word.strip_prefix("ufixed")
+        .or_else(|| word.strip_prefix("fixed"))
+        .and_then(|rest| rest.split_once('x'))
+        .is_some_and(|(m, n)| {
+            !m.is_empty()
+                && !n.is_empty()
+                && (m.chars().chain(n.chars())).all(|c| c.is_ascii_digit())
+        })
+}
+
+/// Whether solc 0.8 tokenizes `word` as a keyword, so it can never be an identifier.
 fn is_reserved_keyword(word: &str) -> bool {
     const RESERVED: &[&str] = &[
         "abstract",
         "address",
+        "after",
+        "alias",
         "anonymous",
+        "apply",
         "as",
         "assembly",
+        "auto",
         "bool",
         "break",
         "byte",
         "bytes",
         "calldata",
+        "case",
         "catch",
         "constant",
         "constructor",
         "continue",
         "contract",
+        "copyof",
+        "days",
+        "default",
+        "define",
         "delete",
         "do",
         "else",
         "emit",
         "enum",
-        "error",
+        "ether",
         "event",
         "external",
-        "fallback",
         "false",
+        "final",
         "fixed",
         "for",
         "function",
+        "gwei",
         "hex",
+        "hours",
         "if",
         "immutable",
+        "implements",
         "import",
+        "in",
         "indexed",
+        "inline",
+        "int",
         "interface",
         "internal",
-        "int",
         "is",
+        "let",
         "library",
+        "macro",
         "mapping",
+        "match",
         "memory",
+        "minutes",
         "modifier",
+        "mutable",
         "new",
+        "null",
+        "of",
         "override",
+        "partial",
         "payable",
         "pragma",
         "private",
+        "promise",
         "public",
         "pure",
-        "receive",
+        "reference",
+        "relocatable",
         "return",
         "returns",
-        "revert",
+        "sealed",
+        "seconds",
+        "sizeof",
+        "static",
         "storage",
         "string",
         "struct",
+        "supports",
+        "switch",
+        "throw",
         "true",
         "try",
-        "tuple",
         "type",
+        "typedef",
+        "typeof",
         "ufixed",
         "uint",
         "unchecked",
+        "unicode",
         "using",
+        "var",
         "view",
         "virtual",
+        "weeks",
+        "wei",
         "while",
+        "years",
     ];
-    RESERVED.contains(&word)
+    RESERVED.contains(&word) || is_sized_elementary_type(word) || is_fixed_point_type(word)
 }
