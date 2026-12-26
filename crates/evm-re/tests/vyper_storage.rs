@@ -91,7 +91,7 @@ fn types_follow_from_what_is_written_and_used_as_a_key() {
 }
 
 /// The variables of a contract as Vyper 0.3.10 builds it with a single function, which runs `body` from
-/// PC 21 on. Every failure jumps to the last seven bytes, `fail`.
+/// PC 22 on. Every failure jumps to the last seven bytes, `fail`.
 fn variables_of(body: &str) -> BTreeMap<u64, String> {
     let body = body.replace(' ', "");
     let fail = 21 + body.len() / 2 + 1;
@@ -139,6 +139,19 @@ fn keys_have_one_type() {
     assert_eq!(keys(&["33", "3415"]), "mapping(uint256 => uint256)");
 }
 
+/// `10 ** convert(decimals, uint256)` has a `uint8` in it and does not fit in one.
+#[test]
+fn a_power_is_not_as_narrow_as_its_exponent() {
+    let first = |body: &str| variables_of(body)[&0].clone();
+    let byte = "600435 80 6008 1c 60fail 57";
+    assert_eq!(first(&format!("{byte} 600a 0a 5f55")), "uint256");
+    // Nor is what is computed with it, or stored elsewhere first.
+    let further = format!("{byte} 600a 0a 6001 55 6001 54 6002 90 04 5f55");
+    assert_eq!(first(&further), "uint256");
+    // A quotient is as narrow as its operands.
+    assert_eq!(first(&format!("{byte} 6002 90 04 5f55")), "uint8");
+}
+
 /// Vyper 0.5.0 joins the checks of all arguments, here of a `uint8` and an `address`.
 #[test]
 fn checks_can_be_joined_into_one() {
@@ -159,8 +172,11 @@ fn checks_can_be_joined_into_one() {
     assert_eq!(types(&format!("{checks} 16 60fail 57")), unknown);
     assert_eq!(types(&format!("{checks} 01 60fail 57")), unknown);
     // The side that goes on is the one where a check failed.
-    let other_side = types(&format!("{checks} 17 6028 57 5f5ffd 5b"));
+    let other_side = types(&format!("{checks} 17 6029 57 5f5ffd 5b"));
     assert_eq!(other_side, unknown);
+    // This fails if the first argument IS an address.
+    let negated = types("602435 60a0 1c 15 600435 6008 1c 17 60fail 57");
+    assert_eq!(negated, is("uint256", "uint8"));
     // The complement of a joined check is another word.
     assert_eq!(types(&format!("{checks} 17 19 60fail 57")), unknown);
     // More checks than are followed do no harm.
@@ -255,6 +271,19 @@ fn compared_variables_keep_their_types() {
         assert_eq!(found, (0..).zip(expected).collect::<Vec<_>>(), "{compiler}");
     }
     assert_eq!(rows(COMPARED).count(), 7);
+}
+
+/// Where paths meet, the walk may take different variables for one word, and not all of them have to be numbers.
+#[test]
+fn a_comparison_after_a_join_is_not_held_against_every_variable() {
+    for (op, number, expected) in [("10", "uint256", 1), ("12", "uint160", 0)] {
+        // slot 0 = slot 1 = caller; (argument ? slot 1 : slot 0) is compared with the time.
+        let found = variables_of(&format!(
+            "33 5f55 33 6001 55 6001 54 600435 6029 57 50 5f54 5b 42 {op} 50"
+        ));
+        let numbers = found.values().filter(|ty| *ty == number).count();
+        assert_eq!((found.len(), numbers), (2, expected), "{op}: {found:?}");
+    }
 }
 
 #[test]

@@ -275,6 +275,9 @@ struct Facts {
     is_odd: bool,
     /// Added, subtracted, or multiplied, which has to be followed by a check for narrow types.
     is_sum: bool,
+    /// The result of `EXP`, before which Vyper limits the exponent. That does not show if `10 ** x` is as
+    /// narrow as `x`, or if `x` was converted to `uint256` for it.
+    is_power: bool,
     /// Compared by size with `LT` or `GT`.
     is_ordered: bool,
     /// Compared by size with `SLT` or `SGT`.
@@ -282,11 +285,12 @@ struct Facts {
 }
 
 impl Facts {
-    /// The type of a variable, `found` from its sources, after what comparisons say about it: a flag, an
-    /// account, or bytes that were converted to a number look like one from then on.
-    fn compared(&self, found: Finding) -> Finding {
+    /// The type of a word, `found` from its sources, after what is done with it. Comparisons show that a flag,
+    /// an account, or bytes were converted to a number.
+    fn refined(&self, found: Finding) -> Finding {
         let is_number = self.is_ordered || self.is_ordered_with_sign;
         match found {
+            Finding::Known(kind) if self.is_power && kind != Kind::Full => Finding::Unclear,
             Finding::Known(Kind::Address) if self.is_ordered_with_sign && !self.is_ordered => {
                 Finding::Known(Kind::Uint(160))
             }
@@ -788,7 +792,7 @@ impl Program<'_> {
                 continue;
             }
             let kind = joined.unless_a_literal_differs(sources(origin));
-            let kind = self.facts[&origin].compared(kind);
+            let kind = self.facts[&origin].refined(kind);
             if found.insert(origin, kind) != Some(kind) {
                 let users = users.get(&origin).into_iter().flatten();
                 work.extend(users.map(|&user| (user, kind)));
@@ -1314,6 +1318,7 @@ impl Program<'_> {
                 facts.sources.extend(sources.iter());
                 facts.is_odd |= is_signed;
                 facts.is_sum |= matches!(op, 0x01..=0x03);
+                facts.is_power |= op == 0x0a;
                 Value {
                     place,
                     rounding,

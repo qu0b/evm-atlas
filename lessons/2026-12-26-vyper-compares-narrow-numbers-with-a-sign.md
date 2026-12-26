@@ -15,7 +15,10 @@
   addresses that never were compared. Only a word with one origin can say something now.
 - Also found: Vyper 0.5.0b1 with Venom was not recognized, as it tests the size of the calldata before it
   looks the selector up, and it joins all checks of a function with `OR`.
-- Why no catalog showed it: hardly any deployed contract declares narrow numbers in Vyper, so the scores
+- Also found: `10 ** convert(decimals, uint256)` was declared `uint8`, as wide as its exponent. Three public
+  getters of the dev catalog returned that. Vyper limits the exponent and not the result, so a narrow
+  operand says nothing about a power.
+- Why no catalog showed the first: hardly any deployed contract declares narrow numbers in Vyper, so the scores
   were above .96 and the misses looked like variables that only the constructor writes.
 - Retry of: 2026-12-25-vyper-keys-have-one-type.md
 - Killed by: -
