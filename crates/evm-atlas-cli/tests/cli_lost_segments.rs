@@ -3,7 +3,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 struct Bucket(PathBuf);
 
@@ -30,11 +32,13 @@ impl Bucket {
 
     /// Paths are relative to the bucket, as in the documentation.
     fn run(&self, args: &str) -> Output {
-        Command::new(Path::new(env!("CARGO_BIN_EXE_evm-atlas")))
-            .args(args.split_whitespace())
-            .current_dir(&self.0)
-            .output()
-            .unwrap()
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &str) -> Command {
+        let mut command = Command::new(Path::new(env!("CARGO_BIN_EXE_evm-atlas")));
+        command.args(args.split_whitespace()).current_dir(&self.0);
+        command
     }
 
     fn succeeds(&self, args: &str) {
@@ -57,7 +61,11 @@ impl Bucket {
     }
 
     fn sourcify_segment(&self) -> PathBuf {
-        let mut entries = fs::read_dir(self.0.join("segments/sourcify-refs")).unwrap();
+        self.segment("sourcify-refs")
+    }
+
+    fn segment(&self, kind: &str) -> PathBuf {
+        let mut entries = fs::read_dir(self.0.join("segments").join(kind)).unwrap();
         entries.next().unwrap().unwrap().path()
     }
 }
@@ -105,6 +113,67 @@ fn a_segment_can_be_withdrawn_with_either_command() {
         bucket.succeeds(&format!("{command} --withdrawn {digest}"));
         assert!(!bucket.index()[0].contains(&digest));
         bucket.succeeds(command);
+    }
+}
+
+/// Whether the process ended by itself, successfully.
+fn ends(mut child: Child) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.success();
+        }
+        sleep(Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    false
+}
+
+/// Whoever reads the segments first must not write last: the index would lose what came between.
+#[test]
+fn commands_that_write_the_same_index_take_turns() {
+    let other = Bucket::new("turns-other");
+    let staged = other.0.join("staging/indexed/a.ndjson");
+    let row = fs::read_to_string(&staged).unwrap();
+    fs::write(&staged, row.replace("11", "33")).unwrap();
+    other.succeeds(PROMOTE);
+    let new = other.segment("indexed");
+    let digest = new.file_name().unwrap().to_str().unwrap();
+
+    // Both outputs are in one directory, also when it has two names.
+    let rollup = format!("{ROLLUP} --sourcify segments/sourcify-refs/");
+    let spelled = rollup.replace("index/manifest", "index/../index/manifest");
+    let report_only = rollup.replace("--manifest-out index/manifest.json", "");
+    for (n, command) in [PROMOTE, &rollup, &spelled, &report_only]
+        .into_iter()
+        .enumerate()
+    {
+        let bucket = Bucket::new(&format!("turns-{n}"));
+        bucket.succeeds(PROMOTE);
+        let index = bucket.index();
+        let lock = fs::File::open(bucket.0.join("index/.promote.lock")).unwrap();
+        lock.lock().unwrap();
+        let start = |args: &str| bucket.command(args).stdout(Stdio::null()).spawn().unwrap();
+        let mut waiting = start(command);
+        sleep(Duration::from_millis(300));
+        assert!(waiting.try_wait().unwrap().is_none(), "{command}");
+        assert_eq!(bucket.index(), index, "{command}");
+
+        // Another index can be written meanwhile, and no lock is left in its directory.
+        fs::create_dir(bucket.0.join("elsewhere")).unwrap();
+        let elsewhere = rollup.replace("index/", "elsewhere/");
+        assert!(ends(start(&elsewhere)));
+        assert_eq!(fs::read_dir(bucket.0.join("elsewhere")).unwrap().count(), 2);
+
+        // What is added while it waits is in the index that it writes.
+        fs::copy(&new, bucket.0.join("segments/indexed").join(digest)).unwrap();
+        drop(lock);
+        assert!(ends(waiting), "{command}");
+        let [manifest, progress] = bucket.index();
+        let progress: serde_json::Value = serde_json::from_str(&progress).unwrap();
+        assert_eq!(progress["totals"]["total_addresses"], 2, "{command}");
+        assert_eq!(manifest.contains(digest), n != 3, "{command}");
     }
 }
 

@@ -1,10 +1,10 @@
 use crate::util::{http_client, print, read_answer, without_credentials};
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
-use evm_store::dataset::{check_replaces, write_json_atomic};
+use evm_store::dataset::{check_replaces, lock_indexes_of, write_json_atomic};
 use evm_store::progress::{ProgressReport, render_progress_summary, rollup_segments};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -74,6 +74,12 @@ pub fn run(args: Args) -> Result<()> {
 }
 
 fn run_rollup(args: RollupArgs) -> Result<()> {
+    let outputs: Vec<&Path> = [&args.out, &args.manifest_out]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::as_path)
+        .collect();
+    let _locks = lock_indexes_of(&outputs)?;
     let (report, manifest) = rollup_segments(
         &args.indexed,
         &args.sourcify,

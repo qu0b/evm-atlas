@@ -150,12 +150,37 @@ fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     temp.rename(path)
 }
 
-/// Wait until no other promotion updates the index in `index_dir`, and keep others waiting until
-/// the returned file is closed.
-fn lock_index(index_dir: &Path) -> Result<fs::File> {
-    let path = index_dir.join(".promote.lock");
+/// Every promotion locks this file in its index directory.
+const INDEX_LOCK: &str = ".promote.lock";
+
+/// Wait for the promotions that update an index which one of `outputs` belongs to, and keep others
+/// waiting until the returned files are closed. Whoever writes to an index has to do this before
+/// reading the segments, or an older report could replace a newer one. A directory that no promotion
+/// has used is left alone.
+pub fn lock_indexes_of(outputs: &[&Path]) -> Result<Vec<fs::File>> {
+    // Sorted, so that two processes cannot wait for each other. Each file once, or this process
+    // would wait for itself.
+    let mut locks = BTreeSet::new();
+    for output in outputs {
+        let lock = output.with_file_name(INDEX_LOCK);
+        match lock.canonicalize() {
+            Ok(lock) => {
+                locks.insert(lock);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to find {}", lock.display()));
+            }
+        }
+    }
+    locks.iter().map(|path| lock_file(path)).collect()
+}
+
+/// Wait until nobody else has locked the file at `path`, and keep others waiting until the returned
+/// file is closed.
+fn lock_file(path: &Path) -> Result<fs::File> {
     let context = || format!("failed to lock {}", path.display());
-    let file = fs::File::create(&path).with_context(context)?;
+    let file = fs::File::create(path).with_context(context)?;
     match file.lock() {
         Err(err) if err.kind() != ErrorKind::Unsupported => Err(err).with_context(context),
         _ => Ok(file),
@@ -385,7 +410,7 @@ fn promote_staging_saving_every(
 
     // 3. Roll up entire segments/ tree into index/manifest.json + index/progress.json. Another
     //    promotion may have added segments, and must not replace this index with an older one.
-    let _lock = lock_index(&opts.index_dir)?;
+    let _lock = lock_file(&opts.index_dir.join(INDEX_LOCK))?;
     let (progress, mut manifest): (ProgressReport, SegmentManifest) = rollup_segments(
         &[indexed_dest],
         &[sourcify_dest],
