@@ -273,6 +273,46 @@ fn temporary_files_of_other_processes_are_left_alone() {
     assert!(!left.exists());
 }
 
+/// Everything but an old temporary file stays, whatever it looks like.
+#[test]
+fn only_old_temporary_files_are_abandoned() {
+    let dir = TempDir::new("abandoned");
+    let now = std::time::SystemTime::now();
+    let hours = |n: u64| Duration::from_secs(n * 60 * 60);
+    let hash = "ab".repeat(32);
+    let files = [
+        (".segment-1-0.tmp", now - hours(25), false),
+        (".segment-4194304-12.tmp", now - hours(1000), false),
+        (".segment-1-1.tmp", now - hours(23), true),
+        (".segment-1-2.tmp", now + hours(48), true),
+        (&format!("{hash}.ndjson.zst"), now - hours(1000), true),
+        (&format!("{hash}.json"), now - hours(1000), true),
+        (".promote.lock", now - hours(1000), true),
+        ("segment-1-0.tmp", now - hours(1000), true),
+        (".segment-1-0.tmp.zst", now - hours(1000), true),
+        (".segment-1-0", now - hours(1000), true),
+        (".segment-1.tmp", now - hours(1000), true),
+        (".segment--.tmp", now - hours(1000), true),
+        (".segment-1-.tmp", now - hours(1000), true),
+        (".segment-1-0-0.tmp", now - hours(1000), true),
+        (".segment-my-notes.tmp", now - hours(1000), true),
+    ];
+    for (name, modified, _) in files {
+        let file = File::create(dir.0.join(name)).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    remove_abandoned(&dir.0);
+    for (name, _, stays) in files {
+        assert_eq!(dir.0.join(name).exists(), stays, "{name}");
+    }
+    remove_abandoned(&dir.0.join("missing"));
+
+    // The names above are those that are really used.
+    let (temp, _file) = TempFile::create(&dir.0).unwrap();
+    assert!(is_temp_name(temp.0.file_name().unwrap().to_str().unwrap()));
+}
+
 /// As soon as a file has its final name, others can take the old one, and must be able to keep it.
 #[test]
 fn a_temporary_name_can_be_used_again_at_once() {
