@@ -77,6 +77,9 @@ def test_code_that_execution_cannot_leave_needs_no_separator():
     assert end == 9 and opcodes[0xF1] == 1 and not opcodes[0xFF]
     judged = score_code(analysis(calls=1, selfdestructs=1), CLOSED, 8)
     assert judged is not None and judged["extra_operations"] == ["selfdestruct"]
+    # PUSH0; CALLDATALOAD; JUMP: where a computed jump goes is not known, as for each return of a function.
+    computed = own_code(bytes.fromhex("5f3556") + CLOSED[9:], 3)
+    assert computed is not None and computed[1] == 3
 
 
 @pytest.mark.parametrize(
