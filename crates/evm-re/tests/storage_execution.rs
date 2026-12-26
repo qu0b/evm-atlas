@@ -27,6 +27,7 @@ const SLOAD: u8 = 0x54;
 const JUMPDEST: u8 = 0x5b;
 const MCOPY: u8 = 0x5e;
 const DUP1: u8 = 0x80;
+const SWAP1: u8 = 0x90;
 
 const RUNS: usize = 16;
 /// Slots are multiples of this, so none is an index, a length, or an address in memory, and no element of one array
@@ -53,6 +54,8 @@ struct Program {
     is_distance: bool,
     /// Whether that length is a literal, or the distance between addresses that are known to be the same.
     is_exact: bool,
+    /// Whether to compute with hashes, as the formulas of ERC-7201 and ERC-1967 do.
+    has_formulas: bool,
 }
 
 impl Program {
@@ -153,6 +156,24 @@ impl Program {
             }
         }
         self.ops(&[KECCAK256]);
+        if self.has_formulas {
+            // The slot of a struct in a namespace is `(keccak256(keccak256(..) - 1)) & ~0xff`.
+            match rng.below(6) {
+                0 | 1 => {
+                    self.push(!0xff);
+                    self.ops(&[AND]);
+                }
+                2 => {
+                    self.push(-1);
+                    self.ops(&[ADD]);
+                }
+                3 => {
+                    self.push(1);
+                    self.ops(&[SWAP1, SUB]);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn statement(&mut self, rng: &mut Rng) {
@@ -213,10 +234,25 @@ impl Program {
     }
 }
 
-/// A program that keeps the start of a heap at address 64, as solc does, or whatever is stored there. `is_split`
-/// begins new blocks in between.
-fn program(rng: &mut Rng, has_heap: bool, is_split: bool) -> Program {
-    let mut program = Program::default();
+#[derive(Clone, Copy, Default)]
+struct Shape {
+    /// The start of a heap is kept at address 64, as in solc, and not whatever is stored there.
+    has_heap: bool,
+    /// New blocks begin in between.
+    is_split: bool,
+    has_formulas: bool,
+}
+
+fn program(rng: &mut Rng, shape: Shape) -> Program {
+    let Shape {
+        has_heap,
+        is_split,
+        has_formulas,
+    } = shape;
+    let mut program = Program {
+        has_formulas,
+        ..Program::default()
+    };
     if has_heap {
         // mstore(64, 0x80 + (calldataload(0) & 511))
         program.push(0x1ff);
@@ -317,22 +353,44 @@ fn accessed(code: &[u8], is_exact: bool, rng: &mut Rng) -> Vec<(U256, BTreeSet<(
     (0..RUNS).filter_map(|_| run(rng)).collect()
 }
 
-/// Check one program. Returns whether it reports a variable, and whether it misses one that all runs access.
-fn check(seed: u64, has_heap: bool, is_split: bool) -> (bool, bool) {
+#[derive(Default, Clone, Copy)]
+struct Count {
+    /// Programs that report a variable.
+    reported: u64,
+    /// Those whose variable is at a slot that was computed.
+    computed: u64,
+    /// Programs that miss a variable that all runs access.
+    missed: u64,
+}
+
+impl std::ops::Add for Count {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            reported: self.reported + other.reported,
+            computed: self.computed + other.computed,
+            missed: self.missed + other.missed,
+        }
+    }
+}
+
+/// Check one program.
+fn check(seed: u64, shape: Shape) -> Count {
     let mut rng = Rng(seed);
-    let program = program(&mut rng, has_heap, is_split);
+    let program = program(&mut rng, shape);
     let code = program.code;
     let insns = disassemble(&code);
     let cfg = ControlFlowGraph::build(&insns);
     // Where the addresses are from another block, the analysis assumes that nobody hashes everything between two
     // unrelated ones.
-    if is_split && program.is_distance {
-        return (false, false);
+    if shape.is_split && program.is_distance {
+        return Count::default();
     }
     let claims = analyze_symbolic(&insns, &cfg).storage_slots;
     let runs = accessed(&code, program.is_exact, &mut rng);
     let Some((_, first)) = runs.first() else {
-        return (false, false);
+        return Count::default();
     };
     let accesses = |slot: U256, is_mapping: bool| {
         let is_it = |v: &(U256, bool)| is_near(v.0, slot) && v.1 == is_mapping;
@@ -348,35 +406,47 @@ fn check(seed: u64, has_heap: bool, is_split: bool) -> (bool, bool) {
     let slots = (1..=6).map(|n| U256::from((n * SLOT) as u64));
     let mut variables = slots.flat_map(|slot| [(slot, false), (slot, true)]);
     let misses = claims.is_empty() && variables.any(|(slot, kind)| accesses(slot, kind));
-    (!claims.is_empty(), misses)
+    Count {
+        reported: u64::from(!claims.is_empty()),
+        computed: u64::from(claims.iter().any(|claim| claim.slot.len() > 34)),
+        missed: u64::from(misses),
+    }
 }
 
-/// How many programs report a variable.
-fn check_all(seeds: std::ops::Range<u64>, has_heap: bool, is_split: bool) -> u64 {
+fn check_all(seeds: std::ops::Range<u64>, shape: Shape) -> Count {
     const THREADS: usize = 4;
     let programs = seeds.end - seeds.start;
     let count = &|shard: usize| {
         let seeds = seeds.clone().skip(shard).step_by(THREADS);
-        let results = seeds.map(|seed| check(seed, has_heap, is_split));
-        results.fold((0, 0), |sum, (is_reported, is_missed)| {
-            (sum.0 + u64::from(is_reported), sum.1 + u64::from(is_missed))
-        })
+        let results = seeds.map(|seed| check(seed, shape));
+        results.fold(Count::default(), |sum, count| sum + count)
     };
-    let (reported, missed) = std::thread::scope(|scope| {
+    let count = std::thread::scope(|scope| {
         let shards = (0..THREADS).map(|shard| scope.spawn(move || count(shard)));
         let shards: Vec<_> = shards.collect();
         let shards = shards.into_iter().map(|shard| shard.join().unwrap());
-        shards.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+        shards.fold(Count::default(), |sum, count| sum + count)
     });
-    println!("{programs} programs, {reported} variables reported, {missed} missed");
-    reported
+    let Count {
+        reported,
+        computed,
+        missed,
+    } = count;
+    println!(
+        "{programs} programs, {reported} variables reported, {computed} at computed slots, {missed} missed"
+    );
+    count
 }
 
 /// One of 7 programs reports a variable with a heap, and one of 10 without. A trace that gives up reports nothing false.
 #[test]
 fn reported_variables_are_what_every_run_accesses() {
     for (has_heap, least) in [(true, 500), (false, 340)] {
-        let reported = check_all(0..4_000, has_heap, false);
+        let shape = Shape {
+            has_heap,
+            ..Shape::default()
+        };
+        let Count { reported, .. } = check_all(0..4_000, shape);
         assert!(reported > least, "{reported} of 4000");
     }
 }
@@ -384,8 +454,26 @@ fn reported_variables_are_what_every_run_accesses() {
 #[test]
 fn what_one_block_leaves_to_the_next_is_accessed_there() {
     for (has_heap, least) in [(true, 400), (false, 240)] {
-        let reported = check_all(0..4_000, has_heap, true);
+        let shape = Shape {
+            has_heap,
+            is_split: true,
+            ..Shape::default()
+        };
+        let Count { reported, .. } = check_all(0..4_000, shape);
         assert!(reported > least, "{reported} of 4000");
+    }
+}
+
+#[test]
+fn slots_that_are_computed_from_hashes_are_accessed_there() {
+    for (has_heap, is_split) in [(true, false), (false, false), (true, true), (false, true)] {
+        let shape = Shape {
+            has_heap,
+            is_split,
+            has_formulas: true,
+        };
+        let Count { computed, .. } = check_all(0..2_000, shape);
+        assert!(computed > 0, "{computed} of 2000");
     }
 }
 
@@ -395,6 +483,13 @@ fn what_one_block_leaves_to_the_next_is_accessed_there() {
 fn more_programs() {
     let seeds = std::env::var("STORAGE_SEEDS").map_or(100_000, |n| n.parse().unwrap());
     for (has_heap, is_split) in [(true, false), (false, false), (true, true), (false, true)] {
-        check_all(4_000..4_000 + seeds, has_heap, is_split);
+        for has_formulas in [false, true] {
+            let shape = Shape {
+                has_heap,
+                is_split,
+                has_formulas,
+            };
+            check_all(4_000..4_000 + seeds, shape);
+        }
     }
 }
