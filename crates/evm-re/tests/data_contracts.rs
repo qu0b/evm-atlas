@@ -100,6 +100,7 @@ fn only_a_halting_opcode_hides_the_code_behind_it() {
         let code = [&[op.byte][..], &operand, &[0x5b, 0x33, 0xff]].concat();
         let expected = match op.byte {
             0xff => 1, // the first instruction itself
+            0x56 => 0, // JUMP without a target on the stack
             byte if HALTING.contains(&byte) => 0,
             _ => 1,
         };

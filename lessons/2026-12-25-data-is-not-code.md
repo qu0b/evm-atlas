@@ -111,6 +111,24 @@
   code. Jumps to states that were seen before were free as well, 6.3 s. The first two versions of that program
   were harmless and showed nothing: in one all stacks were equal, in the other the walk came to the entries
   before it came to the next stack.
+- All rules that find data by what the code says about it are gone: where it starts, how long it is, where a
+  table ends, which numbers name it. Mutation testing led to it: 13 of 51 mutants in these rules
+  went unnoticed, and reading them showed why. The walk over the stack from PC 0 has the last word: what it does
+  not reach cannot run, and what it cannot follow keeps everything. So the walk alone decides now, with 373 lines
+  less. 12,610 mainnet and 2,081 generated reports: 174 change and nothing is added. On mainnet, 82 calls, 40 delegate calls, 34
+  static calls, 10 creates, 19 slots, 7 events and 2 errors that no call can get to are gone. They were in
+  functions that nothing calls, and in data whose length the code does not state.
+  - The tests of these rules demanded reports of code behind a jump that always fails. They asked how the rule works,
+    and not what can run.
+  - The walk for every contract costs 1.69 times the instructions. It is skipped if the code pushes the address of
+    each `JUMPDEST`, which costs some precision and no soundness: on dev, 5 slots, 7 calls, and 2 static calls stay
+    that a walk for every contract would drop.
+  - The operands of a `CODECOPY` must not count as such addresses. Without that, one generated contract got three
+    findings of the contract that it deploys, because its length is the address of a `JUMPDEST` in it.
+  - The price on dev: 2 of the 5 lost events are in the ABI. No code that can run names the functions that
+    log them. One diamond counts as a custom proxy now, because only
+    such functions, compiled in from its library, showed what it is.
+  - When a rule gets an exact check behind it, ask what the rule is still for.
 - Lost on purpose: 10 errors that one diamond throws only in its constructor. The ABI lists them, but
   all jumps in the 210 bytes that can run are static, and none leads there.
 - Retry of: 2026-12-25-scored-sets-miss-data-contracts.md

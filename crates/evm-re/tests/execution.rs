@@ -556,8 +556,12 @@ fn table_jump(parts: [&str; 5], table: Table) -> (bool, bool) {
         };
         (0..8).any(|seed| run(&call, &mut Rng::new(seed), 1_000).contains(&(to + 2)))
     });
-    let report = analyze_bytecode(&code).0;
-    (selfdestructs, report.symbolic.selfdestruct_count == 1)
+    let (report, insns, cfg) = analyze_bytecode(&code);
+    let is_reported = report.symbolic.selfdestruct_count == 1;
+    // This has only the instructions, and has to read the same table from them.
+    let kept = runnable_cfg(&insns, &cfg);
+    assert_eq!(kept.block_containing_pc(to).is_some(), is_reported);
+    (selfdestructs, is_reported)
 }
 
 /// The table says where the jump lands only if the jump goes to an entry of it, and to no other word.
