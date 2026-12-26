@@ -292,14 +292,21 @@ def test_other_empty_slots_are_tried_empty_and_filled():
     assert states[:2] == [{SLOT: word(NOW + 1), SECOND: _FILLING}, {SLOT: word(NOW + 1)}]
 
 
-def test_functions_with_conditions_come_first_and_are_steered(tmp_path, monkeypatch):
+LOGGED = {"typeDescriptions": {"typeIdentifier": "t_function_event_nonpayable$__$returns$__$"}}
+WRITES = {"nodeType": "FunctionCall", "expression": LOGGED}
+BRANCH = {"nodeType": "IfStatement"}
+
+
+@pytest.mark.parametrize(("statement", "conditional", "writing"), [(BRANCH, 1, 0), (WRITES, 0, 1)])
+def test_functions_with_conditions_or_writes_come_first_and_are_steered(
+    tmp_path, monkeypatch, statement, conditional, writing
+):
     names = ["owner", "right", "wrong", "many"]
     code = b"\x01\x02"
     db = verified_catalog(tmp_path / "v.db", [(code, [ENTRIES[n] for n in names], "0.4.11")])
     chosen = max(names, key=lambda name: SELECTORS[name])  # the last one otherwise
-    branch = {"nodeType": "IfStatement"}
     bodies = [
-        function(n, SELECTORS[n], 1, statement=branch if n == chosen else None) for n in names
+        function(n, SELECTORS[n], 1, statement=statement if n == chosen else None) for n in names
     ]
     skeleton = Compiled(None, runtime=b"\xaa", ast=tree(*bodies))
     monkeypatch.setattr(behavior_truth, "emit", lambda *_: "source")
@@ -319,7 +326,13 @@ def test_functions_with_conditions_come_first_and_are_steered(tmp_path, monkeypa
     replaced = Skeleton(b"\xaa", selector, selector, code)
     assert steered == [(bytes.fromhex(selector[2:]), [], code, replaced)]
     assert (report["wrong"], report["not_chosen"], report["same"]) == (1, 3, 0)
-    assert report["conditional"] == {"same": 0, "wrong": 1, "idle": 0, "not_replayed": 0}
+    assert report["conditional"] == {
+        "same": 0,
+        "wrong": conditional,
+        "idle": 0,
+        "not_replayed": 0,
+    }
+    assert report["writing"] == {"same": 0, "wrong": writing, "unseen": 0, "not_replayed": 0}
 
 
 def test_a_node_that_cannot_trace_leaves_the_other_calls():
