@@ -94,7 +94,8 @@ fn tail_is_reported(head: &[u8], end: &[u8]) -> bool {
     analyze_bytecode(&code).0.symbolic.selfdestruct_count == 1
 }
 
-const COMPUTED_JUMP: [u8; 3] = [0x5f, 0x35, 0x56];
+/// PUSH0; TLOAD; JUMP: the address was stored, as for a function pointer.
+const COMPUTED_JUMP: [u8; 3] = [0x5f, 0x5c, 0x56];
 
 #[test]
 fn a_computed_jump_does_not_land_in_copied_data() {
@@ -238,22 +239,141 @@ fn an_operand_of_codecopy_is_no_jump_target() {
     assert!(table_is_reported(&twice));
 }
 
-/// If the code copies the data, a number that it stores is no address in it.
+/// If the code copies the data, a number is no address in it, unless a jump may get it.
 #[test]
 fn a_number_is_no_jump_target_in_data_that_is_copied() {
-    // PUSH1 JUMPDEST; PUSH0; SSTORE; PUSH1 length; PUSH1 data; PUSH0; CODECOPY
-    let copy = |length, data| [0x60, 15, 0x5f, 0x55, 0x60, length, 0x60, data, 0x5f, 0x39];
-    assert!(!tail_is_reported(&copy(5, 13), &COMPUTED_JUMP));
+    // PUSH1 JUMPDEST; two instructions that use it; PUSH1 length; PUSH1 data; PUSH0; CODECOPY
+    let copy = |uses: [u8; 2], length, data| {
+        [
+            &[0x60, 15],
+            &uses[..],
+            &[0x60, length, 0x60, data, 0x5f, 0x39],
+        ]
+        .concat()
+    };
+    const DROP: [u8; 2] = [0x15, 0x50]; // ISZERO; POP
+    assert!(!tail_is_reported(&copy(DROP, 5, 13), &COMPUTED_JUMP));
     // The part that is copied ends before the JUMPDEST, or starts where code can run.
-    assert!(tail_is_reported(&copy(2, 13), &COMPUTED_JUMP));
-    assert!(tail_is_reported(&copy(5, 15), &COMPUTED_JUMP));
-    assert!(tail_is_reported(&copy(20, 0), &COMPUTED_JUMP));
+    assert!(tail_is_reported(&copy(DROP, 2, 13), &COMPUTED_JUMP));
+    assert!(tail_is_reported(&copy(DROP, 5, 15), &COMPUTED_JUMP));
+    assert!(tail_is_reported(&copy(DROP, 20, 0), &COMPUTED_JUMP));
+    // PUSH0 and MSTORE, SSTORE, TSTORE: the jump may load the number.
+    for store in [0x52, 0x55, 0x5d] {
+        assert!(tail_is_reported(
+            &copy([0x5f, store], 5, 13),
+            &COMPUTED_JUMP
+        ));
+    }
+}
+
+/// CODECOPY(0, tail, 5); `jump`, which gets the address of the `JUMPDEST` in the tail plus `off`.
+fn jump_to_copied_code_is_reported(jump: impl Fn(u8) -> String, off: u8) -> bool {
+    let tail = 6 + hex::decode(jump(0)).unwrap().len() as u8;
+    let head = format!("600560{tail:02x}5f39{}", jump(tail + 2 + off));
+    tail_is_reported(&hex::decode(head).unwrap(), &[])
+}
+
+/// A contract can copy a part of its own code and run it as well, for example to hide it from a report that
+/// takes all copied bytes for data. Each of these programs selfdestructs for some call.
+#[test]
+fn copied_code_that_a_jump_may_land_in_is_kept() {
+    let jumps: [(&str, fn(u8) -> String); 12] = [
+        ("PUSH1 to; PUSH0; POP; JUMP", |to| {
+            format!("60{to:02x}5f5056")
+        }),
+        ("SWAP1", |to| format!("5f60{to:02x}905056")),
+        ("ADD", |to| format!("60{:02x}60070156", to.wrapping_sub(7))),
+        ("SUB", |to| format!("600760{:02x}0356", to.wrapping_add(7))),
+        ("XOR", |to| format!("60{:02x}60551856", to ^ 0x55)),
+        ("NOT; NOT", |to| format!("60{to:02x}191956")),
+        ("SHL; SHR", |to| format!("60{to:02x}60081b60081c56")),
+        ("PC; ADD", |to| {
+            format!("60{:02x}580156", to.wrapping_sub(8))
+        }),
+        // PUSH1 to; PUSH1 11; JUMP; JUMPDEST; JUMP
+        ("as a return address", |to| format!("60{to:02x}600b565b56")),
+        ("MSTORE; MLOAD", |to| format!("60{to:02x}60205260205156")),
+        // The value to store comes from the block before.
+        ("JUMPDEST; SSTORE; SLOAD", |to| {
+            format!("60{to:02x}5b5f555f5456")
+        }),
+        ("TSTORE; TLOAD; AND", |to| {
+            format!("60{to:02x}5f5d5f5c61ffff1656")
+        }),
+    ];
+    for (name, jump) in jumps {
+        assert!(jump_to_copied_code_is_reported(jump, 0), "{name}");
+        // Next to the JUMPDEST: nothing gets to the selfdestruct.
+        assert!(!jump_to_copied_code_is_reported(jump, 1), "{name}");
+    }
+    // The caller chooses: CALLDATALOAD, also with an offset from the block before and masked, or CALLVALUE.
+    for jump in ["5f3556", "5f5b3556", "5f3561ffff1656", "3456"] {
+        assert!(
+            jump_to_copied_code_is_reported(|_| jump.into(), 0),
+            "{jump}"
+        );
+    }
+}
+
+/// The lookalikes that compilers write: a function pointer, unpacked as solc does it, and numbers that equal
+/// an address in the data by chance.
+#[test]
+fn compiled_forms_of_jumps_do_not_land_in_copied_data() {
+    for jump in [
+        "5f5156",                               // MLOAD
+        "5f5461ffff1656",                       // SLOAD; AND
+        "60205f5460201c67ffffffffffffffff1656", // SLOAD; SHR; AND
+        "5f600090546101000a900461ffff1656",     // SLOAD / 256 ** 0; AND
+        "5b56",                                 // a return address
+    ] {
+        assert!(
+            !jump_to_copied_code_is_reported(|_| jump.into(), 0),
+            "{jump}"
+        );
+        // PUSH1 to; CALLDATASIZE; LT; POP: compared
+        let compared = |to| format!("60{to:02x}361050{jump}");
+        assert!(!jump_to_copied_code_is_reported(compared, 0), "{jump}");
+    }
+}
+
+/// A stack that so many paths lead to that not all of them are followed. Then the target may be anything.
+#[test]
+fn copied_code_behind_too_many_paths_is_kept() {
+    const FORKS: usize = 300;
+    let code = |target: usize| {
+        // PUSH2 target; PUSH1 5; PUSH2 tail; PUSH0; CODECOPY
+        let start = 10;
+        let tail = start + 7 * FORKS + FORKS / 2 + 1;
+        let mut code = vec![0x61, (target >> 8) as u8, target as u8, 0x60, 5, 0x61];
+        code.extend([(tail >> 8) as u8, tail as u8, 0x5f, 0x39]);
+        for fork in 0..FORKS {
+            // CALLVALUE; PUSH2 next; JUMPI; PUSH0; JUMPDEST
+            let next = start + 7 * fork + 6;
+            code.extend([0x34, 0x61, (next >> 8) as u8, next as u8, 0x57, 0x5f, 0x5b]);
+        }
+        code.resize(code.len() + FORKS / 2, 0x50); // as many POPs as if half of the forks push
+        code.push(0x56);
+        assert_eq!(code.len(), tail);
+        code.extend([0x60, 0x00, 0x5b, 0x33, 0xff]);
+        (code, tail + 2)
+    };
+    let (_, jumpdest) = code(0);
+    let reported = |target| {
+        analyze_bytecode(&code(target).0)
+            .0
+            .symbolic
+            .selfdestruct_count
+            == 1
+    };
+    assert!(reported(jumpdest));
+    // No constant names the tail.
+    assert!(!reported(jumpdest + 1));
 }
 
 /// A constant can begin with the byte 0x5b, and so does a contract if solc keeps an unused `JUMPDEST`.
 #[test]
 fn data_may_begin_with_a_jumpdest() {
-    // PUSH1 3; POP; PUSH1 data; `uses`; a jump to an address from the calldata; JUMPDEST; CALLER; SELFDESTRUCT
+    // PUSH1 3; POP; PUSH1 data; `uses`; a computed jump; JUMPDEST; CALLER; SELFDESTRUCT
     let reported = |offset: usize, uses: &[u8]| {
         let data = 5 + uses.len() + COMPUTED_JUMP.len();
         let head = [&[0x60, 3, 0x50, 0x60, (data + offset) as u8], uses].concat();
@@ -561,7 +681,7 @@ fn code_behind_data_of_a_stated_length_is_kept() {
         code[1] = 0x26;
         code
     };
-    assert!(!writes(&longer("5f3556")));
+    assert!(!writes(&longer("5f5c56")));
 }
 
 /// `head` with the address of the data, padded to 0x20; `data`; JUMPDEST; SSTORE(0, 1). Returns whether the
@@ -607,8 +727,8 @@ fn code_behind_data_with_operands_from_other_blocks_is_kept() {
             let number = format!("{short}602650{jump}");
             assert!(write_behind(&number, &data), "{number}");
         }
-        // The write is part of the data, and the jump goes to an argument.
-        assert!(!write_behind(&format!("{long}5f3556"), &data), "{long}");
+        // The write is part of the data, and nothing says that the jump goes there.
+        assert!(!write_behind(&format!("{long}5f5c56"), &data), "{long}");
     }
 }
 
@@ -618,7 +738,7 @@ fn each_caller_of_a_copy_states_its_own_data() {
     // Two pairs of length and address, one for each way into JUMPDEST; PUSH0; CODECOPY.
     let written = |a: u8, b: u8| {
         // PUSH1 a; PUSH1 0x20; CALLVALUE; PUSH1 14; JUMPI; POP; POP; PUSH1 b; PUSH1 0x28; 14: ...
-        let head = format!("60{a:02x}602034600e57505060{b:02x}60285b5f395f3556");
+        let head = format!("60{a:02x}602034600e57505060{b:02x}60285b5f395f5c56");
         let data = [&[0x00; 7][..], &[0xfe], &[0x00; 8]].concat();
         write_behind(&head, &data)
     };
@@ -681,14 +801,14 @@ fn a_table_ends_behind_its_last_entry() {
 fn a_function_that_nothing_mentions_states_where_data_is() {
     // CODECOPY(0, 0x20, `first`); a computed jump; JUMPDEST; CODECOPY(0, `start`, `length`); a computed jump
     let written = |start: u8, length: u8, second: &str| {
-        let head = format!("600860205f395f35565b60{length:02x}60{start:02x}5f39{second}");
+        let head = format!("600860205f395f5c565b60{length:02x}60{start:02x}5f39{second}");
         write_behind(&head, &[0x00; 0x10])
     };
     // Data at 0x20 to 0x28 and at 0x28 to 0x36, with the write at 0x30.
-    assert!(!written(0x28, 0x0e, "5f3556"));
+    assert!(!written(0x28, 0x0e, "5f5c56"));
     // The second data ends in front of the write, or does not follow the first.
-    assert!(written(0x28, 0x08, "5f3556"));
-    assert!(written(0x2a, 0x0c, "5f3556"));
+    assert!(written(0x28, 0x08, "5f5c56"));
+    assert!(written(0x2a, 0x0c, "5f5c56"));
 }
 
 /// The only copy can be in such a function, also behind a branch of it.
@@ -696,23 +816,23 @@ fn a_function_that_nothing_mentions_states_where_data_is() {
 fn a_function_that_nothing_mentions_can_state_all_data() {
     // A computed jump; JUMPDEST; `branch`; CODECOPY(0, 0x20, `length`); `rest`
     let written = |branch: &str, length: u8, rest: &str, data: &[u8]| {
-        let head = format!("5f35565b{branch}60{length:02x}60205f39{rest}");
+        let head = format!("5f5c565b{branch}60{length:02x}60205f39{rest}");
         write_behind(&head, data)
     };
     // The write is at 0x30.
     let data = [0x00; 0x10];
     // CALLER; PUSH1 0x0e; JUMPI
-    for (branch, rest) in [("", "5f3556"), ("33600e57", "5b5f3556")] {
+    for (branch, rest) in [("", "5f5c56"), ("33600e57", "5b5f5c56")] {
         assert!(!written(branch, 0x16, rest, &data));
         assert!(written(branch, 0x10, rest, &data));
     }
     // The data has a copy of its own: JUMPDEST; CODECOPY(0, 0x28, 0x0e); STOP. Creation code counts from its
     // own start, so this says nothing about the write at 0x28.
     let creation = [0x5b, 0x60, 0x0e, 0x60, 0x28, 0x5f, 0x39, 0x00];
-    assert!(written("", 0x08, "5f3556", &creation));
+    assert!(written("", 0x08, "5f5c56", &creation));
     // CODECOPY(0, `start`, `length`) after the first copy. Only the earliest start counts, and what follows
     // directly on that data.
-    let second = |start: u8, length: u8| format!("60{length:02x}60{start:02x}5f395f3556");
+    let second = |start: u8, length: u8| format!("60{length:02x}60{start:02x}5f395f5c56");
     assert!(!written("", 0x16, &second(0x28, 0x02), &data));
     assert!(!written("", 0x08, &second(0x28, 0x0e), &data));
     assert!(written("", 0x08, &second(0x2a, 0x0c), &data));
@@ -723,7 +843,7 @@ fn a_function_that_nothing_mentions_can_state_all_data() {
 fn dead_bytes_state_no_data() {
     // A computed jump; `dead`; JUMPDEST; CODECOPY(0, 0x20, 0x16); a computed jump. The write is at 0x30.
     let written = |dead: &str| {
-        let head = format!("5f3556{dead}5b601660205f395f3556");
+        let head = format!("5f5c56{dead}5b601660205f395f5c56");
         write_behind(&head, &[0x00; 0x10])
     };
     assert!(!written(""));
@@ -739,7 +859,7 @@ fn the_length_of_data_that_follows_can_be_in_another_block() {
     // CODECOPY(0, 0x20, 8); PUSH1 `length`; JUMPDEST; CODECOPY(0, 0x28, _); a computed jump. The write is
     // at 0x30.
     let written = |length: u8| {
-        let head = format!("600860205f3960{length:02x}5b60285f395f3556");
+        let head = format!("600860205f3960{length:02x}5b60285f395f5c56");
         // The first data ends in a POP, so no block starts at 0x28.
         let data = [&[0x00; 7][..], &[0x50], &[0x00; 8]].concat();
         write_behind(&head, &data)
@@ -771,7 +891,7 @@ fn data_ends_where_only_copied_data_starts() {
 /// Data can end in what reads as a `PUSH` and reaches into the data behind it, so no block starts there.
 #[test]
 fn data_that_follows_other_data_is_data() {
-    // Two copies, of 0x20 bytes at 0x20 and of `length` bytes at `start`, and a jump to an argument.
+    // Two copies, of 0x20 bytes at 0x20 and of `length` bytes at `start`, and a computed jump.
     let contract = |length: u8, start: u8, number: u8| {
         let mut code = vec![0x60, 0x20, 0x60, 0x20, 0x5f, 0x39];
         code.extend([0x60, length, 0x60, start, 0x5f, 0x39, 0x60, number, 0x50]);

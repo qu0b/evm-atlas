@@ -178,6 +178,7 @@ pub fn runnable_code(insns: &[Instruction]) -> &[Instruction] {
 ///   code before it mentions that address, and may copy from there. It ends where the code says, because
 ///   the address of the code behind it may be computed. If the code does not say where data ends, that
 ///   data hides nothing.
+/// - If a jump may land in data after all, none of it counts as data, see [`may_land_in_hidden_code`].
 pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlowGraph {
     // One flag per PC.
     let none = vec![false; insns.last().map_or(0, |last| last.pc + 1)];
@@ -287,7 +288,12 @@ pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlo
             }
         }
     }
-    let runs = follow(insns, cfg, entries, |_, _| {});
+    let mut runs = follow(insns, cfg, entries, |_, _| {});
+    if may_land_in_hidden_code(insns, cfg, &runs) {
+        // What was taken for data may be code.
+        let every = cfg.valid_jumpdests.iter().copied().chain([0]).collect();
+        runs = follow(insns, cfg, every, |_, _| {});
+    }
     ControlFlowGraph {
         blocks: (cfg.blocks.iter())
             .filter(|(pc, _)| runs[**pc])
@@ -537,102 +543,284 @@ fn copied_ranges(
     following: &BTreeSet<usize>,
     ends: &BTreeSet<usize>,
 ) -> Vec<(usize, usize)> {
-    let blocks = || cfg.blocks.values().filter(|b| code[b.start_pc]);
-    // A constant, or its depth on the stack before the block. `None` if the block computes it.
-    let resolve = |block: &[Instruction], source: Source| match source {
-        Ok(at) => usize::try_from(block[at].imm_as_u64()?).ok().map(Ok),
-        Err(depth) => Some(Err(depth)),
-    };
     let is_data = |start: Source| {
         start.map_or(true, |start| {
             starts.contains(&start) || following.contains(&start)
         })
     };
     let mut work = VecDeque::new();
-    for block in blocks() {
+    for block in cfg.blocks.values().filter(|b| code[b.start_pc]) {
         let insns = block_insns(insns, block);
+        let pushed = |source: Source| match source {
+            Ok(at) => usize::try_from(insns[at].imm_as_u64()?).ok().map(Ok),
+            Err(depth) => Some(Err(depth)),
+        };
         for [length, start, _] in code_copies(insns) {
-            if let Some((start, length)) = resolve(insns, start).zip(resolve(insns, length))
+            if let Some((start, length)) = pushed(start).zip(pushed(length))
                 && is_data(start)
             {
-                work.push_back((block.start_pc, start, length, false));
+                work.push_back((block.start_pc, [start, length], false));
             }
         }
     }
-    // The stacks at the end of the blocks in front of each block. For a call, only what is below the
-    // return address.
+    let mut ranges = Vec::new();
+    trace_back(
+        insns,
+        cfg,
+        code,
+        work,
+        |[start, length]| start != length && is_data(start),
+        |[start, length], guess| {
+            let end = start.saturating_add(length);
+            if !guess || ends.contains(&end) {
+                ranges.push((start, end));
+            }
+        },
+    );
+    ranges
+}
+
+/// Whether a jump in the blocks that `runs` flags may land at a `JUMPDEST` that it does not flag.
+///
+/// Compilers push the address of a `JUMPDEST` and pass it on as a return address, or store it as a function
+/// pointer. So a jump may land there if a constant names it, and
+/// - the constant is the target of a jump, or gets to one on the stack, or
+/// - the code stores it, also from the stack, and some jump loads its target.
+///
+/// If the target comes from something else in the block, such as the calldata, a jump may land anywhere.
+fn may_land_in_hidden_code(insns: &[Instruction], cfg: &ControlFlowGraph, runs: &[bool]) -> bool {
+    let hidden = |pc: usize| cfg.valid_jumpdests.contains(&pc) && !runs[pc];
+    if !cfg.valid_jumpdests.iter().any(|&pc| hidden(pc)) {
+        return false;
+    }
+    let mut work = VecDeque::new();
+    let mut stores = VecDeque::new();
+    let (mut loads, mut left, mut stored) = (false, false, false);
+    for block in cfg.blocks.values().filter(|b| runs[b.start_pc]) {
+        let insns = block_insns(insns, block);
+        let mut origins = vec![Origin::Known; insns.len()];
+        let mut target = None;
+        let Constants { values, stack, .. } = constants(insns, |at, values, operands| {
+            let known = |source: &Source| source.is_ok_and(|at| values[at].is_some());
+            origins[at] = match insns[at].opcode.byte {
+                0x51 | 0x54 | 0x5c => Origin::Loaded, // `MLOAD`, `SLOAD`, `TLOAD`
+                0x01..=0x1e if !operands.iter().all(known) => {
+                    let of = operands.iter().filter(|operand| !known(operand));
+                    of.map(|operand| operand.map_or(Origin::Known, |at| origins[at]))
+                        .max()
+                        .unwrap_or(Origin::Known)
+                }
+                _ => Origin::Other,
+            };
+            match (insns[at].opcode.byte, operands) {
+                (0x56, &[to]) | (0x57, &[_, to]) => target = Some(to),
+                // `MSTORE`, `SSTORE`, `TSTORE`
+                (0x52 | 0x55 | 0x5d, &[value, _]) => match constant_or_depth(values, value) {
+                    Some(Ok(pc)) => stored |= hidden(pc),
+                    Some(depth) => stores.push_back((block.start_pc, [depth], false)),
+                    None => {}
+                },
+                _ => {}
+            }
+        });
+        left |= stack.iter().flatten().any(|value| value.is_ok_and(hidden));
+        let Some(target) = target.filter(|_| block.has_dynamic_jump) else {
+            continue;
+        };
+        match constant_or_depth(&values, target) {
+            Some(Ok(pc)) if hidden(pc) => return true,
+            Some(target) => work.push_back((block.start_pc, [target], false)),
+            None => match target.map_or(Origin::Known, |at| origins[at]) {
+                Origin::Known => {}
+                Origin::Loaded => loads = true,
+                Origin::Other => return true,
+            },
+        }
+    }
+    if loads {
+        if stored {
+            return true;
+        }
+        work.append(&mut stores);
+    }
+    let mut lands = false;
+    let complete = !left
+        || trace_back(
+            insns,
+            cfg,
+            runs,
+            work,
+            |_| true,
+            |[target], _| {
+                lands |= hidden(target);
+            },
+        );
+    lands || !complete
+}
+
+/// What a value that is no known constant is computed from.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Origin {
+    /// Values from before the block, and constants.
+    Known,
+    /// Memory or storage.
+    Loaded,
+    /// Anything else, such as the calldata.
+    Other,
+}
+
+/// What [`constants`] knows about a block.
+struct Constants {
+    /// The value of each instruction that computes one from constants. Only the low 64 bits count.
+    values: Vec<Option<usize>>,
+    /// The stack at the end, and how many values from before the block were used.
+    stack: Vec<Option<Source>>,
+    taken: usize,
+}
+
+/// Evaluates what `block` computes from constants. Calls `visit` like [`trace_operands`], also with the
+/// values of the instructions before.
+fn constants(
+    block: &[Instruction],
+    mut visit: impl FnMut(usize, &[Option<usize>], &[Source]),
+) -> Constants {
+    let mut values: Vec<Option<usize>> = vec![None; block.len()];
+    let (stack, taken) = trace_operands(block, |at, operands| {
+        visit(at, &values, operands);
+        let of = |operand: Source| values[operand.ok()?];
+        let shift = |by: usize| u32::try_from(by).unwrap_or(u32::MAX);
+        // The top of the stack is the first operand, and the last one here.
+        values[at] = match (block[at].opcode.byte, operands) {
+            (0x58, _) => Some(block[at].pc),
+            (0x19, &[a]) => of(a).map(|a| !a),
+            (op, &[b, a]) => of(a).zip(of(b)).and_then(|(a, b)| match op {
+                0x01 => Some(a.wrapping_add(b)),
+                0x02 => Some(a.wrapping_mul(b)),
+                0x03 => Some(a.wrapping_sub(b)),
+                0x04 => a.checked_div(b),
+                0x06 => a.checked_rem(b),
+                0x0a => Some(a.wrapping_pow(b.try_into().ok()?)),
+                0x16 => Some(a & b),
+                0x17 => Some(a | b),
+                0x18 => Some(a ^ b),
+                0x1b => Some(b.checked_shl(shift(a)).unwrap_or(0)),
+                0x1c => Some(b.checked_shr(shift(a)).unwrap_or(0)),
+                _ => None,
+            }),
+            _ => low_word(&block[at]),
+        };
+    });
+    let stack = (stack.into_iter())
+        .map(|value| constant_or_depth(&values, value))
+        .collect();
+    Constants {
+        values,
+        stack,
+        taken,
+    }
+}
+
+/// The low 64 bits of a constant.
+fn low_word(insn: &Instruction) -> Option<usize> {
+    let word = insn.imm_as_word32()?;
+    word.last_chunk()
+        .map(|low| u64::from_be_bytes(*low) as usize)
+}
+
+/// A constant, or its depth on the stack before the block. `None` if the block computes it from more.
+fn constant_or_depth(values: &[Option<usize>], source: Source) -> Option<Source> {
+    match source {
+        Ok(at) => values[at].map(Ok),
+        Err(depth) => Some(Err(depth)),
+    }
+}
+
+/// Where a value on the stack comes from if it is a constant (`Ok`), or its depth on the stack before a block.
+type Traced<const N: usize> = (usize, [Source; N], bool);
+
+/// Follows values on the stacks before blocks back to constants: along static paths through the `code`
+/// blocks, and over calls of internal functions. `work` holds the block, the values, and whether a call was
+/// crossed. Goes on as long as `may` holds for the values, and calls `found` with them once all are known.
+/// Returns `false` if there were too many paths to follow all of them.
+///
+/// A function leaves what is below its return address alone. How many results it puts there instead is not
+/// known here, so what was found over a call is only a guess.
+fn trace_back<const N: usize>(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    code: &[bool],
+    mut work: VecDeque<Traced<N>>,
+    may: impl Fn([Source; N]) -> bool,
+    mut found: impl FnMut([usize; N], bool),
+) -> bool {
+    // The stacks at the end of the blocks in front of each block, and how many values from before that block
+    // were used. For a call, only what is below the return address.
     let mut before: BTreeMap<usize, Vec<(usize, usize, bool)>> = BTreeMap::new();
     let mut stacks = BTreeMap::new();
-    if work
-        .iter()
-        .any(|(_, start, length, _)| start.is_err() || length.is_err())
-    {
-        for block in blocks() {
+    if (work.iter()).any(|(_, values, _)| values.iter().any(|value| value.is_err())) {
+        for block in cfg.blocks.values().filter(|b| code[b.start_pc]) {
             let insns_of = block_insns(insns, block);
             let mut target = None;
-            let (stack, taken) = trace_operands(insns_of, |at, operands| {
+            let Constants {
+                values,
+                stack,
+                taken,
+            } = constants(insns_of, |at, _, operands| {
                 if insns_of[at].opcode.is_jump() {
                     target = operands.last().copied();
                 }
             });
             // Where solc inlines a function, its jump back has a target that the block pushes.
             let computed = target.filter(|_| block.has_dynamic_jump);
-            let computed = computed.and_then(|to| resolve(insns_of, to)?.ok());
+            let computed = computed.and_then(|to| constant_or_depth(&values, to)?.ok());
             for next in successors(insns, block).chain(computed) {
                 (before.entry(next).or_default()).push((block.start_pc, stack.len(), false));
             }
             for (below, &value) in stack.iter().enumerate() {
-                if let Some(Ok(pc)) = resolve(insns_of, value)
+                if let Some(Ok(pc)) = value
                     && cfg.valid_jumpdests.contains(&pc)
                 {
                     (before.entry(pc).or_default()).push((block.start_pc, below, true));
                 }
             }
-            stacks.insert(block.start_pc, (insns_of, stack, taken));
+            stacks.insert(block.start_pc, (stack, taken));
         }
     }
-    let mut ranges = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut steps = 0..MAX_COPY_STEPS;
-    while let Some((pc, start, length, guess)) = work.pop_front() {
-        if let (Ok(start), Ok(length)) = (start, length) {
-            let end = start.saturating_add(length);
-            if !guess || ends.contains(&end) {
-                ranges.push((start, end));
-            }
+    let mut steps = 0..MAX_TRACE_STEPS;
+    while let Some((pc, values, guess)) = work.pop_front() {
+        if values.iter().all(|value| value.is_ok()) {
+            found(values.map(|value| value.unwrap_or(0)), guess);
             continue;
         }
         for &(from, height, call) in before.get(&pc).into_iter().flatten() {
-            let (block, stack, taken) = &stacks[&from];
-            let most_results = [start, length].into_iter().filter_map(Result::err).min();
+            let (stack, taken) = &stacks[&from];
+            let most_results = values.into_iter().filter_map(Result::err).min();
             for results in 0..=most_results.filter(|_| call).unwrap_or(0) {
                 if steps.next().is_none() {
-                    return ranges;
+                    return false;
                 }
                 let back = |value: Source| match value {
-                    Err(depth) if depth - results < height => {
-                        resolve(block, stack[height - 1 - (depth - results)])
-                    }
+                    Err(depth) if depth - results < height => stack[height - 1 - (depth - results)],
                     Err(depth) => Some(Err(taken + depth - results - height)),
                     known => Some(known),
                 };
-                if let Some((start, length)) = back(start).zip(back(length))
-                    && start != length
-                    && is_data(start)
-                {
-                    let state = (from, start, length, guess || call);
-                    if seen.insert(state) {
+                let values = values.map(back);
+                if values.iter().all(|value| value.is_some()) {
+                    let values = values.map(|value| value.unwrap_or(Ok(0)));
+                    let state = (from, values, guess || call);
+                    if may(values) && seen.insert(state) {
                         work.push_back(state);
                     }
                 }
             }
         }
     }
-    ranges
+    true
 }
 
-/// Limits the work for code in which many paths lead to many copies. What is not found hides nothing.
-const MAX_COPY_STEPS: usize = 16_384;
+/// Limits the work for code in which many paths lead to many copies or jumps.
+const MAX_TRACE_STEPS: usize = 16_384;
 
 /// Sorted `(start, end)` of the data for which the `code` blocks state both start and length: as the
 /// operands of a `CODECOPY`, see [`copied_ranges`].
