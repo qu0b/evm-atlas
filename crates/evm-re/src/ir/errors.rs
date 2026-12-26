@@ -234,8 +234,8 @@ impl<'a> Tracer<'a> {
                 nothing_returned: entry.nothing_returned,
             }),
         )];
-        // Blocks that only run after the first one did.
-        let mut behind_start = BTreeSet::from([start]);
+        // Blocks other than the first one that only run after it did.
+        let mut behind_start = BTreeSet::new();
         for _ in 0..MAX_TRACE_BLOCKS {
             let Some((pc, path)) = work.pop() else {
                 return;
@@ -255,10 +255,12 @@ impl<'a> Tracer<'a> {
             let mut path = Rc::unwrap_or_clone(path);
             let branch = body.iter().fold(None, |_, insn| self.step(&mut path, insn));
             if self.carries_selector(&path) {
-                let mut next = self.successors(blk, branch, path, behind_start.contains(&pc));
+                let is_behind = |pc, known: &BTreeSet<usize>| pc == start || known.contains(&pc);
+                let is_behind_start = is_behind(pc, &behind_start);
+                let mut next = self.successors(blk, branch, path, is_behind_start);
                 for &(to, _) in &next {
                     let from = self.only_mention.get(&to).copied().flatten();
-                    if from.is_some_and(|from| behind_start.contains(&from)) {
+                    if from.is_some_and(|from| is_behind(from, &behind_start)) {
                         behind_start.insert(to);
                     }
                 }

@@ -47,7 +47,7 @@ impl Names {
     /// For a block of `len` instructions.
     pub(super) fn new(len: usize) -> Self {
         Self {
-            stack: Vec::new(),
+            stack: Vec::with_capacity(16),
             next_entry: len,
         }
     }
