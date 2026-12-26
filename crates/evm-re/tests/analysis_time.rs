@@ -9,7 +9,7 @@ mod hostile;
 
 use evm_re::analyze_bytecode;
 use evm_re::emit::emit_solidity_skeleton;
-use hostile::{MAX_CODE_LEN, push2, shifting_stacks};
+use hostile::{MAX_CODE_LEN, push2, shifting_stacks, tables_behind_a_table};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -262,4 +262,13 @@ fn many_variables_that_are_stored_in_many_slots() {
         .concat(),
     );
     assert_fast("many variables in many slots", &code, 10);
+}
+
+/// Each entry of a jump table is entered with a stack of its own, and once more for each function.
+#[test]
+fn jump_tables_that_lead_to_jump_tables() {
+    for goes_back in [false, true] {
+        let code = tables_behind_a_table(&dispatcher(20), goes_back);
+        assert_fast("jump tables", &code, 12);
+    }
 }

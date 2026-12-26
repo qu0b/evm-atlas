@@ -5,7 +5,9 @@ mod hostile;
 
 use evm_re::analyze_bytecode;
 use evm_re::emit::emit_solidity_skeleton;
-use hostile::{MAX_CODE_LEN, push2, shifting_stacks};
+use hostile::{
+    MAX_CODE_LEN, dispatcher_behind_itself, push2, shifting_stacks, tables_behind_a_table,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -216,4 +218,13 @@ fn structs_in_structs() {
     for code in codes {
         assert_bounded(&hex::decode(code).expect("hex runtime"));
     }
+}
+
+/// Each entry of a jump table is entered with a stack of its own.
+#[test]
+fn jump_tables_that_lead_to_jump_tables() {
+    for goes_back in [false, true] {
+        assert_bounded(&tables_behind_a_table(&[], goes_back));
+    }
+    assert_bounded(&dispatcher_behind_itself());
 }
