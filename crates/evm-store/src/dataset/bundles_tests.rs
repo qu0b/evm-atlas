@@ -537,6 +537,29 @@ fn a_bundle_that_changes_while_it_is_checked_is_not_accepted() {
     assert_eq!(named.len(), 1);
 }
 
+/// The new content can be a valid bundle as well, which nothing has compiled.
+#[test]
+fn a_bundle_is_published_only_with_the_digest_that_was_checked() {
+    let setup = Setup::new("replaced", &[]);
+    let bundles = setup.root.join("published");
+    let (files, compilers) = ([setup.bundle("0")], Compilers::default());
+    let worker = worker(&files, &compilers, &bundles);
+    setup.stage("0", &dispatcher(0), &dispatcher(0), json!({}));
+    let checked = setup.published("0");
+    let digest = sha256_hex(&checked);
+
+    setup.stage("0", &dispatcher(0), &dispatcher(1), json!({}));
+    assert!(!worker.keep(&files[0], &digest).unwrap());
+    assert!(!bundles.exists());
+
+    // Neither the formatting nor a label, which can be any text, changes what is published.
+    let mut same: Value = serde_json::from_slice(&checked).unwrap();
+    same["immutable_ranges"] = json!([{"offset": 0, "len": 1, "label": "any text"}]);
+    fs::write(&files[0], format!("{same:#}")).unwrap();
+    assert!(worker.keep(&files[0], &digest).unwrap());
+    assert_eq!(fs::read(kept_path(&bundles, &digest)).unwrap(), checked);
+}
+
 /// Nobody could check a record without its bundle.
 #[test]
 fn no_record_is_written_for_a_bundle_that_cannot_be_kept() {
