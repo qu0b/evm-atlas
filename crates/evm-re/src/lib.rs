@@ -149,6 +149,7 @@ pub fn analyze_bytecode(
 /// - Where jumps land is found by following the stack from PC 0, see [`landings`]. If the target of one
 ///   is not known, it may land at any `JUMPDEST`, and nothing counts as data.
 /// - An undefined opcode does not hide what follows it, because a later fork may define it.
+/// - A branch on an `immutable` goes both ways. The constructor chose its value, and the source has both sides.
 pub fn runnable_cfg(insns: &[Instruction], cfg: &ControlFlowGraph) -> ControlFlowGraph {
     let mut bytecode = Vec::new();
     for insn in insns {
@@ -408,6 +409,9 @@ enum Value {
     Known(usize),
     /// Another constant.
     Number,
+    /// A constant that deployment may have written: zero, one that can be the address of a `JUMPDEST`, or another
+    /// one. It is known where a jump lands, but a branch on it goes both ways.
+    Deployed(Option<usize>),
     /// Not zero, because a branch was taken.
     NonZero,
     Any,
@@ -472,7 +476,13 @@ fn gets_to(
         };
         let left = (c.sources.into_iter().zip(c.stack)).map(|(source, value)| {
             let (root, negated) = root(source);
-            let value = value.map(|value| value.map(|v| known(v, c.exact[source.unwrap_or(0)])));
+            let at = source.unwrap_or(0);
+            let known = |v| match known(v, c.exact[at]) {
+                Value::Known(value) if c.deployed[at] => Value::Deployed(Some(value)),
+                Value::Number if c.deployed[at] => Value::Deployed(None),
+                value => value,
+            };
+            let value = value.map(|value| value.map(known));
             Left {
                 value,
                 root,
@@ -491,7 +501,7 @@ fn gets_to(
     let truth = |value: Value| match value {
         Value::Known(value) => Some(value != 0),
         Value::Number | Value::NonZero => Some(true),
-        Value::Any => None,
+        Value::Deployed(_) | Value::Any => None,
     };
 
     let mut landed = BTreeSet::new();
@@ -536,7 +546,7 @@ fn gets_to(
                         _ => None,
                     };
                     match (value, root) {
-                        (Value::Any, Some(root)) => {
+                        (Value::Any | Value::Deployed(None | Some(0)), Some(root)) => {
                             match (root ^ (left.negated % 2 == 1), left.negated) {
                                 (false, _) => Value::Known(0),
                                 (true, 0) => Value::NonZero,
@@ -571,8 +581,10 @@ fn gets_to(
                         Some(Target::Entries(entries)) => to.extend(entries),
                         Some(&Target::Value(value, mask)) => {
                             match value.map_or_else(|depth| taken[depth], Value::Known) {
-                                Value::Known(address) => to.push(address & mask),
-                                Value::Number => {}
+                                Value::Known(address) | Value::Deployed(Some(address)) => {
+                                    to.push(address & mask);
+                                }
+                                Value::Number | Value::Deployed(None) => {}
                                 Value::NonZero | Value::Any => return None,
                             }
                         }
@@ -876,6 +888,10 @@ struct Constants {
     values: Vec<Option<usize>>,
     /// Whether the other bits of that value are zero.
     exact: Vec<bool>,
+    /// Whether deployment may have written the value, or one that it is computed from. solc leaves a `PUSH32` for
+    /// each `immutable`. Its own numbers are as short as possible, so few others have 32 bytes, and no code
+    /// branches on those.
+    deployed: Vec<bool>,
     /// The stack at the end: the values, what computed them, and how many from before the block were used.
     stack: Vec<Option<Source>>,
     sources: Vec<Source>,
@@ -890,6 +906,7 @@ fn constants(
 ) -> Constants {
     let mut values: Vec<Option<usize>> = vec![None; block.len()];
     let mut exact = vec![false; block.len()];
+    let mut deployed = vec![false; block.len()];
     let (sources, taken) = trace_operands(block, |at, operands| {
         visit(at, &values, operands);
         let of = |operand: Source| values[operand.ok()?];
@@ -945,6 +962,8 @@ fn constants(
         };
         values[at] = value.map(|(low, _)| low);
         exact[at] = value.is_some_and(|(_, exact)| exact);
+        let mut operands = operands.iter().flatten();
+        deployed[at] = block[at].opcode.byte == 0x7f || operands.any(|&of| deployed[of]);
     });
     let stack = (sources.iter())
         .map(|&value| constant_or_depth(&values, value))
@@ -952,6 +971,7 @@ fn constants(
     Constants {
         values,
         exact,
+        deployed,
         stack,
         sources,
         taken,

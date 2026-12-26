@@ -687,6 +687,84 @@ fn paths_that_cannot_run_do_not_land_in_copied_data() {
     }
 }
 
+/// The constructor chooses the value of an `immutable`, and the source has both sides of a branch on it. So what
+/// counts as code must not depend on the value in this copy.
+#[test]
+fn code_behind_a_branch_on_an_immutable_is_kept() {
+    let rows = include_str!("fixtures/appended_data/immutable_flag.txt").lines();
+    let mut builds = 0;
+    for row in rows.filter(|row| !row.starts_with('#')) {
+        let (name, code) = row.rsplit_once(' ').unwrap();
+        let blocks = |value: u8| {
+            let mut code = hex::decode(code).unwrap();
+            let mut immutables = 0;
+            for insn in disassemble(&code) {
+                if insn.opcode.byte == 0x7f && insn.immediate[..] == [0; 32] {
+                    code[insn.pc + 32] = value;
+                    immutables += 1;
+                }
+            }
+            assert_eq!(immutables, 2, "{name}");
+            let insns = disassemble(&code);
+            let all = ControlFlowGraph::build(&insns);
+            let runnable = runnable_cfg(&insns, &all);
+            // The contract that this one deploys is still data.
+            assert!(runnable.blocks.len() < all.blocks.len(), "{name}");
+            runnable.blocks.into_keys().collect::<Vec<usize>>()
+        };
+        let flags_are_off = blocks(0);
+        assert_eq!(flags_are_off, blocks(1), "{name}");
+        assert_eq!(flags_are_off, blocks(0xff), "{name}");
+        builds += 1;
+    }
+    assert_eq!(builds, 4);
+}
+
+/// The same branch on a word of 32 bytes, which deployment may have written, and on a number that the compiler wrote.
+/// Each side calls a function and reads a slot after that, so only a computed jump leads there.
+#[test]
+fn only_a_word_that_deployment_may_have_written_decides_no_branch() {
+    // `value`; &n; JUMPDEST; JUMP; n: &y; JUMPI, and then both sides, y is the second one:
+    // &r; JUMPDEST; JUMP; r: SLOAD(1 or 2); STOP. The data behind that begins with a JUMPDEST.
+    let slots = |value: &str| {
+        let n = value.len() as u8 / 2 + 4;
+        let [first, y, second] = [n + 8, n + 13, n + 18];
+        let sides = format!("60{first:02x}5b565b600154005b60{second:02x}5b565b60025400");
+        let code = format!("{value}60{n:02x}5b565b60{y:02x}57{sides}5b33ff");
+        let found = analyze_bytecode(&hex::decode(code).unwrap()).0.symbolic;
+        assert_eq!(found.selfdestruct_count, 0, "{value}");
+        let slots = found.storage_slots.into_iter().map(|s| s.slot);
+        slots.collect::<Vec<String>>()
+    };
+    let word = |last: u8| format!("7f{last:064x}");
+    let [both, first, second] = [&["0x1", "0x2"][..], &["0x1"], &["0x2"]];
+    for (value, expected) in [
+        (word(0), both),
+        (word(1), both),
+        // Computed from one: AND, ADD.
+        (format!("{}60ff16", word(0)), both),
+        (format!("{}600101", word(0)), both),
+        ("5f".into(), first),
+        ("6000".into(), first),
+        ("6001".into(), second),
+        ("600160ff16".into(), second),
+    ] {
+        assert_eq!(slots(&value), expected, "{value}");
+    }
+}
+
+/// A function pointer can be an `immutable`. The jump lands where it points in this copy.
+#[test]
+fn a_word_that_deployment_may_have_written_names_the_target_of_a_jump() {
+    let jump = |to: u8| format!("7f{to:064x}5b56");
+    assert!(jump_to_copied_code_is_reported(jump, 0));
+    // One byte further is no JUMPDEST, and the jump fails.
+    assert!(!jump_to_copied_code_is_reported(jump, 1));
+    // It points to JUMPDEST; STOP in front of the copied code.
+    let elsewhere = |copied: u8| format!("7f{:064x}5b565b00", copied.wrapping_sub(4));
+    assert!(!jump_to_copied_code_is_reported(elsewhere, 0));
+}
+
 /// A stack that so many paths lead to that not all of them are followed. Then the target may be anything.
 #[test]
 fn copied_code_behind_too_many_paths_is_kept() {
