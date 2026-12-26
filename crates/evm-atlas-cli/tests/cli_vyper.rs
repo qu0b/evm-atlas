@@ -211,6 +211,9 @@ fn a_submission_for_one_contract_makes_those_for_its_siblings() {
     let mut submission: serde_json::Value = serde_json::from_str(&bundle()).unwrap();
     submission["compiled_runtime_hex"] = json!(hex::encode(target()));
     let sources = submission["sources"].clone();
+    // The contract does not use this file, so it is not in the submissions for the others.
+    submission["sources"]["Token2.vy"] = json!("# nobody owns this");
+    submission["contract_name"] = json!("Token");
     let submission = dir.write("token.json", &submission.to_string());
     let (db, vyper) = (db.to_str().unwrap(), fake_vyper());
     let vyper = ["--vyper", vyper.to_str().unwrap()];

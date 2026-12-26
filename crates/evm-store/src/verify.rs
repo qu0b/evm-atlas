@@ -115,6 +115,11 @@ pub const MAX_SINGLE_IMMUTABLE_RANGE_LEN: usize = 32;
 /// Maximum fraction of executable bytecode bytes that may be masked as immutables/libraries (25%).
 pub const MAX_IMMUTABLE_MASK_PCT: usize = 25;
 
+/// Most bytes that the names of unused files can have together. A result waits in memory for those of
+/// earlier bundles, and a bundle has room for 16 MiB of names. All files of the largest dev contract
+/// have 20 KB.
+const MAX_UNUSED_NAMES_LEN: usize = 64 << 10;
+
 /// Longest text in a published row, in bytes.
 pub(crate) const MAX_RECORD_TEXT_LEN: usize = 256;
 
@@ -230,6 +235,15 @@ pub struct SubmissionBundle {
 }
 
 impl SubmissionBundle {
+    /// The same submission without some of its files.
+    pub fn without(&self, files: &[String]) -> Self {
+        let mut smaller = self.clone();
+        for file in files {
+            smaller.sources.remove(file);
+        }
+        smaller
+    }
+
     /// The JSON that is published if the bundle is accepted: only what a recompilation uses.
     ///
     /// The staged file can hold more, which no check has seen: unknown fields, a source that a second
@@ -269,6 +283,8 @@ pub enum NotChecked {
     Constructor,
     /// What the functions do. Only their selectors were compared.
     Functions,
+    /// Whether all files belong to the contract. Some may not, but the code is another one without them.
+    Files,
 }
 
 impl NotChecked {
@@ -279,6 +295,9 @@ impl NotChecked {
                 "the constructor, because the runtime code does not show what it did"
             }
             Self::Functions => "what the functions do, because only their selectors were compared",
+            Self::Files => {
+                "whether all files belong to the contract, because the code is another one without some"
+            }
         }
     }
 
@@ -324,6 +343,10 @@ pub struct VerificationReport {
     /// need not match, but the code could read them, for example as an address.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_digests: BTreeMap<usize, String>,
+    /// Files that have nothing to do with the contract: the code is the same without them. They can
+    /// say anything about it, so a submission is published without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unused_files: Vec<String>,
     /// What the tier says nothing about. Empty if the submission is rejected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_checked: Vec<NotChecked>,
@@ -653,6 +676,7 @@ fn compare_runtime(
         recompiled_with: recompiled.map(|c| c.compiler_version.clone()),
         immutable_values: BTreeMap::new(),
         source_digests: BTreeMap::new(),
+        unused_files: Vec::new(),
         not_checked: Vec::new(),
         creation: None,
     };
@@ -938,8 +962,52 @@ pub fn verify_submission_with_compiler(
     if compilers.solc.is_none() && compilers.vyper.is_none() {
         return verify_submission_bundle(submission, target_runtime);
     }
+    let (_, report) = compile_and_compare(submission, target_runtime, compilers)?;
+    Ok(report)
+}
+
+/// Compile the sources, compare the code with the target, and find files that have nothing to do with
+/// it. The digest in the metadata only covers what the contract uses, so an exact match says nothing
+/// about the others, and whoever reads the published bundle could take one for the source. If there are
+/// some, the result is that of the submission without them, because that one is published.
+fn compile_and_compare(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+) -> Result<(CompiledRuntime, VerificationReport)> {
     let compiled = recompile(submission, target_runtime, compilers)?;
-    Ok(verify_recompiled(target_runtime, &compiled))
+    let mut report = verify_recompiled(target_runtime, &compiled);
+    let is_match = Some(VerificationTier::BytecodeExecMatch) <= report.tier;
+    if !is_match || compiled.maybe_unused.is_empty() {
+        return Ok((compiled, report));
+    }
+    let smaller = submission.without(&compiled.maybe_unused);
+    // Fails if the contract imports one of them. The code can also depend on a file that nothing
+    // imports, because `viaIR` names functions after numbers that count all declarations.
+    match recompile(&smaller, target_runtime, compilers) {
+        Ok(alone) => {
+            let without = verify_recompiled(target_runtime, &alone);
+            // It can be better: until solc 0.4.13, the digest covers all files.
+            if without.tier >= report.tier {
+                let unused_files = compiled.maybe_unused;
+                if unused_files.iter().map(String::len).sum::<usize>() > MAX_UNUSED_NAMES_LEN {
+                    bail!(
+                        "the contract does not use {} files of the submission; leave them out",
+                        unused_files.len()
+                    );
+                }
+                let report = VerificationReport {
+                    unused_files,
+                    ..without
+                };
+                return Ok((alone, report));
+            }
+        }
+        Err(err) if err.is::<HostFault>() => return Err(err),
+        Err(_) => {}
+    }
+    report.not_checked.push(NotChecked::Files);
+    Ok((compiled, report))
 }
 
 /// The runtime code of the sources, if nothing else is wrong with the submission.

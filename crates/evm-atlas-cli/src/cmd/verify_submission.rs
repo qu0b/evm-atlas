@@ -95,6 +95,9 @@ fn append_line(path: &Path, line: &str) -> Result<()> {
     Ok(())
 }
 
+/// How many files that the contract does not use are named in the text report.
+const UNUSED_SHOWN: usize = 10;
+
 /// What the comparison skipped, one line each, so that nobody has to ask for the JSON report to learn
 /// that a masked value is an unexpected one.
 fn left_out(report: &VerificationReport) -> String {
@@ -127,10 +130,17 @@ fn left_out(report: &VerificationReport) -> String {
             }
         );
     }
+    // Names of files are the submitter's, too.
+    for file in report.unused_files.iter().take(UNUSED_SHOWN) {
+        lines += &printable(&format!("not_used: {file}\n"));
+    }
+    if let more @ 1.. = report.unused_files.len().saturating_sub(UNUSED_SHOWN) {
+        lines += &format!("not_used: {more} more files\n");
+    }
     for part in &report.not_checked {
         let how = match part {
             NotChecked::Constructor => " (--creation-bytecode compares it)",
-            NotChecked::Sources | NotChecked::Functions => "",
+            NotChecked::Sources | NotChecked::Functions | NotChecked::Files => "",
         };
         lines += &format!("not_checked: {}{how}\n", part.explain());
     }
@@ -195,9 +205,10 @@ pub fn run(args: Args) -> Result<()> {
                 store,
                 args.siblings_limit,
             )?;
+            let used = submission.without(&report.unused_files);
             for codehash in &siblings.codehashes {
                 let path = dir.join(format!("{codehash}.json"));
-                write_json_atomic(&path, &submission.for_codehash(codehash))?;
+                write_json_atomic(&path, &used.for_codehash(codehash))?;
             }
             (report, Some(siblings))
         }
@@ -241,7 +252,9 @@ pub fn run(args: Args) -> Result<()> {
             pass_name: submission.pass_name.clone(),
             model: submission.model.clone(),
             selector_f1: Some(report.selector_f1),
-            artifact_sha256: Some(sha256_hex(&submission.published()?)),
+            artifact_sha256: Some(sha256_hex(
+                &submission.without(&report.unused_files).published()?,
+            )),
         };
         append_line(record_out, &serde_json::to_string(&rec)?)
             .with_context(|| format!("failed to write {}", record_out.display()))?;

@@ -7,8 +7,8 @@
 //! new submissions like any other.
 
 use super::{
-    CompiledRuntime, Compilers, SubmissionBundle, VerificationReport, compiler_mask,
-    is_bytecode_match, matches_bytecode, recompile, solc, verify_recompiled,
+    CompiledRuntime, Compilers, SubmissionBundle, VerificationReport, compile_and_compare,
+    compiler_mask, is_bytecode_match, matches_bytecode, recompile, solc,
 };
 use crate::AtlasStore;
 use anyhow::{Result, ensure};
@@ -36,8 +36,8 @@ pub fn verify_submission_and_siblings(
         compilers.solc.is_some() || compilers.vyper.is_some(),
         "siblings can only be found by compiling the sources (--solc or --vyper)"
     );
-    let mut compiled = recompile(submission, target_runtime, compilers)?;
-    let report = verify_recompiled(target_runtime, &compiled);
+    let (mut compiled, report) = compile_and_compare(submission, target_runtime, compilers)?;
+    let submission = submission.without(&report.unused_files);
     let mut siblings = Siblings::default();
     if is_bytecode_match(&report) {
         if let Some((codehash, code)) = needs_digests(store, &compiled)? {

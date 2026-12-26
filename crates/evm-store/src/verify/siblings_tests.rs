@@ -1,5 +1,5 @@
 use super::*;
-use crate::verify::{ImmutableRange, VerificationTier, keccak256_hex};
+use crate::verify::{ImmutableRange, VerificationTier, keccak256_hex, verify_recompiled};
 use std::collections::BTreeSet;
 
 /// solc's metadata with this digest, for the version 0.8.`patch`.
@@ -40,6 +40,7 @@ fn compiled() -> CompiledRuntime {
         embedded_digests: std::iter::once(101..133).collect(),
         compiler_version: "0.8.28+commit.7893614a".into(),
         without_digest: false,
+        maybe_unused: vec![],
     }
 }
 

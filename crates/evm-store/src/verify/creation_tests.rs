@@ -400,7 +400,7 @@ fn vypers_digest_is_only_found_in_its_list() {
 #[cfg(unix)]
 mod with_fake_compiler {
     use super::*;
-    use crate::verify::{HostFault, keccak256_hex};
+    use crate::verify::{HostFault, keccak256_hex, recompile, verify_recompiled};
     use std::path::Path;
 
     fn compilers() -> Compilers {
@@ -445,6 +445,25 @@ mod with_fake_compiler {
                 creation.constructor_arguments,
                 format!("0x{}", "07".repeat(32))
             );
+
+            // A file that the contract does not use has no part in it, and is named.
+            let mut submission = printing(&case, &output, &on_chain.runtime);
+            let file = submission.sources.keys().next().unwrap().clone();
+            let unused = file.replace("Vault", "Vault2");
+            submission
+                .sources
+                .insert(unused.clone(), "# no owner".into());
+            if case.0["compiler_version"] != "0.4.8" {
+                let runtime = &on_chain.runtime;
+                let report =
+                    verify_submission_with_creation(&submission, runtime, &ran, &compilers());
+                let report = report.unwrap();
+                assert!(report.accepted, "{name}: {}", report.reason);
+                assert_eq!(
+                    (report.unused_files, report.not_checked),
+                    (vec![unused], vec![])
+                );
+            }
 
             // The same runtime code, or almost, and another owner.
             let other = case.on_chain("other_constructor");
