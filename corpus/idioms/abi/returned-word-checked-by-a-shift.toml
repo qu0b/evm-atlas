@@ -1,0 +1,49 @@
+# Solar checks a returned address by a shift and a revert, as it checks an argument, and never masks it.
+id = "returned-word-checked-by-a-shift"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+What a call returns has to fit the declared type. solc compares the word with its masked value. Solar tests the bits that
+have to be zero, and uses the word as it is afterwards:
+
+    MLOAD  DUP1  PUSH1 0xa0  SHR   PUSH <fail>  JUMPI     address, uint160
+    MLOAD  DUP1  PUSH1 0xa0  SHL   PUSH <fail>  JUMPI     bytes20
+    MLOAD  PUSH1 1  DUP2  GT       PUSH <fail>  JUMPI     bool
+
+This is the form in which it checks arguments, but the word comes from memory. An analysis that knows the check for
+CALLDATALOAD only takes `item.owner()` for a `uint256`, and so the key of `visits[item.owner()]`. Of 32 real contracts of
+Solar, 20 check a returned address like this.
+"""
+
+rule = """
+Give the words that a call may have written a source of their own, one for each call and offset. If a test like the ones
+above leads to a revert, the word has that type on the other way, like an argument.
+"""
+
+counterexamples = [
+  "`uint256` and `bytes32` are not checked. A word that was returned without a check has no narrow type.",
+  "Without its optimizer, Solar compares with the largest address and masks: `GT(x, 2**160 - 1)`, then `AND`.",
+  "Memory that was written again after the call does not hold what the call returned.",
+  "`uint160` is checked like an address and cannot be told from it.",
+]
+
+# Compiled by Solar 0.3.1. The key of slot 0 is an address, that of slot 1 is not checked.
+[reproduction]
+solar = "0.3.1"
+evm = "shanghai"
+optimizer_runs = 200
+metadata = "none"
+mappings = [0, 1]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0 <0.9.0;
+interface Item { function owner() external view returns (address); function id() external view returns (uint256); }
+contract Desk {
+    mapping(address => uint256) visits;
+    mapping(uint256 => uint256) sales;
+    function visit(Item item, uint256 time) external { visits[item.owner()] = time; }
+    function sell(Item item, uint256 price) external { sales[item.id()] = price; }
+}
+"""
+runtime = "0x6044361034176022575f3560e01c80636c197ff5146072578063ed69b3aa14602e575b5f5ffd5b3d5f5f3e3d5ffd5b608060405260043560a01c602257638da5cb5b5f5260205f6004601c81355afa156026573d6020116022575f518060a01c6022575f525f60205260243560405f2055005b608060405260043560a01c60225763af640d0f5f5260205f6004601c81355afa156026573d6020116022575f515f52600160205260243560405f2055"
