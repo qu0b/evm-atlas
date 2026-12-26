@@ -80,7 +80,8 @@ def test_a_newer_release_is_from_the_same_line():
     }
     assert drawn == {(0, 8, 20), (0, 8, 28)}
     assert _choose_compiler(random.Random(1), (0, 8, 20), some, newer=False).version == (0, 8, 20)
-    assert _choose_compiler(random.Random(1), (0, 8, 21), some, newer=False) is None
+    # Without the own release, as for Solar, which stands for its newest one only.
+    assert _choose_compiler(random.Random(1), (0, 8, 21), some, newer=False).version == (0, 8, 28)
     assert _choose_compiler(random.Random(1), (0, 8, 29), some, newer=True) is None
 
 
@@ -214,7 +215,7 @@ def test_the_catalog_links_code_to_its_truth_and_sources(tmp_path, monkeypatch, 
 
     db, some = tmp_path / "new.db", compilers("0.8.20", "0.8.28")
     report = recompile_catalog(origin(tmp_path), db, some, 9, seed=1, fetch=fetch)
-    # Neither Vyper nor what is older than every compiler is drawn.
+    # Neither Vyper nor a release without a compiler of its line is drawn.
     assert sorted(asked) == ["0x" + "00" * 20, "0x" + "01" * 20]
     assert report == {"chosen": 2, "recompiled": 1, "not_recompiled": {"not_fetched": 1}}
     [(records, truth, path, engine, options)] = ingested

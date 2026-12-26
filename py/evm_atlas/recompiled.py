@@ -57,14 +57,23 @@ class Recompiled(NamedTuple):
     code: bytes
 
 
+def _line(version: Version, compilers: Sequence[Compiler]) -> list[Compiler]:
+    """Compilers that are not older, and that break nothing on purpose."""
+    return [c for c in compilers if c.version[:2] == version[:2] and c.version >= version]
+
+
 def _choose_compiler(
     rng: random.Random, version: Version, compilers: Sequence[Compiler], *, newer: bool
 ) -> Compiler | None:
-    """The contract's own release, or a `newer` one that breaks nothing on purpose."""
-    line = [c for c in compilers if c.version[:2] == version[:2] and c.version >= version]
-    if newer and line:
-        return rng.choice(line)
-    return next((c for c in line if c.version == version), None)
+    """The contract's own release if it is there and nothing `newer` is wanted."""
+    line = _line(version, compilers)
+    own = [] if newer else [c for c in line if c.version == version]
+    return rng.choice(own or line) if line else None
+
+
+def _release(text: Any) -> Version | None:
+    match = _VERSION.match(str(text).lstrip("v"))
+    return (int(match[1]), int(match[2]), int(match[3])) if match else None
 
 
 def _refusal(output: Mapping[str, Any]) -> str | None:
@@ -89,19 +98,18 @@ def recompile(
     given = given if isinstance(given, dict) else {}
     compilation, request = given.get("compilation") or {}, given.get("stdJsonInput") or {}
     file, _, name = str(compilation.get("fullyQualifiedName") or "").rpartition(":")
-    version = _VERSION.match(str(compilation.get("compilerVersion")).lstrip("v"))
-    if not file or version is None or not request.get("sources"):
+    release = _release(compilation.get("compilerVersion"))
+    if not file or release is None or not request.get("sources"):
         return "no_sources"
     if request.get("language", "Solidity") != "Solidity":
         return "not_solidity"
-    release = int(version[1]), int(version[2]), int(version[3])
     kept = {k: v for k in _KEPT_SETTINGS if (v := (request.get("settings") or {}).get(k))}
-    outcome = "no_compiler"
+    outcome = ""
     for attempt in range(_ATTEMPTS):
         # Many sources accept one release only, so the last attempts stay with it.
         compiler = _choose_compiler(rng, release, compilers, newer=attempt < _ATTEMPTS // 2)
         if compiler is None:
-            continue
+            return "no_compiler"
         settings = kept | (rare_settings if rare else random_settings)(rng, compiler.version)
         outputs = ["abi", "evm.deployedBytecode"]
         if compiler.version >= _WITH_LAYOUT:
@@ -165,12 +173,7 @@ def recompile_catalog(
     compilers = [c for c in compilers if c.name != "vyper"]
     if not compilers:
         raise ValueError("no compiler for Solidity")
-    oldest = min(c.version for c in compilers)
-    known = [
-        address
-        for address, text in rows
-        if (v := _VERSION.match(str(text).lstrip("v"))) and tuple(map(int, v.groups())) >= oldest
-    ]
+    known = [address for address, text in rows if (v := _release(text)) and _line(v, compilers)]
     chosen = random.Random(seed).sample(known, min(count, len(known)))
     cli_bin = find_rust_cli()
     mark_split(db_path, "dev")

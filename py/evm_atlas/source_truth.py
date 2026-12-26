@@ -83,6 +83,9 @@ _ASSIGNED_NUMBER = re.compile(
     r"([\w$]+)\s*:?=\s*(?:(?:bytes32|uint(?:256)?)\s*\(\s*)*(0x[\da-fA-F]+|\d+)\b"
 )
 _INVERTED = re.compile(r"(?:\bnot\s*\(|~)\s*([\w$]+)")
+# Texts are empty by then. The first group is the name of a text's hash.
+_TEXT = re.compile(r'(?:([\w$]+)\s*=\s*keccak256\s*\(\s*(?:bytes\s*\(\s*)?)?""')
+_ASSIGNED_NAME = re.compile(r"([\w$]+)\s*:?=\s*([A-Za-z_$][\w$]*)\s*[;}\n]")
 _NUMBER = re.compile(r"\b(?:0x[\da-fA-F]+|\d+)\b")
 _PARAMETER = re.compile(r"([\w$.]+)\s*((?:\[[^\]]*\]\s*)*)")
 _ELEMENTARY = re.compile(r"address|bool|string|function|bytes\d*|u?int\d*|u?fixed(?:\d+x\d+)?")
@@ -109,6 +112,11 @@ class Sources:
         }
         self.words = {number.replace("_", "") for number in numbers}
         self.slots = sorted(self._places(code))
+        # `bytes32 position = POSITION; assembly { s.slot := position }`
+        used = set(_USED_AS_SLOT.findall(code))
+        used |= {name for local, name in _ASSIGNED_NAME.findall(code) if local in used}
+        named = zip(self.texts, _TEXT.findall(code), strict=True)
+        self.slot_texts = {text for text, name in named if name in used}
         self.numbers = {m[1]: m[2] for m in _NAMED_NUMBER.finditer(code)}
         self.types: dict[str, set[str]] = {}
         self.structs: dict[str, set[str]] = {}
@@ -152,12 +160,7 @@ class Sources:
             if (value := int(digits.replace("_", "") or "0", 16)) >= FIRST_HASHED_SLOT:
                 yield value, "constant"
         for text in self.texts:
-            value = int(_hash(text), 16)
-            yield value, "text"
-            # EIP-1967 subtracts one, and ERC-7201 hashes the result again.
-            before = (value - 1) % (1 << 256)
-            yield before, "text"
-            yield int(keccak_hex(before.to_bytes(32, "big")), 16) & ~0xFF, "text"
+            yield from ((slot, "text") for slot in _slots_of_text(text))
 
     def _lists(self, parameters: list[str], inside: tuple[str, ...]) -> Iterator[str]:
         """Every reading of a list of parameters or members, as canonical types."""
@@ -218,15 +221,24 @@ class Sources:
         ever has such keys. The analysis cannot know those, so they are looked for in the structs.
         """
         places = {slot: _place(slot, self.slots) for slot in slots}
-        structs = {s for s, place in self.slots if place == "constant" and s >= _MIN_HASH}
-        members = {(s + n) % (1 << 256) for s in structs for n in range(_MAX_MAPPING)}
-        for bases in (mappings, members - mappings):
+        constants = {s for s, place in self.slots if place == "constant" and s >= _MIN_HASH}
+        texts = {slot for text in self.slot_texts for slot in _slots_of_text(text)}
+        for structs in ((), constants, texts):
+            members = {(s + n) % (1 << 256) for s in structs for n in range(_MAX_MAPPING)}
+            bases = members - mappings if structs else mappings
             absent = [s for s, place in places.items() if place == "absent" and s >= _MIN_HASH]
             if absent:
                 pairs = product(self._keys(), (base.to_bytes(32, "big") for base in bases))
                 elements = sorted((int(keccak_hex(k + b), 16), "element") for k, b in pairs)
                 places |= {slot: _place(slot, elements) for slot in absent}
         return places
+
+
+def _slots_of_text(text: str) -> tuple[int, int, int]:
+    """The hash, the one of EIP-1967, which subtracts one, and that of ERC-7201, which hashes the result again."""
+    value = int(_hash(text), 16)
+    before = (value - 1) % (1 << 256)
+    return value, before, int(keccak_hex(before.to_bytes(32, "big")), 16) & ~0xFF
 
 
 def _place(slot: int, starts: list[tuple[int, str]]) -> str:

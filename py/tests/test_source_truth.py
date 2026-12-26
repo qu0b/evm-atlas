@@ -342,6 +342,37 @@ def test_elements_of_mappings_with_keys_from_the_sources(key):
     assert PLACED.places_of_slots({known, swapped}, {6}) == {known: "absent", swapped: "absent"}
 
 
+@pytest.mark.parametrize(
+    ("line", "place"),
+    [
+        ("bytes32 at = PLACE; assembly { s.slot := at }", "element"),
+        ("assembly { s.slot := PLACE }", "element"),
+        ("bytes32 at = PLACE; assembly { let x := sload(at) }", "element"),
+        # The hash of a text is mostly the name of a role, and so a key.
+        ("roles[PLACE][msg.sender] = true;", "absent"),
+        ("bytes32 at = PLACE; bytes32 to = OTHER; assembly { s.slot := to }", "absent"),
+    ],
+)
+@pytest.mark.parametrize("hashes", ['keccak256("app.roles")', 'keccak256(bytes("app.roles"))'])
+def test_elements_of_mappings_at_the_hash_of_a_text(hashes, line, place):
+    source = f"""
+    string constant FIRST = ""; bytes32 constant OTHER = keccak256("other");
+    bytes32 constant PLACE = {hashes}; bytes32 constant SIGNER = keccak256("SIGNER");
+    function f() {{ require(ok, "text"); {line} }}
+    """
+    key = word(hashed(b"SIGNER"))
+    first, last = (hashed(key + word(hashed(b"app.roles") + n)) for n in (0, 7))
+    behind = hashed(key + word(hashed(b"app.roles") + 8))
+    assert Sources([source]).places_of_slots({first, last, behind}, set()) == {
+        first: place,
+        last: place,
+        behind: "absent",
+    }
+    # With the key and the place turned around, it is an error of the analysis.
+    swapped = hashed(word(hashed(b"app.roles")) + key)
+    assert Sources([source]).places_of_slots({swapped}, set()) == {swapped: "absent"}
+
+
 def test_a_key_that_the_sources_do_not_have_is_no_element():
     slot = hashed(word(65) + word(7))
     assert PLACED.places_of_slots({slot}, {7}) == {slot: "absent"}
