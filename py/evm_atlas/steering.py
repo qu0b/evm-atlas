@@ -25,18 +25,25 @@ def comparison_tracer(account: str) -> str:
     this place: functions that ask `isAdmin(a)` and `isAdmin(b)` do it with the same code. The slots
     are those that were read since the last branch, with the byte that the code moved to the right end
     of the word, where a packed variable begins.
+
+    `require(isOpen)` compiles to a branch on the value itself, without a comparison. That is listed as
+    `ISZERO`. A branch on the answer of a comparison is not listed again.
     """
     names = ",".join(f"{name}:1" for name in (*_ORDER, *_EQUALITY, "ISZERO", "SLOAD", "JUMPI"))
     return f"""{{
-  found: [], seen: {{}}, slots: [], times: {{}}, account: '{account.lower()}',
+  found: [], seen: {{}}, slots: [], times: {{}}, isAnswer: false, account: '{account.lower()}',
   names: {{{names},DIV:1,SHR:1}},
   step: function(log, db) {{
     var name = log.op.toString(), pc = log.getPC();
     if (pc == 0) this.times = {{}};
-    if (!this.names[name]) return;
+    if (!this.names[name]) {{
+      if (!/^(PUSH|DUP|SWAP|JUMP|(POP|AND|OR)$)/.test(name)) this.isAnswer = false;
+      return;
+    }}
     if (this.found.length > 400 || toHex(log.contract.getAddress()) != this.account) return;
-    if (name == 'JUMPI') {{ this.slots = []; return; }}
-    var left = log.stack.peek(0).toString(16);
+    var wasAnswer = this.isAnswer;
+    this.isAnswer = !(name == 'SLOAD' || name == 'SHR' || name == 'DIV' || name == 'JUMPI');
+    var left = log.stack.peek(name == 'JUMPI' ? 1 : 0).toString(16);
     if (name == 'SLOAD') {{ if (this.slots.length < 8) this.slots.push([left, 0]); return; }}
     var last = this.slots[this.slots.length - 1];
     if (name == 'SHR') {{
@@ -44,13 +51,19 @@ def comparison_tracer(account: str) -> str:
       if (last && bits < 256 && bits % 8 == 0) last[1] = bits / 8;
       return;
     }}
-    var right = name == 'ISZERO' ? '0' : log.stack.peek(1).toString(16);
+    var isPlain = name == 'ISZERO' || name == 'JUMPI';
+    var right = isPlain ? '0' : log.stack.peek(1).toString(16);
     if (name == 'DIV') {{
       if (last && /^1(00)*$/.test(right)) last[1] = (right.length - 1) / 2;
       return;
     }}
-    var time = this.times[pc] = Math.min((this.times[pc] || 0) + 1, {_MAX_TIMES});
     var read = this.slots.map(function(slot) {{ return slot.slice(); }});
+    if (name == 'JUMPI') {{
+      this.slots = [];
+      if (wasAnswer) return;
+      name = 'ISZERO';
+    }}
+    var time = this.times[pc] = Math.min((this.times[pc] || 0) + 1, {_MAX_TIMES});
     var item = [pc, name, left, right, time].concat(read), key = item.join();
     if (!this.seen[key]) {{ this.seen[key] = 1; this.found.push(item); }}
   }},
@@ -116,12 +129,15 @@ def other_storage(
     """Return `(rank, slot, word)` changes, each of which gives a comparison another answer.
 
     The rank counts the better changes for the same place in the code: those of slots that were read
-    just before it come first. That is what tells empty slots apart.
+    just before it come first. That is what tells empty slots apart. Places where nothing was read
+    compare the length of the arguments and the like, so they start one rank behind.
     """
     found: dict[tuple[str, str], int] = {}
     places: dict[tuple[int, int], dict[tuple[str, str], None]] = {}
+    behind: dict[tuple[int, int], int] = {}
     for pc, name, left, right, time, *read in comparisons:
         recent = {f"0x{slot.zfill(64)}": start for slot, start in read}
+        behind[pc, time] = min(behind.get((pc, time), 1), int(not read))
         places.setdefault((pc, time), {}).update(
             dict.fromkeys(
                 (slot, f"0x{changed:064x}")
@@ -130,8 +146,8 @@ def other_storage(
                 for changed in _replaced(int(storage[slot], 16), value, new, recent.get(slot))
             )
         )
-    for changes in places.values():
-        for rank, change in enumerate(changes):
+    for place, changes in places.items():
+        for rank, change in enumerate(changes, behind[place]):
             if change not in found and len(found) == _MAX_CHANGES:
                 break
             found[change] = min(rank, found.get(change, rank))

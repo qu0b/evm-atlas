@@ -48,8 +48,9 @@ def word(value):
 
 
 def changed(name, left, right, storage, *read):
+    first = int(not read)
     found = other_storage([(7, name, f"{left:x}", f"{right:x}", 1, *read)], storage)
-    assert [rank for rank, *_ in found] == list(range(len(found)))
+    assert [rank for rank, *_ in found] == list(range(first, first + len(found)))
     assert {slot for _, slot, _ in found} <= {SLOT}
     words = {int(value, 16) for *_, value in found}
     assert len(words) == len(found)
@@ -135,7 +136,7 @@ def test_slots_that_were_read_just_before_come_first():
     ]
     assert other_storage(comparisons, storage) == [
         (0, SECOND, word(1)),
-        (0, SLOT, word(1)),  # second choice for the first comparison, but the best for the last
+        (1, SLOT, word(1)),  # nothing was read in front of the last comparison
         (0, SLOT, word(9)),
         (1, SECOND, word(9)),
         (2, SLOT, word(8)),  # another call at the same place
@@ -235,13 +236,36 @@ def test_the_tracer_says_where_values_come_from():
             (15, "LT", "0x7", "0x8"),
         ]
     ) == [
-        [2, "EQ", "11", "11", 1],
+        [2, "EQ", "11", "11", 1],  # the read behind it is not its own
         [5, "EQ", "99", "5e", 1, ["4", 1]],
         # The first one stays as it was when the code went on.
         [8, "ISZERO", "0", "0", 1, ["4", 1], ["5", 20]],
+        [9, "ISZERO", "1", "0", 1, ["4", 1], ["5", 1]],  # it branches on the moved value
         [10, "ISZERO", "1", "0", 1],
         [15, "LT", "7", "8", 1, ["6", 0]],
     ]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_a_branch_on_a_value_is_a_comparison_with_zero():
+    def branch(*steps, value="0x0"):
+        return run_tracer([(1, "SLOAD", "0x4"), *steps, (9, "JUMPI", "0x20", value)])
+
+    plain = [9, "ISZERO", "0", "0", 1, ["4", 0]]
+    assert branch() == branch((2, "PUSH1"), (3, "AND"), (4, "PUSH2")) == [plain]
+    assert branch(value="0x99") == [[9, "ISZERO", "99", "0", 1, ["4", 0]]]
+    # The answer of a comparison has been listed, also if it is combined with another one.
+    compared = [3, "LT", "1", "2", 1, ["4", 0]]
+    assert branch((3, "LT", "0x1", "0x2"), (4, "PUSH2")) == [compared]
+    assert branch((3, "LT", "0x1", "0x2"), (4, "SWAP1"), (5, "OR"), (6, "PUSH2")) == [compared]
+    assert branch((3, "LT", "0x1", "0x2"), (4, "ORIGIN"), (5, "PUSH2")) == [compared, plain]
+    # Not if something else is loaded behind it, or in front of the next branch.
+    loaded = [(3, "LT", "0x1", "0x2"), (4, "MLOAD"), (5, "PUSH2")]
+    assert branch(*loaded) == [compared, plain]
+    moved = [(3, "LT", "0x1", "0x2"), (4, "SHR", "0x8", "0x100"), (5, "PUSH2")]
+    assert branch(*moved) == [compared, [9, "ISZERO", "0", "0", 1, ["4", 1]]]
+    again = [(3, "LT", "0x1", "0x2"), (4, "JUMPI", "0x5", "0x1"), (5, "JUMPDEST")]
+    assert branch(*again) == [compared, [9, "ISZERO", "0", "0", 1]]
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")
