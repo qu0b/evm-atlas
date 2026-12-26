@@ -1161,8 +1161,10 @@ fn stored_code_is_not_decompressed_beyond_the_largest_size() {
         .unwrap();
     let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
     let zeros = std::io::repeat(0).take(8 * MAX_BYTECODE_LEN as u64);
-    let blob = zstd::stream::encode_all(zeros, 3).unwrap();
+    let mut blob = zstd::stream::encode_all(zeros, 3).unwrap();
     assert!(blob.len() < 16_384);
+    // Without its end, reading everything would be another error.
+    blob.truncate(blob.len() - 1);
     conn.execute("UPDATE bytecodes SET bytecode_zstd = ?1", [&blob])
         .unwrap();
     let err = store.bytecode_by_codehash(&analysis.codehash).unwrap_err();
