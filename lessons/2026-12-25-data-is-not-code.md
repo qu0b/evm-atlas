@@ -62,8 +62,17 @@
   calldata, so a caller could land in the "data". Now the targets of all running jumps are followed back,
   and if one may land in data, none of it counts as data. No report of 11,814 mainnet contracts changes.
   Before a rule relies on "this never happens", check for each contract that it does not.
-- Still open: a target that is read from a table in the code, as Vyper does it. In 39 of 2,400 generated
-  programs that copy code that runs, such a table leads to a function that is hidden.
+- The first version of that check looked only for jumps that it could follow to the data, and took every other
+  target for harmless. 15 small programs whose target comes from calldata over a branch or a call, from a
+  table, from copied memory, or from a function all hid a selfdestruct. Now it is the other way round: a jump
+  whose target is not known may land anywhere. Counting first showed that this is cheap: 439 of 11,814 mainnet
+  contracts have code in data to hide. Of 13,703, 4 reports change, by one operation each.
+- Two exceptions are needed for compiled code. solc keeps function pointers in storage, so a target from
+  there is one of the constants that the code stores. And after a legacy `try`, some static paths cannot run
+  and have another stack height, so one constant is enough to know a target. Without the second exception,
+  89 of 1,921 generated contracts got false findings.
+- Still open, because of the second exception: a jump that takes a constant on one path and calldata on
+  another, and a target from calldata below an argument that is a constant. Also a word that the caller stored.
 - Where the rule fails: bytes changed at random, in 7 of 36,000 programs. Of six that were checked,
   five had dead bytes in the middle of the code, and a constant that happens to name them looked like
   the start of data. One jumped into the data itself. Real contracts showed neither. So tests change
