@@ -313,7 +313,8 @@ pub(crate) struct ContractFacts {
     /// Literals that are not in a `PUSH`.
     pub(crate) data_words: BTreeSet<Word>,
     /// Like those of [`run_rc_cfa`], which has a lower limit on states and misses events of large contracts.
-    /// Each with the block from which its `LOG` was reached: PC 0, or one that no known path leads to.
+    /// Each with the block from which its `LOG` was reached: PC 0, one that no known path leads to, or a caller
+    /// of such a block.
     pub(crate) log_topics: Vec<(usize, ResolvedLogTopic)>,
     /// Where call data behind the selector is read, as far as the place is a constant.
     pub(crate) calldata_offsets: BTreeSet<u64>,
@@ -384,18 +385,28 @@ fn facts_in_order(
     if unresolved_jump || result.hit_state_cap {
         // Code that was not reached may still be live, so enter it with an unknown state. After a
         // complete exploration it is dead, or creation code of another contract.
+        let callers = callers_without_return(insns, cfg, &explored);
+        let mut enter = |pc, budget: &mut usize| {
+            // Without budget left, every block is still read on its own.
+            let states = (*budget).max(1);
+            let visits = PRECISE_VISITS_PER_FUNCTION_KEY;
+            let found =
+                explore_function(insns, cfg, &program, pc, states, visits, Some(&mut facts));
+            log_topics.extend(facts.log_topics.drain(..).map(|topic| (pc, topic)));
+            *budget = budget.saturating_sub(found.effort.total());
+            found.blocks
+        };
         let mut budget = MAX_STATES_TOTAL;
         for &pc in cfg.blocks.keys() {
             if !explored.contains(&pc) {
-                // Without budget left, every block is still read on its own.
-                let states = budget.max(1);
-                let visits = PRECISE_VISITS_PER_FUNCTION_KEY;
-                let found =
-                    explore_function(insns, cfg, &program, pc, states, visits, Some(&mut facts));
-                explored.extend(found.blocks);
-                log_topics.extend(facts.log_topics.drain(..).map(|topic| (pc, topic)));
-                budget = budget.saturating_sub(found.effort.total());
+                explored.extend(enter(pc, &mut budget));
             }
+        }
+        // Behind a call, the caller's values are on the stack, for example the topic of an event. After the
+        // blocks themselves, because a caller that loses its way would keep them from being entered.
+        let mut budget = MAX_STATES_TOTAL;
+        for pc in callers {
+            enter(pc, &mut budget);
         }
     }
     let known = ContractFacts {
@@ -411,6 +422,24 @@ fn facts_in_order(
         jump_targets: result.resolved_dynamic_edges,
     };
     (known, facts.hash_order)
+}
+
+/// Explored blocks that push the address of a block that was not explored. That is where a call should have
+/// returned to, or the block would have been reached.
+fn callers_without_return(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    explored: &BTreeSet<usize>,
+) -> Vec<usize> {
+    let is_missed = |insn: &Instruction| {
+        let pushed = insn.imm_as_word32().map(AbsVal::Const);
+        let pc = pushed.and_then(|word| word.as_usize());
+        pc.is_some_and(|pc| cfg.valid_jumpdests.contains(&pc) && !explored.contains(&pc))
+    };
+    let callers = cfg.blocks.iter().filter(|(pc, blk)| {
+        explored.contains(pc) && insns[blk.insn_start..blk.insn_end].iter().any(is_missed)
+    });
+    callers.map(|(&pc, _)| pc).collect()
 }
 
 struct Exploration {
