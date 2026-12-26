@@ -15,7 +15,7 @@ from .call_truth import Shape, in_range
 
 _ORDER, _EQUALITY = ("LT", "GT", "SLT", "SGT"), ("EQ", "SUB", "XOR")
 _MAX_TIMES = 4  # that a place is told apart in one call, so that a loop does not go on forever
-_MAX_CHANGES = 24  # of one state, so that a loop over a list does not ask for thousands
+MAX_CHANGES = 24  # of one state, so that a loop over a list does not ask for thousands
 
 
 def comparison_tracer(account: str) -> str:
@@ -28,14 +28,30 @@ def comparison_tracer(account: str) -> str:
 
     `require(isOpen)` compiles to a branch on the value itself, without a comparison. That is listed as
     `ISZERO`. A branch on the answer of a comparison is not listed again.
+
+    Next to the comparisons are the accounts that this code `asked`, as `[address, selector]`. The
+    selector is empty if it only looked whether there is code or ether, and `0x` if the call had none.
     """
     names = ",".join(f"{name}:1" for name in (*_ORDER, *_EQUALITY, "ISZERO", "SLOAD", "JUMPI"))
     return f"""{{
-  found: [], seen: {{}}, slots: [], times: {{}}, isAnswer: false, account: '{account.lower()}',
-  names: {{{names},DIV:1,SHR:1}},
+  found: [], asked: [], seen: {{}}, slots: [], times: {{}}, isAnswer: false, account: '{account.lower()}',
+  names: {{{names},DIV:1,SHR:1}}, asks: {{SELFBALANCE:0,BALANCE:0,EXTCODESIZE:0,CALL:3,STATICCALL:2}},
+  ask: function(log, name) {{
+    if (this.asked.length > 40 || toHex(log.contract.getAddress()) != this.account) return;
+    var at = this.asks[name], selector = '';
+    var word = name == 'SELFBALANCE' ? this.account.slice(2) : log.stack.peek(at ? 1 : 0).toString(16);
+    if (at) {{
+      var start = parseInt(log.stack.peek(at).toString(10)), size = log.stack.peek(at + 1);
+      selector = size < 4 ? '0x' : toHex(log.memory.slice(start, start + 4));
+    }}
+    while (word.length < 40) word = '0' + word;
+    var item = ['0x' + word.slice(-40), selector], key = item.join();
+    if (!this.seen[key]) {{ this.seen[key] = 1; this.asked.push(item); }}
+  }},
   step: function(log, db) {{
     var name = log.op.toString(), pc = log.getPC();
     if (pc == 0) this.times = {{}};
+    if (this.asks[name] !== undefined) this.ask(log, name);
     if (!this.names[name]) {{
       if (!/^(PUSH|DUP|SWAP|JUMP|(POP|AND|OR)$)/.test(name)) this.isAnswer = false;
       return;
@@ -68,7 +84,7 @@ def comparison_tracer(account: str) -> str:
     if (!this.seen[key]) {{ this.seen[key] = 1; this.found.push(item); }}
   }},
   fault: function(log, db) {{}},
-  result: function(ctx, db) {{ return this.found; }}
+  result: function(ctx, db) {{ return {{compared: this.found, asked: this.asked}}; }}
 }}"""
 
 
@@ -78,7 +94,7 @@ def _is_less(name: str, left: int, right: int) -> bool:
     return left < right if name.endswith("LT") else left > right
 
 
-def _wanted(name: str, left: int, right: int) -> list[tuple[int, int]]:
+def other_values(name: str, left: int, right: int) -> list[tuple[int, int]]:
     """Return `(value, what it should be instead)`, those that give another answer first.
 
     At `a < b`, the values next to `b` tell `<` from `<=`. An unequal value is zero or one, which are
@@ -98,7 +114,7 @@ def _wanted(name: str, left: int, right: int) -> list[tuple[int, int]]:
     return [(value, new) for _, value, new in valid]
 
 
-def _replaced(word: int, value: int, new: int, start: int | None) -> Iterator[int]:
+def with_value(word: int, value: int, new: int, start: int | None) -> Iterator[int]:
     """Yield the word with `new` in place of `value`, wherever whole bytes of it hold the value.
 
     A zero does not show where it was. It is replaced at the byte `start`, or in an empty word if that
@@ -142,13 +158,13 @@ def other_storage(
             dict.fromkeys(
                 (slot, f"0x{changed:064x}")
                 for slot in sorted(storage, key=lambda slot: (slot not in recent, slot))
-                for value, new in _wanted(name, int(left, 16), int(right, 16))
-                for changed in _replaced(int(storage[slot], 16), value, new, recent.get(slot))
+                for value, new in other_values(name, int(left, 16), int(right, 16))
+                for changed in with_value(int(storage[slot], 16), value, new, recent.get(slot))
             )
         )
     for place, changes in places.items():
         for rank, change in enumerate(changes, behind[place]):
-            if change not in found and len(found) == _MAX_CHANGES:
+            if change not in found and len(found) == MAX_CHANGES:
                 break
             found[change] = min(rank, found.get(change, rank))
     return [(rank, *change) for change, rank in found.items()]
@@ -164,7 +180,7 @@ def other_arguments(
     wanted = [
         pair
         for _, name, left, right, *_ in comparisons
-        for pair in _wanted(name, int(left, 16), int(right, 16))
+        for pair in other_values(name, int(left, 16), int(right, 16))
     ]
     heads, at = [], 4
     for kind, size, detail in members:
@@ -182,9 +198,38 @@ def other_arguments(
                     changed = new << by
                     if word == value << by and changed < 1 << 256 and in_range(changed, name):
                         found[data[:at] + changed.to_bytes(32, "big") + data[at + 32 :]] = None
-                        if len(found) == _MAX_CHANGES:
+                        if len(found) == MAX_CHANGES:
                             return list(found)
     return list(found)
+
+
+def other_amounts(comparisons: Iterable[Sequence[Any]], sent: int, most: int) -> list[int]:
+    """Return amounts of ether that give a comparison with the amount `sent` another answer."""
+    found = (
+        new
+        for _, name, left, right, *_ in comparisons
+        if name != "ISZERO"
+        for value, new in other_values(name, int(left, 16), int(right, 16))
+        if value == sent and new <= most
+    )
+    return list(dict.fromkeys(found))[:MAX_CHANGES]
+
+
+def other_callers(
+    comparisons: Iterable[Sequence[Any]], sender: str, storage: dict[str, str]
+) -> list[str]:
+    """Return the accounts that the code compares its caller with, unless storage says who they are.
+
+    They are constants or immutables. An owner in storage is changed there instead.
+    """
+    found: dict[str, None] = {}
+    for _, name, left, right, *_ in comparisons:
+        sides = [int(left, 16), int(right, 16)]
+        if name in _EQUALITY and int(sender, 16) in sides:
+            other = f"{sides[sides[0] == int(sender, 16)]:040x}"
+            if len(other) == 40 and not any(other in word for word in storage.values()):
+                found["0x" + other] = None
+    return list(found)[:MAX_CHANGES]
 
 
 _COMPARE = {"<", ">", "<=", ">=", "==", "!=", "&&", "||"}

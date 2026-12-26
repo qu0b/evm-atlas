@@ -33,10 +33,12 @@ from evm_atlas.call_truth import shape
 from evm_atlas.compile_rate import Compiled
 from evm_atlas.rpc import RpcError
 from evm_atlas.steering import (
-    _MAX_CHANGES,
+    MAX_CHANGES,
     comparison_tracer,
     has_condition,
+    other_amounts,
     other_arguments,
+    other_callers,
     other_storage,
 )
 
@@ -152,7 +154,7 @@ def test_each_time_at_a_place_has_a_best_change():
 
 def test_changes_are_limited():
     storage = {word(at): ZERO for at in range(99)}
-    assert len(other_storage([(7, "EQ", "0", "7", 1)], storage)) == _MAX_CHANGES
+    assert len(other_storage([(7, "EQ", "0", "7", 1)], storage)) == MAX_CHANGES
 
 
 def test_arguments_only_get_values_of_their_type():
@@ -185,6 +187,40 @@ def test_arguments_only_get_values_of_their_type():
     assert found("EQ", 0xE0, 5) == found("EQ", 0x33, 5) == []
 
 
+def test_the_amount_of_ether_is_steered():
+    assert other_amounts([(1, "LT", "1", "64", 1)], 1, 1000) == [100, 101, 99]
+    assert other_amounts([(1, "GT", "64", "1", 1), (2, "EQ", "7", "1", 1)], 1, 1000) == [
+        100,
+        101,
+        99,
+        7,
+    ]
+    assert other_amounts([(1, "LT", "1", "64", 1)], 1, 99) == [99]
+    assert other_amounts([(1, "LT", "2", "64", 1), (2, "ISZERO", "1", "0", 1)], 1, 1000) == []
+    many = [(at, "EQ", "1", f"{at + 100:x}", 1) for at in range(99)]
+    assert len(other_amounts(many, 1, 1000)) == MAX_CHANGES
+
+
+def test_callers_that_only_the_code_knows_are_tried():
+    sender, other = OWNER[2:].lstrip("0"), "ab" * 20
+
+    def callers(*sides, name="EQ", storage=None):
+        return other_callers([(1, name, *sides, 1)], OWNER, storage or {SLOT: ZERO})
+
+    assert callers(sender, other) == callers(other, sender) == ["0x" + other]
+    assert callers(sender, other, name="SUB") == ["0x" + other]
+    assert callers(sender, "7") == ["0x" + "7".zfill(40)]
+    nothing = [
+        callers(sender, other, name="LT"),
+        callers("7", other),
+        callers(sender, "ff" + other),  # no address
+        callers(sender, other, storage={SLOT: "0x01" + other.zfill(62)}),  # changed there
+    ]
+    assert nothing == [[]] * 4
+    many = [(at, "EQ", sender, f"{at + 1000:x}", 1) for at in range(99)]
+    assert len(other_callers(many, OWNER, {})) == MAX_CHANGES
+
+
 def test_conditions_are_found_in_the_syntax_tree():
     compared = {"nodeType": "BinaryOperation", "operator": ">="}
     assert has_condition({"statements": [{"nodeType": "Return", "expression": compared}]})
@@ -194,22 +230,31 @@ def test_conditions_are_found_in_the_syntax_tree():
     assert not has_condition(None)
 
 
-def run_tracer(steps, account="0x" + "ab" * 20):
-    """What the tracer returns for `(pc, opcode, stack..)`, with the top of the stack first."""
+def run_tracer(steps, account="0x" + "ab" * 20, what="compared", runs_at=None):
+    """What the tracer returns for `(pc, opcode, stack..)`, with the top of the stack first.
+
+    The memory has the bytes 0, 1, 2 and so on.
+    """
     script = f"""
-      function toHex(address) {{ return address; }}
+      function toHex(data) {{
+        if (typeof data == 'string') return data;
+        return '0x' + data.map(function(x) {{ return ('0' + x.toString(16)).slice(-2); }}).join('');
+      }}
       var tracer = {comparison_tracer(account)};
       {json.dumps(steps)}.forEach(function(step) {{
         tracer.step({{
           op: {{ toString: function() {{ return step[1]; }} }},
           getPC: function() {{ return step[0]; }},
-          contract: {{ getAddress: function() {{ return step.account || {account!r}; }} }},
+          contract: {{ getAddress: function() {{ return {runs_at or account!r}; }} }},
           stack: {{ peek: function(at) {{ return BigInt(step[2 + at]); }} }},
+          memory: {{ slice: function(from, to) {{
+            var bytes = []; for (var at = from; at < to; at++) bytes.push(at % 256); return bytes;
+          }} }},
         }}, null);
       }});
       console.log(JSON.stringify(tracer.result(null, null)));"""
     done = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
-    return json.loads(done.stdout)
+    return json.loads(done.stdout)[what]
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")
@@ -285,6 +330,11 @@ def test_the_tracer_counts_how_often_a_call_was_at_a_place():
 def test_the_tracer_only_looks_at_one_account():
     tracer = comparison_tracer("0x" + "AB" * 20)
     assert "'0x" + "ab" * 20 + "'" in tracer
+    if shutil.which("node"):
+        steps = [(1, "EQ", "0x1", "0x2"), (2, "EXTCODESIZE", "0x9999")]
+        assert run_tracer(steps) and run_tracer(steps, what="asked")
+        for what in ("compared", "asked"):
+            assert run_tracer(steps, what=what, runs_at="0x" + "cd" * 20) == []
     assert all(f"{name}:1" in tracer for name in ("LT", "GT", "SLT", "SGT", "EQ", "SUB"))
 
 
@@ -326,11 +376,12 @@ class Chain:
             return {A: {"storage": {slot: word(value) for slot, value in storage.items()}}}
         if options["tracer"].startswith("{"):
             assert overrides[A]["code"] == "0x01", "the skeleton must not choose its own tests"
-            return [
+            compared = [
                 [pc, name, f"{a:x}", f"{b:x}", time, *([slot[2:].lstrip("0"), 0] for slot in read)]
                 for _, seen in results
                 for time, (pc, name, a, b, *read) in with_times(seen)
             ]
+            return {"compared": compared, "asked": []}
         return together(*((word(value), {}) for value, _ in results))
 
 
@@ -452,7 +503,8 @@ def test_functions_with_conditions_or_writes_come_first_and_are_steered(
     monkeypatch.setattr(behavior_truth, "_MAX_BODIES", 1)
     steered = []
 
-    def differs(_, calls, members, *codes):
+    def differs(_, calls, members, *codes, is_payable):
+        assert not is_payable
         steered.append((calls[0].data, members, *codes))
         found = Outcome(True, "0x", [], {})
         return [(calls[0], [found, found._replace(succeeded=False)])]

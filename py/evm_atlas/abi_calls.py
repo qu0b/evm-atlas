@@ -146,17 +146,18 @@ def _push(value: int) -> bytes:
     return bytes([0x5F + len(data)]) + data
 
 
-def driver(account: str, calls: Sequence[tuple[int, bytes]]) -> bytes:
+def driver(account: str, calls: Sequence[tuple[int, bytes]], refuses: bool = False) -> bytes:
     """Return code that makes the calls to the account one after the other, whatever they do.
 
     Only the sender of the transaction can start it. If the called code calls back, it stops at once
-    like an account without code.
+    like an account without code, or reverts if it `refuses`.
     """
     if len(calls) > MAX_TOGETHER:
         raise ValueError(f"at most {MAX_TOGETHER} calls fit into one transaction")
 
     def code(at: int) -> bytes:
-        found = bytes.fromhex("33321460075700" + "5b")  # `if (msg.sender != tx.origin) return;`
+        # `if (msg.sender != tx.origin) return;`
+        found = bytes.fromhex("333214600b57" + ("60006000fd" if refuses else "0000000000") + "5b")
         for value, data in calls:
             found += _push(len(data)) + b"\x61" + at.to_bytes(2, "big") + b"\x60\x00\x39"
             found += b"\x60\x00\x60\x00" + _push(len(data)) + b"\x60\x00" + _push(value)

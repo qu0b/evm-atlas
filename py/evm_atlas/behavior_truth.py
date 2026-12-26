@@ -50,11 +50,14 @@ from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
+from .stand_ins import PRESENT, Answer, is_contract, new_answers, other_answers, stand_in
 from .steering import (
     can_write,
     comparison_tracer,
     has_condition,
+    other_amounts,
     other_arguments,
+    other_callers,
     other_storage,
 )
 
@@ -63,6 +66,7 @@ _MAX_CALLS = 4  # per function
 _MAX_DATA = 1 << 15
 _MAX_SHOWN = 200
 _MAX_STATES = 8  # to which calls to a function with conditions are steered
+_MAX_ASKING = 6  # more of them, if the function calls other contracts
 _MAX_BODIES = 3  # per verified contract, so that a few large ones do not take all the time
 # What a skeleton does with malformed arguments, compared with the original code.
 _DECODING = ("same", "refuses", "accepts", "differs")
@@ -72,12 +76,17 @@ _DEPTH = 256
 # Who starts a transaction that makes several calls, and who makes them unless the contract knows
 # somebody. No code ever ran at either.
 _ORIGIN, _STRANGER = "0x" + "a7" * 20, "0x" + "5e" * 20
+# Who is asked if an argument that names nobody says who should be.
+_SOMEBODY = "0x" + "c0" * 20
 # Where the two codes are while a body is tested. No code ever ran there either.
 _SKELETON, _ORIGINAL = "0x" + "5c" * 20, "0x" + "0d" * 20
 # Clean for a `bool`, a number, or an address anywhere in the slot, and never zero.
 _FILLING = "0x" + "01" * 32
 # Enough for any value that a caller sends, whatever it owned in front of the block.
 _BALANCE = hex(1 << 120)
+# What a contract owns while stand-ins answer it, so that it can send any amount that is not absurd.
+_OWN_BALANCE = hex(3 << 90)
+_MAX_SENT = 1 << 90  # with a call, of which a caller makes several
 # The first mainnet block of each version of the EVM that solc 0.8 can compile for.
 _FORKS = (
     (0, "homestead"),
@@ -99,6 +108,9 @@ _VERIFIED = (
 )
 # The code in front of a skeleton needs `RETURNDATACOPY` and `REVERT`.
 _BYZANTIUM = 4_370_000
+# From here on it costs 2600 gas to call an account for the first time in a transaction, unless the
+# transaction lists it. `transfer` only sends 2300 along.
+_BERLIN = 12_244_000
 _TRACER = {
     "tracer": "muxTracer",
     "tracerConfig": {
@@ -111,7 +123,8 @@ _TRACER = {
 class Execution(NamedTuple):
     """A call as the called code saw it. `account` is whose storage it used.
 
-    `stored` slots of it hold other words than on the chain.
+    `stored` slots of it hold other words than on the chain, and what `answers` lists is said by
+    stand-ins, not by the contracts that are there.
     """
 
     block: int
@@ -120,6 +133,7 @@ class Execution(NamedTuple):
     value: int
     data: bytes
     stored: tuple[tuple[str, str], ...] = ()
+    answers: tuple[Answer, ...] = ()
 
 
 class Skeleton(NamedTuple):
@@ -156,18 +170,22 @@ class Outcome(NamedTuple):
     output: str
     logs: list[Any]
     changes: dict[str, Any]
+    calls: Sequence[Any] = ()
 
     @property
     def is_idle(self) -> bool:
         """Whether an empty body would do the same, so that an equal outcome shows nothing."""
-        if self.succeeded:
-            return not (self.output.strip("0x") or self.logs or self.changes)
-        return self.output == "0x"
+        if self.logs or self.changes or self.calls:
+            return False  # also for a failed call, if it is the last one of several
+        return not self.output.strip("0x") if self.succeeded else self.output == "0x"
 
     @property
     def shows_writes(self) -> bool:
-        """Whether it has an event or a changed slot. Ether that came with the call is neither."""
-        return bool(self.logs) or any(
+        """Whether it has an event, a changed slot, or a call that could change something.
+
+        Ether that came with the call is none of them.
+        """
+        return bool(self.logs or self.calls) or any(
             before or after.get("storage") for before, after in self.changes.values()
         )
 
@@ -243,6 +261,25 @@ def functions_in(ast: Any) -> dict[str, Body]:
     return found
 
 
+def _calls_made(frame: dict[str, Any], account: str) -> Iterator[Any]:
+    """Yield the calls out of the storage of the account that another contract could notice.
+
+    Those that fail, or that cannot change anything, leave no trace anywhere.
+    """
+    for call in frame.get("calls") or ():
+        if "error" in call:
+            continue
+        kind, target = call["type"], (call.get("to") or "0x0").lower()
+        if (
+            kind in ("CALL", "CALLCODE", "DELEGATECALL")
+            and (call.get("from") or "").lower() == account
+            and target not in (_SKELETON, _ORIGINAL)
+            and is_contract(target)
+        ):
+            yield kind, target, int(call.get("value") or "0x0", 16), call.get("input") or "0x"
+        yield from _calls_made(call, account)
+
+
 def _seen_by_caller(frame: dict[str, Any]) -> Outcome:
     logs = [log for inner in frames(frame) for log in inner.get("logs") or ()]
     logs.sort(key=lambda log: int(log["index"], 16))
@@ -251,6 +288,7 @@ def _seen_by_caller(frame: dict[str, Any]) -> Outcome:
         frame.get("output") or "0x",
         [(log["address"], log.get("topics"), log.get("data")) for log in logs],
         {},
+        () if "error" in frame else tuple(_calls_made(frame, (frame.get("to") or "").lower())),
     )
 
 
@@ -289,15 +327,24 @@ def outcomes_of(trace: dict[str, Any], count: int) -> list[Outcome] | None:
     return outcomes
 
 
+def _message(block: int, **message: str) -> dict[str, Any]:
+    """Return the call, which has looked at the replaced codes before if that would cost gas."""
+    if block - 1 < _BERLIN:
+        return message
+    seen = [{"address": code, "storageKeys": []} for code in (_SKELETON, _ORIGINAL)]
+    return {**message, "accessList": seen}
+
+
 def _request(call: Execution, code: Code) -> tuple[str, list[Any]]:
     accounts = place(code, call.account)
     accounts.setdefault(call.sender, {})["balance"] = _BALANCE
-    message = {
-        "from": call.sender,
-        "to": call.account,
-        "value": hex(call.value),
-        "data": "0x" + call.data.hex(),
-    }
+    message = _message(
+        call.block,
+        **{"from": call.sender},
+        to=call.account,
+        value=hex(call.value),
+        data="0x" + call.data.hex(),
+    )
     options = {**_TRACER, "stateOverrides": accounts}
     return "debug_traceCall", [message, hex(call.block - 1), options]
 
@@ -312,18 +359,43 @@ def _too_old(block: int, codes: Sequence[Code]) -> bool:
     return block - 1 < _BYZANTIUM and any(isinstance(code, Skeleton) for code in codes)
 
 
-def replay(
-    rpc: ArchiveRpcClient, call: Execution, code: Code, other: Code
-) -> list[Outcome] | Refusal:
-    """Run a call with both codes."""
-    if _too_old(call.block, (code, other)):
+def _run(rpc: ArchiveRpcClient, call: Execution, codes: Sequence[Code]) -> list[Outcome] | Refusal:
+    if _too_old(call.block, codes):
         return Refusal("before Byzantium")
-    requests = [_request(call, code), _request(call, other)]
+    requests = [_request(call, code) for code in codes]
     try:
         traces = with_rate_limit_backoff(partial(rpc.call_batch, requests))
     except RpcError as error:
         return refusal_of(error)
     return [outcome_of(trace, call.sender) for trace in traces]
+
+
+def _blame(pairs: Pairs, other: Code, run: Callable[[Code], list[Outcome] | Refusal]) -> Pairs:
+    """Take back differences that come from the code in front of a skeleton.
+
+    It takes some gas, and the contract has another code than its own. If the original code also does
+    something else behind it, the call says nothing about the skeleton. `run` makes the same calls.
+    """
+    if isinstance(other, bytes) or not any(pair and pair[0] != pair[1] for _, pair in pairs):
+        return pairs
+    alone = run(Skeleton(other.original, other.called, other.called, other.original))
+    blamed: Pairs = []
+    for at, (call, pair) in enumerate(pairs):
+        if pair and pair[0] != pair[1]:
+            if isinstance(alone, Refusal):
+                pair = alone
+            elif alone[at] != pair[0]:
+                pair = Refusal("changed by the code in front")
+        blamed.append((call, pair))
+    return blamed
+
+
+def replay(
+    rpc: ArchiveRpcClient, call: Execution, code: Code, other: Code
+) -> list[Outcome] | Refusal:
+    """Run a call with both codes."""
+    pairs = [(call, _run(rpc, call, (code, other)))]
+    return _blame(pairs, other, lambda control: _run(rpc, call, (control,)))[0][1]
 
 
 def _trace_together(
@@ -336,14 +408,26 @@ def _trace_together(
     first = calls[0]
     if _too_old(first.block, codes):
         return Refusal("before Byzantium")
-    start = "0x" + driver(first.account, [(call.value, call.data) for call in calls]).hex()
+    answers: dict[str, dict[str, Any]] = {}
+    for address, selector, words in first.answers:
+        answers.setdefault(address, {})[selector] = words
+    # The sender makes the calls, so it can only accept ether or not.
+    refuses = None in answers.pop(first.sender, {}).values()
+    answers.pop(first.account, None)  # which looked at its own ether
+    made = [(call.value, call.data) for call in calls]
+    start = "0x" + driver(first.account, made, refuses).hex()
     requests = []
     for code in codes:
         accounts = place(code, first.account)
+        for address, answered in answers.items():
+            accounts[address] = {"code": "0x" + stand_in(answered).hex()}
         accounts[first.account]["stateDiff"] = dict(first.stored)
+        if first.answers:
+            accounts[first.account]["balance"] = _OWN_BALANCE
         accounts[_ORIGIN] = {"balance": _BALANCE}
         accounts[first.sender] = {"balance": _BALANCE, "code": start}
-        message = {"from": _ORIGIN, "to": first.sender, "gas": hex(TOTAL_GAS), "data": "0x"}
+        gas = hex(TOTAL_GAS)
+        message = _message(first.block, **{"from": _ORIGIN}, to=first.sender, gas=gas, data="0x")
         for tracer in tracers:
             options = {**tracer, "stateOverrides": accounts}
             requests.append(("debug_traceCall", [message, hex(first.block - 1), options]))
@@ -384,6 +468,16 @@ def _pairs(calls: Sequence[Execution], found: list[list[Outcome]] | Refusal) -> 
     return [(call, list(pair)) for call, *pair in zip(calls, *found, strict=True)]
 
 
+def _compare(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code) -> Pairs:
+    """Run the calls one after the other, once with each code."""
+
+    def control(front: Code) -> list[Outcome] | Refusal:
+        found = _run_together(rpc, calls, [front])
+        return found if isinstance(found, Refusal) else found[0]
+
+    return _blame(_pairs(calls, _run_together(rpc, calls, [code, other])), other, control)
+
+
 def replay_together(
     rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code
 ) -> Pairs:
@@ -392,12 +486,12 @@ def replay_together(
     Most mappings are empty at made-up keys, and then any body that returns zero looks right. So calls
     that only returned zeros are repeated with something in the slots that the original code read.
     """
-    pairs = _pairs(calls, _run_together(rpc, calls, [code, other]))
+    pairs = _compare(rpc, calls, code, other)
     empty = [call for call, pair in pairs if pair and pair[0].succeeded and pair[0].is_idle]
     if empty:
         again = _fill(rpc, empty, code)
         if again:
-            pairs += _pairs(again, _run_together(rpc, again, [code, other]))
+            pairs += _compare(rpc, again, code, other)
         elif isinstance(again, Refusal):
             pairs += _pairs(empty, again)
     return pairs
@@ -409,40 +503,88 @@ def replay_steered(
     members: Sequence[Shape],
     code: Code,
     other: Code,
+    *,
+    is_payable: bool = False,
 ) -> Pairs:
-    """Repeat calls with arguments and storage that lead the original code other ways.
+    """Repeat calls with other arguments, storage, answers, or callers, to lead the code other ways.
 
     A place in the code that such a call is the first to reach leads further, until `_MAX_STATES`
-    were tried.
+    were tried. The first call to another contract puts a stand-in there.
     """
     tracers = ({"tracer": comparison_tracer(calls[0].account)}, {"tracer": "prestateTracer"})
     # The best change for each comparison first, and of those the one furthest into the function.
     waiting = [(0, 0, 0, list(calls))]
-    seen, known = {tuple(calls)}, set()
+    seen, known, known_asked = {tuple(calls)}, set(), set()
     pairs: Pairs = []
-    for tried in range(_MAX_STATES + 1):
+    limit = _MAX_STATES
+    for tried in range(_MAX_STATES + _MAX_ASKING + 1):
         if not waiting:
             break
         _, depth, _, group = heappop(waiting)
         if tried:  # the calls that were given have been replayed
-            pairs += _pairs(group, _run_together(rpc, group, [code, other]))
-        if tried == _MAX_STATES:
+            pairs += _compare(rpc, group, code, other)
+        if tried == limit:
             break
         traces = _trace_together(rpc, group, [code], *tracers)
         if not traces:
             pairs += _pairs(group, traces)  # it is not known where these calls could lead
             continue
-        compared, accounts = traces
-        compared = [item for item in compared if (item[0], item[4]) not in known]
-        known.update((item[0], item[4]) for item in compared)
+        found, accounts = traces
+        asked = [
+            (address, selector)
+            for address, selector in found["asked"]
+            if (address, selector) not in known_asked
+            and (address != calls[0].account or selector == PRESENT)
+            and is_contract(address)
+        ]
+        known_asked.update(asked)
+        if asked:
+            limit = _MAX_STATES + _MAX_ASKING
         first, stored = group[0], dict(group[0].stored)
+        compared = [item for item in found["compared"] if (item[0], item[4]) not in known]
+        # What is compared with the ether of the contract turns elsewhere once it has some.
+        if (first.account, PRESENT) not in asked:
+            known.update((item[0], item[4]) for item in compared)
         storage = accounts.get(first.account, {}).get("storage", {})
-        datas = other_arguments(compared, members, [call.data for call in group])
+        answered = new_answers(asked, first.answers, first.sender)
+        given = first.answers
+        if answered:
+            # Whatever else changes now, what is behind these calls should be reached as well.
+            group = [call._replace(answers=answered[0]) for call in group]
+            first = group[0]
+        # Nothing can stand at zero, or in place of the contract itself.
+        nobody = [
+            (0, "EQ", address[2:], _SOMEBODY[2:])
+            for address, _ in found["asked"]
+            if address == first.account or int(address, 16) == 0
+        ]
+        datas = other_arguments([*nobody, *compared], members, [call.data for call in group])
         changes = [
             (at, [first._replace(data=data) for data in datas[at : at + MAX_TOGETHER]])
             for at in range(0, len(datas), MAX_TOGETHER)
         ]
+        added = first.answers[len(given) :]
+        steered = [(rank, (*said, *added)) for rank, said in other_answers(compared, given)]
+        changes += [
+            (rank, [call._replace(answers=said) for call in group])
+            for rank, said in chain(enumerate(answered), steered)
+        ]
+        sent = max(call.value for call in group)
+        if is_payable and sent:
+            changes += [
+                (rank, [call._replace(value=value) for call in group])
+                for rank, value in enumerate(other_amounts(compared, sent, _MAX_SENT))
+            ]
+        changes += [
+            (0, [call._replace(sender=sender) for call in group])
+            for sender in other_callers(compared, first.sender, storage)
+            if is_contract(sender) and sender != first.account
+        ]
         empty = {slot: _FILLING for slot, word in storage.items() if int(word, 16) == 0}
+        if empty and any(int(address, 16) == 0 for address, _ in found["asked"]):
+            # Whom it calls is in a slot that nobody has set.
+            filled = tuple(sorted({**empty, **stored}.items()))
+            changes.append((0, [call._replace(stored=filled) for call in group]))
         for rank, slot, word in other_storage(compared, storage):
             # A condition is easy to miss if what is returned then is empty.
             for around in (empty, {}):
@@ -467,13 +609,13 @@ def replay_malformed(
     if not accepted:
         return {}
     # All of them have to see the same storage. Best one where the result shows something.
-    stored = min(accepted, key=lambda found: found[1].is_idle)[0].stored
-    calls = [call for call, _ in accepted if call.stored == stored]
+    best = min(accepted, key=lambda found: found[1].is_idle)[0]
+    calls = [call for call, _ in accepted if call[5:] == best[5:]]
     made = {}
     for kind, datas in spoil([c.data for c in calls], members, calls[0].account).items():
         group = [calls[0]._replace(data=data) for data in datas]
         if group:
-            made[kind] = _pairs(group, _run_together(rpc, group, [code, other]))
+            made[kind] = _compare(rpc, group, code, other)
     return made
 
 
@@ -626,6 +768,8 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
         "conditional": {name: counts[f"conditional_{name}"] for name in names[:4]},
         # Those that can emit an event or change storage: `unseen` if no call ever did.
         "writing": {name: counts[f"writing_{name}"] for name in _WRITING},
+        # Those that were seen calling other contracts in a way that could change something.
+        "calling": {name: counts[f"calling_{name}"] for name in ("same", "wrong")},
         # Of the functions that are the `same` for good calls: what happens to malformed arguments.
         "malformed": {
             kind: {name: counts[f"{kind}_{name}"] for name in _DECODING}
@@ -645,6 +789,7 @@ def shown(codehash: str, call: Execution, pair: Sequence[Outcome]) -> dict[str, 
         "sender": call.sender,
         "value": call.value,
         "stored": dict(call.stored),
+        "answers": [list(answer) for answer in call.answers],
         "data": "0x" + call.data.hex()[:_MAX_SHOWN],
         "original": original,
         "skeleton": skeleton,
@@ -763,14 +908,15 @@ def evaluate_behavior(
         if not made_up:
             return [(call, replay(rpc, call, code, other)) for call in seen], {}
         pairs = replay_together(rpc, seen, code, other)
+        is_payable = selector in payable_functions(known[codehash][1])
         if any(call.value and pair and pair[0].succeeded for call, pair in pairs):
             # Without `payable` no declaration accepts ether, but functions of any library do.
-            if selector not in payable_functions(known[codehash][1]):
+            if not is_payable:
                 seen = [call for call in seen if not call.value]
                 pairs = replay_together(rpc, seen, code, other)
         members = [shape(param) for param in declared_types(known[codehash][1])[selector][0][1]]
         if body.has_condition or body.writes:
-            pairs += replay_steered(rpc, seen, members, code, other)
+            pairs += replay_steered(rpc, seen, members, code, other, is_payable=is_payable)
         if judge(pair for _, pair in pairs) != "same":
             return pairs, {}
         return pairs, replay_malformed(rpc, pairs, members, code, other)
@@ -812,6 +958,8 @@ def evaluate_behavior(
             count(codehash, **{f"writing_{written}": 1})
             if written == "unseen":
                 unseen.append({"codehash": codehash, "selector": selector})
+        if verdict in ("same", "wrong") and any(pair and pair[0].calls for _, pair in pairs):
+            count(codehash, **{f"calling_{verdict}": 1})
         if (codehash, selector) in conditional:
             count(codehash, **{f"conditional_{verdict}": 1})
         if verdict == "wrong":
