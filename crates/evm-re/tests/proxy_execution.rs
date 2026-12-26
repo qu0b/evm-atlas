@@ -622,3 +622,30 @@ fn random_programs_forward_as_reported() {
     }
     assert!(wrong.is_empty());
 }
+
+/// `keccak256` of a text that was copied from the code over something older.
+#[test]
+fn what_is_left_behind_a_text_is_not_taken_for_zeros() {
+    // The text ends in the first or in the second word.
+    for (len, last_word) in [(8u8, 0u8), (40, 32)] {
+        let text = vec![0xd3; usize::from(len)];
+        let program = |hashed: u8| {
+            // mstore(0x100 + last_word, 7); codecopy(0x100, text, len); sload(keccak256(0x100, hashed))
+            let mut code = vec![0x60, 7, 0x61, 0x01, last_word, 0x52];
+            code.extend([0x60, len, 0x60, 35, 0x61, 0x01, 0x00, 0x39]);
+            code.extend([0x60, hashed, 0x61, 0x01, 0x00, 0x20, 0x54]);
+            // calldatacopy(0, 0, calldatasize); delegatecall(gas, target, 0, calldatasize, 0, 0)
+            code.extend([0x36, 0x5f, 0x5f, 0x37]);
+            code.extend([0x5f, 0x5f, 0x36, 0x5f, 0x84, 0x5a, 0xf4, 0x00, 0x00, 0x00]);
+            assert_eq!(code.len(), 35);
+            code.extend(&text);
+            code
+        };
+        let slot = format!("0x{}", hex::encode(keccak(&text)));
+        assert_eq!(detect(&program(len)).slots_to_probe, [slot]);
+        // The last byte that is hashed is the 7.
+        let with_rest = detect(&program(last_word + 32));
+        assert_eq!(with_rest.kind, ProxyKind::CustomDelegatecallProxy);
+        assert!(with_rest.slots_to_probe.is_empty(), "{len}");
+    }
+}
