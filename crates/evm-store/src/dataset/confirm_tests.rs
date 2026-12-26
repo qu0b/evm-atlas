@@ -89,6 +89,7 @@ impl Setup {
             compilers: Compilers::default(),
             jobs: NonZeroUsize::MIN,
             confirm_refs,
+            withdrawn: Vec::new(),
             chain_id: 1,
         })
     }

@@ -29,7 +29,10 @@ use std::time::Duration;
 
 mod bundles;
 mod confirm;
+mod previous;
 mod staging;
+
+pub use previous::check_replaces;
 
 /// Options for exporting indexed contract references from local SQLite.
 #[derive(Debug, Clone)]
@@ -67,6 +70,9 @@ pub struct PromoteOptions {
     /// Reject staged `indexed/` and `sourcify-refs/` segments with a row that `db_path` does not
     /// confirm. Without this, only their form is checked, and what they say is believed.
     pub confirm_refs: bool,
+    /// The `sha256` of segments that the previous index lists and that were removed on purpose. Any
+    /// other one that is missing is an error.
+    pub withdrawn: Vec<String>,
     pub chain_id: u64,
 }
 
@@ -265,7 +271,8 @@ pub fn verify_segment_file(path: &Path, kind: SegmentKind) -> Result<SegmentMani
 ///    promoting accepted records into `segments/submissions/<sha256>.ndjson.zst`, and the bundles
 ///    themselves, sources included, into `segments/bundles/<artifact_sha256>.json`,
 ///    see [`SubmissionBundle::published`](crate::verify::SubmissionBundle::published).
-/// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`.
+/// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`, unless
+///    a segment that the previous manifest lists is missing, see [`check_replaces`].
 ///
 /// A staged file can be in `staging/<kind>/` or `staging/<contributor>/<kind>/`.
 /// Contributors control everything below `staging/`. A link or a special file there is rejected
@@ -293,6 +300,8 @@ fn promote_staging_saving_every(
         None => bail!("references can only be confirmed with a database (--db)"),
         store => store.as_ref(),
     };
+    let manifest_path = opts.index_dir.join("manifest.json");
+    previous::check_files(&manifest_path, &opts.segments_dir, &opts.withdrawn)?;
     let indexed_dest = opts.segments_dir.join("indexed");
     let sourcify_dest = opts.segments_dir.join("sourcify-refs");
     let submissions_dest = opts.segments_dir.join("submissions");
@@ -366,6 +375,7 @@ fn promote_staging_saving_every(
         &[submissions_dest],
         opts.chain_id,
     )?;
+    check_replaces(&manifest_path, &manifest, &opts.withdrawn)?;
 
     // Normalize manifest segment paths to portable bucket-relative keys (`segments/<kind>/<file>`)
     // so published index/manifest.json never leaks local runner filesystem paths.
@@ -381,7 +391,6 @@ fn promote_staging_saving_every(
         }
     }
 
-    let manifest_path = opts.index_dir.join("manifest.json");
     let progress_path = opts.index_dir.join("progress.json");
     write_json_atomic(&manifest_path, &manifest)?;
     write_json_atomic(&progress_path, &progress)?;
@@ -620,6 +629,7 @@ mod tests {
             },
             jobs: NonZeroUsize::MIN,
             confirm_refs: false,
+            withdrawn: Vec::new(),
             chain_id: 1,
         })
         .unwrap();
@@ -669,6 +679,7 @@ mod tests {
                 compilers: Compilers { solc, vyper },
                 jobs: NonZeroUsize::MIN,
                 confirm_refs: false,
+                withdrawn: Vec::new(),
                 chain_id: 1,
             })
             .unwrap_err();
@@ -770,6 +781,7 @@ mod tests {
             compilers: Compilers::default(),
             jobs: NonZeroUsize::MIN,
             confirm_refs: false,
+            withdrawn: Vec::new(),
             chain_id: 1,
         })
         .unwrap();
@@ -859,6 +871,7 @@ mod tests {
             },
             jobs: NonZeroUsize::MIN,
             confirm_refs: false,
+            withdrawn: Vec::new(),
             chain_id: 1,
         })
         .unwrap();
@@ -946,7 +959,7 @@ mod tests {
             let opts = PromoteOptions {
                 staging_dir: root.join("staging"),
                 segments_dir: root.join(segments),
-                index_dir: root.join("index"),
+                index_dir: root.join(segments).join("index"),
                 db_path: Some(db_path.clone()),
                 compilers: Compilers {
                     solc: Some(solc),
@@ -954,6 +967,7 @@ mod tests {
                 },
                 jobs: NonZeroUsize::MIN,
                 confirm_refs: false,
+                withdrawn: Vec::new(),
                 chain_id: 1,
             };
             promote_staging_saving_every(&opts, save_interval).unwrap()
@@ -1041,6 +1055,7 @@ mod tests {
                             compilers: Compilers::default(),
                             jobs: NonZeroUsize::MIN,
                             confirm_refs: false,
+                            withdrawn: Vec::new(),
                             chain_id: 1,
                         })
                         .unwrap();
@@ -1088,6 +1103,7 @@ mod tests {
             compilers: Compilers::default(),
             jobs: NonZeroUsize::MIN,
             confirm_refs: false,
+            withdrawn: Vec::new(),
             chain_id: 1,
         })
         .unwrap();
@@ -1147,6 +1163,7 @@ mod tests {
             compilers: Compilers::default(),
             jobs: NonZeroUsize::MIN,
             confirm_refs: false,
+            withdrawn: Vec::new(),
             chain_id: 1,
         })
         .unwrap();

@@ -14,5 +14,4 @@
   asked where else a hash is stored but not compared. Search for all such places at once.
 - Killed by: n/a
 - Worth retrying: no
-- Not covered: a segment that is missing. `promote` on an incomplete copy of `segments/` publishes a
-  smaller index without a word.
+- Not covered here: a segment that is missing, see 2026-12-26-an-index-cannot-show-what-it-lost.md

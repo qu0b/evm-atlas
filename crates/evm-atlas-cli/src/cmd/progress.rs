@@ -1,7 +1,7 @@
 use crate::util::{http_client, print, read_answer, without_credentials};
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
-use evm_store::dataset::write_json_atomic;
+use evm_store::dataset::{check_replaces, write_json_atomic};
 use evm_store::progress::{ProgressReport, render_progress_summary, rollup_segments};
 use std::fs;
 use std::path::PathBuf;
@@ -38,9 +38,13 @@ pub struct RollupArgs {
     /// Optional output path for index/progress.json.
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// Optional output path for index/manifest.json.
+    /// Optional output path for index/manifest.json. If the file exists, every segment that it lists
+    /// must be among the inputs, or nothing is written.
     #[arg(long)]
     pub manifest_out: Option<PathBuf>,
+    /// SHA-256 of a segment that was removed on purpose and may be missing (repeatable).
+    #[arg(long, value_name = "SHA256", requires = "manifest_out")]
+    pub withdrawn: Vec<String>,
     /// Print progress report as JSON instead of an ASCII progress dashboard.
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -77,6 +81,9 @@ fn run_rollup(args: RollupArgs) -> Result<()> {
         args.chain_id,
     )?;
 
+    if let Some(manifest_path) = &args.manifest_out {
+        check_replaces(manifest_path, &manifest, &args.withdrawn)?;
+    }
     if let Some(out_path) = &args.out {
         write_json_atomic(out_path, &report)?;
     }

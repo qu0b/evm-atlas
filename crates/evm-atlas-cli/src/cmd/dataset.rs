@@ -118,6 +118,10 @@ pub struct PromoteArgs {
     /// state that a contract is verified. Segments that are already promoted are not checked again.
     #[arg(long, requires = "db", default_value_t = false)]
     pub confirm_refs: bool,
+    /// SHA-256 of a segment that was removed from --segments on purpose (repeatable). Any other
+    /// segment that the manifest in --index lists must still be there.
+    #[arg(long, value_name = "SHA256")]
+    pub withdrawn: Vec<String>,
     #[arg(long, default_value_t = 1)]
     pub chain_id: u64,
     #[arg(long, default_value_t = false)]
@@ -198,6 +202,7 @@ pub fn run(args: Args) -> Result<()> {
                 },
                 jobs: a.jobs,
                 confirm_refs: a.confirm_refs,
+                withdrawn: a.withdrawn,
                 chain_id: a.chain_id,
             })?;
             let out = if a.json {

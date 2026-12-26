@@ -75,6 +75,7 @@ impl Setup {
             },
             jobs: NonZeroUsize::new(jobs).unwrap(),
             confirm_refs: false,
+            withdrawn: Vec::new(),
             chain_id: 1,
         };
         promote_staging_saving_every(&opts, save_interval)
