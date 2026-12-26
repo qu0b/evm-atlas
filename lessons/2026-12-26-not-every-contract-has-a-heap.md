@@ -14,8 +14,10 @@
   are lost, because hand-written code in Solidity borrows the slot for arguments and puts the pointer back.
 - The random test knew about the gap: it left out runs in which the pointer was destroyed. A test that excuses
   some runs shows which assumption nobody checks. Programs without a heap excuse none now.
-- Three older tests loaded `0x40` without storing a pointer. One expected that `mstore(0, 0)` keeps an error at
+- Four older tests loaded `0x40` without storing a pointer. One expected that `mstore(0, 0)` keeps an error at
   `mload(0x40)`, which is address 0 there. They have solc's prologue now, and their assertions are the same.
+- What it costs: code that never stores a pointer and still builds an error at `mload(0x40)` returns that error
+  from address 0, and is not reported anymore. No contract in the mainnet sets does this.
 - Left: a contract with a heap that stores something small at `0x40` and uses it as an address.
 - Worth retrying: no.
 - Evidence: `crates/evm-re/tests/revert_errors.rs`, `crates/evm-re/tests/error_execution.rs`.
