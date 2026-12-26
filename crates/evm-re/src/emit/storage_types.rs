@@ -29,6 +29,8 @@ use tiny_keccak::{Hasher, Keccak};
 
 /// Instructions evaluated per contract. Entering a block costs extra for its state.
 const MAX_WORK: usize = 200_000;
+/// Words that one call returned which are told apart.
+const MAX_RETURNED_WORDS: usize = 8;
 /// Memory words tracked per path.
 const MAX_CELLS: usize = 128;
 /// Operations nested in one another that are kept apart. Deeper ones are just some word.
@@ -160,7 +162,7 @@ enum Source {
     Address,
     /// Zero or one.
     Bool,
-    /// Whether this word of the calldata is above the largest value of this many bytes, or of a `bool` if
+    /// Whether this word of the calldata, or of what a call returned, is above the largest value of this many bytes, or of a `bool` if
     /// it is none.
     Above(Term, u8),
     /// A number that was sign-extended from this many bytes.
@@ -168,6 +170,9 @@ enum Source {
     Load(Location),
     /// The word of the calldata at this offset.
     Input(Term),
+    /// The word at this offset of what the call at this PC returned. Like [`Source::Unknown`] until the code
+    /// checks it.
+    Returned(u32, u32),
     /// The start of a hashed area.
     Hash(usize),
     /// One of several literals, see [`Terms::choices`].
@@ -178,6 +183,11 @@ enum Source {
 impl Source {
     fn is_flag(self) -> bool {
         matches!(self, Self::Bool | Self::Above(..))
+    }
+
+    /// A word that others choose, which the code has to check before it is a value of a type.
+    fn is_external(self) -> bool {
+        matches!(self, Self::Input(_) | Self::Returned(..))
     }
 }
 
@@ -1025,7 +1035,10 @@ impl Terms {
                 .first()
                 .filter(|run| run.len == 32)
                 .map(|run| self.sources[run.source as usize].source);
-            let is_known = !matches!(source, None | Some(Source::Unknown | Source::Load(_)));
+            let is_known = !matches!(
+                source,
+                None | Some(Source::Unknown | Source::Load(_) | Source::Returned(..))
+            );
             if let Some((size, traits)) = self.packed_store(value, location) {
                 let packed = &mut self.evidence(location).packed;
                 packed.entry((0, size)).or_default().merge(traits);
@@ -1166,7 +1179,9 @@ impl Terms {
             }
             let limit = y.filter(|_| self.is_solar && op == 0x11);
             return match (limit.and_then(largest), self.whole(a)) {
-                (Some(size), Some(Source::Input(_))) => self.source(Source::Above(a, size), 1),
+                (Some(size), Some(source)) if source.is_external() => {
+                    self.source(Source::Above(a, size), 1)
+                }
                 _ => self.source(Source::Bool, 1),
             };
         }
@@ -1251,7 +1266,10 @@ impl Terms {
     /// Whether `clean` is `raw` cut down to a type. Comparing the two is how solc checks an argument,
     /// which then is used without a cleanup.
     fn is_cleaned(&self, raw: Term, clean: Term) -> bool {
-        let is_known = !matches!(self.whole(raw), None | Some(Source::Unknown | Source::Full));
+        let is_known = !matches!(
+            self.whole(raw),
+            None | Some(Source::Unknown | Source::Full | Source::Returned(..))
+        );
         let is_masked = |(raw, clean): (&Byte, &Byte)| *clean == ZERO || raw == clean;
         let mut bytes = (self.words[raw as usize].iter()).zip(&self.words[clean as usize]);
         is_known
@@ -1260,7 +1278,8 @@ impl Terms {
             && (self.cleaned.contains(&(raw, clean)) || bytes.all(is_masked))
     }
 
-    /// The words of the calldata that are narrow if `condition` is zero, with what is left of them.
+    /// The words of the calldata, and those that calls returned, that are narrow if `condition` is zero, with
+    /// what is left of them.
     ///
     /// Solar checks an argument with `if shr(160, x) { revert(0, 0) }`, `if gt(x, 255) { .. }`, or for a
     /// `bytes4` with `if shl(32, x) { .. }`, or with several of these in an `or`, and then uses it as it is.
@@ -1288,7 +1307,7 @@ impl Terms {
                         _ => continue,
                     };
                     found.push((raw, clean));
-                } else if run.len < 32 && matches!(source, Source::Input(_)) {
+                } else if run.len < 32 && source.is_external() {
                     let raw = self.source(source, 32);
                     if run.at == 0 && run.from + run.len == 32 {
                         found.push((raw, self.source(source, run.from)));
@@ -2231,7 +2250,18 @@ impl Program<'_> {
                 return Step::Next;
             }
             (0xf1 | 0xf2, &[.., to, len]) | (0xf4 | 0xfa, &[.., to, len]) => {
-                machine.clobber(terms.small(to), terms.small(len));
+                let (to, len) = (terms.small(to), terms.small(len));
+                machine.clobber(to, len);
+                // Only the checks of Solar are read, see `narrowed_if_zero`. For others these words would take
+                // room in memory and show nothing.
+                if let (true, Some(to), Some(len)) = (terms.is_solar, to, len) {
+                    for at in (0..len / 32).take(MAX_RETURNED_WORDS) {
+                        if machine.memory.len() < MAX_CELLS {
+                            let word = Source::Returned(insn.pc as u32, at as u32);
+                            machine.memory.insert(to + 32 * at, terms.source(word, 32));
+                        }
+                    }
+                }
                 let target = terms.address(inputs[1]);
                 terms.record_use(target, Use::Number);
                 if let [_, _, value, _, _, _, _] = *inputs {

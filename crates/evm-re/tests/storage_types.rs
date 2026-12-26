@@ -713,6 +713,71 @@ fn an_argument_that_passed_the_check_of_solar_is_narrow() {
     }
 }
 
+/// What a call returned is checked like an argument, and may be any word until then.
+#[test]
+fn what_a_call_returned_is_narrow_behind_the_check_of_solar() {
+    // `len` bytes at 0 in memory, from two calls that differ in their address in the code only.
+    let call = |len: &str| format!("{len} 5f 6004 5f 33 5a fa 50");
+    let check = |condition: &str| format!("{condition} @r 57 @k 56 r: 5f5ffd k:");
+    let (word, words) = (call("6020"), call("6040"));
+    let address = check("5f 51 60a0 1c");
+    let limit = check("5f19 6060 1c 5f 51 11");
+    for (body, from, key) in [
+        (format!("{word} {address}"), "5f 51", "address"),
+        (format!("{word} {limit}"), "5f 51", "address"),
+        (format!("{words} {address}"), "5f 51", "address"),
+        (
+            format!("{word} {}", check("6001 5f 51 11")),
+            "5f 51",
+            "bool",
+        ),
+        (
+            format!("{word} {}", check("5f 51 6020 1b")),
+            "5f 51",
+            "bytes4",
+        ),
+        // Not checked, or another word of the same call.
+        (word.clone(), "5f 51", "uint256"),
+        (
+            format!("{words} {}", check("6020 51 60a0 1c")),
+            "5f 51",
+            "uint256",
+        ),
+        // Behind the check, another call or a store changes the word.
+        (format!("{word} {address} {word}"), "5f 51", "uint256"),
+        (format!("{word} {address} 6001 5f 53"), "5f 51", "uint256"),
+        // The call writes less than the word, or nothing.
+        (format!("{} {address}", call("601f")), "5f 51", "uint256"),
+        (format!("{} {address}", call("5f")), "5f 51", "uint256"),
+        (
+            format!("{words} {}", check("6020 51 60a0 1c")),
+            "6020 51",
+            "address",
+        ),
+        // solc compares the word with the cleaned one. Solar does not, so here the source does.
+        (
+            format!("{word} 5f 51 60ff 16 5f 51 14 @k 57 5f5ffd k:"),
+            "5f 51",
+            "uint256",
+        ),
+        // The word of an earlier call waits on the stack.
+        (format!("{word} 5f 51 {word} {address}"), "", "uint256"),
+    ] {
+        let program = format!("{body} {}", mapping(from));
+        let found = storage_of_solar(&program);
+        assert!(
+            found.contains(&format!("mapping({key} =>")),
+            "{body}: {found}"
+        );
+        let found = storage(&program);
+        assert!(found.contains("mapping(uint256 =>"), "{body}: {found}");
+    }
+    // Assembly may store the word as it is, which says nothing about the variable.
+    let read = format!("5f54 {ADDRESS} 16 {USE}");
+    let unchecked = format!("{word} 5f 51 5f 55 {read}");
+    assert_eq!(storage_of_solar(&unchecked), "address internal slot_0;");
+}
+
 /// More ways than are kept apart lead to the use, and one of them has no check.
 #[test]
 fn a_way_without_the_check_counts_among_many_with_it() {
