@@ -42,11 +42,12 @@ fn serve(
                 "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
+            // Before the answer: the command may end as soon as it has that, and the test looks here then.
+            let _ = seen.send(request);
             // The client hangs up in the middle of an answer that is too large.
             let _ = stream
                 .write_all(head.as_bytes())
                 .and_then(|()| stream.write_all(&body));
-            let _ = seen.send(request);
         }
     });
     (url, requests)
