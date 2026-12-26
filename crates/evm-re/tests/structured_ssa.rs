@@ -289,6 +289,18 @@ fn a_jump_to_an_immutable_leads_where_it_does_in_this_deployment() {
         let function = lifted(&code).unwrap();
         assert_eq!(stores(&function), [(Some(2), Some(2))], "{at}");
     }
+    // `(calldataload(4) ? f : g)()`
+    let choice = program([
+        branch(4, "yes").into(),
+        vec![Pointer("g"), To("go"), Op(JUMP), At("yes"), Pointer("f")],
+        vec![At("go"), Op(JUMP), At("f")],
+        store(1, 1).into(),
+        vec![Op(STOP), At("g")],
+        store(2, 2).into(),
+    ]);
+    let mut slots = stores(&lifted(&choice).unwrap());
+    slots.sort();
+    assert_eq!(slots, [(Some(1), Some(1)), (Some(2), Some(2))]);
     // What depends on the call is no such target.
     let unknown = vec![
         Number(4),

@@ -570,6 +570,13 @@ fn a_word_of_two_values_has_two_whole_parts() {
         joined(&front(&first), &last),
         "0x = keccak(a0[0..4],a1[4..32])"
     );
+    // The last byte of the selector and one of the argument are in the same place.
+    let three = [&[0x7c][..], &[0xff; 29]].concat();
+    assert_eq!(joined(&selector, &three), "0x = keccak(?)");
+    // Five bytes need not be a selector, so another deployment may have more of them there.
+    let five = [&[0x7a][..], &[0xff; 27]].concat();
+    let wide_word = word(&|i| if i < 5 { 0x12 } else { 0 });
+    assert_eq!(joined(&wide_word, &five), "0x = keccak(?)");
     // A byte of the other part is there as well, or one is missing.
     let long = word(&|i| if i < 4 || i == 20 { 0x12 } else { 0 });
     let longer = word(&|i| if i < 4 || i == 20 { 0xff } else { 0 });
