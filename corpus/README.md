@@ -109,8 +109,10 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     `exact`, `same_encoding` (types that no bytecode can tell apart are equal; **judge by this one**),
     `same_bytes` (only the place and size, and for mappings the size of what they contain), and for
     mappings `same_keys` (the keys and the nesting, whatever the value). Variables that share a slot count
-    one by one. `wrong_storage_types` lists the wrong slots, on dev only. Vyper is not judged: Solidity
-    would pack what Vyper does not, so its types cannot be declared faithfully.
+    one by one. `mostly_wrong_contracts` counts, for values and for mappings, the contracts in which most
+    types (of at least four) have another encoding. `wrong_storage_types` lists the wrong slots, on dev
+    only. Vyper is not judged: Solidity would pack what Vyper does not, so its types cannot be declared
+    faithfully.
   - `consistency` needs no ground truth: declared events must have the topic count of their `LOG`, and
     recovered slots must hold a variable. Anything below 100% is an emitter error.
 - `activity-eval` compares analyses with what the code was seen doing in traced mainnet blocks, so it

@@ -16,7 +16,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from .skeleton_abi import SAME_ENCODING
+from .skeleton_abi import SAME_ENCODING, is_mostly_wrong
 from .storage_truth import FIRST_HASHED_SLOT, KINDS, Slots, recovered_slots, score_ratios
 
 # From strict to lenient. `exact` compares names of types, with a contract as an `address` and an enum
@@ -185,6 +185,9 @@ def score_storage_types(layout: Any, skeleton_layout: Any, analysis: Any) -> Cou
             counts[f"found_{grade}_{kind}"] = sum(
                 any(_agree(v, d) for d in declared) for v in truth
             )
+        counts[f"mostly_wrong_{kind}"] = is_mostly_wrong(
+            counts[f"correct_same_encoding_{kind}"], counts[f"pred_{kind}"]
+        )
     counts["contracts"] = 1
     return counts
 
@@ -212,7 +215,12 @@ def summarize_storage_types(counts: Counter[str]) -> dict[str, Any]:
     summary: dict[str, Any] = {"contracts": counts["contracts"]}
     for kind in KINDS:
         pred, gt = counts[f"pred_{kind}"], counts[f"gt_{kind}"]
-        summary[kind] = {"pred": pred, "gt": gt}
+        # Contracts, not variables: many wrong types in one of them have one cause.
+        summary[kind] = {
+            "pred": pred,
+            "gt": gt,
+            "mostly_wrong_contracts": counts[f"mostly_wrong_{kind}"],
+        }
         for grade in _KIND_GRADES[kind]:
             correct, found = (counts[f"{name}_{grade}_{kind}"] for name in ("correct", "found"))
             summary[kind][grade] = {

@@ -30,7 +30,7 @@ _PLACEHOLDER = re.compile(r"unresolved_([0-9a-f]{8})(?:_\d+)?")
 _SCORES = ("functions", "events", "errors", "returns", "unnamed_parameters", "fallbacks")
 # Scores of inferred types, which also count the lists with the same encoding.
 _INFERRED = ("returns", "unnamed_parameters")
-# Declared results that a contract needs before most of them being wrong counts as a pattern.
+# Declarations that a contract needs before most of them being wrong counts as a pattern.
 _FEWEST_JUDGED = 4
 # Types whose values have the same encoding, checks, and cleanup, by the most common one.
 SAME_ENCODING = {
@@ -193,6 +193,11 @@ def type_differences(truth_abi: Any, skeleton_abi: Any) -> Counter[str]:
     return found
 
 
+def is_mostly_wrong(right: int, judged: int) -> bool:
+    """Whether the declarations of one contract are wrong so often that they may share a cause."""
+    return judged >= _FEWEST_JUDGED and 2 * right < judged
+
+
 def score_interface(truth_abi: Any, skeleton_abi: Any, fallbacks: bool = True) -> Counter[str]:
     """Count the declarations of one skeleton that match the verified ABI.
 
@@ -237,8 +242,7 @@ def score_interface(truth_abi: Any, skeleton_abi: Any, fallbacks: bool = True) -
                 expected
             ) == normalize_abi_mutability(item)
         judged = counts["pred_returns"] - unjudged
-        wrong = judged - counts["same_encoding_returns"]
-        counts["mostly_wrong_returns"] = int(judged >= _FEWEST_JUDGED and 2 * wrong > judged)
+        counts["mostly_wrong_returns"] = is_mostly_wrong(counts["same_encoding_returns"], judged)
     return counts
 
 

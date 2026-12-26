@@ -221,6 +221,41 @@ def test_elements_that_were_not_found_are_not_judged():
     assert (report["pred"], report[EXACT]["precision"]) == (1, 1.0)
 
 
+@pytest.mark.parametrize(
+    ("right", "wrong", "expected"),
+    [
+        (1, 3, 1),
+        (2, 2, 0),
+        (0, 3, 0),
+        (0, 4, 1),
+        (4, 0, 0),
+    ],  # half is not most, and three are too few
+)
+@pytest.mark.parametrize(
+    ("kind", "good", "bad"),
+    [
+        ("values", ("bytes32", "uint256"), ("string", "uint256")),
+        ("mappings", ("owners", "balances"), ("balances", "guess")),
+    ],
+)
+def test_contracts_with_mostly_wrong_types(kind, good, bad, right, wrong, expected):
+    slots = [good] * right + [bad] * wrong
+    truth, declared = (
+        layout(*((pair[side], slot) for slot, pair in enumerate(slots))) for side in (0, 1)
+    )
+    found = analysis(**{kind: range(len(slots))})
+    counts = score_storage_types(truth, declared, found)
+    report = summarize_storage_types(counts + counts)
+    assert report[kind]["mostly_wrong_contracts"] == 2 * expected
+    other = "mappings" if kind == "values" else "values"
+    assert report[other]["mostly_wrong_contracts"] == 0
+
+
+def test_types_that_were_not_declared_are_not_wrong():
+    counts = score_storage_types(layout(*(("bool", n) for n in range(9))), None, analysis(range(9)))
+    assert summarize_storage_types(counts)["values"]["mostly_wrong_contracts"] == 0
+
+
 def test_differences_name_what_a_slot_holds():
     truth = layout(("address", 0), ("bool", 0, 20), ("allowances", 1), ("bytes32", 2))
     skeleton = layout(("uint256", 0), ("guess", 1), ("uint256", 2))
