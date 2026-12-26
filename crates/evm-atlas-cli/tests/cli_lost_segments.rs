@@ -1,5 +1,5 @@
 //! `progress rollup` and `dataset promote` write the same index, and neither may replace it by one
-//! that lost a segment.
+//! that lost a segment. What they and the other dataset commands print is tested here as well.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -106,4 +106,62 @@ fn a_segment_can_be_withdrawn_with_either_command() {
         assert!(!bucket.index()[0].contains(&digest));
         bucket.succeeds(command);
     }
+}
+
+#[test]
+fn what_the_commands_print_is_the_same_as_text_and_as_json() {
+    let bucket = Bucket::new("printed");
+    bucket.succeeds(PROMOTE);
+    let db = bucket.0.join("atlas.db");
+    let address = format!("0x{}", "11".repeat(20));
+    let mut store = evm_store::AtlasStore::open(&db).unwrap();
+    store
+        .upsert_bytecode(&[0], Some(&address), Some(1), "rpc", None)
+        .unwrap();
+    drop(store);
+    let print = |args: &str| {
+        let output = bucket.run(args);
+        assert!(output.status.success(), "{args}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    for (args, first_line, rows) in [
+        (
+            "dataset export-indexed --db atlas.db --out i.ndjson",
+            "exported indexed segment: ",
+            1,
+        ),
+        // The catalog has no contract with a match on Sourcify.
+        (
+            "dataset export-sourcify-refs --db atlas.db --out s.ndjson",
+            "exported sourcify-refs segment: ",
+            0,
+        ),
+        (
+            "dataset verify-segment --kind indexed i.ndjson",
+            "verified Indexed segment: ",
+            1,
+        ),
+    ] {
+        let text = print(args);
+        assert!(text.starts_with(first_line), "{text}");
+        let json: serde_json::Value =
+            serde_json::from_str(&print(&format!("{args} --json"))).unwrap();
+        assert_eq!(json["row_count"], rows, "{args}");
+        let shown = format!(
+            "  rows={rows} unique_codehashes={rows} sha256={} content_sha256={}\n",
+            json["sha256"].as_str().unwrap(),
+            json["content_sha256"].as_str().unwrap()
+        );
+        assert!(text.ends_with(&shown), "{text}");
+    }
+
+    let rollup = "progress rollup --indexed segments/indexed/ --sourcify segments/sourcify-refs/";
+    let report = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
+    let json = print(&format!("{rollup} --json"));
+    assert_eq!(
+        report(&json)["totals"],
+        report(&bucket.index()[1])["totals"]
+    );
+    assert!(print(rollup).contains("(1/1)"));
 }

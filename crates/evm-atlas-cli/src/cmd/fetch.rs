@@ -426,5 +426,6 @@ mod tests {
         assert_eq!(parse_abi_address(&format!("0x{:0>64}", "")), None);
         assert_eq!(parse_abi_address(&format!("0x{:0>62}", "abcd")), None);
         assert_eq!(parse_abi_address("0x123"), None);
+        assert_eq!(parse_abi_address(&format!("0x{:0>64}", "xyz")), None);
     }
 }

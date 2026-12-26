@@ -1,3 +1,4 @@
+use crate::util::print;
 use anyhow::Result;
 use evm_re::analyze_bytecode;
 use evm_store::AtlasStore;
@@ -15,18 +16,17 @@ pub fn run(args: Args) -> Result<()> {
     AtlasStore::open_existing(&args.db)?;
     let mut store = AtlasStore::open(&args.db)?;
     let hashes = store.list_codehashes()?;
-    println!(
-        "Re-analyzing {} unique bytecodes in {} across {} threads...",
+    print(&format!(
+        "Re-analyzing {} unique bytecodes in {} across {} threads...\n",
         hashes.len(),
         args.db.display(),
         rayon::current_num_threads()
-    );
+    ))?;
     for chunk in hashes.chunks(1024) {
         let mut raw_items = Vec::with_capacity(chunk.len());
         for ch in chunk {
-            if let Some(stored) = store.get_by_codehash(ch)? {
-                raw_items.push(stored.raw_bytecode);
-            }
+            // Without the stored analysis, which this engine may not be able to read.
+            raw_items.extend(store.bytecode_by_codehash(ch)?);
         }
         let analyzed: Vec<_> = raw_items
             .par_iter()
@@ -42,12 +42,11 @@ pub fn run(args: Args) -> Result<()> {
         }
     }
     let st_after = store.stats()?;
-    println!(
-        "Done. {} bytecodes -> {} selector rows ({} unique), {} event rows.",
+    print(&format!(
+        "Done. {} bytecodes -> {} selector rows ({} unique), {} event rows.\n",
         st_after.unique_bytecodes,
         st_after.total_selector_rows,
         st_after.unique_selectors,
         st_after.total_event_rows
-    );
-    Ok(())
+    ))
 }

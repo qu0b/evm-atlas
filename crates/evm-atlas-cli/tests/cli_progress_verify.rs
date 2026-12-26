@@ -81,7 +81,8 @@ fn verify_submission_promotes_t0_t1_t3_and_rejects_bad_submissions() {
     let target_ch = keccak256_hex(&target);
     let target_hex = format!("0x{}", hex::encode(&target));
 
-    let records_path = root.join("promoted.ndjson");
+    // In a directory that does not exist yet.
+    let records_path = root.join("records/promoted.ndjson");
 
     // 1. T0 exact match via --bytecode + --record-out
     let sub_t0 = SubmissionBundle {
@@ -230,18 +231,24 @@ fn verify_submission_promotes_t0_t1_t3_and_rejects_bad_submissions() {
         serde_json::to_vec_pretty(&sub_wrong).unwrap(),
     )
     .unwrap();
-    let out = Command::new(cli_bin())
-        .args([
-            "verify-submission",
-            "--submission",
-            sub_wrong_path.to_str().unwrap(),
-            "--bytecode",
-            &target_hex,
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
+    for (format, shown) in [
+        (&["--json"][..], "\"accepted\": false"),
+        (&[], "verify-submission: REJECTED\n"),
+    ] {
+        let out = Command::new(cli_bin())
+            .args(["verify-submission", "--submission"])
+            .arg(&sub_wrong_path)
+            .args(["--bytecode", &target_hex])
+            .args(format)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(shown), "{stdout}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("submission rejected: "), "{stderr}");
+        assert!(!stderr.contains("warning"), "{stderr}");
+    }
 
     let mut sub_wildcard = sub_t0;
     sub_wildcard.compiled_runtime_hex = format!("0x{}", hex::encode(&compiled_t1));
@@ -400,6 +407,14 @@ fn verify_submission_promotes_t0_t1_t3_and_rejects_bad_submissions() {
         .unwrap();
     assert!(show_db.status.success());
     assert!(String::from_utf8_lossy(&show_db.stdout).contains("(0/1)"));
+
+    let show_both = Command::new(cli_bin())
+        .args(["progress", "show", "--db", db_path.to_str().unwrap()])
+        .args(["--file", progress_json.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!show_both.status.success());
+    assert!(String::from_utf8_lossy(&show_both.stderr).contains("at most one of --db"));
 
     let _ = fs::remove_dir_all(&root);
 }

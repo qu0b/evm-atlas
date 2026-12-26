@@ -15,6 +15,8 @@ const EIP1967_BEACON_SLOT: &str =
     "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
 const EIP1967_ADMIN_SLOT: &str =
     "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103";
+const ZEPPELINOS_ADMIN_SLOT: &str =
+    "0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b";
 const IMPLEMENTATION_SELECTOR: &str = "0x5c60da1b";
 const STANDARD_CODE: &str = "0x6080604052600080fd";
 
@@ -515,7 +517,9 @@ fn fetch_eip1967_implementation_proxy_slot() {
         MockState::new()
             .with_code(&proxy, &proxy_code)
             // Short/unpadded storage word is right-aligned by the client.
-            .with_storage(&proxy, EIP1967_IMPL_SLOT, "0xc0ffee01"),
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, "0xc0ffee01")
+            // The implementation is a proxy itself. Only a beacon is asked for another address.
+            .with_call_result(&implementation, IMPLEMENTATION_SELECTOR, &word("bad")),
     );
     let dir = TempDir::new("impl-proxy");
     let db = dir.db();
@@ -529,6 +533,7 @@ fn fetch_eip1967_implementation_proxy_slot() {
         persisted_address(&db, &implementation).is_none(),
         "implementation should not be fetched without --follow-proxy"
     );
+    assert!(mock.eth_call_requests().is_empty());
     assert_eq!(address_count(&db), 1);
 }
 
@@ -753,13 +758,36 @@ fn fetch_storage_word_edge_cases() {
     assert_eq!(address_count(&db), 3);
 }
 
+/// An EIP-1167 clone of `target`.
+fn clone_bytecode(target: &str) -> String {
+    let target = &target[2..];
+    format!("0x363d3d373d3d3d363d73{target}5af43d82803e903d91602b57fd5bf3")
+}
+
+#[test]
+fn fetch_reads_the_implementation_of_a_clone_from_its_code() {
+    let clone = pad_address("c10e1");
+    let implementation = pad_address("c0ffee03");
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&clone, &clone_bytecode(&implementation))
+            .with_code(&implementation, STANDARD_CODE),
+    );
+    let dir = TempDir::new("clone");
+    let db = dir.db();
+
+    let output = run_fetch(mock.url(), &db, &[&clone, "--follow-proxy"]);
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    let row = persisted_address(&db, &clone).expect("clone row");
+    assert_eq!(row.proxy_impl_addr, Some(implementation.clone()));
+    assert!(persisted_address(&db, &implementation).is_some());
+    assert!(mock.requests_for("eth_getStorageAt").is_empty());
+}
+
 #[test]
 fn fetch_zero_static_target_is_not_an_implementation() {
     let clone = pad_address("c10e");
-    let zero_target = format!(
-        "0x363d3d373d3d3d363d73{}5af43d82803e903d91602b57fd5bf3",
-        "0".repeat(40)
-    );
+    let zero_target = clone_bytecode(&pad_address("0"));
     let mock = MockRpc::start(MockState::new().with_code(&clone, &zero_target));
     let dir = TempDir::new("zero-clone");
     let db = dir.db();
@@ -1294,23 +1322,27 @@ fn fetch_storage_rpc_error_is_nonfatal() {
 
 #[test]
 fn fetch_ignores_admin_slot_as_implementation() {
-    let proxy = pad_address("ad01");
-    let admin = pad_address("ad11");
-    let proxy_code = slot_bytecode(EIP1967_ADMIN_SLOT);
-    let mock = MockRpc::start(
-        MockState::new()
-            .with_code(&proxy, &proxy_code)
-            .with_storage(&proxy, EIP1967_ADMIN_SLOT, &word(&admin[2..]))
-            .with_code(&admin, STANDARD_CODE),
-    );
-    let dir = TempDir::new("admin-slot");
-    let db = dir.db();
+    for (tag, slot) in [
+        ("admin-slot", EIP1967_ADMIN_SLOT),
+        ("zeppelinos-admin-slot", ZEPPELINOS_ADMIN_SLOT),
+    ] {
+        let proxy = pad_address("ad01");
+        let admin = pad_address("ad11");
+        let mock = MockRpc::start(
+            MockState::new()
+                .with_code(&proxy, &slot_bytecode(slot))
+                .with_storage(&proxy, slot, &word(&admin[2..]))
+                .with_code(&admin, STANDARD_CODE),
+        );
+        let dir = TempDir::new(tag);
+        let db = dir.db();
 
-    let output = run_fetch(mock.url(), &db, &[&proxy, "--follow-proxy"]);
-    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
-    let row = persisted_address(&db, &proxy).expect("proxy row");
-    assert_eq!(row.proxy_impl_addr, None);
-    assert!(persisted_address(&db, &admin).is_none());
-    assert_eq!(mock.requests_for("eth_getCode").len(), 1);
-    assert!(mock.requests_for("eth_getStorageAt").is_empty());
+        let output = run_fetch(mock.url(), &db, &[&proxy, "--follow-proxy"]);
+        assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+        let row = persisted_address(&db, &proxy).expect("proxy row");
+        assert_eq!(row.proxy_impl_addr, None, "{tag}");
+        assert!(persisted_address(&db, &admin).is_none());
+        assert_eq!(mock.requests_for("eth_getCode").len(), 1);
+        assert!(mock.requests_for("eth_getStorageAt").is_empty(), "{tag}");
+    }
 }

@@ -1,3 +1,4 @@
+use crate::util::print;
 use anyhow::{Context, Result};
 use evm_re::{analyze_bytecode, decode_hex_bytecode};
 use evm_store::AtlasStore;
@@ -86,9 +87,8 @@ pub fn run(args: Args) -> Result<()> {
     }
     count += flush_batch(&mut store, &mut batch)?;
     let st = store.stats()?;
-    println!(
-        "Ingested {count} rows ({skipped} empty skipped). Store now has {} unique bytecodes across {} addresses.",
+    print(&format!(
+        "Ingested {count} rows ({skipped} empty skipped). Store now has {} unique bytecodes across {} addresses.\n",
         st.unique_bytecodes, st.total_addresses
-    );
-    Ok(())
+    ))
 }
