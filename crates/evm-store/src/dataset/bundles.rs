@@ -10,8 +10,8 @@ use super::{
 use crate::progress::VerifiedSubmissionRecord;
 use crate::segment::open_staged;
 use crate::verify::{
-    Compilers, HostFault, SubmissionBundle, VerificationReport, VerificationTier, sha256_hex,
-    shorten,
+    Compilers, HostFault, MAX_JSON_VALUES, SubmissionBundle, VerificationReport, VerificationTier,
+    charge_json_values, sha256_hex, shorten,
 };
 use crate::{AtlasStore, normalize_hex_lower};
 use anyhow::{Context, Result, anyhow, bail};
@@ -29,13 +29,15 @@ pub(super) fn read_bundle(staging: &Path, path: &Path) -> Result<Vec<u8>> {
     read_bundle_json(open_staged(staging, path)?)
 }
 
-/// The JSON of a bundle, unless it is larger than [`promote_staging`](super::promote_staging) takes.
+/// The JSON of a bundle, unless it is larger or has more values than
+/// [`promote_staging`](super::promote_staging) takes.
 pub fn read_bundle_json(bundle: impl Read) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     bundle.take(MAX_BUNDLE_BYTES + 1).read_to_end(&mut raw)?;
     if raw.len() as u64 > MAX_BUNDLE_BYTES {
         bail!("bundle is larger than {MAX_BUNDLE_BYTES} bytes");
     }
+    charge_json_values(&raw, &mut { MAX_JSON_VALUES })?;
     Ok(raw)
 }
 

@@ -558,7 +558,7 @@ fn load_existing_submissions(
 mod tests {
     use super::bundles::read_bundle;
     use super::*;
-    use crate::verify::{SubmissionBundle, keccak256_hex};
+    use crate::verify::{MAX_JSON_VALUES, SubmissionBundle, keccak256_hex};
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1210,6 +1210,13 @@ mod tests {
         // The error message quotes the wrong value.
         let long = serde_json::json!({ "schema_version": "x".repeat(1_000_000) });
         fs::write(bundles.join("d-quoted.json"), long.to_string()).unwrap();
+        // Far below the limit in bytes. Each value takes 600 bytes in memory, in fields that no check
+        // needs as well as in others.
+        let objects = format!("[{}0]", "{\"\":0},".repeat(MAX_JSON_VALUES / 3));
+        for (name, field) in [("e", "compiler_settings"), ("f", "unknown")] {
+            let json = format!("{{\"{field}\": {{\"remappings\": {objects}}}}}");
+            fs::write(bundles.join(format!("{name}-objects.json")), json).unwrap();
+        }
 
         let summary = promote_staging(&PromoteOptions {
             staging_dir: root.join("staging"),
@@ -1223,7 +1230,7 @@ mod tests {
             chain_id: 1,
         })
         .unwrap();
-        assert_eq!(summary.bundles_rejected, 4);
+        assert_eq!(summary.bundles_rejected, 6);
         let reasons: Vec<&str> = summary
             .rejected_details
             .iter()
@@ -1234,6 +1241,8 @@ mod tests {
         assert!(reasons[2].contains("bundle is larger than"));
         assert!(reasons[3].contains("xxx") && reasons[3].ends_with(" [...]"));
         assert!(reasons[3].len() < 5000);
+        assert!(reasons[4].contains("JSON values"), "{}", reasons[4]);
+        assert!(reasons[5].contains("JSON values"), "{}", reasons[5]);
         let _ = fs::remove_dir_all(&root);
     }
 

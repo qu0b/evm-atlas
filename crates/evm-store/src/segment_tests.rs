@@ -491,6 +491,81 @@ fn rows_and_expansion_are_limited() {
     assert!((rows.len() / zstd(&rows).len()) as u64 * 10 < MAX_EXPANSION);
 }
 
+/// Rows that only differ in the address, of which the last `random` bytes are.
+fn same_code(count: u32, random: usize) -> Vec<u8> {
+    let mut addresses: Vec<String> = (0..count)
+        .map(|i| row(i).address[2..2 + 2 * random].to_string())
+        .collect();
+    // Exports are sorted, which saves the most.
+    addresses.sort();
+    let mut rows = Vec::new();
+    for address in addresses {
+        let row = IndexedContractRef {
+            address: format!("0x{address:0>40}"),
+            block_number: None,
+            bytecode_ref: BytecodeRef::Rpc {
+                block_number: None,
+                tx_hash: None,
+            },
+            ..row(0)
+        };
+        serde_json::to_writer(&mut rows, &row).unwrap();
+        rows.push(b'\n');
+    }
+    rows
+}
+
+#[test]
+fn rows_without_an_address_of_their_own_are_refused() {
+    let dir = TempDir::new("invented");
+    // The rows cost more memory than bytes, so they must not get as far as a rollup.
+    let mut counting = Vec::new();
+    for i in 1..=5_000 {
+        let invented = IndexedContractRef {
+            address: format!("0x{i:040x}"),
+            codehash: format!("0x{i:064x}"),
+            ..row(0)
+        };
+        serde_json::to_writer(&mut counting, &invented).unwrap();
+        counting.push(b'\n');
+    }
+    let few_random_bytes = same_code(5_000, 4);
+    for (name, rows) in [("counting", &counting), ("few", &few_random_bytes)] {
+        let packed = dir.file(&format!("{name}.ndjson.zst"), &zstd(rows));
+        let err = verify(&packed).unwrap_err().to_string();
+        assert!(err.contains("take less than 8 compressed bytes"), "{err}");
+        // A plain file is as large as its rows, but it would be published compressed.
+        let plain = dir.file(&format!("{name}.ndjson"), rows);
+        verify(&plain).unwrap();
+        let dest = dir.0.join("dest");
+        for staged in [packed, plain] {
+            promote_segment(&dir.0, &staged, SegmentKind::Indexed, &dest, |_| Ok(()))
+                .unwrap()
+                .unwrap_err();
+        }
+        assert!(!dest.exists() || fs::read_dir(&dest).unwrap().next().is_none());
+    }
+
+    // It is refused as soon as this shows, not after all rows were collected.
+    let mut seen = 0;
+    let packed = dir.0.join("counting.ndjson.zst");
+    read_segment(&packed, SegmentKind::Indexed, |_| seen += 1).unwrap_err();
+    assert!(seen < 5_000 / 2, "{seen}");
+}
+
+#[test]
+fn honest_rows_are_far_from_the_fewest_bytes() {
+    let dir = TempDir::new("honest");
+    for count in [1, 2, 10, 100, 1_000] {
+        let rows = same_code(count, 20);
+        // The highest level, because contributors may use it.
+        let packed = zstd::stream::encode_all(&rows[..], 19).unwrap();
+        assert!(packed.len() as u64 > 2 * MIN_ROW_BYTES * u64::from(count));
+        let entry = verify(&dir.file("a.ndjson.zst", &packed)).unwrap();
+        assert_eq!(entry.row_count, u64::from(count));
+    }
+}
+
 #[test]
 fn a_segment_gets_its_name_only_when_it_is_complete() {
     let dir = TempDir::new("atomic");

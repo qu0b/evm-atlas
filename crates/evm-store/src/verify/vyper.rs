@@ -10,7 +10,7 @@ use super::compiler::{
     COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, is_release, release, resolve_compiler,
     run_and_read, run_standard_json, validate_source_path, wanted_contract,
 };
-use super::{ImmutableRange, SubmissionBundle, used_settings};
+use super::{ImmutableRange, MAX_JSON_VALUES, SubmissionBundle, charge_json_values, used_settings};
 use anyhow::{Context, Result, bail};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
@@ -98,7 +98,10 @@ fn target_file(submission: &SubmissionBundle) -> Result<&str> {
 /// The ABI in a JSON file: the file itself, or the `abi` of a build artifact.
 ///
 /// Since 0.4 Vyper reads such files like any other. Before, it wants the ABI and not the file.
-fn read_abi(file: &str, content: &str) -> Result<Value> {
+///
+/// In the bundle the file is one text, so its values are counted here. All files share what is `left`.
+fn read_abi(file: &str, content: &str, left: &mut usize) -> Result<Value> {
+    charge_json_values(content.as_bytes(), left)?;
     let mut json: Value = serde_json::from_str(content)
         .with_context(|| format!("interface {file:?} is not valid JSON"))?;
     if let Some(abi) = json.get_mut("abi") {
@@ -115,6 +118,7 @@ pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value>
     let target = target_file(submission)?;
     let mut sources = Map::new();
     let mut interfaces = Map::new();
+    let mut left = MAX_JSON_VALUES;
     // Before 0.4 there are no modules: another file can only be an interface, and listing it as a
     // source would compile it as a contract.
     let mut version = release(&submission.compiler_version).split('.');
@@ -127,7 +131,10 @@ pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value>
         if has_modules || file == target {
             sources.insert(file.clone(), json!({ "content": content }));
         } else if file.ends_with(".json") {
-            interfaces.insert(file.clone(), json!({ "abi": read_abi(file, content)? }));
+            interfaces.insert(
+                file.clone(),
+                json!({ "abi": read_abi(file, content, &mut left)? }),
+            );
         } else {
             interfaces.insert(file.clone(), json!({ "content": content }));
         }
