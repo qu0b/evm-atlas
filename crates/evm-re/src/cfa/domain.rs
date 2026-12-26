@@ -32,8 +32,8 @@ pub(super) const MAX_STACK: usize = 128;
 pub(super) enum AbsVal {
     /// Exact 256-bit constant (big-endian 32 bytes). Also carries whether it is a valid JUMPDEST.
     Const([u8; 32]),
-    /// Constant derived from a solc `immutable`: exact in this deployment, but a constructor
-    /// parameter at source level. Usable as a jump target, topic, or offset; never prunes a branch.
+    /// Constant that may come from an `immutable`: exact in this deployment, but a constructor parameter at source
+    /// level. Usable as a jump target, topic, or offset; never prunes a branch.
     DeployConst([u8; 32]),
     /// Symbolic `CALLVALUE` value (for tracking `CALLVALUE == 0` guards across ops).
     CallValue,

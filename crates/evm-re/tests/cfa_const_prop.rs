@@ -479,8 +479,8 @@ fn a_word_copied_from_the_code_never_prunes_a_branch() {
 
 #[test]
 fn the_hash_of_a_word_copied_from_the_code_never_prunes_a_branch() {
-    // if (keccak256(0, 19) == 0x1111..) { sink }
-    let compare = [&[0x60, 19, 0x60, 0, 0x20][..], &push32([0x11; 32]), &[0x14]].concat();
+    // if (keccak256(0, 19) == 0x1111..) { sink }, with 31 bytes, because a longer word may be an immutable
+    let compare = [&[0x60, 19, 0x60, 0, 0x20, 0x7e][..], &[0x11; 31], &[0x14]].concat();
     let program = |data: u8| {
         let copy = [0x60, 0x20, 0x60, data, 0x60, 0, 0x39];
         with_target(&[&copy[..], &compare].concat(), &[0x57])
@@ -526,14 +526,27 @@ fn immutable_conditions_keep_both_branches_but_literals_fold() {
     masked.extend([0x60, 0xff, 0x16, 0x15, 0x15]);
     let (code, pc) = with_target(&masked, &[0x57]);
     assert!(reaches(&code, pc));
-    // Negative: a literal zero, and a full-width literal compared with a different one.
+    // So does an immutable without a zero byte, such as a hash that is compared with another one.
+    let unequal = |len: usize| {
+        let push = |byte: u8| [vec![0x5f + len as u8], vec![byte; len]].concat();
+        [push(0xaa), push(0xbb), vec![0x14]].concat()
+    };
+    let (code, pc) = with_target(&unequal(32), &[0x57]);
+    assert!(reaches(&code, pc));
+    // Negative: a literal zero, and shorter literals that differ. An immutable always takes a whole word.
     let (code, pc) = with_target(&[0x60, 0], &[0x57]);
     assert!(!reaches(&code, pc));
-    let mut unequal = push32([0xaa; 32]);
-    unequal.extend(push32([0xbb; 32]));
-    unequal.push(0x14);
-    let (code, pc) = with_target(&unequal, &[0x57]);
-    assert!(!reaches(&code, pc));
+    for len in [1, 4, 20, 31] {
+        let (code, pc) = with_target(&unequal(len), &[0x57]);
+        assert!(!reaches(&code, pc), "{len} bytes");
+    }
+    // Nor do negative numbers and masks, which need 32 bytes as well: 1 - 1, and 31 & ~31.
+    let mut mask = [0xff; 32];
+    mask[31] = 0xe0;
+    for (word, other, op) in [([0xff; 32], 1, 0x01), (mask, 31, 0x16)] {
+        let (code, pc) = with_target(&[push32(word), vec![0x60, other, op]].concat(), &[0x57]);
+        assert!(!reaches(&code, pc), "{other}");
+    }
 }
 
 #[test]
