@@ -1,6 +1,7 @@
 use crate::util::{load_bytecode_arg, print};
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
+use evm_store::dataset::read_bundle_json;
 use evm_store::progress::VerifiedSubmissionRecord;
 use evm_store::verify::{Compilers, SubmissionBundle, sha256_hex, verify_submission_with_compiler};
 use std::fs;
@@ -40,7 +41,9 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let raw_submission = fs::read(&args.submission)
+    let raw_submission = fs::File::open(&args.submission)
+        .map_err(Into::into)
+        .and_then(read_bundle_json)
         .with_context(|| format!("failed to read submission {}", args.submission.display()))?;
     let submission: SubmissionBundle =
         serde_json::from_slice(&raw_submission).with_context(|| {
