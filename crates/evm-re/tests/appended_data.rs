@@ -1318,6 +1318,72 @@ fn data_behind_a_truncated_push_is_no_panic() {
     }
 }
 
+/// Thousands of stacks lead to thousands of jumps each. The walk goes from the back of the code to the front, so
+/// all of them would wait for their turn. It has to give up before that, and then nothing counts as data.
+#[test]
+fn many_jumps_with_many_stacks_are_too_many_paths() {
+    // CODECOPY(0, 0x5ff0, 5); PUSH2 x; JUMP; 4000 times JUMPDEST; STOP
+    // x: JUMPDEST; a jump to a return address; `forks` times PUSH2 (a JUMPDEST); CALLDATASIZE; PUSH2 u; JUMPI
+    // u: JUMPDEST; the same `again` times, to t and with a POP after it. If this is 0, u is t.
+    // t: JUMPDEST; `end`, and a table of the 4000 addresses behind it
+    let program = |forks: u16, again: u16, end: &dyn Fn(usize) -> String| {
+        let bytes = |code: String| hex::decode(code).unwrap();
+        let x = 11 + 4001;
+        let u = x + 11 + 8 * usize::from(forks) + 1;
+        let t = if again == 0 {
+            u
+        } else {
+            u + 1 + 9 * usize::from(again) + 1
+        };
+        let mut code = bytes(format!("6005615ff05f3961{x:04x}56"));
+        code.extend([0x5b; 4000]);
+        code.extend(bytes(format!(
+            "005b61{:04x}61{:04x}565b565b",
+            x + 10,
+            x + 8
+        )));
+        for i in 0..forks {
+            code.extend(bytes(format!("61{:04x}3661{u:04x}57", 11 + i)));
+        }
+        code.push(0x00);
+        assert_eq!(code.len(), u);
+        if again > 0 {
+            code.push(0x5b);
+            for i in 0..again {
+                code.extend(bytes(format!("61{:04x}3661{t:04x}5750", 11 + i)));
+            }
+            code.push(0x00);
+        }
+        assert_eq!(code.len(), t);
+        let end = bytes(end(t));
+        code.push(0x5b);
+        code.extend(end);
+        code.extend((11..4011u16).flat_map(u16::to_be_bytes));
+        assert!(code.len() <= 0x5ff0);
+        code.resize(0x5ff0, 0x00);
+        code.extend([0x60, 0x00, 0x5b, 0x33, 0xff]);
+        code
+    };
+    // JUMP(entry), where the entry is any of the table.
+    let jump = |table: usize| format!("6002610fa05f350660011b61{table:04x}01601e395f5156");
+    let shapes = [
+        program(1200, 0, &|t| jump(t + 22)),
+        // Each stack is there before, but the top two values are not.
+        program(300, 300, &|t| "5050".to_string() + &jump(t + 24)),
+        // JUMP(11), and then on through all of the 4000.
+        program(1200, 0, &|_| "600b56".to_string()),
+    ];
+    for code in shapes {
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let start = Instant::now();
+        assert!(runnable_cfg(&insns, &cfg).blocks.contains_key(&0x5ff2));
+        // At most 0.1 s in a release build. The first two took 3 and 6 s there without the limit, and much longer in
+        // a debug build.
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+}
+
 /// Every block is entered once, however many blocks mention it.
 #[test]
 fn hostile_code_of_maximum_size_is_fast() {
@@ -1369,30 +1435,6 @@ fn hostile_code_of_maximum_size_is_fast() {
             &[0x00; 9],
         ]
         .concat(),
-        // CODECOPY(0, 0x5ff0, 5); PUSH2 x; JUMP; 4000 times JUMPDEST; STOP; x: JUMPDEST. A jump that takes a
-        // return address, then 1200 times PUSH2 (a JUMPDEST); CALLDATASIZE; PUSH2 t; JUMPI, so t is reached
-        // with 1200 stacks. t: JUMPDEST; JUMP(entry), where the entry is any of the 4000. Its table follows.
-        // The walk goes from the back to the front, so 1200 * 4000 jumps would wait for their turn.
-        {
-            let (x, t) = (11 + 4001, 11 + 4001 + 11 + 9601);
-            let mut code = hex::decode(format!("6005615ff05f3961{x:04x}56")).unwrap();
-            code.extend([0x5b; 4000]);
-            let returns = format!("005b61{:04x}61{:04x}565b565b", x + 10, x + 8);
-            code.extend(hex::decode(returns).unwrap());
-            for i in 0..1200 {
-                code.extend(hex::decode(format!("61{:04x}3661{t:04x}57", 11 + i)).unwrap());
-            }
-            code.push(0x00);
-            assert_eq!(code.len(), t);
-            let jump = format!("5b6002610fa05f350660011b61{:04x}01601e395f5156", t + 22);
-            code.extend(hex::decode(jump).unwrap());
-            assert_eq!(code.len(), t + 22);
-            code.extend((11..4011u16).flat_map(u16::to_be_bytes));
-            code.resize(0x5ff0, 0x00);
-            code.extend([0x60, 0x00, 0x5b, 0x33, 0xff]);
-            code.resize(24_576, 0x00);
-            code
-        },
         // CODECOPY(0, 0x5ff0, 5). 1500 times a loop that pushes its own address, and one that pops:
         // a: JUMPDEST; PUSH2 a; CALLVALUE; PUSH2 a; JUMPI; b: JUMPDEST; POP; CALLVALUE; PUSH2 b; JUMPI
         [

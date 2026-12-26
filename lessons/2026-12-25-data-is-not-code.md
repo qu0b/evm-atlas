@@ -106,9 +106,10 @@
   2 KB for 3 bytes of code. `plus + times * index` says the same and has one size. 240,000 random programs, of
   which 195,553 run the copied code: 0 hidden; 5,512 if a remainder is taken to be one lower than it can be.
 - A limit has to count work when it is queued. The walk counted a state when its turn came, so a table with
-  4,000 entries that is reached with 1,200 stacks queued 4.8 million states first: 3.4 s and 346 MB for 22 KB
-  of code. The first two versions of that program were harmless and showed nothing: in one all stacks were
-  equal, in the other the walk came to the entries before it came to the next stack.
+  4,000 entries that is reached with 1,200 stacks queued 4.8 million states first: 3.4 s and 346 MB for 22 KB of
+  code. Jumps to states that were seen before were free as well, 6.3 s. The first two versions of that program
+  were harmless and showed nothing: in one all stacks were equal, in the other the walk came to the entries
+  before it came to the next stack.
 - Lost on purpose: 10 errors that one diamond throws only in its constructor. The ABI lists them, but
   all jumps in the 210 bytes that can run are static, and none leads there.
 - Retry of: 2026-12-25-scored-sets-miss-data-contracts.md
