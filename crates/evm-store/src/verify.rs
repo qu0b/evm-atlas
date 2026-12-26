@@ -618,7 +618,14 @@ fn compare_runtime(
         first_mismatch = mismatch(&mask);
     }
     let mut conflict = String::new();
-    if let Some(compiled) = recompiled.filter(|c| !c.without_digest)
+    if first_mismatch.is_some()
+        && recompiled.is_some_and(|c| solc::has_same_metadata(target_runtime, c))
+    {
+        conflict = "; the metadata is the same, digest of the source included, so a file that no \
+                    other one imports may be missing: the code can depend on those whose name sorts \
+                    before the others, even if they only declare a constant"
+            .to_string();
+    } else if let Some(compiled) = recompiled.filter(|c| !c.without_digest)
         && first_mismatch.is_some_and(|at| at >= compiled_exec.len())
     {
         conflict = "; the code matches up to its metadata, which depends on the exact compiler \

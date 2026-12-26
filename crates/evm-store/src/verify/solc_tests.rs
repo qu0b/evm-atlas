@@ -379,6 +379,44 @@ fn a_report_names_the_compiler_of_the_target_if_it_is_another() {
 }
 
 #[test]
+fn other_code_with_the_same_metadata_may_lack_an_unused_file() {
+    for fixture in fixtures() {
+        let compiled = compiled(&fixture, "Child");
+        let hint = |target: &[u8], compiled: &CompiledRuntime| {
+            let report = verify_recompiled(target, compiled);
+            assert!(report.tier < Some(VerificationTier::BytecodeExecMatch));
+            report.reason.contains("a file that no other one imports")
+        };
+        let end = parse_metadata(&compiled.runtime).unwrap().offset;
+        let (code, tail) = compiled.runtime.split_at(end);
+        let longer = [code, &[0x5b; 801]].concat();
+        let mut changed = code.to_vec();
+        changed[0] ^= 1;
+        for other in [&longer, &changed, &code[..end - 1].to_vec()] {
+            assert!(hint(&[other, tail].concat(), &compiled));
+        }
+
+        // Each byte of the metadata says that the source, a setting, or the compiler is another one.
+        for i in 0..tail.len() {
+            let mut tail = tail.to_vec();
+            tail[i] ^= 1;
+            assert!(!hint(&[&longer, &tail[..]].concat(), &compiled), "byte {i}");
+        }
+        assert!(!hint(&longer, &compiled));
+        assert!(!hint(&[&longer, tail, &[0]].concat(), &compiled));
+
+        // Metadata without a digest is the same for all sources.
+        let mut plain = compiled.clone();
+        plain.runtime = [code, &metadata(&[("solc", &[0x43, 0, 8, 28])])].concat();
+        let target = [&longer, &plain.runtime[end..]].concat();
+        assert!(!hint(&target, &plain));
+        plain = compiled.clone();
+        plain.without_digest = true;
+        assert!(!hint(&[&longer, tail].concat(), &plain));
+    }
+}
+
+#[test]
 fn without_metadata_the_whole_code_must_match() {
     let fixture: Value = serde_json::from_str(CONSTANT).unwrap();
     let mut b = bundle(&fixture, "Vault");

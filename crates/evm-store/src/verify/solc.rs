@@ -212,6 +212,17 @@ pub(super) fn digest_at_end(compiled: &CompiledRuntime) -> Option<Range<usize>> 
     digest_range(&compiled.runtime, &parse_metadata(&compiled.runtime)?)
 }
 
+/// Whether `target` ends with the metadata of `compiled`, digest of the source included.
+///
+/// The digest covers the settings and every source that the contract needs, but not the other files of
+/// the compilation. They move the AST IDs, and since `viaIR` names functions after these, the code can
+/// depend on them. Anybody can copy a digest, so this is a hint and never evidence.
+pub(super) fn has_same_metadata(target: &[u8], compiled: &CompiledRuntime) -> bool {
+    let metadata = parse_metadata(&compiled.runtime);
+    digest_at_end(compiled).is_some()
+        && metadata.is_some_and(|m| target.ends_with(&compiled.runtime[m.offset..]))
+}
+
 /// Everything in the code, except at its end, that looks like a digest. A constant can look the
 /// same, see [`with_digests`].
 ///
