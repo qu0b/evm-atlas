@@ -278,7 +278,7 @@ fn jump_to_copied_code_is_reported(jump: impl Fn(u8) -> String, off: u8) -> bool
 #[test]
 fn copied_code_that_a_jump_may_land_in_is_kept() {
     type Jump = fn(u8) -> String;
-    let jumps: [(&str, Jump); 12] = [
+    let jumps: [(&str, Jump); 10] = [
         ("PUSH1 to; PUSH0; POP; JUMP", |to| {
             format!("60{to:02x}5f5056")
         }),
@@ -293,13 +293,9 @@ fn copied_code_that_a_jump_may_land_in_is_kept() {
         }),
         // PUSH1 to; PUSH1 11; JUMP; JUMPDEST; JUMP
         ("as a return address", |to| format!("60{to:02x}600b565b56")),
-        ("MSTORE; MLOAD", |to| format!("60{to:02x}60205260205156")),
-        // The value to store comes from the block before.
-        ("JUMPDEST; SSTORE; SLOAD", |to| {
-            format!("60{to:02x}5b5f555f5456")
-        }),
-        ("TSTORE; TLOAD; AND", |to| {
-            format!("60{to:02x}5f5d5f5c61ffff1656")
+        // PUSH3 0xffff00 | to; JUMPDEST; PUSH1 0xff; AND; JUMP
+        ("masked in the next block", |to| {
+            format!("62ffff{to:02x}5b60ff1656")
         }),
     ];
     for (name, jump) in jumps {
@@ -307,12 +303,59 @@ fn copied_code_that_a_jump_may_land_in_is_kept() {
         // Next to the JUMPDEST: nothing gets to the selfdestruct.
         assert!(!jump_to_copied_code_is_reported(jump, 1), "{name}");
     }
-    // The caller chooses: CALLDATALOAD, also with an offset from the block before and masked, or CALLVALUE.
-    for jump in ["5f3556", "5f5b3556", "5f3561ffff1656", "3456"] {
+}
+
+/// If the code does not say where a jump goes, it may go anywhere. Each of these programs selfdestructs for
+/// some call, too.
+#[test]
+fn copied_code_is_kept_if_the_target_of_a_jump_is_unknown() {
+    // The caller chooses the target.
+    for (name, jump) in [
+        ("CALLDATALOAD", "5f3556"),
+        ("with an offset from the block before", "5f5b3556"),
+        ("masked", "5f3561ffff1656"),
+        ("CALLVALUE", "3456"),
+        ("from the block before", "5f355b56"),
+        // PUSH0; CALLDATALOAD; CALLVALUE; PUSH1 13; JUMPI; STOP; JUMPDEST; JUMP
+        ("over a branch", "5f3534600d57005b56"),
+        // PUSH0; CALLDATALOAD; PUSH1 13; PUSH1 15; JUMP; JUMPDEST; JUMP; JUMPDEST; JUMP
+        ("over a call", "5f35600d600f565b565b56"),
+        // The same with another constant below.
+        ("over a call and a constant", "5f5f35600e6010565b565b56"),
+        // PUSH1 11; PUSH1 13; JUMP; JUMPDEST; JUMP; JUMPDEST; PUSH0; CALLDATALOAD; SWAP1; JUMP
+        ("the result of a function", "600b600d565b565b5f359056"),
+        ("CALLDATACOPY; MLOAD", "60205f5f375f5156"),
+        ("MSTORE; MLOAD", "5f355f525f5156"),
+        ("MSTORE; MCOPY; MLOAD", "5f35602052602060205f5e5f5156"),
+    ] {
         assert!(
             jump_to_copied_code_is_reported(|_| jump.into(), 0),
-            "{jump}"
+            "{name}"
         );
+    }
+    type Jump = fn(u8) -> String;
+    let jumps: [(&str, Jump); 6] = [
+        ("MSTORE; MLOAD", |to| format!("60{to:02x}60205260205156")),
+        ("MSTORE8; MLOAD", |to| {
+            format!("5f5f5260{to:02x}601f535f5156")
+        }),
+        // The value to store comes from the block before.
+        ("JUMPDEST; SSTORE; SLOAD", |to| {
+            format!("60{to:02x}5b5f555f5456")
+        }),
+        ("TSTORE; TLOAD; AND", |to| {
+            format!("60{to:02x}5f5d5f5c61ffff1656")
+        }),
+        ("ADD in the next block", |to| {
+            format!("60{:02x}5b60070156", to.wrapping_sub(7))
+        }),
+        // CODECOPY(30, 21, 2); MLOAD(0); AND; JUMP; INVALID; and the table with one entry, as in Vyper
+        ("from a table", |to| {
+            format!("60026015601e395f5161ffff1656fe00{to:02x}")
+        }),
+    ];
+    for (name, jump) in jumps {
+        assert!(jump_to_copied_code_is_reported(jump, 0), "{name}");
     }
 }
 
@@ -320,55 +363,85 @@ fn copied_code_that_a_jump_may_land_in_is_kept() {
 /// an address in the data by chance.
 #[test]
 fn compiled_forms_of_jumps_do_not_land_in_copied_data() {
-    for jump in [
-        "5f5156",                               // MLOAD
-        "5f5461ffff1656",                       // SLOAD; AND
-        "60205f5460201c67ffffffffffffffff1656", // SLOAD; SHR; AND
-        "5f600090546101000a900461ffff1656",     // SLOAD / 256 ** 0; AND
-        "5b56",                                 // a return address
-    ] {
-        assert!(
-            !jump_to_copied_code_is_reported(|_| jump.into(), 0),
-            "{jump}"
-        );
+    // Each gets its own address.
+    type Jump = fn(u8) -> String;
+    let loaded: [(&str, Jump); 3] = [
+        ("SLOAD; AND", |_| "5f5461ffff1656".into()),
+        ("SLOAD; SHR; AND", |_| {
+            "60205f5460201c67ffffffffffffffff1656".into()
+        }),
+        ("SLOAD / 256 ** 0; AND", |_| {
+            "5f600090546101000a900461ffff1656".into()
+        }),
+    ];
+    let known: [(&str, Jump); 4] = [
+        // PUSH1 back; PUSH0; JUMPDEST; POP; JUMP; back: JUMPDEST; STOP
+        ("a return address", |at| {
+            format!("60{:02x}5f5b50565b00", at + 6)
+        }),
+        // PUSH1 back; PUSH0; CALLDATALOAD; PUSH1 f; JUMP; f: JUMPDEST; POP; JUMP; back: JUMPDEST; STOP
+        ("a return address below an argument", |at| {
+            format!("60{:02x}5f3560{:02x}565b50565b00", at + 10, at + 7)
+        }),
+        // PUSH4 0xffff0000 | f; JUMPDEST; PUSH2 0xffff; AND; JUMP; f: JUMPDEST; STOP
+        ("a masked function pointer", |at| {
+            format!("63ffff00{:02x}5b61ffff16565b00", at + 11)
+        }),
+        // PUSH1 end; JUMPDEST; JUMP; end: JUMPDEST; STOP. Then a function that nothing calls: JUMPDEST; PUSH0;
+        // CALLDATALOAD; PUSH1 back; PUSH1 f; JUMP; back: JUMPDEST; POP; POP; JUMP; f: JUMPDEST; PUSH0; SWAP1;
+        // JUMP. If `f` had two results, it would return to the calldata.
+        ("in a function that nothing calls", |at| {
+            let (end, back, f) = (at + 4, at + 14, at + 18);
+            format!("60{end:02x}5b565b005b5f3560{back:02x}60{f:02x}565b5050565b5f9056")
+        }),
+    ];
+    for (name, jump) in loaded.into_iter().chain(known) {
+        assert!(!jump_to_copied_code_is_reported(|_| jump(6), 0), "{name}");
         // PUSH1 to; CALLDATASIZE; LT; POP: compared
-        let compared = |to| format!("60{to:02x}361050{jump}");
-        assert!(!jump_to_copied_code_is_reported(compared, 0), "{jump}");
+        let compared = |to| format!("60{to:02x}361050{}", jump(11));
+        assert!(!jump_to_copied_code_is_reported(compared, 0), "{name}");
+    }
+    // PUSH1 to; JUMPDEST; PUSH0; SSTORE: stored, which matters only if some jump loads its target.
+    let stored = |jump: Jump| move |to| format!("60{to:02x}5b5f55{}", jump(11));
+    for (name, jump) in loaded {
+        assert!(jump_to_copied_code_is_reported(stored(jump), 0), "{name}");
+        assert!(!jump_to_copied_code_is_reported(stored(jump), 1), "{name}");
+    }
+    for (name, jump) in known {
+        assert!(!jump_to_copied_code_is_reported(stored(jump), 0), "{name}");
     }
 }
 
 /// A stack that so many paths lead to that not all of them are followed. Then the target may be anything.
 #[test]
 fn copied_code_behind_too_many_paths_is_kept() {
-    const FORKS: usize = 300;
-    let code = |target: usize| {
+    let code = |forks: usize, target: usize| {
         // PUSH2 target; PUSH1 5; PUSH2 tail; PUSH0; CODECOPY
         let start = 10;
-        let tail = start + 7 * FORKS + FORKS / 2 + 1;
+        let tail = start + 7 * forks + forks / 2 + 1;
         let mut code = vec![0x61, (target >> 8) as u8, target as u8, 0x60, 5, 0x61];
         code.extend([(tail >> 8) as u8, tail as u8, 0x5f, 0x39]);
-        for fork in 0..FORKS {
+        for fork in 0..forks {
             // CALLVALUE; PUSH2 next; JUMPI; PUSH0; JUMPDEST
             let next = start + 7 * fork + 6;
             code.extend([0x34, 0x61, (next >> 8) as u8, next as u8, 0x57, 0x5f, 0x5b]);
         }
-        code.resize(code.len() + FORKS / 2, 0x50); // as many POPs as if half of the forks push
+        code.resize(code.len() + forks / 2, 0x50); // as many POPs as if half of the forks push
         code.push(0x56);
         assert_eq!(code.len(), tail);
         code.extend([0x60, 0x00, 0x5b, 0x33, 0xff]);
         (code, tail + 2)
     };
-    let (_, jumpdest) = code(0);
-    let reported = |target| {
-        analyze_bytecode(&code(target).0)
-            .0
-            .symbolic
-            .selfdestruct_count
-            == 1
+    // The constant is the address of the JUMPDEST in the tail plus `off`.
+    let reported = |forks, off| {
+        let (_, jumpdest) = code(forks, 0);
+        let (code, _) = code(forks, jumpdest + off);
+        analyze_bytecode(&code).0.symbolic.selfdestruct_count == 1
     };
-    assert!(reported(jumpdest));
-    // No constant names the tail.
-    assert!(!reported(jumpdest + 1));
+    assert!(reported(10, 0));
+    assert!(!reported(10, 1));
+    assert!(reported(300, 0));
+    assert!(reported(300, 1));
 }
 
 /// A constant can begin with the byte 0x5b, and so does a contract if solc keeps an unused `JUMPDEST`.
@@ -766,15 +839,15 @@ fn code_behind_data_of_unknown_length_is_kept() {
         assert!(write_behind(&format!("602650{copy}"), &data), "{jump}");
     }
     // A constant length that leaves the write in the data, for comparison.
-    assert!(!write_behind("602660205f395f5156", &data));
+    assert!(!write_behind("602660205f395f5c56", &data));
 }
 
 /// A copy of one entry of a table states where the last entry ends: by the bound of the index, the size of
 /// an entry, and the address of the table.
 #[test]
 fn a_table_ends_behind_its_last_entry() {
-    // PUSH1 2; `offset`; PUSH1 0x20; ADD; PUSH0; CODECOPY; MLOAD(0); JUMP
-    let head = |offset: &str| format!("6002{offset}6020015f395f5156");
+    // PUSH1 2; `offset`; PUSH1 0x20; ADD; PUSH0; CODECOPY; TLOAD(0); JUMP
+    let head = |offset: &str| format!("6002{offset}6020015f395f5c56");
     for offset in [
         "60085f350660011b",       // CALLDATALOAD(0) % 8 << 1
         "60025f3560071602",       // (CALLDATALOAD(0) & 7) * 2

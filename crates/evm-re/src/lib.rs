@@ -17,6 +17,7 @@ use proxy::{ProxyInfo, detect_proxy};
 use selector::{DispatchAnalysis, analyze_dispatch_and_events};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tiny_keccak::{Hasher, Keccak};
 
@@ -570,7 +571,10 @@ fn copied_ranges(
         code,
         work,
         |[start, length]| start != length && is_data(start),
-        |[start, length], guess| {
+        |range, guess| {
+            let [Some(start), Some(length)] = range else {
+                return;
+            };
             let end = start.saturating_add(length);
             if !guess || ends.contains(&end) {
                 ranges.push((start, end));
@@ -582,90 +586,130 @@ fn copied_ranges(
 
 /// Whether a jump in the blocks that `runs` flags may land at a `JUMPDEST` that it does not flag.
 ///
-/// Compilers push the address of a `JUMPDEST` and pass it on as a return address, or store it as a function
-/// pointer. So a jump may land there if a constant names it, and
-/// - the constant is the target of a jump, or gets to one on the stack, or
-/// - the code stores it, also from the stack, and some jump loads its target.
-///
-/// If the target comes from something else in the block, such as the calldata, a jump may land anywhere.
+/// Compilers push the address of a `JUMPDEST` and pass it on as a return address. So the target of each jump
+/// is followed back over the stack to the constants it can be. solc also stores such addresses as function
+/// pointers, so a target from storage is one of the constants that the code stores. If a target can be
+/// anything else, such as calldata or a word in memory, the jump may land anywhere.
 fn may_land_in_hidden_code(insns: &[Instruction], cfg: &ControlFlowGraph, runs: &[bool]) -> bool {
     let hidden = |pc: usize| cfg.valid_jumpdests.contains(&pc) && !runs[pc];
     if !cfg.valid_jumpdests.iter().any(|&pc| hidden(pc)) {
         return false;
     }
-    let mut work = VecDeque::new();
-    let mut stores = VecDeque::new();
-    let (mut loads, mut left, mut stored) = (false, false, false);
+    let mut work = Vec::new();
+    let mut masks = BTreeSet::new();
+    let mut left = BTreeSet::new();
+    let mut stores = Vec::new();
+    let (mut loads, mut stored) = (false, false);
     for block in cfg.blocks.values().filter(|b| runs[b.start_pc]) {
         let insns = block_insns(insns, block);
-        let mut origins = vec![Origin::Known; insns.len()];
+        let mut origins = vec![Origin::Other; insns.len()];
+        // The operands of each `AND`. solc masks function pointers before it jumps to them.
+        let mut masked = BTreeMap::new();
         let mut target = None;
         let Constants { values, stack, .. } = constants(insns, |at, values, operands| {
-            let known = |source: &Source| source.is_ok_and(|at| values[at].is_some());
             origins[at] = match insns[at].opcode.byte {
-                0x51 | 0x54 | 0x5c => Origin::Loaded, // `MLOAD`, `SLOAD`, `TLOAD`
-                0x01..=0x1e if !operands.iter().all(known) => {
-                    let of = operands.iter().filter(|operand| !known(operand));
-                    of.map(|operand| operand.map_or(Origin::Known, |at| origins[at]))
-                        .max()
-                        .unwrap_or(Origin::Known)
+                0x54 | 0x5c => Origin::Storage, // `SLOAD`, `TLOAD`
+                0x01..=0x1e => {
+                    let of = operands.iter().map(|&operand| match operand {
+                        Err(_) => Origin::Stack,
+                        Ok(at) if values[at].is_some() => Origin::Constant,
+                        Ok(at) => origins[at],
+                    });
+                    of.max().unwrap_or(Origin::Other)
                 }
                 _ => Origin::Other,
             };
             match (insns[at].opcode.byte, operands) {
-                (0x56, &[to]) | (0x57, &[_, to]) => target = Some(to),
-                // `MSTORE`, `SSTORE`, `TSTORE`
+                (0x16, &[a, b]) => {
+                    masked.insert(at, [a, b]);
+                }
+                (0x56 | 0x57, &[.., to]) => target = Some(to),
+                // `MSTORE`, `SSTORE`, `TSTORE`: what is in memory can be copied to storage.
                 (0x52 | 0x55 | 0x5d, &[value, _]) => match constant_or_depth(values, value) {
                     Some(Ok(pc)) => stored |= hidden(pc),
-                    Some(depth) => stores.push_back((block.start_pc, [depth], false)),
+                    Some(depth) => stores.push((block.start_pc, depth, usize::MAX)),
                     None => {}
                 },
                 _ => {}
             }
         });
-        left |= stack.iter().flatten().any(|value| value.is_ok_and(hidden));
-        let Some(target) = target.filter(|_| block.has_dynamic_jump) else {
+        left.extend(stack.into_iter().flatten().filter_map(Result::ok));
+        let Some(mut target) = target.filter(|_| block.has_dynamic_jump) else {
             continue;
         };
-        match constant_or_depth(&values, target) {
-            Some(Ok(pc)) if hidden(pc) => return true,
-            Some(target) => work.push_back((block.start_pc, [target], false)),
-            None => match target.map_or(Origin::Known, |at| origins[at]) {
-                Origin::Known => {}
-                Origin::Loaded => loads = true,
-                Origin::Other => return true,
-            },
+        if target.is_ok_and(|at| values[at].is_none() && origins[at] == Origin::Storage) {
+            loads = true;
+            continue;
         }
-    }
-    if loads {
-        if stored {
+        let mut mask = usize::MAX;
+        let target = loop {
+            if let Some(known) = constant_or_depth(&values, target) {
+                break known;
+            }
+            let operands = target.ok().and_then(|at| masked.get(&at));
+            let constant = |operand: Source| values[operand.ok()?];
+            (target, mask) = match operands.map(|&[a, b]| (a, constant(a), b, constant(b))) {
+                Some((_, Some(bits), of, _) | (of, _, _, Some(bits))) => (of, mask & bits),
+                _ => return true,
+            };
+        };
+        if target.is_ok_and(|pc| hidden(pc & mask)) {
             return true;
         }
+        masks.insert(mask);
+        work.push((block.start_pc, target, mask));
+    }
+
+    // Whether each target is an address at all. One constant is enough, because some static paths cannot run:
+    // a branch can depend on an earlier one, as after a `try` of solc, and then the stack has another height.
+    let known = RefCell::new(BTreeSet::new());
+    let mut unknown = BTreeSet::new();
+    let jumps = (work.iter()).map(|&(pc, target, _)| (pc, [target, Ok(pc)], false));
+    let followed = trace_back(
+        insns,
+        cfg,
+        runs,
+        jumps.collect(),
+        |[_, jump]| jump.is_ok_and(|jump| !known.borrow().contains(&jump)),
+        |[target, jump], _| {
+            if target.is_some() {
+                known.borrow_mut().extend(jump);
+            } else {
+                unknown.extend(jump);
+            }
+        },
+    );
+    if !followed || !unknown.is_subset(&known.borrow()) || loads && stored {
+        return true;
+    }
+    if loads {
+        masks.insert(usize::MAX);
         work.append(&mut stores);
     }
+    if !(left.iter()).any(|value| masks.iter().any(|mask| hidden(value & mask))) {
+        return false;
+    }
     let mut lands = false;
-    let complete = !left
-        || trace_back(
-            insns,
-            cfg,
-            runs,
-            work,
-            |_| true,
-            |[target], _| {
-                lands |= hidden(target);
-            },
-        );
-    lands || !complete
+    let jumps = (work.into_iter()).map(|(pc, target, mask)| (pc, [target, Ok(mask)], false));
+    let followed = trace_back(
+        insns,
+        cfg,
+        runs,
+        jumps.collect(),
+        |_| true,
+        |[target, mask], _| lands |= target.zip(mask).is_some_and(|(to, mask)| hidden(to & mask)),
+    );
+    lands || !followed
 }
 
-/// What a value that is no known constant is computed from.
+/// What a value is computed from. The last of these counts if there are several.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Origin {
-    /// Values from before the block, and constants.
-    Known,
-    /// Memory or storage.
-    Loaded,
-    /// Anything else, such as the calldata.
+    Constant,
+    /// The stack before the block.
+    Stack,
+    Storage,
+    /// Anything else, such as calldata or memory.
     Other,
 }
 
@@ -740,8 +784,9 @@ type Traced<const N: usize> = (usize, [Source; N], bool);
 
 /// Follows values on the stacks before blocks back to constants: along static paths through the `code`
 /// blocks, and over calls of internal functions. `work` holds the block, the values, and whether a call was
-/// crossed. Goes on as long as `may` holds for the values, and calls `found` with them once all are known.
-/// Returns `false` if there were too many paths to follow all of them.
+/// crossed. Goes on as long as `may` holds for the values. Calls `found` with them once all are known, or once
+/// one of them is computed from more than constants, which is `None` then. Returns `false` if there were too
+/// many paths to follow all of them.
 ///
 /// A function leaves what is below its return address alone. How many results it puts there instead is not
 /// known here, so what was found over a call is only a guess.
@@ -751,7 +796,7 @@ fn trace_back<const N: usize>(
     code: &[bool],
     mut work: VecDeque<Traced<N>>,
     may: impl Fn([Source; N]) -> bool,
-    mut found: impl FnMut([usize; N], bool),
+    mut found: impl FnMut([Option<usize>; N], bool),
 ) -> bool {
     // The stacks at the end of the blocks in front of each block, and how many values from before that block
     // were used. For a call, only what is below the return address.
@@ -790,12 +835,14 @@ fn trace_back<const N: usize>(
     let mut steps = 0..MAX_TRACE_STEPS;
     while let Some((pc, values, guess)) = work.pop_front() {
         if values.iter().all(|value| value.is_ok()) {
-            found(values.map(|value| value.unwrap_or(0)), guess);
+            found(values.map(Result::ok), guess);
             continue;
         }
         for &(from, height, call) in before.get(&pc).into_iter().flatten() {
             let (stack, taken) = &stacks[&from];
             let most_results = values.into_iter().filter_map(Result::err).min();
+            // A wrong number of results leads to any other value, so one that fits is enough.
+            let (mut fits, mut unknown) = (false, None);
             for results in 0..=most_results.filter(|_| call).unwrap_or(0) {
                 if steps.next().is_none() {
                     return false;
@@ -806,13 +853,26 @@ fn trace_back<const N: usize>(
                     known => Some(known),
                 };
                 let values = values.map(back);
-                if values.iter().all(|value| value.is_some()) {
-                    let values = values.map(|value| value.unwrap_or(Ok(0)));
-                    let state = (from, values, guess || call);
-                    if may(values) && seen.insert(state) {
+                // Nothing is below the stack that execution starts with.
+                let below = |value: &Option<Source>| from == 0 && value.is_some_and(|v| v.is_err());
+                if values.iter().any(|value| value.is_none() || below(value)) {
+                    unknown = unknown.or(Some(values.map(|value| value?.ok())));
+                    continue;
+                }
+                let state = (
+                    from,
+                    values.map(|value| value.unwrap_or(Ok(0))),
+                    guess || call,
+                );
+                if may(state.1) {
+                    fits = true;
+                    if seen.insert(state) {
                         work.push_back(state);
                     }
                 }
+            }
+            if let Some(values) = unknown.filter(|_| !fits) {
+                found(values, guess || call);
             }
         }
     }
