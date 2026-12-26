@@ -303,14 +303,17 @@ fn does_not_extract_selectors_not_feeding_nonempty_revert() {
     no_revert.extend([0x60, 0xe0, 0x1b, 0x5f, 0x52, 0x00]);
     assert!(analyze(&no_revert).revert_selectors.is_empty());
 
-    // Right-padded form is required for PUSH32 selectors (non-zero payload bytes fail).
+    // A selector is followed by whole words, so this is other data. If only four bytes of it are returned,
+    // they are what the caller sees as the selector.
     let mut not_selector_word = [0u8; 32];
     not_selector_word[..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
     not_selector_word[4] = 0x01;
     let mut bad_word = Vec::new();
     push32(&mut bad_word, not_selector_word);
-    bad_word.extend([0x5f, 0x52, 0x60, 0x04, 0x5f, 0xfd]);
-    assert!(analyze(&bad_word).revert_selectors.is_empty());
+    bad_word.extend([0x5f, 0x52]);
+    let returned = |len: u8| [&bad_word[..], &[0x60, len, 0x5f, 0xfd]].concat();
+    assert!(analyze(&returned(0x24)).revert_selectors.is_empty());
+    assert_eq!(analyze(&returned(4)).revert_selectors, ["0x11223344"]);
 }
 
 #[test]
