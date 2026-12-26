@@ -10,7 +10,9 @@ mod hostile;
 use evm_re::analyze_bytecode;
 use evm_re::emit::emit_solidity_skeleton;
 use evm_re::opcode::{OpcodeInfo, decode_opcode};
-use hostile::{MAX_CODE_LEN, push2, shifting_stacks, tables_behind_a_table};
+use hostile::{
+    MAX_CODE_LEN, one_type_behind_many_slots, push2, shifting_stacks, tables_behind_a_table,
+};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -393,4 +395,10 @@ fn jump_tables_that_lead_to_jump_tables() {
         let code = tables_behind_a_table(&dispatcher(20), goes_back);
         assert_fast("jump tables", &code, 12);
     }
+}
+
+/// The type of each slot is built, and its structs are named, once more for each of them.
+#[test]
+fn one_type_that_many_slots_have() {
+    assert_fast("types", &one_type_behind_many_slots(), 10);
 }

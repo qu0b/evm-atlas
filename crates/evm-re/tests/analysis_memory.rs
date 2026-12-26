@@ -6,13 +6,16 @@ mod hostile;
 use evm_re::analyze_bytecode;
 use evm_re::emit::emit_solidity_skeleton;
 use hostile::{
-    MAX_CODE_LEN, dispatcher_behind_itself, push2, shifting_stacks, tables_behind_a_table,
+    MAX_CODE_LEN, dispatcher_behind_itself, one_type_behind_many_slots, push2, shifting_stacks,
+    tables_behind_a_table,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
 const MAX_PEAK_BYTES: usize = 256 << 20;
+/// Report and skeleton together. Reports are kept for every contract, and a skeleton may go into a prompt.
+const MAX_OUTPUT_BYTES: usize = 8 << 20;
 /// More than this is refused, which ends the process. A walk that never ends would otherwise take all
 /// memory of the machine before anything is measured.
 const REFUSED_BYTES: usize = 4 * MAX_PEAK_BYTES;
@@ -83,13 +86,21 @@ fn peak_bytes<T>(run: impl FnOnce() -> T) -> usize {
 
 fn assert_bounded(code: &[u8]) {
     assert!(code.len() <= MAX_CODE_LEN, "{} bytes of code", code.len());
+    let mut output = 0;
     let peak = peak_bytes(|| {
         let names = BTreeMap::new();
         let analysis = analyze_bytecode(code).0;
-        emit_solidity_skeleton(&analysis, &names, &names)
+        let skeleton = emit_solidity_skeleton(&analysis, &names, &names);
+        let report = serde_json::to_string(&analysis).expect("a report is valid JSON");
+        output = report.len() + skeleton.len();
     });
-    println!("{} bytes of code: {} KiB", code.len(), peak >> 10);
+    let (held, printed) = (peak >> 10, output >> 10);
+    println!(
+        "{} bytes of code: held {held} KiB, printed {printed} KiB",
+        code.len()
+    );
     assert!(peak <= MAX_PEAK_BYTES, "held {} MiB", peak >> 20);
+    assert!(output <= MAX_OUTPUT_BYTES, "printed {} MiB", output >> 20);
 }
 
 /// `snippet(0)`, `snippet(1)`, ... behind `prefix`, as many as a contract has room for.
@@ -254,4 +265,10 @@ fn jump_tables_that_lead_to_jump_tables() {
         assert_bounded(&tables_behind_a_table(&[], goes_back));
     }
     assert_bounded(&dispatcher_behind_itself());
+}
+
+/// The type of one mapping, a thousand structs, is that of 64 slots, and each of them is printed.
+#[test]
+fn one_type_that_many_slots_have() {
+    assert_bounded(&one_type_behind_many_slots());
 }

@@ -8,7 +8,7 @@ mod hostile;
 
 use evm_re::analyze_bytecode;
 use evm_re::emit::emit_solidity_skeleton;
-use hostile::{shifting_stacks, tables_behind_a_table};
+use hostile::{one_type_behind_many_slots, shifting_stacks, tables_behind_a_table};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -86,6 +86,7 @@ fn code_that_reaches_the_limits() {
     let prefix = [0x60, 0x80, 0x60, 0x40, 0x52];
     std::thread::scope(|scope| {
         scope.spawn(|| assert_repeatable("stacks", &shifting_stacks(), 2));
+        scope.spawn(|| assert_repeatable("types", &one_type_behind_many_slots(), 2));
         for goes_back in [false, true] {
             scope.spawn(move || {
                 assert_repeatable("tables", &tables_behind_a_table(&prefix, goes_back), 2)

@@ -93,3 +93,45 @@ pub fn dispatcher_behind_itself() -> Vec<u8> {
     }
     code
 }
+
+/// A mapping whose slot is one of 64, and whose values are structs with mappings to structs with mappings to structs.
+///
+/// Code that is shared like this declares the same type for each of the slots, with a thousand structs in it. What
+/// an engine finds once it may only build, name, and print a bounded number of times.
+///
+/// The slots are addresses of `JUMPDEST`s, because a pass may keep more of these apart than of other numbers. They
+/// go through memory, because a state may have such addresses on the stack as a part of its name.
+pub fn one_type_behind_many_slots() -> Vec<u8> {
+    const SLOTS: usize = 64;
+    const OUTER: usize = 64;
+    const INNER: usize = 16;
+    // The free memory pointer of solc; mstore(0, caller)
+    let mut code = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x33, 0x5f, 0x52];
+    // JUMPDEST; mstore(32, its address); sload(keccak256(0, 64)); if callvalue: go to the end
+    const SLOT_LEN: usize = 18;
+    let end = code.len() + SLOTS * SLOT_LEN;
+    for _ in 0..SLOTS {
+        let slot = push2(code.len());
+        code.extend([&[0x5b][..], &slot, &[0x60, 0x20, 0x52]].concat());
+        code.extend([0x60, 0x40, 0x5f, 0x20, 0x54, 0x50]);
+        code.extend([&[0x34][..], &push2(end), &[0x57]].concat());
+    }
+    assert_eq!(code.len(), end);
+    // JUMPDEST; element = keccak256(0, 64)
+    code.extend([0x5b, 0x60, 0x40, 0x5f, 0x20]);
+    // DUP1; PUSH1 word; ADD; mstore(32, that); keccak256(0, 64): the value for the caller of the mapping in `word`
+    let value = |word: usize| {
+        let slot = [0x80, 0x60, word as u8, 0x01, 0x60, 0x20, 0x52];
+        [&slot[..], &[0x60, 0x40, 0x5f, 0x20]].concat()
+    };
+    for outer in 0..OUTER {
+        code.extend(value(outer));
+        for inner in 0..INNER {
+            // Its second word is read, so it is a struct: PUSH1 1; ADD; SLOAD; POP
+            code.extend([&value(inner)[..], &[0x60, 0x01, 0x01, 0x54, 0x50]].concat());
+        }
+        code.push(0x50);
+    }
+    code.push(0x00);
+    code
+}
