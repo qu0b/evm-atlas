@@ -173,3 +173,47 @@ contract SelfForwarder {
         require(ok);
     }
 }
+
+interface IToken {
+    function balanceOf(address owner) external view returns (uint256);
+
+    function pull() external;
+}
+
+// Both balances are read by the same instructions, but they differ.
+contract TwoReadingsProxy {
+    address internal target;
+    IToken internal token;
+
+    function balance() internal view returns (uint256) {
+        return token.balanceOf(address(this));
+    }
+
+    fallback() external payable {
+        uint256 before = balance();
+        token.pull();
+        unchecked {
+            require(balance() - before != 0);
+        }
+        (bool ok, ) = target.delegatecall(msg.data);
+        require(ok);
+    }
+}
+
+// The size of the calldata does not change, so this never gets to the call.
+contract SameReadingTwice {
+    address internal target;
+
+    function size() internal pure returns (uint256) {
+        return msg.data.length;
+    }
+
+    fallback() external payable {
+        uint256 before = size();
+        unchecked {
+            require(size() - before != 0);
+        }
+        (bool ok, ) = target.delegatecall(msg.data);
+        require(ok);
+    }
+}

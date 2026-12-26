@@ -146,6 +146,10 @@ fn delegatecall_without_the_callers_calldata_is_not_forwarding() {
         ("CALL", "365f5f37 5f5f365f 5f 85 5a f1 00"),
         ("STATICCALL", "365f5f37 5f5f365f 84 5a fa 00"),
         ("unreachable", "00 5b 365f5f37 5f5f365f 84 5a f4 00"),
+        (
+            "invalid opcode on the way",
+            "0c 365f5f37 5f5f365f 84 5a f4 00",
+        ),
         ("stack underflow", "365f5f37 50 365f 84 5a f4 00"),
     ];
     for (why, rest) in cases {
@@ -200,4 +204,22 @@ fn pc_is_a_known_constant() {
     // One byte further, the copy skips the first calldata byte, so the callee sees another call.
     let shifted = detect(&ops(&format!("5b {clone}")));
     assert_eq!(shifted.kind, ProxyKind::None);
+}
+
+/// A target that cannot be traced is named after the standard slot that was read on the way to it,
+/// not after one that the code only mentions.
+#[test]
+fn untraced_target_is_named_after_the_slot_that_was_read() {
+    let slot = "7f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+    let read = detect(&forwarder(&format!("{slot} 54 6008 1c")));
+    assert_eq!(read.kind, ProxyKind::Eip1967TransparentOrUups);
+    let mentioned = detect(&forwarder(&format!("{slot} 50 6007 54 6008 1c")));
+    assert_eq!(mentioned.kind, ProxyKind::CustomDelegatecallProxy);
+}
+
+#[test]
+fn zero_is_not_a_target() {
+    let info = detect(&forwarder("5f"));
+    assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
+    assert!(info.static_target.is_none());
 }

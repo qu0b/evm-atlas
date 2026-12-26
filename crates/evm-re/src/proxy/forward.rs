@@ -8,8 +8,9 @@
 //! Because the walk is an execution, creation code embedded in a factory, library calls with
 //! re-encoded arguments, and slot constants that are merely mentioned are not evidence.
 //!
-//! Two approximations: memory writes whose distance is not a constant are assumed not to overlap,
-//! and the walk stops after [`MAX_STEPS`], in which case targets found so far are kept.
+//! Three approximations: memory writes whose distance is not a constant are assumed not to overlap,
+//! an address computed twice from unknown values is assumed to be the same address, and the walk stops
+//! after [`MAX_STEPS`], in which case targets found so far are kept.
 
 use super::word::Word;
 use crate::disasm::Instruction;
@@ -94,6 +95,8 @@ struct Node {
     value: Option<Word>,
     /// Depends on the first calldata word.
     from_head: bool,
+    /// Can have another value when it is computed again: storage, answers, and unmodeled values.
+    varies: bool,
 }
 
 #[derive(Default)]
@@ -126,7 +129,6 @@ impl Arena {
         let (value, from_head) = match &expr {
             Expr::Const(word) => (Some(*word), false),
             Expr::Head => (self.head_value, true),
-            Expr::Sum(terms, _) => (None, terms.iter().any(|&(t, _)| self.node(t).from_head)),
             Expr::Op(op, a, b) => (
                 self.value(*a)
                     .zip(self.value(*b))
@@ -134,7 +136,9 @@ impl Arena {
                 self.node(*a).from_head || self.node(*b).from_head,
             ),
             Expr::Load(slot) => (None, self.node(*slot).from_head),
-            Expr::CalldataSize
+            // Sums are only added by `linear`, which knows the value.
+            Expr::Sum(..)
+            | Expr::CalldataSize
             | Expr::Answer(..)
             | Expr::Prefix(..)
             | Expr::This
@@ -145,11 +149,20 @@ impl Arena {
 
     fn insert(&mut self, expr: Expr, value: Option<Word>, from_head: bool) -> Id {
         let id = self.nodes.len() as Id;
+        let varies = match &expr {
+            Expr::Load(_) | Expr::Answer(..) | Expr::Opaque(_) => true,
+            Expr::Op(_, a, b) => self.node(*a).varies || self.node(*b).varies,
+            Expr::Sum(terms, _) => terms.iter().any(|&(term, _)| self.node(term).varies),
+            Expr::Const(_) | Expr::Head | Expr::CalldataSize | Expr::Prefix(..) | Expr::This => {
+                false
+            }
+        };
         self.ids.insert(expr.clone(), id);
         self.nodes.push(Node {
             expr,
             value,
             from_head,
+            varies,
         });
         id
     }
@@ -188,8 +201,11 @@ impl Arena {
         {
             return self.word(word);
         }
+        // `after - before` is not zero because both were read by the same instruction, so a value
+        // that is only known because such terms cancel must not decide a branch.
         if matches!(op, 0x01 | 0x03)
             && let Some(id) = self.linear(op, a, b)
+            && (self.value(id).is_none() || !(self.node(a).varies || self.node(b).varies))
         {
             return id;
         }
@@ -235,9 +251,9 @@ impl Arena {
         }
     }
 
-    /// `a - b` if it is the same on every path.
+    /// `a - b` for two addresses, if it is the same on every path.
     fn distance(&mut self, a: Id, b: Id) -> Option<Word> {
-        let difference = self.binary(0x03, a, b);
+        let difference = self.linear(0x03, a, b)?;
         self.constant(difference)
     }
 
