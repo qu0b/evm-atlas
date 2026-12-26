@@ -722,7 +722,7 @@ fn query_selector_handles_empty_db_and_malformed_input() {
 }
 
 #[test]
-fn reading_commands_do_not_create_a_database() {
+fn commands_for_stored_contracts_do_not_create_a_database() {
     let dir = TempDir::new("missing-db");
     let bundle = r#"{"schema_version": 1, "codehash": "0x00", "submitter": "a", "license": "MIT",
         "language": "solidity", "compiler": "solc", "compiler_version": "0.8.28"}"#;
@@ -732,6 +732,7 @@ fn reading_commands_do_not_create_a_database() {
         vec!["disasm", "--codehash", &hash],
         vec!["emit", "--codehash", &hash],
         vec!["progress", "show"],
+        vec!["reanalyze"],
         vec!["verify-submission", "--submission", "bundle.json"],
         vec!["dataset", "export-indexed", "--out", "out.ndjson"],
         vec!["dataset", "export-sourcify-refs", "--out", "out.ndjson"],
@@ -758,6 +759,19 @@ fn reading_commands_do_not_create_a_database() {
     }
 }
 
+/// The address was ignored, so the report looked as if it was about that contract.
+#[test]
+fn verify_submission_refuses_an_address_without_a_database() {
+    let dir = TempDir::new("address-without-db");
+    let mut args = vec!["verify-submission", "--submission", "bundle.json"];
+    args.extend(["--address", "0x1111111111111111111111111111111111111111"]);
+    for bytecode in [&[][..], &["--bytecode", "0x00"]] {
+        let output = run_in(dir.path(), &[&args, bytecode].concat(), None);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(stderr_str(&output).contains("--db <DB>"), "{output:?}");
+    }
+}
+
 /// `stats` and `query-selector` create a missing database, but must not add tables to another one.
 #[test]
 fn reading_commands_refuse_a_file_that_is_not_a_catalog() {
@@ -770,6 +784,7 @@ fn reading_commands_refuse_a_file_that_is_not_a_catalog() {
         vec!["stats"],
         vec!["query-selector", "0xa9059cbb"],
         vec!["progress", "show"],
+        vec!["reanalyze"],
         vec!["emit", "--codehash", "0x00"],
     ] {
         for db in ["notes.txt", "empty.db"] {

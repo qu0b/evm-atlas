@@ -20,7 +20,7 @@ pub struct Args {
     #[arg(long)]
     pub db: Option<PathBuf>,
     /// Optional contract address in --db (defaults to looking up submission.codehash directly).
-    #[arg(long)]
+    #[arg(long, requires = "db")]
     pub address: Option<String>,
     /// solc binary, or directory with one per version (as kept by solc-select or svm). Compiles
     /// `submission.sources` instead of trusting `compiled_runtime_hex`. For Solar, the directory
