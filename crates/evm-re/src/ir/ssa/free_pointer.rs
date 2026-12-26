@@ -410,7 +410,7 @@ impl Checker<'_> {
         place.map(|place| Place {
             block,
             index: self.functions[n].function.blocks[block].effects.len(),
-            facts: place.facts.min(Facts::All),
+            facts: place.facts,
         })
     }
 
