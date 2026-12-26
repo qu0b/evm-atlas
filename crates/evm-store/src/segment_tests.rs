@@ -587,7 +587,6 @@ fn only_segment_files_are_collected() {
 #[test]
 fn staged_links_and_special_files_are_listed_but_never_opened() {
     use std::os::unix::fs::symlink;
-    use std::os::unix::net::UnixListener;
 
     let root = TempDir::new("staged_links");
     let root = &root.0;
@@ -609,9 +608,11 @@ fn staged_links_and_special_files_are_listed_but_never_opened() {
     symlink("../outside.ndjson", staged.join("alice/file.ndjson")).unwrap();
     symlink("/dev/zero", staged.join("zero.ndjson")).unwrap();
     symlink("nowhere", staged.join("dangling")).unwrap();
-    // The system limits the path of a new socket to about 100 bytes, but not that of a renamed one.
-    let _socket = UnixListener::bind(root.join("s")).unwrap();
-    fs::rename(root.join("s"), staged.join("socket.ndjson")).unwrap();
+    // Opening it would wait for a writer. A socket would do as well, but only below a short path.
+    let made = std::process::Command::new("mkfifo")
+        .arg(staged.join("pipe.ndjson"))
+        .status();
+    assert!(made.unwrap().success());
 
     let files = collect_staged_files(&staged, is_segment_name).unwrap();
     let (good, bad): (Vec<_>, Vec<_>) = files.iter().partition(|f| open_staged(&staged, f).is_ok());
@@ -628,7 +629,7 @@ fn staged_links_and_special_files_are_listed_but_never_opened() {
             "dir",
             "loop1",
             "loop2",
-            "socket.ndjson",
+            "pipe.ndjson",
             "zero.ndjson"
         ]
     );
