@@ -222,11 +222,11 @@ fn runnable_blocks(
             let start = block.start_pc;
             let block = block_insns(insns, block);
             let mut gaps = mentioned_addresses(block, Instruction::imm_as_u64)
-                .filter(|&(_, pc)| pc > start && is_gap(pc))
+                .filter(|&(_, pc)| pc > start && is_gap(pc) && !(jumpdests[pc] && mentioned[pc]))
                 .peekable();
             let uses = gaps.peek().map(|_| data_uses(block));
             gaps.filter(|&(at, pc)| match uses.as_ref().map(|uses| uses[at]) {
-                Some(DataUse::OnlyCopied) => !jumpdests[pc] || !mentioned[pc],
+                Some(DataUse::OnlyCopied) => true,
                 Some(DataUse::Possible) => !jumpdests[pc],
                 Some(DataUse::None) | None => false,
             })
@@ -252,7 +252,8 @@ fn runnable_blocks(
         }
         starts
     };
-    let mentioned_outside = |data: &[bool]| follow_mentions(insns, cfg, |_, _, pc| !data[pc]);
+    let mentioned_outside =
+        |data: &[bool]| follow_mentions(insns, cfg, &jumpdests, |_, _, pc| !data[pc]);
     // A computed jump may land at a `JUMPDEST` before all data, so what the code there says about data counts
     // as well, also behind its branches. solc keeps internal functions that nothing calls, also those that
     // deploy a contract.
@@ -349,14 +350,16 @@ fn follow(
 fn follow_mentions(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
+    jumpdests: &[bool],
     counts: impl Fn(&[Instruction], usize, usize) -> bool,
 ) -> Vec<bool> {
     follow(insns, cfg, vec![0], |block, work| {
         let block = block_insns(insns, block);
-        let used: BTreeSet<usize> = code_copies(block).into_iter().flatten().flatten().collect();
+        let copies = code_copies(block);
+        let used = copies.as_flattened();
         work.extend(
             mentioned_addresses(block, low_address)
-                .filter(|(at, pc)| cfg.valid_jumpdests.contains(pc) && !used.contains(at))
+                .filter(|&(at, pc)| jumpdests.get(pc) == Some(&true) && !used.contains(&Ok(at)))
                 .filter(|&(at, pc)| counts(block, at, pc))
                 .map(|(_, pc)| pc),
         );
@@ -792,8 +795,7 @@ fn gets_to(
             }
             (value, negated)
         };
-        let (stack, _) = trace_operands(block, |_, _| {});
-        let left = (stack.into_iter().zip(c.stack)).map(|(source, value)| {
+        let left = (c.sources.into_iter().zip(c.stack)).map(|(source, value)| {
             let (root, negated) = root(source);
             let value = value.map(|value| value.map(|v| known(v, c.exact[source.unwrap_or(0)])));
             Left {
@@ -947,20 +949,21 @@ struct StackNode {
 }
 
 impl StackNode {
-    fn new(value: Value, below: BTreeSet<usize>) -> Self {
-        let taken_by = BTreeSet::new();
-        Self {
+    fn new(value: Value, below: Option<usize>) -> Self {
+        let mut node = Self {
             value,
-            below,
-            taken_by,
-        }
+            below: BTreeSet::new(),
+            taken_by: BTreeSet::new(),
+        };
+        node.below.extend(below);
+        node
     }
 }
 
 impl Stacks {
     fn new() -> Self {
         Self {
-            nodes: vec![StackNode::new(Value::Any, BTreeSet::new())],
+            nodes: vec![StackNode::new(Value::Any, None)],
             rows: HashMap::new(),
             budget: MAX_WALK,
         }
@@ -988,7 +991,7 @@ impl Stacks {
             let lowest = nodes.len();
             for (at, &value) in left.iter().enumerate() {
                 let below = at.checked_sub(1).map(|at| lowest + at);
-                nodes.push(StackNode::new(value, below.into_iter().collect()));
+                nodes.push(StackNode::new(value, below));
             }
             lowest
         });
@@ -1183,8 +1186,9 @@ struct Constants {
     values: Vec<Option<usize>>,
     /// Whether the other bits of that value are zero.
     exact: Vec<bool>,
-    /// The stack at the end, and how many values from before the block were used.
+    /// The stack at the end: the values, what computed them, and how many from before the block were used.
     stack: Vec<Option<Source>>,
+    sources: Vec<Source>,
     taken: usize,
 }
 
@@ -1196,7 +1200,7 @@ fn constants(
 ) -> Constants {
     let mut values: Vec<Option<usize>> = vec![None; block.len()];
     let mut exact = vec![false; block.len()];
-    let (stack, taken) = trace_operands(block, |at, operands| {
+    let (sources, taken) = trace_operands(block, |at, operands| {
         visit(at, &values, operands);
         let of = |operand: Source| values[operand.ok()?];
         let all_of = |operand: Source| of(operand).filter(|_| operand.is_ok_and(|at| exact[at]));
@@ -1251,22 +1255,25 @@ fn constants(
         values[at] = value.map(|(low, _)| low);
         exact[at] = value.is_some_and(|(_, exact)| exact);
     });
-    let stack = (stack.into_iter())
-        .map(|value| constant_or_depth(&values, value))
+    let stack = (sources.iter())
+        .map(|&value| constant_or_depth(&values, value))
         .collect();
     Constants {
         values,
         exact,
         stack,
+        sources,
         taken,
     }
 }
 
 /// The low 64 bits of a constant.
 fn low_word(insn: &Instruction) -> Option<usize> {
-    let word = insn.imm_as_word32()?;
-    word.last_chunk()
-        .map(|low| u64::from_be_bytes(*low) as usize)
+    let bytes = match insn.immediate.as_slice() {
+        [] if insn.opcode.byte != 0x5f => return None,
+        bytes => &bytes[bytes.len().saturating_sub(8)..],
+    };
+    Some((bytes.iter()).fold(0, |low, &byte| low << 8 | usize::from(byte)))
 }
 
 /// A constant, or its depth on the stack before the block. `None` if the block computes it from more.
@@ -1343,8 +1350,7 @@ fn stated_ranges(
 
 /// The low 32 bits of a constant. Function pointers of solc have a second address above them.
 fn low_address(insn: &Instruction) -> Option<u64> {
-    let word = insn.imm_as_word32()?;
-    word.last_chunk().map(|low| u32::from_be_bytes(*low).into())
+    low_word(insn).map(|low| (low as u32).into())
 }
 
 /// The instructions of the blocks in `cfg`. Data mostly lies behind them, and then nothing is copied.
