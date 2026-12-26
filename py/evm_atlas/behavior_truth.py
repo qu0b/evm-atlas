@@ -431,6 +431,8 @@ def _trace_together(
         for address, answered in answers.items():
             answering = stand_in(answered, first.account, rewrites)
             accounts[address] = {"code": "0x" + answering.hex()}
+            if rewrites:
+                accounts[address]["balance"] = _BALANCE  # to send some of it back
         accounts[first.account]["stateDiff"] = dict(first.stored)
         if first.answers:
             accounts[first.account]["balance"] = _OWN_BALANCE
@@ -644,15 +646,21 @@ def rewrites_shown(call: Execution, outcome: Outcome) -> bool:
 
 
 def replay_called_back(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code) -> Pairs:
-    """Repeat calls that called others, who now change the storage before they answer.
+    """Repeat calls that called others, who now look at the storage and change it before they answer.
 
-    Whether a body reads a slot in front of a call or behind it makes no difference as long as nobody
+    Whether a body uses a slot in front of a call or behind it makes no difference as long as nobody
     calls back. All slots change at once, and one after the other if the original code refuses that.
     """
-    calling = [call for call, pair in pairs if pair and pair[0].succeeded and pair[0].calls]
-    # Those that call the most lead the furthest. Another one may be answered in another way.
-    made = {call: len(pair[0].calls) for call, pair in pairs if pair}
-    calling = list(dict.fromkeys(sorted(calling, key=lambda call: -made[call])))
+    made: dict[tuple[Any, ...], list[Execution]] = {}
+    # Those that call the most lead the furthest.
+    for call, pair in sorted(pairs, key=lambda found: -len(found[1][0].calls) if found[1] else 0):
+        # Only stand-ins call back, and the sender if it accepts ether.
+        if pair and pair[0].succeeded and pair[0].calls and call.answers:
+            whom = tuple((kind, target, data[:10]) for kind, target, _, data in pair[0].calls)
+            made.setdefault(whom, []).append(call)
+    # Other calls are a sign of another way through the code.
+    calling = [group[0] for group in made.values()]
+    calling += [call for group in made.values() for call in group[1:] if call != group[0]]
     found: Pairs = []
     for call in calling[:_MAX_CALLED_BACK]:
         traces = _trace_together(rpc, [call], [code], {"tracer": "prestateTracer"})

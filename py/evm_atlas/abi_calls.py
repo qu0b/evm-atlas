@@ -153,17 +153,20 @@ _REWRITE = bytes.fromhex("5ad0ca11") + bytes(27) + b"\x07"
 def call_back(account: str, slots: int, at: int) -> bytes:
     """Return code for the offset `at` that lets a `forwarder` at the account rewrite its `slots`.
 
-    It does nothing without the gas for it, such as behind a `transfer`. A static call cannot
-    write, and goes on as well. The first word of the memory is used up.
+    If that worked, it does so again and sends one wei, so that the ether of the account changes as
+    well. It does nothing without the gas for it, such as behind a `transfer`. In a static call nobody
+    can write, and sending ether would even stop the caller. The first word of the memory is used up.
     """
     if not slots:
         return b""
-    gas = 5_000 + 23_000 * slots
-    act = b"\x7f" + _REWRITE + bytes.fromhex("600052" + "6000600060206000600073" + account[2:])
-    act += _push(gas) + b"\xf1\x50"
-    enough = _push(4 * gas) + bytes.fromhex("5a1115")  # iszero(gt(gas(), 4 * gas))
-    end = at + len(enough) + 4 + len(act)
-    return enough + b"\x61" + end.to_bytes(2, "big") + b"\x57" + act + b"\x5b"
+    gas = 5_000 + 26_000 * slots
+    ask, given = b"\x7f" + _REWRITE + bytes.fromhex("600052"), bytes.fromhex("73" + account[2:])
+    given += _push(gas) + b"\xf1"  # call(gas, account, value, 0, 32, 0, 0)
+    first, second = (bytes.fromhex(f"600060006020600060{value:02x}") + given for value in (0, 1))
+    enough = _push(4 * gas) + bytes.fromhex("5a11")  # gt(gas(), 4 * gas)
+    end = at + len(enough) + 5 + len(ask) + len(first) + 5 + len(second) + 1
+    unless = b"\x15\x61" + end.to_bytes(2, "big") + b"\x57"
+    return enough + unless + ask + first + unless + second + b"\x50\x5b"
 
 
 def driver(
@@ -194,10 +197,17 @@ def driver(
 
 
 def _rewriter(rewritten: Sequence[tuple[str, str]]) -> bytes:
-    """Return code that writes the words into their slots and stops, if a `call_back` asks for it."""
+    """Return code that writes the words into their slots and stops, if a `call_back` asks for it.
+
+    A log shows what was there, as anybody who is called could look.
+    """
     if not rewritten:
         return b""
     writes = b""
+    for at, (slot, _) in enumerate(rewritten):  # mstore(32 * at, sload(slot))
+        writes += b"\x7f" + int(slot, 16).to_bytes(32, "big") + b"\x54"
+        writes += b"\x61" + (32 * at).to_bytes(2, "big") + b"\x52"
+    writes += b"\x61" + (32 * len(rewritten)).to_bytes(2, "big") + b"\x60\x00\xa0"  # log0
     for slot, word in rewritten:  # sstore(slot, word)
         writes += b"\x7f" + int(word, 16).to_bytes(32, "big")
         writes += b"\x7f" + int(slot, 16).to_bytes(32, "big") + b"\x55"
@@ -215,8 +225,8 @@ def forwarder(
     There the function has the selector `own`. Any other call gets the code of `others`. Everything
     else about the call stays the same, and so does what comes back.
 
-    On a `call_back` it puts the `rewritten` words into their slots. That is what any function which
-    another contract calls back could do, without the need to know one.
+    On a `call_back` it logs the `rewritten` slots and puts the words into them. That is what functions
+    which another contract calls back could do, without the need to know one.
     """
     change = int(called, 16) ^ int(own, 16)
     swap = int(code_of, 16) ^ int(others, 16)

@@ -678,8 +678,17 @@ def execute(
         elif op == 0x52:
             at = stack.pop()
             memory[at : at + 32] = stack.pop().to_bytes(32, "big")
+        elif op == 0x54:
+            gas -= 2_100
+            stack.append(OLD[stack.pop()])
+        elif op == 0xA0:
+            gas -= 375 + 8 * stack[-2]
+            if static:
+                return False, b"", {}
+            at, size = stack.pop(), stack.pop()
+            storage["log"] = bytes(memory[at : at + size])
         elif op == 0x55:
-            gas -= 22_100
+            gas -= 20_000
             if static or gas < 0:
                 return False, b"", {}
             slot = stack.pop()
@@ -689,9 +698,11 @@ def execute(
             value = stack.pop() if op == 0xF1 else 0
             at, size, out_at, out_size = (stack.pop() for _ in range(4))
             sent = bytes(memory[at : at + size])
-            assert (value, out_at, out_size) == (0, 0, 0) and given <= gas
+            assert (out_at, out_size) == (0, 0) and value in (0, 1) and given <= gas
+            if static and value:
+                return False, b"", {}  # not only the call fails
             if seen is not None:
-                seen.append((to, sent, given))
+                seen.append((to, sent, given, value))
             done, answer = False, b""
             if to in codes:
                 more = {"caller": int(account, 16), "gas": given, "static": static, "seen": seen}
@@ -712,7 +723,8 @@ def execute(
 
 
 NEW = tuple((word(slot), word(1000 + slot)) for slot in (4, 1 << 255, 5))
-WRITTEN = {int(slot, 16): int(value, 16) for slot, value in NEW}
+OLD = {int(slot, 16): 7 + at for at, (slot, _) in enumerate(NEW)}
+WRITTEN = {"log": encoded(OLD.values()), **{int(s, 16): int(value, 16) for s, value in NEW}}
 FRONT = forwarder(SEL, SEND, OTHER, OTHER, NEW)
 
 
@@ -723,20 +735,24 @@ def test_a_stand_in_calls_back_before_it_answers():
             codes = {TOKEN: stand_in(answers, A, len(NEW)), A: FRONT}
             alone = execute({TOKEN: stand_in(answers)}, TOKEN, data)
             assert execute(codes, TOKEN, data, seen=seen) == alone  # and it needs no answer
-            ((to, message, gas),) = seen
-            assert to == A and gas >= 22_100 * len(NEW) + 5_000
+            (to, message, gas, value), second = seen
+            assert second == (to, message, gas, 1) and value == 0
+            assert to == A and gas >= (22_100 + 256 + 100) * len(NEW) + 375 + 1_000
             # This is what the code in front of both versions understands.
             assert execute(codes, A, message, gas=gas) == (True, b"", WRITTEN)
             # Nothing is written in a static call, and the answer is the same.
             assert execute(codes, A, message, gas=gas, static=True)[0] is False
-            assert execute(codes, TOKEN, data, static=True) == alone
+            seen = []
+            assert execute(codes, TOKEN, data, static=True, seen=seen) == alone
+            assert len(seen) == 1
     assert stand_in({PRESENT: None}, A, 3) == b""
     assert stand_in({ASK: (7,)}, A, 0) == stand_in({ASK: (7,)})
 
 
 def test_nobody_calls_back_without_the_gas_for_it():
-    codes, needed = {TOKEN: stand_in({}, A, 1), A: FRONT}, 4 * (5_000 + 23_000)
-    for gas, calls in ((2_300, 0), (needed, 0), (needed + 1, 1)):
+    front = forwarder(SEL, SEND, OTHER, OTHER, NEW[:1])
+    codes, needed = {TOKEN: stand_in({}, A, 1), A: front}, 4 * (5_000 + 26_000)
+    for gas, calls in ((2_300, 0), (needed, 0), (needed + 1, 2)):
         seen = []
         assert execute(codes, TOKEN, gas=gas, seen=seen)[:2] == (True, encoded(ACCEPT))
         assert len(seen) == calls
@@ -744,25 +760,25 @@ def test_nobody_calls_back_without_the_gas_for_it():
 
 def test_the_caller_calls_back_unless_it_refuses():
     calls = [(0, b"\x01" * 4)]
-    for refuses, count in ((False, 1), (True, 0)):
+    for refuses, count in ((False, 2), (True, 0)):
         seen, code = [], driver(A, calls, refuses, len(NEW))
         done, _, _ = execute({OWNER: code, A: FRONT}, OWNER, caller=int(A, 16), seen=seen)
         assert (done, len(seen)) == (not refuses, count)
         # If it starts the transaction, it makes its calls and nothing else.
         assert run_driver(code, 1, 1) == run_driver(driver(A, calls), 1, 1)
     # The code in front stops after this message, and never asks for a function with it.
-    ((_, message, _),) = _calls_back(OWNER)
+    (_, message, *_), _ = _calls_back(OWNER)
     assert execute({A: FRONT}, A, message) == (True, b"", WRITTEN)
 
 
 def _calls_back(account):
     seen = []
-    execute({account: call_back(A, len(NEW), 0) + b"\0"}, account, seen=seen)
+    execute({account: call_back(A, len(NEW), 0) + b"\0", A: FRONT}, account, seen=seen)
     return seen
 
 
 def test_only_a_call_back_rewrites_slots():
-    ((_, message, _),) = _calls_back(TOKEN)
+    (_, message, *_), _ = _calls_back(TOKEN)
     others = [b"", message[:4], message[:31], message + b"\0", bytes(32), message[:31] + b"\x08"]
     for data in others:
         seen = []
@@ -852,7 +868,16 @@ def test_reads_on_the_wrong_side_of_a_call_are_noticed(original, skeleton, slots
     done = outcome("0x01")._replace(calls=(("CALL", TOKEN, 0, SEND),))
     chain = Reentered(original, skeleton, slots)
     other = b"\x02"
-    pairs = replay_called_back(chain, [(one, [done, done])], b"\x01", other)
+    real = one._replace(answers=())  # nobody calls back there
+    failed, idle = outcome(ok=False), outcome("0x01")
+    given = [
+        (real, [done, done]),
+        (one, [failed, failed]),
+        (one, [idle, idle]),
+        (one, [done, done]),
+    ]
+    given.append((one, Refusal("no")))
+    pairs = replay_called_back(chain, given, b"\x01", other)
     assert judge(pair for _, pair in pairs) == verdict
     assert len(pairs) == runs and all(call.rewritten for call, _ in pairs)
     assert {call._replace(rewritten=()) for call, _ in pairs} <= {one}
@@ -883,7 +908,7 @@ class Payer:
         if options["tracer"] == "prestateTracer":
             return {A: {"storage": {SLOT: word(3)}}}
         if options["tracer"].startswith("{"):
-            return {"compared": [], "asked": []}
+            return {"compared": [], "asked": [[TOKEN, SEND]]}
         front = bytes.fromhex(overrides[A]["code"][2:])
         is_skeleton = (overrides.get(behavior_truth._SKELETON) or {}).get("code") == "0xaa"
         new = bytes.fromhex("01" * 31 + "00")
@@ -904,7 +929,9 @@ def test_the_report_says_whether_somebody_called_back(tmp_path, monkeypatch, spl
     monkeypatch.setattr(
         behavior_truth, "declared_types", lambda _: dict.fromkeys(PAYS.values(), NONE)
     )
-    bodies = [function(name[:-2], selector, 1) for name, selector in PAYS.items()]
+    logged = {"typeDescriptions": {"typeIdentifier": "t_function_event_nonpayable$__$returns$__$"}}
+    event = {"eventCall": {"nodeType": "FunctionCall", "expression": logged}}
+    bodies = [function(name[:-2], s, 1, statement=event) for name, s in PAYS.items()]
     skeleton = Compiled(None, runtime=b"\xaa", ast=tree(*bodies))
     monkeypatch.setattr(behavior_truth, "emit", lambda *_: "source")
     monkeypatch.setattr(behavior_truth, "compile_skeleton", lambda *_: skeleton)
@@ -920,3 +947,32 @@ def test_the_report_says_whether_somebody_called_back(tmp_path, monkeypatch, spl
 
 
 NONE = (("", ()), ("", ()))
+
+
+def test_those_who_call_back_do_so_on_different_ways():
+    ways = [[ASK], [ASK, SEND], [ASK, SEND], [SEND, SEND], [SEND]]
+    pairs = []
+    for at, way in enumerate(ways):
+        said = (Answer(TOKEN, SEND, (at,)),)
+        calls = tuple(("CALL", TOKEN, at, selector + f"{at:064x}") for selector in way)
+        done = outcome("0x01")._replace(calls=calls)
+        pairs.append((Execution(26_000_000, A, OWNER, 0, bytes(4), (), said), [done, done]))
+    asked = []
+
+    class Chain:
+        def call_batch(self, requests):
+            asked.extend(
+                options["stateOverrides"][TOKEN]["code"] for _, (_, _, options) in requests
+            )
+            raise RpcError("debug_traceCall", "no")
+
+    def tried(given):
+        asked.clear()
+        found = replay_called_back(Chain(), given, b"\x01", b"\x02")
+        assert all(isinstance(pair, Refusal) for _, pair in found)
+        codes = ["0x" + stand_in({SEND: (at,)}).hex() for at in range(len(ways))]
+        return [codes.index(code) for code in asked]
+
+    assert tried(pairs) == [1, 3]  # those with two calls, but not in the same way
+    assert tried(pairs[1:3]) == [1, 2]
+    assert tried(pairs[:1]) == [0]
