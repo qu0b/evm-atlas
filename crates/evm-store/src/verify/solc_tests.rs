@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::verify::{
-    Compilers, HostFault, VerificationTier, keccak256_hex, verify_recompiled,
-    verify_submission_with_compiler,
+    Compilers, HostFault, VerificationTier, check_declared_ranges, keccak256_hex,
+    verify_recompiled, verify_submission_with_compiler,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -216,7 +216,7 @@ fn a_factory_matches_despite_the_source_digest_of_its_child() {
 fn a_constant_that_looks_like_metadata_must_match() {
     let fixture: Value = serde_json::from_str(CONSTANT).unwrap();
     let compiled = compiled(&fixture, "Vault");
-    let candidates = digest_candidates(&compiled);
+    let candidates = digest_candidates(&compiled, compiled.runtime.len());
     assert_eq!(candidates.len(), 2, "the child and the constant");
 
     let compiled = confirm(compiled, &runtime(&fixture["with_newline"]));
@@ -244,7 +244,7 @@ fn a_constant_that_looks_like_metadata_must_match() {
 fn a_digest_is_confirmed_by_most_of_its_bytes() {
     let fixture = fixtures().last().unwrap();
     let compiled = compiled(&fixture, "Factory");
-    let digest = digest_candidates(&compiled).remove(0);
+    let digest = digest_candidates(&compiled, compiled.runtime.len()).remove(0);
     let confirmed = |changed: Range<usize>| {
         let changed = invert(&compiled.runtime, &[changed]);
         confirm(compiled.clone(), &changed).embedded_digests
@@ -535,6 +535,78 @@ fn source_paths_stay_in_the_bundle() {
         let err = with(path).unwrap_err().to_string();
         assert!(err.contains("use a relative path"), "{path:?}: {err}");
     }
+    assert!(with(&"a".repeat(MAX_NAME_LEN)).is_ok());
+    let err = with(&"a".repeat(MAX_NAME_LEN + 1)).unwrap_err().to_string();
+    assert!(err.contains("1025 bytes, and at most 1024"), "{err}");
+}
+
+/// Each call of a library needs six bytes of source, and each reference keeps the name.
+#[test]
+fn a_long_library_name_is_not_copied_for_each_reference() {
+    let fixture = fixtures().last().unwrap();
+    let read = |len: usize| {
+        let mut output = fixture["output"].clone();
+        let vault = &mut output["contracts"][FILE]["Vault"]["evm"]["deployedBytecode"];
+        let by_name = vault["linkReferences"][FILE].as_object_mut().unwrap();
+        let references = std::mem::take(by_name).into_iter().next().unwrap().1;
+        assert!(!references.as_array().unwrap().is_empty());
+        by_name.insert("L".repeat(len), references);
+        read_solc_output(&bundle(&fixture, "Vault"), &output)
+    };
+    let ranges = read(MAX_NAME_LEN).unwrap().open_ranges;
+    let label = format!("library_{FILE}:{}", "L".repeat(MAX_NAME_LEN));
+    assert!(ranges.iter().any(|r| r.label.as_ref() == Some(&label)));
+    let err = read(MAX_NAME_LEN + 1).unwrap_err().to_string();
+    assert!(err.contains("a name of 1025 bytes"), "{err}");
+}
+
+/// Code can hold metadata within metadata, and the search keeps all of it: 100 bytes for each byte.
+#[test]
+fn digests_are_not_searched_in_code_that_cannot_match() {
+    let vault = compiled(&serde_json::from_str(CONSTANT).unwrap(), "Vault");
+    let len = vault.runtime.len();
+    assert!(!digest_candidates(&vault, len).is_empty());
+    for other in [0, len - 1, len + 1] {
+        assert!(digest_candidates(&vault, other).is_empty());
+    }
+}
+
+/// As many ranges as fit into a bundle, next to the references of code of 128 KiB. Comparing each
+/// with each takes hours.
+#[test]
+fn declared_ranges_are_checked_without_comparing_them_with_each_reference() {
+    let range = |offset, len| ImmutableRange {
+        offset,
+        len,
+        label: None,
+    };
+    let compiled = CompiledRuntime {
+        runtime: vec![0; 128 << 10],
+        open_ranges: (0..2000).map(|i| range(i * 60, 20)).collect(),
+        ..compiled(&fixtures().last().unwrap(), "Vault")
+    };
+    let mut declared = vec![range(1999 * 60, 20); 700_000];
+    let started = Instant::now();
+    check_declared_ranges(&declared, &compiled, 0).unwrap();
+    let taken = started.elapsed();
+    assert!(taken < std::time::Duration::from_secs(20), "{taken:?}");
+
+    // Two references without a gap are free as a whole, and the last range counts, too.
+    let next_to_each_other = CompiledRuntime {
+        open_ranges: vec![range(0, 20), range(20, 20)],
+        ..compiled.clone()
+    };
+    assert!(check_declared_ranges(&[range(10, 20)], &next_to_each_other, 0).is_ok());
+    declared.push(range(1999 * 60, 21));
+    assert!(check_declared_ranges(&declared, &compiled, 0).is_err());
+
+    // Numbers that no compiler prints are an error of the output, not a panic.
+    let impossible = CompiledRuntime {
+        open_ranges: vec![range(usize::MAX, 20)],
+        ..compiled
+    };
+    let err = check_declared_ranges(&[range(0, 1)], &impossible, 0).unwrap_err();
+    assert!(err.to_string().contains("out of bounds"), "{err}");
 }
 
 #[test]

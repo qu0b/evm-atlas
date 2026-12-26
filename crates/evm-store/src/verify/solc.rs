@@ -5,10 +5,11 @@
 //! version is taken from the compiler's own output.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, is_release, resolve_compiler,
-    run_and_read, run_standard_json, solar_version, validate_source_path, wanted_contract,
+    COMPILER_LIMITS, CompiledRuntime, Limits, MAX_NAME_LEN, check_errors, is_release,
+    resolve_compiler, run_and_read, run_standard_json, solar_version, validate_source_path,
+    wanted_contract,
 };
-use super::{ImmutableRange, SubmissionBundle, solc_before_json, used_settings};
+use super::{ImmutableRange, SubmissionBundle, matches_bytecode, solc_before_json, used_settings};
 use anyhow::{Context, Result, bail};
 use evm_re::metadata::{ContractMetadata, find_all_metadata, parse_metadata};
 use serde_json::{Map, Value, json};
@@ -127,12 +128,12 @@ pub fn build_solc_standard_json(submission: &SubmissionBundle) -> Result<Value> 
 
 /// Compile `submission.sources` with `solc`, a compiler or a directory of compilers by version.
 ///
-/// `is_target` tells whether a result is the wanted code. It only decides whether it is worth
-/// finding out where the result has digests of the source, which takes a second compilation.
+/// The target only decides whether it is worth finding out where the result has digests of the source,
+/// which takes a second compilation.
 pub fn compile_submission_with_solc(
     submission: &SubmissionBundle,
     solc: &Path,
-    is_target: impl Fn(&CompiledRuntime) -> bool,
+    target_runtime: &[u8],
 ) -> Result<CompiledRuntime> {
     let started = Instant::now();
     // A directory can have both for the same release.
@@ -142,15 +143,15 @@ pub fn compile_submission_with_solc(
     };
     let solc = resolve_compiler(solc, name, &submission.compiler_version)?;
     let compiled = compile(submission, &solc, COMPILER_LIMITS)?;
-    let candidates = digest_candidates(&compiled);
-    if candidates.is_empty() || is_target(&compiled) {
+    let candidates = digest_candidates(&compiled, target_runtime.len());
+    if candidates.is_empty() || matches_bytecode(target_runtime, &compiled) {
         return Ok(compiled);
     }
     let with_candidates = CompiledRuntime {
         embedded_digests: candidates,
         ..compiled.clone()
     };
-    if !is_target(&with_candidates) {
+    if !matches_bytecode(target_runtime, &with_candidates) {
         return Ok(compiled);
     }
     // White space at the end of a file changes the digests and nothing else.
@@ -213,8 +214,11 @@ pub(super) fn digest_at_end(compiled: &CompiledRuntime) -> Option<Range<usize>> 
 
 /// Everything in the code, except at its end, that looks like a digest. A constant can look the
 /// same, see [`with_digests`].
-fn digest_candidates(compiled: &CompiledRuntime) -> Vec<Range<usize>> {
-    if compiled.without_digest {
+///
+/// Nothing in code that has not the length of the target, because it cannot match. A target is as
+/// large as a chain allows, but a compiler prints megabytes.
+fn digest_candidates(compiled: &CompiledRuntime, target_len: usize) -> Vec<Range<usize>> {
+    if compiled.without_digest || compiled.runtime.len() != target_len {
         return Vec::new();
     }
     let code = &compiled.runtime;
@@ -234,7 +238,7 @@ pub(super) fn with_digests(
     if compiled.runtime.len() != changed.runtime.len() {
         return compiled;
     }
-    let mut digests = digest_candidates(&compiled);
+    let mut digests = digest_candidates(&compiled, changed.runtime.len());
     digests.retain(|range| {
         // Two hashes have almost no bytes in common. A constant that overlaps one has many.
         let same = range
@@ -347,6 +351,12 @@ fn read_references(
     out: &mut Vec<ImmutableRange>,
 ) -> Result<()> {
     for (key, references) in map.as_object().into_iter().flatten() {
+        if key.len() > MAX_NAME_LEN {
+            bail!(
+                "a name of {} bytes in solc output, and at most {MAX_NAME_LEN} are allowed",
+                key.len()
+            );
+        }
         for r in references.as_array().into_iter().flatten() {
             let field = |name: &str| {
                 r[name]

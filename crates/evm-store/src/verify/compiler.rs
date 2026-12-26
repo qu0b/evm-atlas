@@ -74,7 +74,17 @@ pub struct CompiledRuntime {
     pub unknown_tail: bool,
 }
 
+/// Longest name of a source file or a library, in bytes. They are kept once for each contract or
+/// reference, of which a few characters of source make another one.
+pub(super) const MAX_NAME_LEN: usize = 1024;
+
 pub(super) fn validate_source_path(name: &str) -> Result<()> {
+    if name.len() > MAX_NAME_LEN {
+        bail!(
+            "invalid source path in submission bundle: {} bytes, and at most {MAX_NAME_LEN} are allowed",
+            name.len()
+        );
+    }
     if name.trim().is_empty()
         || name.starts_with('/')
         || name.contains('\\')
