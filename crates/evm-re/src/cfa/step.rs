@@ -124,13 +124,16 @@ pub(super) fn step_insn(
         // solc emits literals at minimal width, so a `PUSH32` with a leading zero byte is a patched
         // `immutable` placeholder.
         0x5f..=0x7f => {
-            let is_immutable = insn.immediate.len() == 32 && insn.immediate[0] == 0;
-            let value = match insn.imm_as_word32() {
-                Some(w) if is_immutable => AbsVal::DeployConst(w),
-                Some(w) => AbsVal::Const(w),
-                None => AbsVal::Top,
-            };
-            state.stack.push(values.id(value));
+            let pushed = Values::of_short_push(&insn.immediate).unwrap_or_else(|| {
+                let is_immutable = insn.immediate.len() == 32 && insn.immediate[0] == 0;
+                let value = match insn.imm_as_word32() {
+                    Some(w) if is_immutable => AbsVal::DeployConst(w),
+                    Some(w) => AbsVal::Const(w),
+                    None => AbsVal::Top,
+                };
+                values.id(value)
+            });
+            state.stack.push(pushed);
         }
         0x80..=0x8f => {
             let depth = usize::from(b - 0x7f);
@@ -344,6 +347,31 @@ mod tests {
         let mut word = [0; 32];
         word[31] = n;
         word
+    }
+
+    #[test]
+    fn every_way_to_push_keeps_the_stack_within_its_limit() {
+        // PUSH0, PUSH1, PUSH4 with a large number, PUSH5, PUSH32, DUP1, ADDRESS
+        let long = format!("7f{}", "11".repeat(32));
+        for push in [
+            "5f",
+            "6001",
+            "63ffffffff",
+            "640102030405",
+            &long,
+            "80",
+            "30",
+        ] {
+            let code = hex::decode(push.repeat(MAX_STACK + 9)).unwrap();
+            let insns = crate::disasm::disassemble(&code);
+            let program = Program::new(&insns, HashOrder::default());
+            let mut values = Values::new(return_pcs(&BTreeSet::new()), BTreeSet::new());
+            let (mut state, mut exit) = (AbsState::new(), Exit::default());
+            for insn in &insns {
+                step_insn(&mut state, insn, &program, &mut values, &mut exit, None);
+            }
+            assert_eq!(state.stack.len(), MAX_STACK, "{push}");
+        }
     }
 
     #[test]

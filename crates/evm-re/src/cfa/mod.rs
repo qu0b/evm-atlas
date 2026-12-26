@@ -7,6 +7,7 @@
 
 mod bounds;
 mod domain;
+mod hash;
 mod hash_end;
 #[cfg(test)]
 mod lockstep;

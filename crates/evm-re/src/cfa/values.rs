@@ -5,6 +5,7 @@
 //! equal values have equal numbers.
 
 use super::domain::AbsVal;
+use super::hash::Seeded;
 use super::word::Word;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -47,7 +48,7 @@ impl ValueId {
 /// The values of one exploration.
 pub(super) struct Values {
     stored: Vec<AbsVal>,
-    ids: HashMap<AbsVal, ValueId>,
+    ids: HashMap<AbsVal, ValueId, Seeded>,
     limit: usize,
     /// One bit per code address: whether a value with this number can act as a return address.
     return_pcs: Rc<[u64]>,
@@ -91,7 +92,7 @@ impl Values {
                 AbsVal::CallValue,
                 AbsVal::CallValueIsZero,
             ],
-            ids: HashMap::new(),
+            ids: HashMap::default(),
             limit,
             return_pcs,
             literals,
@@ -128,6 +129,13 @@ impl Values {
         self.is_literal.push(is_literal);
         self.ids.insert(value, ValueId(next));
         ValueId(next)
+    }
+
+    /// The number of what a `PUSH` with this immediate pushes, if it is short and small.
+    pub(super) fn of_short_push(immediate: &[u8]) -> Option<ValueId> {
+        let is_short = immediate.len() <= 4;
+        let number = is_short.then(|| immediate.iter().fold(0, |n, &b| n << 8 | u64::from(b)));
+        ValueId::inline(number?)
     }
 
     pub(super) fn get(&self, id: ValueId) -> AbsVal {
@@ -206,6 +214,26 @@ mod tests {
             assert_eq!(id.is_unknown(), value.is_unknown());
             assert!(!ids[..i].contains(&id), "{value:?} shares a number");
         }
+    }
+
+    #[test]
+    fn a_short_push_has_the_number_of_its_constant() {
+        let mut values = Values::new(return_pcs(&BTreeSet::new()), BTreeSet::new());
+        let bytes = [0, 1, 0x7f, 0x80, 0xff];
+        let mut immediates = vec![vec![]];
+        for len in 1..=6 {
+            immediates.extend(bytes.map(|first| [vec![first], vec![0x81; len - 1]].concat()));
+        }
+        let mut short = 0;
+        for immediate in &immediates {
+            let n = immediate.iter().fold(0, |n, &b| n << 8 | u64::from(b));
+            if let Some(id) = Values::of_short_push(immediate) {
+                assert_eq!(id, values.id(AbsVal::from_u64(n)), "{immediate:?}");
+                short += 1;
+            }
+        }
+        // Up to four bytes, but not 0x80 and 0xff in front of three others.
+        assert_eq!(short, 1 + 4 * bytes.len() - 2);
     }
 
     #[test]
