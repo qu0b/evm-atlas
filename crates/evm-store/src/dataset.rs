@@ -323,7 +323,7 @@ fn promote_staging_saving_every(
             )),
         };
         let promoted = match dest_dir {
-            Ok(dest_dir) => promote_segment(file, *kind, dest_dir, |row| {
+            Ok(dest_dir) => promote_segment(&opts.staging_dir, file, *kind, dest_dir, |row| {
                 catalog.map_or(Ok(()), |catalog| catalog.confirm(&row))
             })?,
             Err(err) => Err(err),
@@ -339,6 +339,7 @@ fn promote_staging_saving_every(
 
     // 2. Deterministically verify staged SubmissionBundle JSON files, and keep the accepted ones.
     let bundles = BundleQueue {
+        staging: &opts.staging_dir,
         files: &staged.bundles,
         store,
         compilers: &opts.compilers,
@@ -1054,7 +1055,7 @@ mod tests {
         };
         let largest = file("a-largest.json", MAX_BUNDLE_BYTES);
         assert_eq!(
-            read_bundle(&largest).unwrap().len() as u64,
+            read_bundle(&root, &largest).unwrap().len() as u64,
             MAX_BUNDLE_BYTES
         );
         file("b-too-large.json", MAX_BUNDLE_BYTES + 1);

@@ -25,9 +25,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub(super) fn read_bundle(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read_bundle(staging: &Path, path: &Path) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
-    open_staged(path)?
+    open_staged(staging, path)?
         .take(MAX_BUNDLE_BYTES + 1)
         .read_to_end(&mut raw)?;
     if raw.len() as u64 > MAX_BUNDLE_BYTES {
@@ -145,6 +145,8 @@ pub(super) type Verify =
     fn(&SubmissionBundle, target_runtime: &[u8], &Compilers) -> Result<VerificationReport>;
 
 pub(super) struct BundleQueue<'a> {
+    /// The directory that the files were found in.
+    pub staging: &'a Path,
     pub files: &'a [PathBuf],
     pub store: Option<AtlasStore>,
     pub compilers: &'a Compilers,
@@ -161,6 +163,7 @@ impl BundleQueue<'_> {
     /// Compile all bundles with `jobs` threads, and write the accepted ones to `submissions_dir`.
     pub(super) fn run(self, jobs: NonZeroUsize) -> Result<Outcome> {
         let worker = Worker {
+            staging: self.staging,
             files: self.files,
             store: self.store.map(Mutex::new),
             compilers: self.compilers,
@@ -196,6 +199,7 @@ pub(super) fn kept_path(bundles_dir: &Path, artifact_sha256: &str) -> PathBuf {
 
 /// What the threads share.
 struct Worker<'a> {
+    staging: &'a Path,
     files: &'a [PathBuf],
     /// SQLite connections cannot be used by two threads at once.
     store: Option<Mutex<AtlasStore>>,
@@ -300,7 +304,7 @@ impl Worker<'_> {
     /// read again because all bundles that wait for an earlier one could together be larger than the
     /// memory.
     fn keep(&self, staged: &Path, artifact_sha256: &str) -> Result<bool> {
-        let published = read_bundle(staged)
+        let published = read_bundle(self.staging, staged)
             .and_then(|raw| Ok(serde_json::from_slice::<SubmissionBundle>(&raw)?))
             .and_then(|bundle| bundle.published());
         match published {
@@ -317,7 +321,7 @@ impl Worker<'_> {
             codehash: None,
             record: Err("".into()),
         };
-        checked.record = match read_bundle(path) {
+        checked.record = match read_bundle(self.staging, path) {
             Ok(raw) => self.verify(&raw, &mut checked),
             Err(err) => Err(format!("read error: {err:#}").into()),
         };

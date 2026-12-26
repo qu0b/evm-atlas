@@ -53,7 +53,7 @@ pub(super) fn collect(staging: &Path) -> Result<Staged> {
             }
             // Links, special files, and directories that cannot be read are refused where files of
             // their kind are read, whatever their name is.
-            let unusable = open_staged(&path).err();
+            let unusable = open_staged(staging, &path).err();
             let is_json = path.extension().is_some_and(|ext| ext == "json");
             match kind_of(path.strip_prefix(staging)?) {
                 Some(Kind::Segment(kind)) if unusable.is_some() || is_segment_name(&path) => {

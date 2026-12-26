@@ -399,7 +399,7 @@ impl<R: Read> Read for Source<R> {
     }
 }
 
-/// Copy an untrusted segment into `dest_dir`, compressed and named after its hash, if it passes
+/// Copy an untrusted segment from `staging` into `dest_dir`, compressed and named after its hash, if it passes
 /// every check, `confirm` included.
 ///
 /// Only the content is copied, and compressed again. A compressed file can hold any other data where
@@ -412,12 +412,13 @@ impl<R: Read> Read for Source<R> {
 ///
 /// The inner error is the fault of the segment, the outer one is not.
 pub(crate) fn promote_segment(
+    staging: &Path,
     staged: &Path,
     kind: SegmentKind,
     dest_dir: &Path,
     confirm: impl FnMut(Row) -> Result<()>,
 ) -> Result<Result<SegmentManifestEntry>> {
-    let checked = open_staged(staged).and_then(|file| {
+    let checked = open_staged(staging, staged).and_then(|file| {
         let same_file = file.try_clone()?;
         let entry = read_open_segment(same_file, is_compressed(staged), staged, kind, |_| Ok(()))?;
         Ok((file, entry))
@@ -501,14 +502,20 @@ pub(crate) fn collect_staged_files(
     Ok(files)
 }
 
-/// Open a staged file, unless reading it could block, never end, or show a file from elsewhere.
-/// Does not protect against an owner who replaces the file between the check and the opening.
-pub(crate) fn open_staged(path: &Path) -> Result<File> {
+/// Open a file below `staging`, unless reading it could block, never end, or show a file from
+/// elsewhere. The directories above it are checked too: one can have become a link since the files
+/// were listed. Does not protect against an owner who replaces one between the check and the opening.
+pub(crate) fn open_staged(staging: &Path, path: &Path) -> Result<File> {
     // Checked before opening: opening a FIFO would block.
     let file_type = fs::symlink_metadata(path)?.file_type();
     ensure!(!file_type.is_symlink(), "symbolic links cannot be staged");
     ensure!(!file_type.is_dir(), "the directory cannot be read");
     ensure!(file_type.is_file(), "not a regular file");
+    let listed = fs::canonicalize(staging)?.join(path.strip_prefix(staging)?);
+    ensure!(
+        fs::canonicalize(path)? == listed,
+        "a directory above it was replaced by a symbolic link"
+    );
     Ok(File::open(path)?)
 }
 
