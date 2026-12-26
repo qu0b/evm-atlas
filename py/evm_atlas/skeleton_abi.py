@@ -191,15 +191,17 @@ def type_differences(truth_abi: Any, skeleton_abi: Any) -> Counter[str]:
     return found
 
 
-def score_interface(truth_abi: Any, skeleton_abi: Any) -> Counter[str]:
+def score_interface(truth_abi: Any, skeleton_abi: Any, fallbacks: bool = True) -> Counter[str]:
     """Count the declarations of one skeleton that match the verified ABI.
 
-    Pass an empty `skeleton_abi` if the skeleton does not compile: it then declares nothing.
+    Pass an empty `skeleton_abi` if the skeleton does not compile: it then declares nothing. Without
+    `fallbacks` they are not judged, for ABIs that cannot list them.
     """
     counts: Counter[str] = Counter()
-    accepted, declared = _fallbacks(truth_abi), _fallbacks(skeleton_abi)
-    counts["gt_fallbacks"], counts["pred_fallbacks"] = len(accepted), len(declared)
-    counts["tp_fallbacks"] = len(accepted & declared)
+    if fallbacks:
+        accepted, declared = _fallbacks(truth_abi), _fallbacks(skeleton_abi)
+        counts["gt_fallbacks"], counts["pred_fallbacks"] = len(accepted), len(declared)
+        counts["tp_fallbacks"] = len(accepted & declared)
     for kind in ("function", "event", "error"):
         truth, skeleton = _declared(truth_abi, kind), _declared(skeleton_abi, kind)
         matched = truth.keys() & skeleton.keys()

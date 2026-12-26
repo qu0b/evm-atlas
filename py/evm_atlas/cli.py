@@ -29,7 +29,6 @@ from .regression_suite import write_suite
 from .rpc import ArchiveRpcClient
 from .sampling import (
     DEFAULT_QUOTAS,
-    DEFAULT_RANGES,
     PROXY_QUOTAS,
     SourcifyExport,
     check_split,
@@ -124,8 +123,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sample.add_argument(
         "--ranges",
         type=int,
-        default=DEFAULT_RANGES,
-        help="Random 1M-row ranges of the Sourcify export to draw from",
+        default=None,
+        help="Draw from this many random 1M-row ranges of the Sourcify export instead of all",
     )
     p_sample.add_argument("--rpc", default=None)
 

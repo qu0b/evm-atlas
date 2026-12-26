@@ -12,7 +12,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .eval_loop import STORAGE_LAYOUT_SQL, VIA_IR_SQL, as_hashed, compiler_stratum
+from .eval_loop import (
+    STORAGE_LAYOUT_SQL,
+    VIA_IR_SQL,
+    as_hashed,
+    compiler_stratum,
+    predates_payable,
+    with_implied_payable,
+)
 from .skeleton_abi import (
     score_consistency,
     score_interface,
@@ -186,10 +193,11 @@ def measure_compile_rate(
     for row, stratum, skeleton in zip(rows, strata, skeletons, strict=True):
         outcome = skeleton.error
         abi = as_hashed(json.loads(row[4]), decompress_code(row[7]) if row[7] else None)
+        abi = with_implied_payable(abi, *row[1:3])
         analysis = json.loads(row[5])
         layouts = json.loads(row[6] or "null"), skeleton.storage_layout, analysis
         interfaces.setdefault(published[stratum], Counter()).update(
-            score_interface(abi, skeleton.abi)
+            score_interface(abi, skeleton.abi, fallbacks=not predates_payable(*row[1:3]))
         )
         storage.setdefault(published[stratum], Counter()).update(score_storage_types(*layouts))
         differences.update(type_differences(abi, skeleton.abi))

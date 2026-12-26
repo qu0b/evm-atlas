@@ -38,7 +38,13 @@ from .abi_calls import (
 from .activity_truth import CALLS, embedded_compiler, frames
 from .call_truth import Shape, shape
 from .compile_rate import Compiled, EmitError, compile_skeleton, emit
-from .eval_loop import VIA_IR_SQL, as_hashed, compiler_stratum, normalize_abi_mutability
+from .eval_loop import (
+    VIA_IR_SQL,
+    as_hashed,
+    compiler_stratum,
+    normalize_abi_mutability,
+    with_implied_payable,
+)
 from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
@@ -593,7 +599,7 @@ def evaluate_behavior(
         stored = dict(conn.execute("SELECT codehash, bytecode_zstd FROM bytecodes"))
         made_up = not by_block
         verified = {
-            codehash: (address.lower(), abi, compiler_stratum(*compiler))
+            codehash: (address.lower(), abi, compiler_stratum(*compiler), compiler[:2])
             for codehash, address, abi, *compiler in (conn.execute(_VERIFIED) if made_up else ())
         }
     finally:
@@ -604,10 +610,11 @@ def evaluate_behavior(
         codes = {codehash: decompress_code(stored[codehash]) for codehash in chosen}
         strata = {codehash: verified[codehash][2] for codehash in chosen}
         block = block or rpc.block_number() - _DEPTH
-        known = {
-            c: (verified[c][0], as_hashed(json.loads(verified[c][1]), codes[c]), codes[c])
-            for c in chosen
-        }
+        known = {}
+        for c in chosen:
+            address, abi, _, compiler = verified[c]
+            abi = with_implied_payable(as_hashed(json.loads(abi), codes[c]), *compiler)
+            known[c] = address, abi, codes[c]
         calls = calls_from_abi(rpc, known, block)
         progress(f"calls to {len(calls)} contracts made up in front of block {block}")
     else:

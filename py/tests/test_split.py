@@ -7,6 +7,7 @@ import random
 import sqlite3
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import httpx
@@ -301,6 +302,7 @@ print(json.dumps({"errors": errors, "contracts": contracts}))
 """
 FAKE_EMIT = """
 import sys
+from collections import Counter
 n = int(sys.argv[sys.argv.index("--codehash") + 1], 16)
 if n == 3:
     raise SystemExit(1)
@@ -502,6 +504,7 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
 
     assert result["strata"] == {"solidity 0.8": 1, "solidity 0.8 via-ir": 1}
     assert result["complete"] is False
+    assert result["without_quota"] == {"solidity 0.6": 1}
     assert result["stats"] == {
         "candidates": 7,
         "duplicate_codehash": 1,
@@ -646,6 +649,54 @@ def test_export_queries_against_local_parquet(tmp_path):
     )
     assert export.details([no_layout])["c2"].storage_layout is None
     assert export.details([]) == {}
+
+
+def test_rare_compilers_survive_the_limit_on_candidates(tmp_path, monkeypatch):
+    """Runs with `uv run --with duckdb pytest`, like the test above."""
+    duckdb = pytest.importorskip("duckdb")
+    db = duckdb.connect()
+
+    def write(table: str, name: str, query: str) -> None:
+        (tmp_path / table).mkdir(exist_ok=True)
+        db.execute(f"COPY ({query}) TO '{tmp_path / table / f'{table}_{name}.parquet'}'")
+
+    # Two row ranges: 100 contracts of a common compiler, and one each of two rare ones in the second range.
+    for name, first, last in (("0_100", 0, 100), ("100_200", 100, 102)):
+        write(
+            "contract_deployments",
+            name,
+            f"SELECT 'd' || i AS id, 1 AS chain_id, from_hex(printf('%040x', i)) AS address, "
+            f"i AS block_number FROM range({first}, {last}) t(i)",
+        )
+        write(
+            "verified_contracts",
+            name,
+            "SELECT 'd' || i AS deployment_id, 'c' || i AS compilation_id, true AS runtime_match, "
+            f"true AS runtime_metadata_match FROM range({first}, {last}) t(i)",
+        )
+    write(
+        "compiled_contracts",
+        "0_200",
+        """SELECT 'c' || i AS id, if(i = 101, 'solar', 'solc') AS compiler,
+                  if(i = 100, '0.1.6+commit.x', '0.8.' || (i % 30) || '+commit.x') AS version,
+                  '{"viaIR": false}' AS compiler_settings, now()::TIMESTAMP_NS AS created_at
+           FROM range(102) t(i)""",
+    )
+    monkeypatch.setattr(sampling, "MOST_CANDIDATES", 10)
+
+    def drawn(seed: int, **options) -> list[sampling.Candidate]:
+        return sampling.SourcifyExport(str(tmp_path), **options).candidates(random.Random(seed))
+
+    found = drawn(1)
+    assert Counter(c.stratum for c in found) == {
+        "solidity 0.8": 10,
+        "solidity 0.1": 1,
+        "solar 0.8": 1,
+    }
+    # The choice among the common ones is random, and repeats for a seed.
+    assert drawn(1) == found
+    assert {c.address for c in drawn(2)} != {c.address for c in found}
+    assert len({c.stratum for c in drawn(1, ranges=1)}) < 3
 
 
 def test_check_split_cli_exit_code(tmp_path, capsys):

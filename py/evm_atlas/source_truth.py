@@ -210,7 +210,7 @@ def evaluate_sources(
     totals: Counter[str] = Counter()
     open_items = []
     for codehash, name, compiler, version, abi_json, analysis_json, blob, own_instructions in rows:
-        if not compiler_stratum(version, compiler).startswith("solidity"):
+        if not compiler_stratum(version, compiler).startswith(("solidity", "solar")):
             continue
         abi, code = json.loads(abi_json), decompress_code(blob)
         result, _ = evaluate_contract(

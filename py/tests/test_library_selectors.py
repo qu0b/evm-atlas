@@ -171,5 +171,47 @@ def test_every_score_uses_these_selectors(catalog, tmp_path, monkeypatch):
     assert asked.value.args == ({TOTAL, ASK},)
 
 
+@pytest.mark.parametrize(("version", "implied"), [("0.3.6", True), ("0.4.11", False)])
+def test_every_score_knows_that_old_functions_accept_ether(
+    catalog, tmp_path, monkeypatch, version, implied
+):
+    get = {"type": "function", "name": "get", "inputs": [], "outputs": [], "constant": True}
+    [selector] = selectors([get])
+    functions = [{"selector": selector, "mutability": "payable"}]
+    conn = sqlite3.connect(catalog)
+    conn.execute(
+        "UPDATE verified_ground_truth SET abi_json = ?, compiler_version = ?",
+        (json.dumps([get]), version),
+    )
+    analysis = {"dispatch": {"functions": functions, "has_fallback_or_receive": True}}
+    conn.execute("UPDATE bytecodes SET analysis_json = ?", (json.dumps(analysis),))
+    conn.commit()
+    conn.close()
+    report = evaluate_store(catalog)
+    assert (report["mutability"]["exact"], report["fallback"]["pred"]) == (implied, not implied)
+
+    skeleton = [
+        {**get, "stateMutability": "payable"},
+        {"type": "fallback", "stateMutability": "payable"},
+    ]
+    monkeypatch.setattr(compile_rate, "emit", lambda *_: "")
+    monkeypatch.setattr(
+        compile_rate, "compile_skeleton", lambda *_: compile_rate.Compiled(None, abi=skeleton)
+    )
+    report = compile_rate.measure_compile_rate(catalog, tmp_path, sys.executable)["interface"]
+    assert (report["mutability"]["exact"], report["fallbacks"]["pred"]) == (implied, not implied)
+
+    asked = []
+
+    def calls_from_abi(_, known, block):
+        asked.extend(behavior_truth.payable_functions(abi) for _, abi, _ in known.values())
+        raise InterruptedError
+
+    monkeypatch.setattr(behavior_truth, "calls_from_abi", calls_from_abi)
+    with pytest.raises(InterruptedError):
+        behavior_truth.evaluate_behavior(catalog, tmp_path, None, block=1)
+    assert asked == [{selector} if implied else set()]
+
+
 def test_the_via_ir_library_does_not_start_like_one():
     assert is_library(CODE) and not is_library(parse_code(IDIOM["runtime_via_ir"]))

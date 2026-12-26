@@ -52,6 +52,7 @@ _LEGACY_TYPE_ALIASES = {
 _BUILTIN_ERRORS = {"0x08c379a0", "0x4e487b71"}
 _COMPILER_FAMILY_TOKENS = (
     ("vyper", "vyper"),
+    ("solar", "solar"),
     ("solc", "solidity"),
     ("solidity", "solidity"),
     ("yul", "yul"),
@@ -199,14 +200,15 @@ def _compiler_group(compiler_version: Any, compiler: Any = None) -> str:
     version_lower = version_raw.lower()
     compiler_lower = compiler_raw.lower()
 
-    family = "unknown"
+    # Not a token to search for: "fe" is also in many commit hashes.
+    family = "fe" if compiler_lower == "fe" else "unknown"
     for source in (compiler_lower, version_lower):
+        if family != "unknown":
+            break
         for token, candidate in _COMPILER_FAMILY_TOKENS:
             if token in source:
                 family = candidate
                 break
-        if family != "unknown":
-            break
     if family == "unknown" and (version_lower[:1].isdigit() or compiler_lower[:1].isdigit()):
         family = "solidity"
 
@@ -225,6 +227,29 @@ def _abi_can_list_errors(compiler_version: Any, compiler: Any = None) -> bool:
     # Without a patch version, 0.8 counts as listable: extra errors then stay errors.
     patch = match.group(3) or "999" if match else None
     return patch is None or (int(match[1]), int(match[2]), int(patch)) >= (0, 8, 4)
+
+
+def predates_payable(compiler_version: Any, compiler: Any = None) -> bool:
+    """True for solc before 0.4.0. Every function accepted ether there, and so did a call that matches no
+    function if there was no fallback. Its ABIs say neither, and do not list a declared fallback."""
+    if not _compiler_group(compiler_version, compiler).startswith("solidity"):
+        return False
+    match = _SEMVER_RE.search(compiler_version) if isinstance(compiler_version, str) else None
+    return match is not None and (int(match[1]), int(match[2])) < (0, 4)
+
+
+def with_implied_payable(abi: Any, compiler_version: Any, compiler: Any = None) -> Any:
+    """Return an ABI that says `payable` where solc before 0.4.0 implied it."""
+    if not isinstance(abi, list) or not predates_payable(compiler_version, compiler):
+        return abi
+    return [
+        {**item, "payable": True}
+        if isinstance(item, dict)
+        and item.get("type") == "function"
+        and not item.keys() & {"payable", "stateMutability"}
+        else item
+        for item in abi
+    ]
 
 
 def compiler_stratum(compiler_version: Any, compiler: Any = None, via_ir: Any = False) -> str:
@@ -337,7 +362,7 @@ def evaluate_contract(
     gt_err_map: dict[str, str] = {}
     gt_fallback = False
 
-    abi = as_hashed(abi, code)
+    abi = with_implied_payable(as_hashed(abi, code), compiler_version, compiler)
     if isinstance(abi, list):
         for item in abi:
             if not isinstance(item, dict):
@@ -410,6 +435,8 @@ def evaluate_contract(
     } - _BUILTIN_ERRORS
 
     pred_fallback = dispatch.get("has_fallback_or_receive") is True
+    if predates_payable(compiler_version, compiler):
+        pred_fallback = False  # Not judged: the ABI cannot list it.
 
     gt_s_set = set(gt_fn_map)
     pred_s_set = set(pred_fn_map)

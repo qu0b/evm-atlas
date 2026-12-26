@@ -46,6 +46,10 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
 - `fallback` scores whether the contract accepts calls that match no function: declared `fallback` or
   `receive` against the analysis' `has_fallback_or_receive`. Precision can reach 1.0. Recall cannot,
   because a declared fallback may do nothing but revert, which is common in solc 0.4.
+- Before solc 0.4.0, every function accepted ether, and so did a call that matches no function. The ABIs of
+  that time do not say so and do not list a declared fallback. So `payable` is the expected label for these
+  functions, and their fallbacks are not judged. Tried on the chain for 75 contracts: 580 of 582 functions that
+  work without ether also work with it, and the two others look at the amount themselves.
 - An ABI bounds mutability from above only. `pure` predicted for a declared `view` can be a correct
   reading of a constant getter or a missed read. `nonpayable` predicted for a declared `view` is an
   error from solc 0.5 on, unless the function calls an external library: that takes a `DELEGATECALL`,
@@ -281,8 +285,11 @@ each code to one split, so the splits are equally distributed and new draws neve
 `trace-flow --db "$ACTIVE"` and `trace-calls --db "$ACTIVE"` after each draw: they trace the same blocks
 again for `flow-eval` and `call-eval`. `behavior-eval` traces them itself.
 
-Each run of `sample-catalog` draws random 1M-row ranges of the export (`--ranges`), then takes
-candidates in random order until each stratum's quota is full. Rerunning tops up. Raising a `--quota`
+Each run of `sample-catalog` takes candidates from the whole export in random order until each stratum's
+quota is full. That takes about 45 seconds and 3 GB of memory. `--ranges N` reads only N random 1M-row
+ranges, which mostly miss the compilers that few contracts use. `without_quota` in the output lists strata that
+no quota asks for, with at most 5,000 candidates each. **Look at it:** no score can show a compiler that is
+never drawn. Contracts in plain Yul have no ABI in the export and cannot be scored. Rerunning tops up. Raising a `--quota`
 adds fresh contracts, which is how the holdout is rotated. Before adding a new draw to the holdout,
 sample it into its own catalog and score it once: a gap between the two draws shows what the old one
 no longer measures. If a stratum is weaker there than on dev, enlarge that stratum of dev and

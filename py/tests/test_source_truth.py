@@ -119,7 +119,7 @@ def test_an_unterminated_comment_ends():
 
 
 def verified(tmp_path, split=None, codes=(b"\x01", b"\x02", b"\x03"), own=None):
-    """Two Solidity contracts and a Vyper one, each with an unlisted event and error."""
+    """Two Solidity contracts, one of them built with Solar, and a Vyper one, each with an unlisted event and error."""
     rows = [(A, codes[0], 7), (B, codes[1], 7), ("0x" + "cc" * 20, codes[2], 7)]
     db = catalog(tmp_path / "catalog.db", rows, split)
     conn = sqlite3.connect(db)
@@ -138,7 +138,7 @@ def verified(tmp_path, split=None, codes=(b"\x01", b"\x02", b"\x03"), own=None):
     events[1]["pc"] = 1
     analysis = {"dispatch": {"events": events}, "symbolic": {"revert_selectors": errors}}
     conn.execute("UPDATE bytecodes SET analysis_json = ?", (json.dumps(analysis),))
-    for code, compiler in zip(codes, ("solc", "solc", "vyper"), strict=True):
+    for code, compiler in zip(codes, ("solc", "solar", "vyper"), strict=True):
         conn.execute(
             "INSERT INTO verified_ground_truth VALUES (?, 'Name', ?, '0.8.28', ?, ?)",
             (keccak_hex(code), compiler, json.dumps(abi), json.dumps({"ownInstructions": own})),

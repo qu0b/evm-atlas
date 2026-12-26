@@ -68,6 +68,8 @@ def test_fallbacks_match_by_kind_and_mutability():
         ([receive], None, (0, 0, 1)),
     ]:
         assert pick(score(truth, skeleton)["fallbacks"], "tp", "pred", "gt") == expected
+    unjudged = skeleton_abi.score_interface([], [fallback, function("f")], fallbacks=False)
+    assert (unjudged["pred_fallbacks"], unjudged["pred_functions"]) == (0, 1)
 
 
 def test_placeholder_is_a_wrong_signature_with_the_right_selector():

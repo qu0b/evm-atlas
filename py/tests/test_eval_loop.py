@@ -13,10 +13,12 @@ from evm_atlas.cli import format_eval_summary
 from evm_atlas.eval_loop import (
     abi_signature,
     canonical_abi_type,
+    compiler_stratum,
     evaluate_contract,
     evaluate_store,
     keccak256_hex,
     normalize_abi_mutability,
+    with_implied_payable,
 )
 from evm_atlas.split import instructions, parse_code
 
@@ -1059,3 +1061,65 @@ def test_llm_config_defaults(monkeypatch):
     assert cfg["base_url"] == DEFAULT_OPENAI_BASE_URL
     assert cfg["model"] is None
     assert cfg["api_key"] is None
+
+
+@pytest.mark.parametrize(
+    ("compiler", "version", "stratum"),
+    [
+        ("solar", "0.8.39+commit.a849fe3d.solar.0.3.1", "solar 0.8"),
+        ("", "0.8.39+commit.a849fe3d.solar.0.3.1", "solar 0.8"),
+        ("fe", "26.1.0", "fe 26.1"),
+        ("solc", "0.1.6+commit.d41f8b7c", "solidity 0.1"),
+        # "fe" in a commit hash does not make it Fe.
+        ("solc", "0.8.20+commit.fe1dfe1d", "solidity 0.8"),
+        ("", "0.8.20+commit.fe1dfe1d", "solidity 0.8"),
+        ("vyper", "0.5.0b1+commit.577d2534", "vyper 0.5"),
+    ],
+)
+def test_compilers_are_not_mixed_up(compiler, version, stratum):
+    assert compiler_stratum(version, compiler) == stratum
+    # Solar has a pipeline of its own, whatever the setting for solc says.
+    via_ir = f"{stratum} via-ir" if stratum.startswith("solidity") else stratum
+    assert compiler_stratum(version, compiler, True) == via_ir
+
+
+@pytest.mark.parametrize(
+    ("compiler", "version", "implied"),
+    [
+        ("solc", "0.1.6+commit.d41f8b7c", True),
+        ("solc", "0.3.6-nightly.2016.8.15+commit.868a167", True),
+        ("", "0.2.2", True),
+        ("solc", "0.4.0+commit.acd334c9", False),
+        ("solc", "0.10.0", False),
+        ("solc", "unknown", False),
+        ("solc", None, False),
+        ("vyper", "0.1.0-beta.16+commit.5e4a94a", False),
+        ("solar", "0.3.0", False),
+    ],
+)
+def test_solc_before_0_4_accepted_ether_everywhere(compiler, version, implied):
+    old = {"type": "function", "name": "get", "inputs": [], "outputs": [], "constant": True}
+    said = {**old, "name": "refuse", "payable": False}
+    event = {"type": "event", "name": "E", "inputs": []}
+    abi = [old, said, event]
+    analysis = {
+        "dispatch": {
+            "has_fallback_or_receive": True,
+            "functions": [
+                {"selector": _selector("get()"), "mutability": "payable"},
+                {"selector": _selector("refuse()"), "mutability": "view"},
+            ],
+        }
+    }
+    result, confusion = evaluate_contract(
+        abi, analysis, compiler=compiler, compiler_version=version
+    )
+    assert confusion["view"] == ({"view": 1} if implied else {"payable": 1, "view": 1})
+    assert result.mut_exact == 1 + implied
+    # Its ABI cannot list a fallback, so a reported one is neither right nor wrong.
+    assert (result.gt_fallback, result.pred_fallback) == (0, int(not implied))
+    assert "payable" not in old
+    assert with_implied_payable(abi, version, compiler)[2] is event
+    assert [with_implied_payable(abi, version, compiler) is abi] == [not implied]
+    assert with_implied_payable(None, version, compiler) is None
+    assert with_implied_payable([None, old], version, compiler)[0] is None
