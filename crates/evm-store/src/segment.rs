@@ -569,7 +569,8 @@ impl<R: Read> Read for Source<R> {
 /// any size costs its owner nothing, but its copy would fill our disk. The second one reads the
 /// copy, so changing the staged file meanwhile has no effect.
 ///
-/// The inner error is the fault of the segment, the outer one is not.
+/// The inner error is the fault of the segment, the outer one is not. A segment that is refused is
+/// lost to its contributor, so a full disk or a damaged catalog must not look like one.
 pub(crate) fn promote_segment(
     staging: &Path,
     staged: &Path,
@@ -611,7 +612,17 @@ pub(crate) fn promote_segment(
         return Ok(Err(err).with_context(|| format!("failed to read {}", staged.display())));
     }
     let dest_dir = Some(dest_dir);
-    Ok(finish_segment(temp, true, staged, kind, dest_dir, confirm))
+    match finish_segment(temp, true, staged, kind, dest_dir, confirm) {
+        // The copy is ours, and so is the catalog that `confirm` asks. Neither has bad content.
+        Err(err)
+            if err
+                .chain()
+                .any(|e| e.is::<io::Error>() || e.is::<rusqlite::Error>()) =>
+        {
+            Err(err.context(format!("could not check {}", staged.display())))
+        }
+        result => Ok(result),
+    }
 }
 
 fn finish_segment(

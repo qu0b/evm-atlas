@@ -260,3 +260,28 @@ fn references_cannot_be_confirmed_without_a_catalog() {
     assert!(err.to_string().contains("--db"), "{err}");
     assert!(!setup.0.join("out").exists());
 }
+
+#[test]
+fn a_damaged_catalog_is_not_the_fault_of_a_reference() {
+    let setup = Setup::new("damaged");
+    setup.stage("indexed", "true", &[indexed(1, &VERIFIED, Some(100))]);
+    let set_block = |block: &str| {
+        let sql = "UPDATE addresses SET block_number = ?1 WHERE address = ?2";
+        let store = AtlasStore::open(&setup.0.join("atlas.db")).unwrap();
+        store.conn.execute(sql, [block, &address(1)]).unwrap();
+    };
+    set_block("no number");
+    let err = format!("{:#}", setup.promote("out", true, true).unwrap_err());
+    assert!(err.contains("could not check"), "{err}");
+    assert!(err.contains("true.ndjson"), "{err}");
+    let segments = || collect_segment_files(&[setup.0.join("out/segments")]).unwrap();
+    assert_eq!(segments(), [] as [PathBuf; 0]);
+
+    // Nothing is lost: the same file is promoted once the catalog is repaired.
+    set_block("100");
+    let summary = setup.promote("out", true, true).unwrap();
+    assert_eq!(
+        (summary.segments_promoted, summary.segments_rejected),
+        (1, 0)
+    );
+}

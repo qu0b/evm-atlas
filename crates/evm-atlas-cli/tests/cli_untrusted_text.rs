@@ -75,3 +75,45 @@ fn a_bundle_cannot_control_the_terminal() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn promote_says_why_without_letting_a_file_name_speak() {
+    let dir = std::env::temp_dir().join(format!("evm-atlas-untrusted-name-{}", std::process::id()));
+    let staged = dir.join("staging/indexed");
+    fs::create_dir_all(&staged).unwrap();
+    let promote = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+            .args(["dataset", "promote"])
+            .arg("--staging")
+            .arg(dir.join("staging"))
+            .arg("--segments")
+            .arg(dir.join("segments"))
+            .arg("--index")
+            .arg(dir.join("index"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(!promote().contains("not accepted"));
+
+    let name = format!("a{HOSTILE}\n  segments: promoted=1 rejected=0.ndjson");
+    fs::write(staged.join(name), "{\"chain_id\": \"\u{1b}[2J\"}\n").unwrap();
+    fs::write(staged.join("b.ndjson"), "{}\n").unwrap();
+    let text = promote();
+    let line = |start: &str| {
+        let lines = text.lines().filter(|line| line.starts_with(start));
+        lines.collect::<Vec<_>>()
+    };
+    assert_eq!(line("  segments: "), ["  segments: promoted=0 rejected=2"]);
+    let [why] = line("  not accepted: 2")[..] else {
+        panic!("{text:?}");
+    };
+    assert!(why.contains("invalid staged segment"), "{why:?}");
+    assert!(why.contains("invalid IndexedContractRef"), "{why:?}");
+    assert!(
+        !text.contains(|c: char| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}

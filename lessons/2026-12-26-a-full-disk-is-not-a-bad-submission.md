@@ -30,3 +30,10 @@
 - The price: a bundle for a version that does not exist is never rejected, because nothing here knows
   which versions exist. Somebody has to delete it.
 - Not covered: a contract that is missing in the catalog is still a rejection.
+- Later, the same fault for staged references: with `--confirm-refs`, one damaged page in our own catalog
+  rejected a whole honest export, also with exit code 0, and so did a copy that could not get its final
+  name. Bundles had been fixed, segments had not. Now the run ends with an error and names the file, as it
+  already did when the disk was full. Tests: `a_damaged_catalog_is_not_the_fault_of_a_reference`,
+  `a_copy_that_cannot_be_kept_is_not_the_fault_of_the_segment`.
+- Rule: a function that returns "rejected" may only return it for what the sender controls. List every `?`
+  below it and ask whose fault it is.
