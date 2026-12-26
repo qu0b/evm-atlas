@@ -1321,10 +1321,25 @@ mod with_fake_compiler {
             assert_eq!(report.not_checked, [constructor]);
         }
 
-        // Since 0.4.14: without this file, the compiler prints nothing or other code. The metadata does
-        // not name it, so it stays, and the report says so.
+        // Without this file there is code as well, but another one. So it is not imported, and only a
+        // digest can tell that it belongs to the contract.
         let other_code = output.replace("\"6080", "\"6081");
         assert_ne!(other_code, output);
+        let other_digest = output.replace(&digest, &"ab".repeat(32));
+        for (content, unknown) in [
+            (&output, vec![constructor]),
+            (
+                &other_digest,
+                vec![constructor, NotChecked::NamesAndComments, NotChecked::Files],
+            ),
+        ] {
+            let files = [(first, content.as_str()), (FILE, other_code.as_str())];
+            let all = format!("{first} {FILE}");
+            assert_eq!(verify("0.4.13", &files), (String::new(), unknown, all));
+        }
+
+        // Since 0.4.14: without this file, the compiler prints nothing or other code. The metadata does
+        // not name it, so it stays, and the report says so.
         for vault in ["{}", other_code.as_str()] {
             let files = [(first, output.as_str()), (FILE, vault)];
             let unknown = vec![constructor, NotChecked::Files];
