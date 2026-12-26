@@ -680,10 +680,16 @@ fn signed(op: u8, a: Word, b: Word) -> Option<Word> {
     }
 }
 
-/// `MUL` and `EXP` of numbers of any size, except for exponents that solc writes no constant with.
+/// `MUL` and `EXP` of numbers of any size, except for exponents that solc writes no constant with, and `MOD`
+/// by a power of two. Vyper before 0.3 rounds a length with `(length - 1) % 32`, also if it is zero.
 fn wide(op: u8, a: Word, b: Word) -> Option<Word> {
     match op {
         0x02 => Some(product(a, b)),
+        0x06 => {
+            let below = Word::apply(0x03, b, Word::ONE)?;
+            let is_power = Word::apply(0x16, b, below)? == Word::ZERO;
+            Word::apply(0x16, a, below).filter(|_| is_power)
+        }
         0x0a => {
             let mut exponent = b.as_usize().filter(|&n| n < 256)?;
             let (mut power, mut square) = (Word::ONE, a);
@@ -1549,6 +1555,22 @@ mod tests {
         // 16 KB of memory, and then a question.
         assert!(ways("5f 613fe0 52 5f 54 @on 57 00 on: 00", 1, &mut budget).is_some());
         assert!(budget < 2_000 - 0x4000 / 32, "{budget}");
+    }
+
+    #[test]
+    fn a_remainder_by_a_power_of_two_is_known_for_any_number() {
+        let max = Word::apply(0x03, Word::ZERO, Word::ONE).unwrap();
+        let shifted = |bits| Word::apply(0x1b, Word::new(bits), Word::ONE).unwrap();
+        for (divisor, expected) in [
+            (Word::ONE, Some(Word::ZERO)),
+            (Word::new(32), Some(Word::new(31))),
+            (Word::new(33), None),
+            (Word::new(48), None),
+            (shifted(128), Some(Word::new(u128::MAX))),
+            (shifted(255), Word::apply(0x1c, Word::ONE, max)),
+        ] {
+            assert_eq!(wide(0x06, max, divisor), expected, "{divisor:?}");
+        }
     }
 
     /// Computed with Python.

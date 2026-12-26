@@ -157,6 +157,7 @@ pub(crate) fn write_functions(
         );
     }
     let (mut loads, mut panics) = (false, false);
+    let mut texts = [false; 2];
     let mut divides = [false; 2];
     let mut asks = [false; 4];
     for row in rows {
@@ -202,6 +203,10 @@ pub(crate) fn write_functions(
         }
         loads |= body.as_ref().is_some_and(|body| body.loads);
         panics |= body.as_ref().is_some_and(|body| body.panics);
+        let needed = body.as_ref().map_or([false; 2], |body| body.texts);
+        for (texts, needed) in texts.iter_mut().zip(needed) {
+            *texts |= needed;
+        }
         let needed = body.as_ref().map_or([false; 2], |body| body.divides);
         for (divides, needed) in divides.iter_mut().zip(needed) {
             *divides |= needed;
@@ -234,6 +239,7 @@ pub(crate) fn write_functions(
         if loads {
             let _ = writeln!(out, "{}", bodies.loader());
         }
+        out.push_str(&bodies.text_loaders(texts));
         if panics {
             let _ = writeln!(out, "{}", bodies.panic());
         }

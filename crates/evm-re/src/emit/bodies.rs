@@ -21,6 +21,10 @@
 //!
 //! The code for a text in storage branches on its length. There the call is followed once for each of
 //! some lengths, which are chosen to cover both ways to store a text.
+//!
+//! Vyper stores a text as its length and, in the slots behind it, its content. The declaration limits the
+//! length, so the call is followed for lengths up to that limit and beyond it. A function of its own reads
+//! such a text. Only lengths that no memory could hold are not compared.
 
 use super::ParsedSig;
 use super::follow::{
@@ -47,6 +51,8 @@ const MAX_TEXT: usize = 1024;
 /// Lengths of texts to try. Up to 31 bytes are stored in the slot itself, and longer ones behind its
 /// hash. With 31 bytes, the length could not be told from the text.
 const TEXT_LENGTHS: [usize; 6] = [0, 5, 30, 32, 33, 70];
+/// The longest text of Vyper that is looked at, in words.
+const MAX_PLAIN_WORDS: usize = 32;
 
 /// Sizes of data behind the arguments, which has to change nothing. Callers do append some, and with a
 /// wrong signature the rest of the arguments looks like it: each selector stands for many signatures. If
@@ -101,6 +107,8 @@ pub(super) struct Bodies<'a> {
     is_solc: bool,
     /// The name of the function that reads a slot, which nothing else in the contract has.
     loader: String,
+    /// The names of the functions that read a text of Vyper, in the order of [`Speller::texts`].
+    text_loader: [String; 2],
     /// The name of the function that fails like a check of solc, which nothing else has either.
     panic: String,
     /// The names of the functions that divide like the EVM, for the quotient and the remainder.
@@ -119,6 +127,8 @@ pub(super) struct Body {
     pub(super) names_results: bool,
     /// Whether it needs [`Bodies::loader`].
     pub(super) loads: bool,
+    /// Which functions of [`Bodies::text_loaders`] it needs.
+    pub(super) texts: [bool; 2],
     /// Whether it needs [`Bodies::panic`].
     pub(super) panics: bool,
     /// Which functions of [`Bodies::dividers`] it needs.
@@ -193,6 +203,9 @@ struct Speller<'a> {
     uses_state: bool,
     uses_arguments: bool,
     uses_loader: bool,
+    /// Which functions are used to read a text of Vyper: the one that fails if the text is too long, or the
+    /// one that leaves out what is too much.
+    texts: [bool; 2],
     uses_panic: bool,
     divides: [bool; 2],
     /// Which functions are used to ask another contract: for one word or for a number of them, and without
@@ -227,6 +240,21 @@ struct Speller<'a> {
     reach: usize,
 }
 
+impl Speller<'_> {
+    /// Forgets what an expression has needed that is not written after all. `state` tells whether finding
+    /// out the types has read the state and the arguments.
+    fn start_again(&mut self, state: (bool, bool), is_checked: bool, may_divide: bool) {
+        (self.uses_state, self.uses_arguments) = state;
+        (self.uses_loader, self.uses_panic) = (false, false);
+        (self.asks, self.divides) = ([false; 4], [false; 2]);
+        self.answers.clear();
+        (self.reach, self.waiting) = (0, 0);
+        (self.is_checked, self.may_divide, self.can_wrap) = (is_checked, may_divide, false);
+        self.pending.clear();
+        self.in_range.clear();
+    }
+}
+
 impl<'a> Bodies<'a> {
     pub(super) fn new(
         code: &'a [u8],
@@ -252,6 +280,7 @@ impl<'a> Bodies<'a> {
             errors: errors.map(|sig| (selector(&sig.canonical), sig)).collect(),
             is_solc: super::returns::is_solc(code, analysis),
             loader: unique("_load"),
+            text_loader: ["_loadText", "_loadTextUpTo"].map(unique),
             panic: unique("_panic"),
             divide: ["_div", "_mod"].map(unique),
             ask: ["_ask", "_askMany", "_askContract", "_askContractMany"].map(unique),
@@ -267,6 +296,32 @@ impl<'a> Bodies<'a> {
     function {}(uint256 slot) private view returns (uint256 word) {{ assembly {{ word := sload(slot) }} }}",
             self.loader
         )
+    }
+
+    /// The functions that bodies read a text of Vyper with, as far as they are needed.
+    pub(super) fn text_loaders(&self, texts: [bool; 2]) -> String {
+        let [checked, cut] = &self.text_loader;
+        let copy = "text = new bytes(length);
+        assembly { for { let i := 0 } and(lt(i, length), lt(i, most)) { i := add(i, 32) } { mstore(add(add(text, 32), i), sload(add(add(slot, 1), div(i, 32)))) } }";
+        let whole = format!(
+            "    /// The text that Vyper stores in `slot`: its length, and behind it what it says. It has to fit.
+    function {checked}(uint256 slot, uint256 most) private view returns (bytes memory text) {{
+        uint256 length; assembly {{ length := sload(slot) }} require(length <= most); {copy}
+    }}
+"
+        );
+        let part = format!(
+            "    /// The text that Vyper stores in `slot`: its length, and behind it what it says. Zeros replace what does not
+    /// fit, and a length that no memory can hold costs all gas.
+    function {cut}(uint256 slot, uint256 most) private view returns (bytes memory text) {{
+        uint256 length; assembly {{ length := sload(slot) if shr(32, length) {{ invalid() }} }} {copy}
+    }}
+"
+        );
+        let needed = [whole, part].into_iter().zip(texts);
+        needed
+            .filter_map(|(part, is_needed)| is_needed.then_some(part))
+            .collect()
     }
 
     /// The function that bodies fail with where solc has a check.
@@ -372,6 +427,7 @@ impl<'a> Bodies<'a> {
             uses_state: false,
             uses_arguments: false,
             uses_loader: false,
+            texts: [false; 2],
             uses_panic: false,
             divides: [false; 2],
             asks: [false; 4],
@@ -427,7 +483,7 @@ impl<'a> Bodies<'a> {
             Results::Types(types) => &types[..],
             Results::Words(_) => &[],
         };
-        let is_text = matches!(returns, [ty] if ty.canonical() == "string");
+        let is_text = matches!(returns, [ty] if ty.canonical() == "string") && parts.is_empty();
         speller.results = returns.len();
         let slots = speller.slots_from(0);
         let is_too_wide = slots > MAX_PARAMETERS
@@ -436,28 +492,26 @@ impl<'a> Bodies<'a> {
         if is_too_wide && !matches!(end, Some(End::Revert(_) | End::Invalid)) {
             return None;
         }
+        // Finding out the types has read words as well.
+        let state = (speller.uses_state, speller.uses_arguments);
         let ending = end.and_then(|end| {
-            // Finding out the types has read words as well.
-            let state = (speller.uses_state, speller.uses_arguments);
             // With checks that are left to solc, with none, and with quotients by anything as well.
             let ways = [(true, false), (false, false), (false, true)];
             ways.into_iter().find_map(|(is_checked, may_divide)| {
-                speller.may_divide = may_divide;
-                (speller.uses_state, speller.uses_arguments) = state;
-                (speller.uses_loader, speller.uses_panic) = (false, false);
-                (speller.asks, speller.divides) = ([false; 4], [false; 2]);
-                speller.answers.clear();
-                (speller.reach, speller.waiting) = (0, 0);
-                (speller.is_checked, speller.can_wrap) = (is_checked, false);
-                speller.pending.clear();
-                speller.in_range.clear();
+                speller.start_again(state, is_checked, may_divide);
                 speller.ending(&end, params.is_some(), &results)
             })
         });
         let text = match ending {
             Some(ending) => ending.text(),
-            None if is_text && parts.is_empty() => {
-                let text = self.text_variable(&calldata, is_payable, &mut speller)?;
+            None if is_text => {
+                speller.start_again(state, false, false);
+                let mut text = self.text_variable(&calldata, is_payable, &mut speller);
+                if text.is_none() {
+                    speller.start_again(state, false, false);
+                    text = self.plain_text(&calldata, is_payable, &mut speller);
+                }
+                let text = text?;
                 format!("return {text};")
             }
             None => return None,
@@ -477,6 +531,7 @@ impl<'a> Bodies<'a> {
             names_arguments: speller.uses_arguments,
             names_results: returns.len() > MAX_RETURNED_AT_ONCE,
             loads: speller.uses_loader,
+            texts: speller.texts,
             panics: speller.uses_panic,
             divides: speller.divides,
             asks: speller.asks,
@@ -633,6 +688,81 @@ impl<'a> Bodies<'a> {
             }
         }
         Some(path)
+    }
+
+    /// The text in storage that the call returns, if it is stored like Vyper does it: its length, and its
+    /// content in the slots behind it.
+    fn plain_text(
+        &mut self,
+        calldata: &[Byte],
+        is_payable: bool,
+        speller: &mut Speller<'_>,
+    ) -> Option<String> {
+        // The slot with the length is loaded first.
+        let slot = speller.sources.first_load()?;
+        let mut content: Vec<Byte> = Vec::new();
+        for word in 1..=MAX_PLAIN_WORDS {
+            let at = literal(Word::new(word as u128));
+            let at = speller.sources.binary(0x01, &slot, &at);
+            content.extend(speller.sources.load(&at).iter().rev());
+        }
+        // What the call returns if there is a text of this length, of which it reads up to `most` bytes.
+        let returned = |len: usize, most: usize| -> Vec<Byte> {
+            let mut data = Vec::new();
+            for word in [0x20, len] {
+                data.extend(literal(Word::new(word as u128)).iter().rev());
+            }
+            data.extend(&content[..len.min(most)]);
+            data.resize(64 + len.next_multiple_of(32), ZERO);
+            data
+        };
+        let mut most = 0;
+        loop {
+            let len = most + 32;
+            let storage = [(slot, literal(Word::new(len as u128)))];
+            let call = Call {
+                calldata,
+                is_payable,
+                storage: &storage,
+                behind: 0,
+                log: None,
+            };
+            match self.follow_call(&call, &mut speller.sources, 0)? {
+                End::Return(data) if len <= content.len() && data == returned(len, len) => {
+                    most = len;
+                }
+                _ => break,
+            }
+        }
+        // The end of the first word and of the last one, and what is right behind.
+        let last = most.checked_sub(32)?;
+        let lengths = [0, 1, 5, 31, 32, last + 1, last + 31, most];
+        let mut ends = |len: usize| {
+            let storage = [(slot, literal(Word::new(len as u128)))];
+            self.follow(calldata, is_payable, &storage, &mut speller.sources, 0)
+        };
+        for len in BTreeSet::from(lengths) {
+            if ends(len)? != End::Return(returned(len, most)) {
+                return None;
+            }
+        }
+        let too_long = [most + 1, most + 31, most + 32, most + 33, most + 4096];
+        let too_long: Vec<(usize, End)> = (too_long.into_iter())
+            .map(|len| Some((len, ends(len)?)))
+            .collect::<Option<_>>()?;
+        let fails = |(_, end): &(usize, End)| *end == End::Revert(Vec::new());
+        let is_cut = |(len, end): &(usize, End)| *end == End::Return(returned(*len, most));
+        let way = if too_long.iter().all(fails) {
+            0
+        } else if too_long.iter().all(is_cut) {
+            1
+        } else {
+            return None;
+        };
+        let slot = speller.inside(RETURN, |speller| speller.slot(&slot))?;
+        speller.uses_state = true;
+        speller.texts[way] = true;
+        Some(format!("string({}({slot}, {most}))", self.text_loader[way]))
     }
 }
 
@@ -2239,6 +2369,7 @@ mod tests {
             uses_state: false,
             uses_arguments: false,
             uses_loader: false,
+            texts: [false; 2],
             uses_panic: false,
             divides: [false; 2],
             ask: &NO_ASKERS,
@@ -2813,6 +2944,151 @@ mod tests {
         let returns: Vec<_> = types(returns).into_iter().map(Some).collect();
         let body = bodies.body(&function, params.as_deref(), Some(&returns))?;
         Some(body.text)
+    }
+
+    /// A function that returns the text in slot 5 like Vyper does, with room for so many words.
+    struct TextCode {
+        words: usize,
+        /// The largest length that it accepts, and the instruction that compares with it.
+        most: usize,
+        compare: &'static str,
+        /// The slot of the word with this number.
+        slot_of: fn(usize) -> usize,
+        /// Where the text starts in what it returns.
+        start: usize,
+        /// Clears what is behind the text.
+        clear: &'static str,
+        fail: &'static str,
+    }
+
+    impl TextCode {
+        const fn of(words: usize) -> Self {
+            Self {
+                words,
+                most: 32 * words,
+                compare: "10",
+                slot_of: |word| 6 + word,
+                start: 0x20,
+                clear: "37",
+                fail: "5f 5f fd",
+            }
+        }
+
+        fn body(&self) -> Option<String> {
+            let load = |word| {
+                let (slot, at) = ((self.slot_of)(word), 0x40 + 32 * word);
+                format!("61{slot:04x} 54 61{at:04x} 52")
+            };
+            let loads: String = (0..self.words).map(load).collect();
+            // The jump goes behind the last instruction of this.
+            let rest = format!(
+                "60{:02x} 5f 52 80 6020 52 {loads} 80 5f 03 601f 16 36 82 6040 01 {}
+                 601f 01 601f 19 16 6040 01 5f f3",
+                self.start, self.clear
+            );
+            let rest: String = rest.split_whitespace().collect();
+            let compare = format!("6005 54 80 61{:04x} {}", self.most, self.compare);
+            let compare: String = compare.split_whitespace().collect();
+            let target = (compare.len() + rest.len()) / 2 + 4;
+            let code = format!("{compare} 61{target:04x} 57 {rest} 5b {}", self.fail);
+            body(&code, Mutability::View, Some(&[]), &["string"])
+        }
+    }
+
+    #[test]
+    fn a_text_of_vyper_is_read_up_to_its_limit() {
+        let read = |code: TextCode| code.body();
+        let expected = |name: &str, most: usize| Some(format!("return string({name}(5, {most}));"));
+        for words in [1, 2, 3, 32] {
+            let found = read(TextCode::of(words));
+            assert_eq!(found, expected("_loadText", 32 * words));
+        }
+        // `BYTE` of a number that is too large is zero, so nothing limits the length.
+        let compare = "1a";
+        for words in [1, 2, 31] {
+            let code = TextCode {
+                compare,
+                ..TextCode::of(words)
+            };
+            assert_eq!(read(code), expected("_loadTextUpTo", 32 * words));
+        }
+    }
+
+    #[test]
+    fn what_differs_from_a_text_of_vyper_has_no_body() {
+        let two = || TextCode::of(2);
+        let codes = [
+            ("more words than are looked at", TextCode::of(33)),
+            (
+                "the length again",
+                TextCode {
+                    slot_of: |word| 5 + word,
+                    ..two()
+                },
+            ),
+            (
+                "every second slot",
+                TextCode {
+                    slot_of: |word| 6 + 2 * word,
+                    ..two()
+                },
+            ),
+            (
+                "another start",
+                TextCode {
+                    start: 0x40,
+                    ..two()
+                },
+            ),
+            (
+                "what is behind the text",
+                TextCode {
+                    clear: "50 50 50",
+                    ..two()
+                },
+            ),
+            // Clears it only if the text has less than 33 bytes.
+            (
+                "what is behind a longer text",
+                TextCode {
+                    clear: "91 83 6021 11 02 91 37",
+                    ..two()
+                },
+            ),
+            (
+                "no content at all",
+                TextCode {
+                    compare: "1a",
+                    ..TextCode::of(0)
+                },
+            ),
+            ("one byte less", TextCode { most: 63, ..two() }),
+            ("one byte more", TextCode { most: 65, ..two() }),
+            (
+                "a failure with data",
+                TextCode {
+                    fail: "6020 5f fd",
+                    ..two()
+                },
+            ),
+            (
+                "a failure that costs all gas",
+                TextCode {
+                    fail: "fe",
+                    ..two()
+                },
+            ),
+            (
+                "no failure",
+                TextCode {
+                    fail: "00",
+                    ..two()
+                },
+            ),
+        ];
+        for (what, code) in codes {
+            assert_eq!(code.body(), None, "{what}");
+        }
     }
 
     #[test]
