@@ -90,8 +90,8 @@ class _Chain:
                 return call["to"].lower()
         return None
 
-    def slots_read(self, address: str, data: str) -> dict[str, int]:
-        accounts = self._trace(address, data, {"tracer": "prestateTracer"})
+    def slots_read(self, address: str, data: str, caller: str = _CALLER) -> dict[str, int]:
+        accounts = self._trace(address, data, {"tracer": "prestateTracer"}, caller)
         storage = accounts.get(address, {}).get("storage") or {}
         return {slot: int(value, 16) for slot, value in storage.items()}
 
@@ -107,22 +107,30 @@ def can_delegate(code: bytes) -> bool:
 
 def observe(chain: _Chain, address: str, code: bytes) -> tuple[str, str | None]:
     """Return `(behavior, target)`; the target is None if the contract has not configured one."""
-    target = chain.delegate_of(address, _UNKNOWN_CALL)
-    if target:
-        return "forwards", target if int(target, 16) else None
-    # A proxy without an implementation reverts. Fill in the slots it found empty and retry.
-    read = chain.slots_read(address, _UNKNOWN_CALL)
-    unset = "0x" + _UNSET_TARGET[2:].rjust(64, "0")
-    filled = {slot: unset for slot, word in read.items() if not word}
-    if filled and chain.delegate_of(address, _UNKNOWN_CALL, filled):
-        return "forwards", None
+
+    def forwards(caller: str) -> tuple[str, str | None] | dict[str, int]:
+        """Return the slots that the call read if the contract does not forward for this caller."""
+        target = chain.delegate_of(address, _UNKNOWN_CALL, caller=caller)
+        if target:
+            return "forwards", target if int(target, 16) else None
+        # A proxy without an implementation reverts. Fill in the slots it found empty and retry.
+        read = chain.slots_read(address, _UNKNOWN_CALL, caller)
+        unset = "0x" + _UNSET_TARGET[2:].rjust(64, "0")
+        filled = {slot: unset for slot, word in read.items() if not word}
+        if filled and chain.delegate_of(address, _UNKNOWN_CALL, filled, caller):
+            return "forwards", None
+        return read
+
+    read = forwards(_CALLER)
+    if isinstance(read, tuple):
+        return read
     target = chain.delegate_of(address, _FACETS_CALL)
     if target:
         return "routes", target
     for caller in addresses_known(address, code, read.values()):
-        target = chain.delegate_of(address, _UNKNOWN_CALL, caller=caller)
-        if target:
-            return "forwards", target if int(target, 16) else None
+        found = forwards(caller)
+        if isinstance(found, tuple):
+            return found
     return "none", None
 
 

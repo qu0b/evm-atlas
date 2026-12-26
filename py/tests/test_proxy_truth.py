@@ -46,11 +46,24 @@ class FakeNode:
         address = call["to"]
         self.traced.add(address)
         self.caller = call["from"]
-        if tracer["tracer"] == "prestateTracer":
-            return {address: {"storage": self.storage[address]}}
         override = tracer.get("stateOverrides", {}).get(address, {}).get("stateDiff", {})
-        calls = self.behaviors[address](call["data"], {**self.storage[address], **override})
+        storage = Storage({**self.storage[address], **override})
+        calls = self.behaviors[address](call["data"], storage)
+        if tracer["tracer"] == "prestateTracer":
+            return {address: {"storage": storage.read}}
         return {"type": "CALL", "calls": [{"type": k, "to": t, "input": d} for k, t, d in calls]}
+
+
+class Storage(dict):
+    """Slots that know which of them were read."""
+
+    def __init__(self, slots):
+        super().__init__(slots)
+        self.read = {}
+
+    def __getitem__(self, slot):
+        self.read[slot] = super().__getitem__(slot)
+        return self.read[slot]
 
 
 def forward_to_slot(data, storage):
@@ -145,6 +158,7 @@ def test_a_proxy_can_be_one_only_for_callers_that_it_knows(world):
     def forwards_for(owner):
         # As the fake knows no caller, the contract stands for all calls that its owner makes.
         def behavior(data, storage):
+            storage.get(SLOT) and storage[SLOT]
             return [("DELEGATECALL", TARGET, data)] if node.caller == owner else []
 
         return behavior
@@ -159,6 +173,30 @@ def test_a_proxy_can_be_one_only_for_callers_that_it_knows(world):
     assert (report["targets"]["resolved"], report["targets"]["total"]) == (1, 2)
     errors = {e["contract_name"]: e["behavior"] for e in report["errors"]}
     assert errors == {"embedded": "forwards", "stranger": "none"}
+
+
+def test_a_proxy_for_its_owner_can_have_no_implementation_yet(world):
+    node, db, add = world
+    owner_slot, unset = "0x" + "1".rjust(64, "0"), "0x" + "0" * 64
+
+    def forwards_for_owner(data, storage):
+        # Others do not get as far as the slot of the implementation.
+        is_owner = storage[owner_slot].endswith(node.caller[2:])
+        return forward_to_slot(data, storage) if is_owner else []
+
+    def locked(data, storage):
+        is_owner = storage[owner_slot].endswith(node.caller[2:])
+        return [("CALL", TARGET, data)] if is_owner and int(storage[SLOT], 16) else []
+
+    owned = {owner_slot: "0x" + OWNER[2:].rjust(64, "0")}
+    add("unset", forwards_for_owner, CUSTOM, {**owned, SLOT: unset})
+    add("set", forwards_for_owner, CUSTOM, {**owned, SLOT: "0x" + TARGET[2:].rjust(64, "0")})
+    add("no_proxy", locked, CUSTOM, {**owned, SLOT: unset})
+    report = evaluate_proxies(db, node)
+    assert (report["proxies"]["gt"], report["proxies"]["tp"]) == (2, 2)
+    assert report["targets"]["total"] == 1  # the unset one has none
+    errors = {e["contract_name"]: e["behavior"] for e in report["errors"]}
+    assert errors == {"set": "forwards", "no_proxy": "none"}
 
 
 def test_only_empty_slots_are_filled_to_see_where_a_proxy_would_forward(world):

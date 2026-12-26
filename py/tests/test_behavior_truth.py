@@ -644,6 +644,45 @@ def test_calls_to_unverified_contracts_come_from_the_skeleton(tmp_path, monkeypa
     assert chosen["contracts"] == 1
 
 
+def test_a_catalog_can_have_verified_and_other_contracts(tmp_path, monkeypatch):
+    db = tmp_path / "mixed.db"
+    codes = {A: b"\x01" + SOLC, B: b"\x02"}
+    catalog(db, [(address, code, 5) for address, code in codes.items()])
+    named = [
+        {"type": "function", "name": f"unresolved_{s[2:]}", "inputs": []} for s in (SEL, OTHER)
+    ]
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE addresses SET source = 'created'")
+    conn.execute(
+        "CREATE TABLE verified_ground_truth"
+        " (codehash, abi_json, compiler_version, compiler, sources_json)"
+    )
+    row = (keccak_hex(codes[A]), json.dumps(named[:1]), "0.4.26", "solc", "{}")
+    conn.execute("INSERT INTO verified_ground_truth VALUES (?, ?, ?, ?, ?)", row)
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(behavior_truth, "emit", lambda *_: "source")
+    ast = tree(*(function(f["name"], s, 1) for f, s in zip(named, (SEL, OTHER), strict=True)))
+    skeleton = Compiled(None, abi=named, runtime=b"\xaa", ast=ast)
+    monkeypatch.setattr(behavior_truth, "compile_skeleton", lambda *_: skeleton)
+    monkeypatch.setattr(
+        behavior_truth, "replay_together", lambda rpc, calls, *_: [(c, [ONE, ONE]) for c in calls]
+    )
+    asked = {}
+
+    def made_up(rpc, known, block):
+        asked.update({address: [f["name"] for f in abi] for address, abi, _ in known.values()})
+        return {}
+
+    monkeypatch.setattr(behavior_truth, "calls_from_abi", made_up)
+    evaluate_behavior(db, tmp_path, None, block=20_000_000, no_sigs=True)
+    # The ABI of the first one has one function, and the skeletons have two.
+    assert asked == {A: [named[0]["name"]], B: [f["name"] for f in named]}
+    asked.clear()
+    evaluate_behavior(db, tmp_path, None, block=20_000_000, contracts=1, no_sigs=True)
+    assert len(asked) == 1
+
+
 def test_a_contract_that_calls_itself_keeps_its_code(tmp_path):
     call = Execution(5, A, A, 0, bytes.fromhex(SEL[2:]))
     _, (_, _, options) = behavior_truth._request(call, b"\x01")

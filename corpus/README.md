@@ -224,7 +224,7 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     own getters are callers and arguments. One call has data behind its arguments, and one sends ether.
     If the original code accepts the ether although the ABI does not say `payable`, as functions of
     libraries do, the calls are repeated without it: no declaration can match that.
-  - On a catalog from `sample-created` nothing is verified, so the calls are made from the types that the
+  - Nobody verified most contracts from `sample-created`, so calls to them are made from the types that the
     skeleton declares. A wrong type makes unusual calls, but both codes have to do the same with them.
   - Calls that only return zeros are repeated with something in the empty slots that the original code read,
     the same for both codes. Without this, nearly every mapping getter looks right, whatever it reads.
@@ -385,8 +385,8 @@ uv run evm-atlas-py sample-created --split holdout --db "$CREATED_HOLDOUT" --exc
 `sample-created` takes the code that random blocks created, verified or not, and needs `trace_block`. Most
 creations are clones, so 1,500 blocks give 90 to 160 new contracts for a split. Clones with other data behind
 their code, such as the arguments of a minimal proxy, count as one. As these have no ABI, score them with
-`dispatch-eval`, `proxy-eval`, `behavior-eval`, and `cost-eval`; the others find nothing to compare with. Do not mix them into a
-catalog from `sample-catalog`: `behavior-eval` would leave them out there.
+`dispatch-eval`, `proxy-eval`, `behavior-eval`, and `cost-eval`; the others find nothing to compare with.
+Do not add them to a catalog from `sample-active`: scores that repeat its traced calls leave out what has none.
 
 Each run of `sample-catalog` takes candidates from the whole export in random order until each stratum's
 quota is full. That takes about 45 seconds and 3 GB of memory. `--ranges N` reads only N random 1M-row
