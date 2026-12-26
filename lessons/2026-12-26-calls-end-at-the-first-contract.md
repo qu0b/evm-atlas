@@ -15,8 +15,9 @@
 - A difference can come from the harness. The code that puts a skeleton in place costs gas, and a contract that sends
   ether to itself passes on only 2300. An access list makes that cheap since Berlin. For the rest, the original code
   runs behind the same code before a difference counts. If it differs as well, the call is refused and not `wrong`.
-- What stays unseen: stand-ins do not call back, so a slot read behind a call looks the same as one read in front of
-  it. They return no valid `string` or array. Functions behind many conditions run out of rounds.
+- What stays unseen: stand-ins return no valid `string` or array. Functions behind many conditions run out of rounds.
+  They did not call back either, so a slot read behind a call looked the same as one read in front of it. They do since
+  2026-12-26-whoever-is-called-has-to-look-and-write.md.
 - Trap: a comparison is steered once per place. Whatever changes one side of it for good (here the ether of the
   contract) has to clear that note, or the turning point of the first, useless value is the only one tried.
 - Evidence: `py/evm_atlas/stand_ins.py`, `py/evm_atlas/behavior_truth.py`, and `py/tests/test_stand_ins.py`
