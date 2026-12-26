@@ -458,7 +458,8 @@ fn rejects_ordinary_32_byte_constants_as_erc7201_namespaces() {
 
 #[test]
 fn extracts_selectors_from_symbolic_free_memory_pointer_stores() {
-    let mut code = Vec::new();
+    // mstore(0x40, 0x80), as at the start of each contract by solc, and then another block.
+    let mut code = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x5b];
     // ptr = mload(0x40); mstore(ptr, shl(224, 0x12345678)); revert(ptr, 4)
     code.extend([0x60, 0x40, 0x51]);
     push4(&mut code, [0x12, 0x34, 0x56, 0x78]);
