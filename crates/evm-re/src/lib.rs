@@ -65,12 +65,12 @@ pub fn analyze_bytecode(
     let mut dispatch = analyze_dispatch_and_events(&insns, &cfg);
     let (symbolic, topics) = symbolic_and_topics(&insns, &cfg);
     // The exploration for `dispatch` has a lower limit, which large contracts reach.
-    for ResolvedLogTopic {
-        topic0,
-        log_arity,
-        pc,
-    } in topics
-    {
+    for (_, topic) in topics {
+        let ResolvedLogTopic {
+            topic0,
+            log_arity,
+            pc,
+        } = topic;
         if dispatch.events.iter().all(|known| known.topic0 != topic0) {
             dispatch.events.push(EventTopic {
                 topic0,

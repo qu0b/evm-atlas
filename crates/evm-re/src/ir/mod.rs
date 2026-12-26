@@ -44,7 +44,7 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
 pub(crate) fn symbolic_and_topics(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
-) -> (SymbolicSummary, Vec<ResolvedLogTopic>) {
+) -> (SymbolicSummary, Vec<(usize, ResolvedLogTopic)>) {
     let count = |op: u8| {
         let blocks = cfg.blocks.values();
         let insns = blocks.flat_map(|blk| &insns[blk.insn_start..blk.insn_end]);
