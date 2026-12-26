@@ -428,7 +428,8 @@ def test_functions_are_judged_by_the_abi_and_then_by_calling(tmp_path, monkeypat
         assert set(report["by_stratum"]) == {"solidity 0.8"}
     else:
         assert not any(text in out for text in (F, G, H, X, Z, A[2:], keccak_hex(code)))
-        assert set(report["by_stratum"]) == {"other"} and "failures" not in report
+        assert set(report["by_stratum"]) == {"other"}
+        assert not {"failures", "not_judged_contracts"} & set(report)
 
 
 class Context:
@@ -464,13 +465,15 @@ def test_functions_that_no_node_judged_do_not_count(tmp_path):
     assert (report["not_judged"], report["precision"], report["recall"]) == (2, 1.0, 1.0)
     assert (report["overlooked"], report["constants_not_judged"]) == (0, 1)
     assert report["failures"] == []
+    assert report["not_judged_contracts"] == [keccak_hex(dispatcher(G, X))]
 
 
 def test_constants_that_no_node_tried_are_counted(tmp_path):
     db = judged_catalog(tmp_path / "c.db", "dev", (A, dispatcher(X), [], None))
     report = evaluate_dispatch(db, Node(refuses=[_STRANGER]))
     assert (report["overlooked"], report["constants_not_judged"]) == (0, 1)
-    assert evaluate_dispatch(db, Node())["constants_not_judged"] == 0
+    judged = evaluate_dispatch(db, Node())
+    assert (judged["constants_not_judged"], judged["not_judged_contracts"]) == (0, [])
 
 
 def test_functions_without_a_usable_name_are_skipped():

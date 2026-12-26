@@ -431,4 +431,9 @@ def evaluate_dispatch(
             for row, (stratum, _, wrong) in zip(rows, results, strict=True)
             if wrong
         ]
+        report["not_judged_contracts"] = [
+            row[0]
+            for row, (_, counts, _) in zip(rows, results, strict=True)
+            if counts["constants_not_judged"]
+        ]
     return report

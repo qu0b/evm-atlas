@@ -288,7 +288,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   - `overlooked` functions are in no ABI and not reported, but the code has the selector as a constant and knows
     it. They lower `recall`. For a contract without an ABI this is the only sign that a function is missing. Only
     a stranger calls them, with empty storage, so one that needs the owner's address or a set flag is not noticed, nor a
-    selector in a table, as Vyper has them. `constants_not_judged` counts contracts that the node did not try.
+    selector in a table, as Vyper has them. `constants_not_judged` counts contracts that the node did not try,
+    mostly because of its rate limit. On dev, `not_judged_contracts` names them. Run nothing else on the node.
   - What a call does after it passes its selector on does not count, as that can depend on the implementation of
     a proxy. A selector that only the storage knows, as in a diamond, is not overlooked.
   - Vyper chooses a list by the remainder of the selector, and jumping to a list that no unknown selector reached
