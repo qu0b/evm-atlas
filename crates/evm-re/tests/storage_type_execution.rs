@@ -674,6 +674,12 @@ fn run(program: &Program, input: &[u8], mut state: State, rng: &mut Rng) -> Opti
                 POP | JUMPDEST => Word::default(),
                 byte => compute(byte, &x).expect("an opcode of this test"),
             };
+            // Zero adds nothing to a word. If a part is zero in every run, such as `(caller & 0xff) >> 160`, then
+            // the engine knows that too, and the word is one literal.
+            let origin = Origin {
+                is_open: origin.is_open || result == Word::default(),
+                ..origin
+            };
             stack.extend((op.outputs > 0).then_some((result, origin)));
         }
         if merges.contains(&pc)
