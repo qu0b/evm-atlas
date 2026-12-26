@@ -742,13 +742,9 @@ fn pathological_symbolic_memory_storage_chain_stress() {
     assert_eq!(analysis.raw_len, TARGET_LEN);
 }
 
-// BUG: `analyze_symbolic` clones the entire symbolic expression tree on every DUP
-// (`crates/evm-re/src/ir.rs`) with no expression size/node cap. The 52-byte bytecode
-// `CALLVALUE (DUP1 ADD) x 25 STOP` doubles the tree on each iteration to ~2^26 - 1
-// `SymExpr` nodes (multi-GB allocations), causing an OOM/hang on current main.
-// Guarded as an ignored reproducer until expressions are shared/capped.
+/// An analysis that keeps an expression tree per stack item doubles it on each turn, to 2^26 nodes for these 52 bytes.
+/// An early version ran out of memory here. Values are numbers now.
 #[test]
-#[ignore = "BUG: exponential SymExpr tree growth via repeated DUP1+ADD causes OOM"]
 fn pathological_symbolic_dup_add_exponential_reproducer() {
     let mut code = vec![0x34]; // CALLVALUE -> non-constant leaf
     for _ in 0..25 {
@@ -787,15 +783,9 @@ fn pathological_diamond_cfg_stress() {
     assert_eq!(analysis.raw_len, TARGET_LEN);
 }
 
-// BUG: `analyze_symbolic` keeps `mem: BTreeMap<u64, SymExpr>` by value and clones the
-// full symbolic expression tree on every MLOAD (`crates/evm-re/src/ir.rs`). The bytecode
-// `CALLVALUE; PUSH0; MSTORE; (PUSH0; MLOAD; PUSH1 1; ADD; PUSH0; MSTORE) x N; STOP`
-// grows a linear chain but copies all prior nodes each iteration, giving O(N^2) work.
-// Measured single `analyze_bytecode` debug times: 2 KB=7 ms, 4 KB=25 ms, 8 KB=95 ms,
-// 16 KB=392 ms, 24 KB=1.0 s (~4x per doubling). Guarded as an ignored reproducer until
-// symbolic expressions are shared (Rc/Arc) or size-capped.
+/// `mstore(0, add(mload(0), 1))` as often as it fits. Copying the expression in memory on every `MLOAD` takes quadratic
+/// time, 1 s for these 24 KB in an early version. `ir_storage_errors.rs` limits the time of the same program.
 #[test]
-#[ignore = "BUG: quadratic SymExpr cloning on repeated MLOAD/MSTORE chains"]
 fn pathological_symbolic_mload_quadratic_reproducer() {
     const TARGET_LEN: usize = 24_576;
     let mut code = vec![0x34, 0x5f, 0x52]; // CALLVALUE; PUSH0; MSTORE
@@ -814,14 +804,9 @@ fn pathological_symbolic_mload_quadratic_reproducer() {
     let _ = assert_invariants(&code);
 }
 
-// BUG: `run_rc_cfa` clones the entire `AbsState` (including its `const_mem` BTreeMap)
-// on every CFG edge (`crates/evm-re/src/cfa.rs`). A 24,576-byte input that executes
-// ~1,000 distinct `PUSH0; PUSH2 <slot>; MSTORE` writes and then a long conditional
-// diamond chain takes ~5.0 s in debug for a single `analyze_bytecode` (vs ~0.09 s with
-// no MSTORE setup and ~2.8 s with 500 stores); cost is O(const_mem entries x edges).
-// Guarded as an ignored reproducer until const_mem is shared or bounded.
+/// 1,000 stores, and then a long chain of branches. An early version copied all known words of memory on every edge,
+/// which took 5 s. States share them now, and `cfa_returns.rs` limits the time of such programs.
 #[test]
-#[ignore = "BUG: quadratic AbsState/const_mem BTreeMap cloning in RC-CFA over diamonds"]
 fn pathological_cfa_const_mem_clone_quadratic_reproducer() {
     const TARGET_LEN: usize = 24_576;
     let mut code = Vec::new();

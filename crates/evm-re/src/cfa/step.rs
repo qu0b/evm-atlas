@@ -245,13 +245,14 @@ pub(super) fn step_insn(
 ) {
     let b = insn.opcode.byte;
     match b {
-        // solc emits literals at minimal width, so a `PUSH32` with a leading zero byte is a patched
-        // `immutable` placeholder.
+        // The constructor writes each `immutable` into a `PUSH32`, and a hash or a short text there looks like a literal.
+        // Compilers compute with literals themselves, so a condition that depends on such a word is hardly about one.
+        // Only masks and negative numbers meet other constants everywhere, and those begin with ones.
         0x5f..=0x7f => {
             let pushed = Values::of_short_push(&insn.immediate).unwrap_or_else(|| {
-                let is_immutable = insn.immediate.len() == 32 && insn.immediate[0] == 0;
+                let may_be_immutable = b == 0x7f && insn.immediate.first() != Some(&0xff);
                 let value = match insn.imm_as_word32() {
-                    Some(w) if is_immutable => AbsVal::DeployConst(w),
+                    Some(w) if may_be_immutable => AbsVal::DeployConst(w),
                     Some(w) => AbsVal::Const(w),
                     None => AbsVal::Top,
                 };
@@ -486,9 +487,10 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
             element
         }
         // `slot + index` with a slot from 2^255 on. Solar subtracts the negated slot, which is shorter.
-        (AbsVal::Range(_), AbsVal::Const(w))
+        (AbsVal::Range(_), _)
             if op == 0x03
-                && let Some(slot) = fold_binary(0x03, &[0; 32], w)
+                && let Some(negated) = c.as_word32()
+                && let Some(slot) = fold_binary(0x03, &[0; 32], &negated)
                 && let Some(element) = AbsVal::fold_element(a, AbsVal::Const(slot)) =>
         {
             element
