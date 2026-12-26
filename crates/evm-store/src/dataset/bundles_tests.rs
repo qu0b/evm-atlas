@@ -77,6 +77,27 @@ impl Setup {
         self.root.join(out).join("segments")
     }
 
+    /// The bundles that were kept, by name, and the digests that the records name.
+    fn kept(&self, out: &str) -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>) {
+        let files = fs::read_dir(self.segments(out).join("bundles")).map_or(vec![], |dir| {
+            dir.map(|entry| entry.unwrap().path()).collect::<Vec<_>>()
+        });
+        let kept = files.iter().map(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            (name, fs::read(path).unwrap())
+        });
+        let mut named = BTreeSet::new();
+        for path in collect_segment_files(&[self.segments(out)]).unwrap() {
+            read_segment(&path, crate::progress::SegmentKind::Submissions, |row| {
+                if let Row::Submission { record, .. } = row {
+                    named.insert(format!("{}.json", record.artifact_sha256.unwrap()));
+                }
+            })
+            .unwrap();
+        }
+        (kept.collect(), named)
+    }
+
     /// Who submitted the promoted records, by codehash and tier.
     fn records(&self, out: &str) -> BTreeSet<(String, u8, String)> {
         let mut records = BTreeSet::new();
@@ -191,6 +212,7 @@ fn worker<'a>(files: &'a [PathBuf], compilers: &'a Compilers, segments: &'a Path
         compilers,
         verify: verify_submission_with_compiler,
         submissions_dir: segments,
+        bundles_dir: segments,
         save_interval: Duration::ZERO,
         state: Mutex::new(State::new(Promoted {
             tiers: BTreeMap::new(),
@@ -216,7 +238,10 @@ fn a_result_is_saved_while_the_last_bundles_compile() {
     let setup = Setup::new("last", &[]);
     let segments = setup.segments("out");
     fs::create_dir_all(&segments).unwrap();
-    let files = ["1.json", "2.json"].map(PathBuf::from);
+    let files = ["0", "1"].map(|name| setup.bundle(name));
+    for (value, file) in files.iter().enumerate() {
+        fs::write(file, [value as u8]).unwrap();
+    }
     let compilers = Compilers::default();
     let worker = worker(&files, &compilers, &segments);
     assert_eq!((worker.take(), worker.take()), (Some(0), Some(1)));
@@ -347,6 +372,7 @@ fn a_bundle_that_makes_the_verifier_panic_is_rejected_alone() {
             verify,
             sourcify_dir: &sourcify,
             submissions_dir: &submissions,
+            bundles_dir: &setup.segments(&out).join("bundles"),
             chain_id: 1,
             save_interval,
         }
@@ -439,4 +465,126 @@ fn a_problem_of_the_machine_does_not_reject_a_bundle() {
         );
         assert_eq!(setup.records(&out).len(), 4);
     }
+}
+
+/// Staged files are deleted, so whatever a record refers to must be somewhere else by then.
+#[test]
+fn accepted_bundles_are_kept_with_their_sources() {
+    let targets: Vec<Vec<u8>> = (0..4).map(dispatcher).collect();
+    let setup = Setup::new("kept", &targets);
+    setup.stage("0-t3", &targets[0], &targets[1], json!({}));
+    setup.stage("1-t0", &targets[0], &targets[0], json!({}));
+    setup.stage("2-t0-again", &targets[0], &targets[0], json!({}));
+    setup.stage("3-t0", &targets[1], &targets[1], json!({}));
+    setup.stage("4-empty", &targets[2], &[], json!({}));
+    let staged = |name: &str| fs::read(setup.bundle(name)).unwrap();
+    let expected: BTreeMap<String, Vec<u8>> = ["0-t3", "1-t0", "3-t0"]
+        .map(|name| (format!("{}.json", sha256_hex(&staged(name))), staged(name)))
+        .into();
+
+    for jobs in [1, 5] {
+        let out = format!("{jobs}");
+        let summary = setup.promote(&out, jobs, Duration::MAX).unwrap();
+        assert_eq!(summary.bundles_accepted, 3);
+        let (kept, named) = setup.kept(&out);
+        assert_eq!(kept, expected);
+        assert_eq!(BTreeSet::from_iter(kept.into_keys()), named);
+    }
+
+    // Segments of an earlier version have the records only. Staging a proven bundle again adds it,
+    // but not another one for the same contract, which no record names.
+    let bundles = setup.segments("1").join("bundles");
+    fs::remove_dir_all(&bundles).unwrap();
+    let summary = setup.promote("1", 1, Duration::MAX).unwrap();
+    assert_eq!(
+        (summary.bundles_accepted, summary.bundles_skipped_duplicate),
+        (0, 4)
+    );
+    let proven = ["1-t0", "3-t0"].map(|name| format!("{}.json", sha256_hex(&staged(name))));
+    assert_eq!(
+        BTreeSet::from_iter(setup.kept("1").0.into_keys()),
+        BTreeSet::from(proven)
+    );
+}
+
+#[test]
+fn a_bundle_that_changes_while_it_is_checked_is_not_accepted() {
+    let targets: Vec<Vec<u8>> = (0..2).map(dispatcher).collect();
+    let setup = Setup::new("changed", &targets);
+    // Its compiler adds a line to the bundle itself.
+    let itself = json!({"create": setup.bundle("0-changes")});
+    setup.stage("0-changes", &targets[0], &targets[0], itself);
+    setup.stage("1-good", &targets[1], &targets[1], json!({}));
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(
+        (summary.bundles_accepted, summary.bundles_not_checked),
+        (1, 1)
+    );
+    let reason = &summary.not_checked_details[0].reason;
+    assert!(reason.contains("changed or removed"), "{reason}");
+    let (kept, named) = setup.kept("out");
+    assert_eq!(BTreeSet::from_iter(kept.into_keys()), named);
+    assert_eq!(named.len(), 1);
+}
+
+/// A record without its bundle would be there for good, because proven bundles are skipped.
+#[test]
+fn no_record_is_written_for_a_bundle_that_cannot_be_kept() {
+    let x = dispatcher(1);
+    let setup = Setup::new("no-room", std::slice::from_ref(&x));
+    setup.stage("0", &x, &x, json!({}));
+    fs::create_dir_all(setup.segments("out")).unwrap();
+    fs::write(setup.segments("out").join("bundles"), "in the way").unwrap();
+    setup.promote("out", 1, Duration::ZERO).unwrap_err();
+    assert_eq!(setup.records("out"), BTreeSet::new());
+}
+
+/// Contributors may only be able to write to a directory of their own.
+#[test]
+fn bundles_are_found_in_the_directory_of_a_contributor() {
+    let targets: Vec<Vec<u8>> = (0..5).map(dispatcher).collect();
+    let setup = Setup::new("contributor", &targets);
+    let places = [
+        "bundles/a.json",
+        "bundles/alice/a.json",
+        "alice/bundles/a.json",
+        "alice/2026/candidates/a.json",
+    ];
+    let lost = ["a.json", "alice/a.json", "alice/indexed/a.json"];
+    let staging = setup.root.join("staging");
+    for (i, place) in places.iter().chain(&lost).enumerate() {
+        let target = &targets[i.min(4)];
+        setup.stage("tmp", target, target, json!({}));
+        fs::create_dir_all(staging.join(place).parent().unwrap()).unwrap();
+        fs::rename(setup.bundle("tmp"), staging.join(place)).unwrap();
+    }
+    for ignored in [".DS_Store", "alice/bundles/.a.json.part"] {
+        fs::write(staging.join(ignored), "").unwrap();
+    }
+    fs::write(staging.join("alice/bundles/README.txt"), "").unwrap();
+    fs::create_dir(staging.join("bob")).unwrap();
+    for link in ["alice/link", "bob/bundles"] {
+        std::os::unix::fs::symlink("..", staging.join(link)).unwrap();
+    }
+
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(summary.staged_bundles_checked, 5);
+    assert_eq!(summary.bundles_accepted, 4);
+    assert_eq!(summary.files_unrecognized, 5);
+    let details = summary.rejected_details.iter().map(|r| {
+        let path = Path::new(&r.path).strip_prefix(&staging).unwrap();
+        (path.to_str().unwrap(), r.reason.split(':').next().unwrap())
+    });
+    assert_eq!(
+        details.collect::<Vec<_>>(),
+        [
+            ("a.json", "not recognized"),
+            ("alice/a.json", "not recognized"),
+            ("alice/bundles/README.txt", "not recognized"),
+            ("alice/indexed/a.json", "not recognized"),
+            ("alice/link", "symbolic links cannot be staged"),
+            // Its name tells what it should have been.
+            ("bob/bundles", "read error"),
+        ]
+    );
 }

@@ -230,6 +230,37 @@ pub fn is_allowed_submission_license(license: &str) -> bool {
     ALLOWED_SUBMISSION_LICENSES.contains(&trimmed)
 }
 
+/// Whether an SPDX expression allows using the text under one of [`ALLOWED_SUBMISSION_LICENSES`]:
+/// all parts of an `AND`, or one side of an `OR`, which binds less.
+fn is_permissive_expression(expression: &str) -> bool {
+    let mut text = expression.trim();
+    if let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')'))
+        && !inner.contains(['(', ')'])
+    {
+        text = inner;
+    }
+    text.split(" OR ").any(|alternative| {
+        alternative.split(" AND ").all(|id| {
+            let id = id.trim();
+            ALLOWED_SUBMISSION_LICENSES
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(id))
+        })
+    })
+}
+
+/// The license that a source file states about itself, if it is not a permissive one.
+fn contradicting_license(source: &str) -> Option<&str> {
+    source
+        .split("SPDX-License-Identifier:")
+        .skip(1)
+        .map(|rest| {
+            let line = rest.lines().next().unwrap_or_default();
+            line.split("*/").next().unwrap_or_default().trim()
+        })
+        .find(|expression| !is_permissive_expression(expression))
+}
+
 /// Decode `0x`-prefixed or bare hex bytecode string.
 pub fn decode_hex_bytecode(raw: &str) -> Result<Vec<u8>> {
     let cleaned: String = raw
@@ -625,6 +656,17 @@ fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Re
             ALLOWED_SUBMISSION_LICENSES
         );
     }
+    // Accepted sources are published, which the license of the bundle has to allow for each file.
+    for (name, source) in &submission.sources {
+        if let Some(license) = contradicting_license(source) {
+            bail!(
+                "source {name:?} says \"SPDX-License-Identifier: {}\", but the submission says {:?}; \
+                 if you may license it that way, correct the line in the source",
+                compiler::shorten(license),
+                submission.license
+            );
+        }
+    }
     let expected_codehash = keccak256_hex(target_runtime);
     let claimed_codehash = crate::normalize_hex_lower(&submission.codehash);
     if claimed_codehash != expected_codehash {
@@ -877,5 +919,47 @@ mod tests {
         };
         let report = verify_compiled_bytecode(&proxy(&[]), &proxy(&[0x00]), &[]);
         assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+    }
+
+    #[test]
+    fn a_source_must_not_contradict_the_license_of_the_submission() {
+        let refused = |source: &str| contradicting_license(source).map(str::to_string);
+        for good in [
+            "contract A {}",
+            "// SPDX-License-Identifier: MIT\ncontract A {}",
+            "// SPDX-License-Identifier: MIT\r\ncontract A {}",
+            "/* SPDX-License-Identifier: Apache-2.0 */ contract A {}",
+            "/*SPDX-License-Identifier:mit*/",
+            "# SPDX-License-Identifier: Unlicense",
+            "// SPDX-License-Identifier: (MIT OR Apache-2.0)",
+            "// SPDX-License-Identifier: GPL-2.0-or-later OR MIT",
+            "// SPDX-License-Identifier: BUSL-1.1 AND MIT OR CC0-1.0",
+            "// SPDX-License-Identifier: MIT AND BSD-3-Clause",
+            "// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: CC0-1.0",
+        ] {
+            assert_eq!(refused(good), None, "{good}");
+        }
+        for (bad, license) in [
+            ("// SPDX-License-Identifier: UNLICENSED\n", "UNLICENSED"),
+            ("// SPDX-License-Identifier: BUSL-1.1", "BUSL-1.1"),
+            ("/* SPDX-License-Identifier: GPL-3.0 */ x", "GPL-3.0"),
+            (
+                "// SPDX-License-Identifier: MIT AND GPL-3.0",
+                "MIT AND GPL-3.0",
+            ),
+            ("// SPDX-License-Identifier: MITX", "MITX"),
+            ("// SPDX-License-Identifier:", ""),
+            // Nested groups are not taken apart, so they do not count as permissive.
+            (
+                "// SPDX-License-Identifier: (MIT OR X) AND (Y)",
+                "(MIT OR X) AND (Y)",
+            ),
+            (
+                "// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: NONE",
+                "NONE",
+            ),
+        ] {
+            assert_eq!(refused(bad).as_deref(), Some(license), "{bad}");
+        }
     }
 }

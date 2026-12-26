@@ -5,6 +5,7 @@
 
 use super::{
     MAX_BUNDLE_BYTES, RejectedBundle, is_proven, load_existing_submissions, rejected, save_records,
+    write_atomic,
 };
 use crate::progress::VerifiedSubmissionRecord;
 use crate::segment::open_staged;
@@ -148,6 +149,8 @@ pub(super) struct BundleQueue<'a> {
     pub verify: Verify,
     pub sourcify_dir: &'a Path,
     pub submissions_dir: &'a Path,
+    /// Where accepted bundles are kept, each named after its digest.
+    pub bundles_dir: &'a Path,
     pub chain_id: u64,
     pub save_interval: Duration,
 }
@@ -161,6 +164,7 @@ impl BundleQueue<'_> {
             compilers: self.compilers,
             verify: self.verify,
             submissions_dir: self.submissions_dir,
+            bundles_dir: self.bundles_dir,
             save_interval: self.save_interval,
             state: Mutex::new(State::new(load_existing_submissions(
                 self.sourcify_dir,
@@ -190,6 +194,7 @@ struct Worker<'a> {
     compilers: &'a Compilers,
     verify: Verify,
     submissions_dir: &'a Path,
+    bundles_dir: &'a Path,
     save_interval: Duration,
     state: Mutex<State>,
 }
@@ -227,6 +232,15 @@ impl Worker<'_> {
                 checked.artifact_sha256.as_deref(),
                 checked.codehash.as_deref(),
             ) {
+                // An earlier version kept only the record of what it accepted.
+                if let Some(artifact) = &checked.artifact_sha256
+                    && state.promoted.proven_artifacts.contains(artifact)
+                    && !self.kept_path(artifact).exists()
+                    && let Err(err) = self.keep(path, artifact)
+                {
+                    state.failed = Some(err);
+                    return;
+                }
                 state.outcome.skipped_duplicate += 1;
                 continue;
             }
@@ -250,10 +264,23 @@ impl Worker<'_> {
                 state.outcome.skipped_duplicate += 1;
                 continue;
             }
+            // Before the record, so that no record names a bundle that nobody has.
+            let artifact = record.artifact_sha256.clone().unwrap_or_default();
+            match self.keep(path, &artifact) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let reason = "the file was changed or removed while it was checked";
+                    state.outcome.not_checked.push(rejected(path, reason));
+                    continue;
+                }
+                Err(err) => {
+                    state.failed = Some(err);
+                    return;
+                }
+            }
             *best = record.tier;
             if is_proven(record.tier) {
-                let artifact = record.artifact_sha256.clone();
-                state.promoted.proven_artifacts.extend(artifact);
+                state.promoted.proven_artifacts.insert(artifact);
             }
             state.outcome.accepted += 1;
             state.records.push(record);
@@ -267,6 +294,22 @@ impl Worker<'_> {
                 }
             }
             state.last_save = Instant::now();
+        }
+    }
+
+    fn kept_path(&self, artifact_sha256: &str) -> PathBuf {
+        self.bundles_dir.join(format!("{artifact_sha256}.json"))
+    }
+
+    /// Copy a staged bundle to where it stays, or return `false` if it is no longer the one with this
+    /// digest. It is read again because all bundles that wait for an earlier one could together be
+    /// larger than the memory.
+    fn keep(&self, staged: &Path, artifact_sha256: &str) -> Result<bool> {
+        match read_bundle(staged) {
+            Ok(raw) if sha256_hex(&raw) == artifact_sha256 => {
+                write_atomic(&self.kept_path(artifact_sha256), &raw).map(|()| true)
+            }
+            _ => Ok(false),
         }
     }
 

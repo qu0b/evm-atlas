@@ -943,3 +943,74 @@ fn promote_fails_after_its_work_if_the_machine_could_not_check_a_bundle() {
     assert!(text.contains("rejected=0 not_checked=1"), "{text}");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Staging expires after a promotion. Whoever only has `segments/` must be able to check a claim.
+#[cfg(unix)]
+#[test]
+fn a_promoted_bundle_can_be_verified_again_without_staging() {
+    let root = temp_dir("kept_bundle");
+    let bundles = root.join("staging/alice/bundles");
+    fs::create_dir_all(&bundles).unwrap();
+    let solc = root.join("solc");
+    let output = r#"{"contracts": {"A.sol": {"A": {"metadata": "{\"compiler\":{\"version\":\"0.8.26+commit.8a97fa7a\"}}", "evm": {"deployedBytecode": {"object": "608060405200"}}}}}}"#;
+    let script = format!("#!/bin/sh\n[ \"$1\" = --version ] || cat > /dev/null\necho '{output}'\n");
+    fs::write(&solc, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&solc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let db = root.join("atlas.db");
+    let mut store = AtlasStore::open(&db).unwrap();
+    let code = [0x60, 0x80, 0x60, 0x40, 0x52, 0x00];
+    let stored = store.upsert_bytecode(&code, None, None, "rpc", None);
+    let codehash = stored.unwrap().codehash;
+    drop(store);
+    let bundle = |source: &str| {
+        serde_json::json!({
+            "schema_version": 1, "codehash": codehash, "submitter": "alice", "license": "MIT",
+            "language": "solidity", "compiler": "solc", "compiler_version": "0.8.26",
+            "sources": {"A.sol": source},
+        })
+        .to_string()
+    };
+    let source = "// SPDX-License-Identifier: MIT\ncontract A { /* the work of a contributor */ }";
+    fs::write(bundles.join("a.json"), bundle(source)).unwrap();
+    let foreign = "// SPDX-License-Identifier: BUSL-1.1\ncontract A {}";
+    fs::write(bundles.join("0-foreign.json"), bundle(foreign)).unwrap();
+
+    let out = Command::new(cli_bin())
+        .args(["dataset", "promote", "--staging"])
+        .arg(root.join("staging"))
+        .arg("--segments")
+        .arg(root.join("segments"))
+        .arg("--index")
+        .arg(root.join("index"))
+        .arg("--db")
+        .arg(&db)
+        .arg("--solc")
+        .arg(&solc)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("accepted=1 skipped_duplicate=0 rejected=1"));
+    fs::remove_dir_all(root.join("staging")).unwrap();
+
+    let kept: Vec<_> = fs::read_dir(root.join("segments/bundles"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read_to_string(&kept[0]).unwrap(), bundle(source));
+    let out = Command::new(cli_bin())
+        .args(["verify-submission", "--json", "--submission"])
+        .arg(&kept[0])
+        .arg("--db")
+        .arg(&db)
+        .arg("--solc")
+        .arg(&solc)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["tier"], "bytecode_exact", "{report}");
+    let _ = fs::remove_dir_all(&root);
+}
