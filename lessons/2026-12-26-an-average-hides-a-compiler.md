@@ -8,7 +8,7 @@ cases, on the dev catalog and on the blind holdout.
 | wrong narrow types | dev before | dev after | blind before | blind after |
 |---|---|---|---|---|
 | solc up to 0.4.6 | 329 of 759 | 2 | 337 of 730 | 0 |
-| assembly that reads the calldata (solc 0.4 and 0.5) | 30 | 0 | 17 | 0 |
+| solc 0.4.7 to 0.5 (on dev, all from assembly that reads the calldata) | 30 | 0 | 17 | 0 |
 | Solar | 7 of 63 | 0 | 6 of 88 | 0 |
 
 - **"What is used as it is uses all bits" is a habit of a compiler, not a fact.** solc cleans arguments when it loads them

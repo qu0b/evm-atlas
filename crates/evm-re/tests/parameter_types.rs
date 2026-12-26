@@ -913,6 +913,8 @@ fn the_free_memory_pointer_can_be_stored_in_any_order() {
         // solc with --via-ir.
         &[PUSH1, 0x40, PUSH1, 0x80, DUP1 + 1, MSTORE, POP],
         &[PUSH1, 0x40, PUSH1, 0x80, SWAP1, MSTORE],
+        // A constant in front that marks a version.
+        &[PUSH1, 7, POP, PUSH1, 0x80, PUSH1, 0x40, MSTORE],
     ] {
         assert_eq!(program(head), "uint256", "{head:x?}");
     }
