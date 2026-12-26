@@ -18,7 +18,6 @@
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
-use crate::metadata::ContractMetadata;
 use crate::selector::word::Word;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -78,6 +77,8 @@ struct Evidence {
     narrow: bool,
     /// The bits of all constants that were not cleaned.
     literals: Word,
+    /// The bytes by which some word was shifted left. Shifting it back is a mask.
+    shifted: u8,
 }
 
 impl Evidence {
@@ -90,6 +91,7 @@ impl Evidence {
         full: false,
         narrow: false,
         literals: Word::ZERO,
+        shifted: 0,
     };
     const FULL: Self = Self {
         full: true,
@@ -118,22 +120,28 @@ impl Evidence {
             full: self.full || other.full,
             narrow: self.narrow || other.narrow,
             literals: Word::apply(0x17, self.literals, other.literals).unwrap_or(Word::ZERO),
+            shifted: if self.shifted == other.shifted {
+                self.shifted
+            } else {
+                0
+            },
         }
     }
 
     /// `None` if the evidence does not decide the type.
     fn type_name(self, compiler: Compiler) -> Option<String> {
         let encoder_cleans = compiler.encoder_cleans;
-        let is_cleaned = self.cleanup.is_some() && !self.early;
+        let early = self.early && !compiler.cleans_early;
+        let is_cleaned = self.cleanup.is_some() && !early;
         let is_uncleaned_element = self.copied && !compiler.cleans_elements;
         if self.mixed || (!is_cleaned && (self.checked || is_uncleaned_element)) {
             return None;
         }
         let full = || Some("uint256".to_string());
         let cleanup = match self.cleanup {
-            Some(_) if self.early && encoder_cleans => return full(),
+            Some(_) if early && encoder_cleans => return full(),
             // Solidity does not convert a `bool` to anything else.
-            Some(cleanup) if !self.early || cleanup == Cleanup::Bool => cleanup,
+            Some(cleanup) if !early || cleanup == Cleanup::Bool => cleanup,
             None if !self.narrow && (self.full || encoder_cleans) => return full(),
             _ => return None,
         };
@@ -379,6 +387,19 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
             let other = if a.word().is_some() { b } else { a };
             return other;
         }
+        (0x1b, _) if shifted_bytes(a).is_some() => Evidence {
+            shifted: shifted_bytes(a).unwrap_or(0),
+            ..Evidence::NARROW
+        },
+        // What is left of a word that was shifted by as much in the other direction before.
+        (0x1c | 0x1d, _) if shifted_bytes(a).is_some_and(|by| by == b.evidence().shifted) => {
+            let bits = 256 - 8 * u16::from(b.evidence().shifted);
+            Evidence::cleaned(if op == 0x1c {
+                Cleanup::Uint(bits)
+            } else {
+                Cleanup::Int(bits)
+            })
+        }
         // Moving a packed field to either end of the word leaves the other bits zero.
         (0x1b | 0x1c, _) if a.word().is_some_and(|by| by != Word::ZERO) => Evidence::NARROW,
         (0x04, _) if b.word().is_some_and(is_byte_shift) => Evidence::NARROW,
@@ -386,6 +407,12 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize) -> Value {
         (0x1a, _) => Evidence::NARROW,
         _ => Evidence::FULL,
     })
+}
+
+/// The distance of a shift by less than a word, if that is whole bytes.
+fn shifted_bytes(by: Value) -> Option<u8> {
+    let bits = by.word().and_then(small).filter(|by| by % 8 == 0)?;
+    (1..32).contains(&(bits / 8)).then_some((bits / 8) as u8)
 }
 
 /// `2**8`, `2**16`, ...: how compilers before Constantinople shift by whole bytes.
@@ -778,28 +805,42 @@ struct Compiler {
     /// solc 0.8.2 got an inliner, which can move a value into the block that encodes it, and then the
     /// optimizer drops a cleanup that changes nothing. So does the via-IR pipeline.
     encoder_cleans: bool,
+    /// Values are cleaned where they are loaded, so that this may be far from the code that encodes them.
+    cleans_early: bool,
     /// Elements of arrays are cleaned one by one, as ABI coder v2 does. It is the default since 0.8.0;
     /// v1 copies them as they are.
     cleans_elements: bool,
 }
 
 impl Compiler {
-    /// `None` if this is not solc. Others return words as they are, which says nothing about types.
+    /// `None` if this is neither solc nor Solar, which compiles Solidity too. Others return words as
+    /// they are, which says nothing about types.
     fn detect(analysis: &ContractAnalysis, program: &Program) -> Option<Self> {
         let metadata = analysis.metadata.as_ref();
         let name = metadata.and_then(|m| m.compiler.as_deref());
-        if name.is_some_and(|name| name != "solc")
-            || (name.is_none() && !program.sets_free_pointer())
-        {
-            return None;
+        match name {
+            // It cleans a value where it is loaded, elements too, and its encoder relies on that.
+            Some("solar") => {
+                return Some(Self {
+                    encoder_cleans: false,
+                    cleans_early: true,
+                    cleans_elements: true,
+                });
+            }
+            Some("solc") => {}
+            None if program.sets_free_pointer() => {}
+            _ => return None,
         }
-        let names_version = |m: &ContractMetadata| m.keys.iter().any(|key| key == "solc");
-        let version = match metadata {
-            Some(m) if names_version(m) => m.compiler_version.as_deref().and_then(version_number),
-            // Metadata without a version is older than 0.5.9.
-            _ => name.map(|_| ([0, 0, 0], true)),
-        };
+        let version = metadata.and_then(|m| {
+            if m.keys.iter().any(|key| key == "solc") {
+                return m.compiler_version.as_deref().and_then(version_number);
+            }
+            // solc before 0.5.9 names no version. With any other key, nobody knows who wrote this.
+            let is_old = |key: &String| matches!(key.as_str(), "bzzr0" | "experimental");
+            m.keys.iter().all(is_old).then_some(([0, 0, 0], true))
+        });
         Some(Self {
+            cleans_early: false,
             encoder_cleans: version.is_some_and(|(number, _)| number < [0, 8, 2]),
             cleans_elements: version.is_some_and(|version| version >= ([0, 8, 0], true)),
         })
