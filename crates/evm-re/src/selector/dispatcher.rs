@@ -62,6 +62,8 @@ const STEPS_PER_INSTRUCTION: usize = 128;
 const MAX_LATE_INSTRUCTIONS: usize = 10_000;
 /// Instructions evaluated per contract to run calls with a fixed selector.
 const MAX_CALL_INSTRUCTIONS: usize = 50_000;
+/// Instructions evaluated per contract to follow such calls on every way to the function they get to.
+const MAX_WAYS_INSTRUCTIONS: usize = 100_000;
 /// Work to follow all paths of a function: instructions evaluated, and the size of the state for each
 /// block entered. Every function is tried with the first limit before any is tried again with the next,
 /// so large functions cannot use up what the others need. Of 42,000 functions of verified contracts,
@@ -108,6 +110,8 @@ pub(super) struct Dispatcher {
     pub(super) source_blocks: BTreeSet<usize>,
     /// A call that matches no selector can do something other than revert.
     pub(super) accepts_unmatched_calls: bool,
+    /// Where a binary search splits the selectors in two: the lowest one on each upper side.
+    halves: BTreeSet<u32>,
 }
 
 /// One operation applied to the selector: `op(constant, x)` or `op(x, constant)`.
@@ -213,6 +217,29 @@ impl Predicate {
             _ => return None,
         };
         aligned.as_u128().and_then(|v| u32::try_from(v).ok())
+    }
+
+    /// The lowest selector on the upper side of this comparison, if it splits the selectors in two.
+    fn upper_side(&self) -> Option<u32> {
+        let Self::Selector {
+            hash,
+            op: op @ (0x10 | 0x11),
+            constant,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let (selector, is_exact) = match &**hash {
+            [] => (*constant, true),
+            [LEFT_ALIGN] => {
+                let selector = Word::apply(0x1c, SELECTOR_SHIFT, *constant)?;
+                (selector, left_align(selector) == *constant)
+            }
+            _ => return None,
+        };
+        let is_below = *op == 0x11 || !is_exact;
+        u32::try_from(selector.as_u128()? + u128::from(is_below)).ok()
     }
 
     /// Whether this holds for a call with `selector`, if that decides it.
@@ -1462,7 +1489,7 @@ pub(super) fn unmatched_calls(
     let unknown = (0x9e37_79b9u32..)
         .find(|s| !functions.contains(s) && !in_code.contains(s.to_be_bytes().as_slice()))?;
     let mut budget = MAX_CALL_INSTRUCTIONS;
-    let mut follow = |call| walker.follow_call(call, None, &mut budget);
+    let mut follow = |call| walker.follow_call(call, None, None, &mut budget);
     let data = follow(Call::Selector(unknown))?;
     let empty = follow(Call::Empty)?;
     let short = follow(Call::ZeroByte)?;
@@ -1527,6 +1554,10 @@ struct Behavior {
     accepts_value: bool,
     /// Where the first path to succeed in a new way left the blocks of the unmatched call.
     entry: Option<Entry>,
+    /// What any path has done that got to where it was told to stop, or that succeeded in another new way.
+    done: Effects,
+    /// One of these paths takes a call value.
+    takes_value: bool,
 }
 
 /// One path of a call.
@@ -1551,7 +1582,15 @@ impl Behavior {
         self.succeeds = true;
         self.accepts_value |= !path.machine.value_rejected;
         self.entry = path.entry.filter(|_| path.differs);
+        if self.entry.is_some() {
+            self.join(&path.machine);
+        }
         self.entry.is_some()
+    }
+
+    fn join(&mut self, machine: &Machine) {
+        self.done = self.done.or(machine.effects);
+        self.takes_value |= !machine.value_rejected;
     }
 }
 
@@ -1570,6 +1609,24 @@ impl Visits {
         let seen = self.0.entry(hasher.finish()).or_default();
         *seen = seen.saturating_add(1);
         *seen
+    }
+}
+
+/// What may have happened before each block, and the blocks where that is news.
+#[derive(Default)]
+struct Before {
+    known: BTreeMap<usize, Effects>,
+    work: Vec<usize>,
+}
+
+impl Before {
+    fn join(&mut self, pc: usize, effects: Effects) {
+        let known = self.known.get(&pc).copied();
+        let joined = known.unwrap_or_default().or(effects);
+        if known != Some(joined) {
+            self.known.insert(pc, joined);
+            self.work.push(pc);
+        }
     }
 }
 
@@ -1621,6 +1678,7 @@ impl Walker<'_> {
                 }
             }
             if blocks > MAX_BLOCK_VISITS {
+                self.stop_early(path);
                 return;
             }
             let (spent, limit) = if path.history.late {
@@ -1633,6 +1691,7 @@ impl Walker<'_> {
             while matches!(step, Step::Next) && path.insn < block.insn_end {
                 *spent += 1;
                 if *spent > limit {
+                    self.stop_early(path);
                     return;
                 }
                 let insn = &self.insns[path.insn];
@@ -1640,7 +1699,9 @@ impl Walker<'_> {
                 step = execute(self.code, &mut path.machine, insn);
                 path.insn += 1;
                 if let Some(Value::Condition(condition)) = path.machine.peek(0) {
-                    self.candidates.extend(condition.predicate.selector());
+                    let predicate = &condition.predicate;
+                    self.candidates.extend(predicate.selector());
+                    self.found.halves.extend(predicate.upper_side());
                 }
             }
             if memory != Rc::as_ptr(&path.machine.memory.contents) {
@@ -1659,6 +1720,68 @@ impl Walker<'_> {
         }
     }
 
+    /// The walk ends, although `path` and the queued ones do not. Each function that one of them may still
+    /// get to, by the edges in the code and the addresses that it writes, gets what happens on the way.
+    fn stop_early(&mut self, path: Path) {
+        let (insns, cfg) = (self.insns, self.cfg);
+        let entries: BTreeSet<usize> = self.found.entries.values().map(|e| e.pc).collect();
+        // A number on the stack can be anything. Compilers push a return address at the width of an address,
+        // and not for the jump right behind it.
+        let width = super::address_width(insns);
+        let returns: BTreeSet<usize> = (insns.windows(2))
+            .filter(|w| w[0].immediate.len() >= width && !matches!(w[1].opcode.byte, 0x56 | 0x57))
+            .filter_map(|w| Word::from_be_bytes(w[0].imm_as_word32()?).as_usize())
+            .chain(super::relative_addresses(insns))
+            .filter(|pc| cfg.valid_jumpdests.contains(pc))
+            .collect();
+        // Addresses that are on the stack somewhere, and what has happened at any jump that may take one.
+        let mut open = BTreeSet::new();
+        let mut returning: Option<Effects> = None;
+        let mut before = Before::default();
+        for path in [path].iter().chain(&self.queue).chain(&self.late) {
+            let words = path.machine.stack.iter().filter_map(Value::as_word);
+            open.extend(
+                (words.filter_map(|word| word.as_usize())).filter(|pc| returns.contains(pc)),
+            );
+            before.join(path.block_pc, path.machine.effects);
+            // Without a function, it may still succeed.
+            self.found.accepts_unmatched_calls |= path.machine.matched.is_none();
+        }
+        while let Some(pc) = before.work.pop() {
+            let Some(block) = cfg.blocks.get(&pc).filter(|_| !entries.contains(&pc)) else {
+                continue;
+            };
+            let mut machine = Machine::anywhere();
+            machine.effects = before.known[&pc];
+            for at in block.insn_start..block.insn_end {
+                machine.note_effects(insns, block, at);
+                execute_in_body(&mut machine, &insns[at]);
+            }
+            for edge in &block.edges {
+                before.join(edge.target_pc, machine.effects);
+            }
+            for written in super::written_in(insns, block).filter(|pc| returns.contains(pc)) {
+                if open.insert(written)
+                    && let Some(effects) = returning
+                {
+                    before.join(written, effects);
+                }
+            }
+            if block.has_dynamic_jump {
+                let joined = returning.unwrap_or_default().or(machine.effects);
+                if returning != Some(joined) {
+                    returning = Some(joined);
+                    open.iter().for_each(|pc| before.join(*pc, joined));
+                }
+            }
+        }
+        let before = before.known;
+        for entry in self.found.entries.values_mut() {
+            let assumed = before.get(&entry.pc).copied().unwrap_or_default();
+            entry.before = entry.before.or(assumed);
+        }
+    }
+
     /// Run a call with each constant that was compared with the selector but not matched by the
     /// compiler's dispatcher, and one with a selector that is not compared with anything.
     fn decide_candidates(&mut self) {
@@ -1666,11 +1789,13 @@ impl Walker<'_> {
             return;
         }
         let known = |s: &u32| self.found.entries.contains_key(&s.to_be_bytes());
+        let is_unmatched = |s: &u32| !known(s) && !self.candidates.contains(s);
         // Any selector will do. This one keeps clear of the values code tends to single out.
-        let unmatched = (0x9e37_79b9u32..).find(|s| !known(s) && !self.candidates.contains(s));
+        let Some(usual) = (0x9e37_79b9u32..).find(is_unmatched) else {
+            return;
+        };
         let mut budget = MAX_CALL_INSTRUCTIONS;
-        let Some(unmatched) =
-            unmatched.and_then(|s| self.follow_call(Call::Selector(s), None, &mut budget))
+        let Some(unmatched) = self.follow_call(Call::Selector(usual), None, None, &mut budget)
         else {
             return;
         };
@@ -1680,28 +1805,70 @@ impl Walker<'_> {
         // The walk also saw what the candidates do. It never misses a success, but may invent one.
         if self.found.accepts_unmatched_calls && !unmatched.succeeds {
             self.found.accepts_unmatched_calls = self
-                .follow_call(Call::Empty, None, &mut budget)
+                .follow_call(Call::Empty, None, None, &mut budget)
                 .is_none_or(|empty| empty.succeeds);
         }
-        for selector in candidates {
+        let mut decided = BTreeMap::new();
+        for &selector in &candidates {
             let call = Call::Selector(selector);
-            let Some(behavior) = self.follow_call(call, Some(&unmatched), &mut budget) else {
-                return;
+            let Some(behavior) = self.follow_call(call, Some(&unmatched), None, &mut budget) else {
+                break;
             };
-            if let Some(entry) = behavior.entry {
-                self.found.entries.insert(selector.to_be_bytes(), entry);
+            decided.insert(selector, behavior.entry);
+        }
+        // Compilers search for the selector in halves. A call that goes to the other half differs from the
+        // first comparison on, which says nothing about the candidate, so compare it with one that goes to
+        // the same half. This has a budget of its own. Where that ends, the answers above stay.
+        let half = |s: u32| self.found.halves.range(..=s).next_back().copied();
+        let mut budget = MAX_CALL_INSTRUCTIONS;
+        let mut by_half: BTreeMap<u32, Option<Behavior>> = BTreeMap::new();
+        for &selector in candidates.iter().filter(|&&s| half(s) != half(usual)) {
+            let start = half(selector).unwrap_or(0);
+            let baseline = by_half.entry(start).or_insert_with(|| {
+                let mut same = (start..=u32::MAX).take_while(|&s| half(s).unwrap_or(0) == start);
+                let same = Call::Selector(same.find(is_unmatched)?);
+                self.follow_call(same, None, None, &mut budget)
+            });
+            let Some(baseline) = baseline else {
+                continue;
+            };
+            let call = Call::Selector(selector);
+            let Some(behavior) = self.follow_call(call, Some(baseline), None, &mut budget) else {
+                break;
+            };
+            decided.insert(selector, behavior.entry);
+        }
+        // That was the shortest way to each function. What a call does on the others counts as well.
+        let mut budget = MAX_WAYS_INSTRUCTIONS;
+        for (selector, entry) in decided {
+            let Some(mut entry) = entry else {
+                continue;
+            };
+            let call = Call::Selector(selector);
+            let same_half = by_half.get(&half(selector).unwrap_or(0));
+            let baseline = same_half.and_then(Option::as_ref).unwrap_or(&unmatched);
+            let ways = self.follow_call(call, Some(baseline), Some(entry.pc), &mut budget);
+            if let Some(ways) = ways {
+                entry.before = ways.done;
+                entry.value_rejected = !ways.takes_value;
+            } else {
+                // A way that was not followed may write.
+                entry.before.writes = true;
             }
+            self.found.entries.insert(selector.to_be_bytes(), entry);
         }
     }
 
     /// Follow `call`, taking every branch that its first four bytes do not decide both ways.
     ///
     /// With a `baseline`, stop at the first path that succeeds after doing something the baseline
-    /// never does. Returns `None` when the budget runs out first.
+    /// never does, or follow all other paths up to the block `until`. Returns `None` when the budget runs
+    /// out first.
     fn follow_call(
         &self,
         call: Call,
         baseline: Option<&Behavior>,
+        until: Option<usize>,
         budget: &mut usize,
     ) -> Option<Behavior> {
         let mut behavior = Behavior::default();
@@ -1715,9 +1882,13 @@ impl Walker<'_> {
         let mut seen = [Visits::default(), Visits::default()];
         let mut visits: HashMap<usize, usize> = HashMap::new();
         while let Some(mut path) = paths.pop_front() {
+            if until == Some(path.pc) {
+                behavior.join(&path.machine);
+                continue;
+            }
             let Some(block) = self.cfg.blocks.get(&path.pc) else {
                 // Running off the end of the code is an implicit `STOP`.
-                if behavior.succeed(path.pc, &mut path, baseline) {
+                if behavior.succeed(path.pc, &mut path, baseline) && until.is_none() {
                     return Some(behavior);
                 }
                 continue;
@@ -1763,7 +1934,7 @@ impl Walker<'_> {
                             behavior.observe(insn.pc, &mut path, baseline);
                             continue;
                         }
-                        if behavior.succeed(insn.pc, &mut path, baseline) {
+                        if behavior.succeed(insn.pc, &mut path, baseline) && until.is_none() {
                             return Some(behavior);
                         }
                         next.clear();
@@ -1786,10 +1957,13 @@ impl Walker<'_> {
                                 .map(|pc| (pc, before || value_is_zero)),
                         ),
                         // Real code follows, it just cannot be named. A failed test is static.
-                        None if behavior.succeed(insn.pc, &mut path, baseline) => {
-                            return Some(behavior);
+                        None => {
+                            if behavior.succeed(insn.pc, &mut path, baseline) && until.is_none() {
+                                return Some(behavior);
+                            }
+                            // It may write and still get to `until`.
+                            behavior.done.writes = true;
                         }
-                        None => {}
                     }
                 }
             }
@@ -1956,8 +2130,9 @@ impl Walker<'_> {
                             && holds
                             && let Some(selector) = c.predicate.selector()
                         {
-                            // One selector gets here, and it is a candidate already. Zero is also
-                            // what a call without calldata reads; that call is followed later.
+                            // Only one selector gets here. Zero is also what a call without calldata
+                            // reads; that call is followed later.
+                            self.candidates.insert(selector);
                             self.found.accepts_unmatched_calls |= selector == 0;
                             continue;
                         }
@@ -1974,6 +2149,8 @@ impl Walker<'_> {
                 let Some(selector) = selector.filter(|&s| history.facts.admit(s)) else {
                     continue;
                 };
+                // A call without calldata may get here as well, see `decide_candidates`.
+                self.found.accepts_unmatched_calls |= selector == 0;
                 let selector = selector.to_be_bytes();
                 let Some(pc) = to.as_usize().filter(|pc| self.is_entry(*pc, taken)) else {
                     continue;
@@ -2040,6 +2217,7 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
         0x90..=0x9f => m.swap(usize::from(op - 0x8f)),
         0x50 => drop(m.pop()),
         0x5b => {}
+        0x58 => m.push(Value::constant(Word::new(insn.pc as u128))),
         0x01..=0x04 | 0x06 | 0x0a | 0x10 | 0x11 | 0x14 | 0x16..=0x18 | 0x1a..=0x1c => {
             let (a, b) = (m.pop(), m.pop());
             if let Some(fork) = table_index(op, &a, &b) {
@@ -2118,7 +2296,8 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
             for _ in 0..insn.opcode.inputs {
                 m.pop();
             }
-            for _ in 0..insn.opcode.outputs {
+            // `SWAPN` leaves more than are kept.
+            for _ in 0..usize::from(insn.opcode.outputs).min(MAX_STACK) {
                 m.push(Value::Unknown);
             }
             m.may_have_return_data |= matches!(op, 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa);
