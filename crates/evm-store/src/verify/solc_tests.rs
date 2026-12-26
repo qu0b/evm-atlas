@@ -686,6 +686,12 @@ fn a_directory_provides_the_compiler_for_each_version() {
         resolve_compiler(Path::new("solc"), "solc", "").unwrap(),
         Path::new("solc")
     );
+    // Compilers run in another directory, where a relative path would name another file.
+    let relative = Path::new("bin/solc");
+    assert_eq!(
+        resolve_compiler(relative, "solc", "").unwrap(),
+        std::env::current_dir().unwrap().join(relative)
+    );
     let _ = fs::remove_dir_all(&root);
 }
 

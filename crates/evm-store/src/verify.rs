@@ -1166,19 +1166,54 @@ mod tests {
         let report = verify_compiled_bytecode(&clone(0x11), &clone(0x22), &[]);
         assert_eq!(report.tier, None);
 
-        // Two EIP-1967 proxies that differ only after the forwarding code.
-        let proxy = |tail: &[u8]| {
+        // Two EIP-1967 proxies that differ only after the forwarding code. `start` is where it begins.
+        let eip1967 = "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+        let eip1822 = "c5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876cf622bcf7";
+        let proxy = |start: u8, slot: &str, tail: &[u8]| {
             let mut code = hex::decode("363d3d373d3d363d7f").unwrap();
-            let slot = "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
             code.extend_from_slice(&hex::decode(slot).unwrap());
-            code.extend_from_slice(
-                &hex::decode("545af43d6000803e6038573d6000fd5b3d6000f3").unwrap(),
-            );
+            code.extend_from_slice(&hex::decode("545af43d6000803e60").unwrap());
+            code.push(start + 0x38);
+            code.extend_from_slice(&hex::decode("573d6000fd5b3d6000f3").unwrap());
             code.extend_from_slice(tail);
             code
         };
-        let report = verify_compiled_bytecode(&proxy(&[]), &proxy(&[0x00]), &[]);
+        let target = proxy(0, eip1967, &[]);
+        let report = verify_compiled_bytecode(&target, &proxy(0, eip1967, &[0x00]), &[]);
         assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+
+        // The same code for the slot of another standard is another kind of proxy.
+        let other_kind = proxy(0, eip1822, &[]);
+        let kind = |code: &[u8]| evm_re::analyze_bytecode(code).0.proxy.kind;
+        assert_eq!(kind(&other_kind), evm_re::proxy::ProxyKind::Eip1822Uups);
+        let report = verify_compiled_bytecode(&target, &other_kind, &[]);
+        assert_eq!((report.accepted, report.tier), (false, None));
+
+        // A proxy with a function of its own, against one without any.
+        let mut with_function = hex::decode("5f3560e01c63aabbccdd14600057").unwrap();
+        let start = with_function.len() as u8;
+        with_function.extend(proxy(start, eip1967, &[0x5b, 0x00]));
+        with_function[12] = with_function.len() as u8 - 2;
+        assert_eq!(kind(&with_function), kind(&target));
+        let report = verify_compiled_bytecode(&target, &with_function, &[]);
+        assert_eq!((report.accepted, report.tier), (false, None));
+        assert!(report.reason.contains("insufficient"), "{}", report.reason);
+    }
+
+    #[test]
+    fn contracts_that_are_only_metadata_have_no_code_in_common() {
+        // `{"solc": <version>}` and its length.
+        let metadata = |patch: u8| {
+            let mut code = hex::decode("a164736f6c6343000800000a").unwrap();
+            code[9] = patch;
+            code
+        };
+        let (target, compiled) = (metadata(28), metadata(30));
+        assert!(executable_slice(&target).is_empty());
+        let report = verify_compiled_bytecode(&target, &compiled, &[]);
+        assert_eq!((report.accepted, report.tier), (false, None));
+        let report = verify_compiled_bytecode(&target, &target, &[]);
+        assert_eq!(report.tier, Some(VerificationTier::BytecodeExact));
     }
 
     #[test]
