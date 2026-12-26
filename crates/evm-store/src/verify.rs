@@ -342,7 +342,8 @@ fn is_permissive_name(text: &str) -> bool {
 fn contradicting_license(source: &str) -> Option<(&'static str, &str)> {
     let after = |mark: &'static str| {
         source.split(mark).skip(1).map(|rest| {
-            let line = rest.lines().next().unwrap_or_default();
+            // Not `lines()`: for the compilers, a line can also end with `\r` alone.
+            let line = rest.split(['\n', '\r']).next().unwrap_or_default();
             line.split("*/").next().unwrap_or_default()
         })
     };
@@ -1258,6 +1259,8 @@ mod tests {
             "contract A {}",
             "// SPDX-License-Identifier: MIT\ncontract A {}",
             "// SPDX-License-Identifier: MIT\r\ncontract A {}",
+            // For solc and Vyper, a line can also end with this character alone.
+            "// SPDX-License-Identifier: MIT\r\r/* pragma */\rcontract A {}",
             "/* SPDX-License-Identifier: Apache-2.0 */ contract A {}",
             "/*SPDX-License-Identifier:mit*/",
             "# SPDX-License-Identifier: Unlicense",
@@ -1303,6 +1306,15 @@ mod tests {
             (
                 "// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: NONE",
                 "NONE",
+            ),
+            (
+                "// SPDX-License-Identifier: MIT\r// SPDX-License-Identifier: GPL-3.0\rcontract A {}",
+                "GPL-3.0",
+            ),
+            // No compiler ends a line here.
+            (
+                "// SPDX-License-Identifier: MIT\u{2028}with an exception",
+                "MIT\u{2028}with an exception",
             ),
         ] {
             assert_eq!(refused(bad).as_deref(), Some(license), "{bad}");
