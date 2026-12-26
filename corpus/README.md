@@ -190,6 +190,7 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     whose body has a condition get up to 8 more rounds: the operands that the **original** code compares are
     traced, and the value on one side is written into the argument or slot where the other side came from, also
     one more and one less. Comparisons that nothing reached before are steered in turn.
+    A branch on a plain value, such as `require(isOpen)`, counts as a comparison with zero.
     A zero that is packed with other values is replaced where the code took it from. Code that several checks
     share, such as `isAdmin(a)` and `isAdmin(b)`, counts as a new place up to 4 times in a call.
     `conditional` counts the verdicts of these functions. Only made-up calls are steered, not traced ones.
