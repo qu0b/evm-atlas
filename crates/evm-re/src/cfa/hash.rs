@@ -7,7 +7,7 @@
 use std::hash::{BuildHasher, Hasher, RandomState};
 
 #[derive(Clone, Copy)]
-pub(super) struct Seeded {
+pub(crate) struct Seeded {
     start: u64,
     factor: u64,
 }
@@ -33,7 +33,7 @@ impl BuildHasher for Seeded {
     }
 }
 
-pub(super) struct Folded {
+pub(crate) struct Folded {
     state: u64,
     factor: u64,
 }

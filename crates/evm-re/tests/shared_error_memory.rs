@@ -1,43 +1,10 @@
 //! What the trace of errors keeps for later, and what it is told about each block, must not take much memory.
 
+mod peak;
+
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::analyze_symbolic;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
-struct Counting;
-
-thread_local! {
-    /// Bytes in use and their maximum. Per thread, because the tests of this file run in parallel.
-    static NOW: Cell<usize> = const { Cell::new(0) };
-    static PEAK: Cell<usize> = const { Cell::new(0) };
-}
-
-fn count(change: impl Fn(usize) -> usize) {
-    // The allocator also runs while a thread shuts down, when the counters are gone.
-    let _ = NOW.try_with(|now| {
-        now.set(change(now.get()));
-        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now.get())));
-    });
-}
-
-// SAFETY: every call goes to the system allocator unchanged. `realloc` uses these two by default.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count(|now| now + layout.size());
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, memory: *mut u8, layout: Layout) {
-        // A thread may free what another one allocated.
-        count(|now| now.saturating_sub(layout.size()));
-        unsafe { System.dealloc(memory, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
 
 /// Largest code of a deployed contract (EIP-170).
 const MAX_CODE_LEN: usize = 24_576;
@@ -78,10 +45,7 @@ fn peak_mib(code: &[u8]) -> usize {
     assert!(code.len() <= MAX_CODE_LEN);
     let insns = disassemble(code);
     let cfg = ControlFlowGraph::build(&insns);
-    let before = NOW.get();
-    PEAK.set(before);
-    drop(analyze_symbolic(&insns, &cfg));
-    (PEAK.get() - before) >> 20
+    peak::peak_mib(|| drop(analyze_symbolic(&insns, &cfg))).1
 }
 
 #[test]

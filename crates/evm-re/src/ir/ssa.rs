@@ -33,7 +33,7 @@ mod limits;
 mod memory;
 mod summary;
 
-use crate::cfa::{Word, fold_binary, fold_unary};
+use crate::cfa::{Seeded, Word, fold_binary, fold_unary};
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
 use copy_loops::Copying;
@@ -48,6 +48,9 @@ use summary::Summary;
 const MAX_BLOCKS: usize = 4_096;
 /// Instructions and stack items that are looked at. Hostile code can have long blocks and high stacks.
 const MAX_WORK: usize = 4_000_000;
+/// Values and effects that are made. A loop that leaves a word on the stack has a copy for each height of it, and
+/// `MAX_WORK` alone lets the copies of a long body fill gigabytes. Real functions need up to 65,000.
+const MAX_MADE: usize = 1 << 18;
 /// Calls that wait for each other and return to the same address. More of them mean that a function calls
 /// itself. A few do not, because solc keeps one copy of equal code behind different calls.
 const MAX_SAME_CALLS: usize = 8;
@@ -316,6 +319,8 @@ fn with_pointer(
         for pc in new {
             *doubted.entry(pc).or_default() += 1;
         }
+        // Only one result at a time is in memory.
+        functions.clear();
         functions = lift((round < MAX_ROUNDS).then_some(&doubted))?;
     }
     let functions = functions.into_iter();
@@ -361,14 +366,14 @@ fn find_calls(
     let mut callees: BTreeMap<Entry, Callee> = BTreeMap::new();
     let mut callers: BTreeMap<Entry, BTreeSet<Option<Entry>>> = BTreeMap::new();
     let mut waiting = vec![None];
-    let mut work = 0;
+    let (mut work, mut made) = (0, 0);
     while let Some(entry) = waiting.pop() {
         let Some(lifter) = lifters.get_mut(&entry) else {
             continue;
         };
-        lifter.work = work;
+        (lifter.work, lifter.values.made) = (work, made);
         let result = lifter.explore().and_then(|()| lifter.outcome());
-        work = lifter.work;
+        (work, made) = (lifter.work, lifter.values.made);
         let mut found = Vec::new();
         for callee in std::mem::take(&mut lifter.new_callees) {
             callers.entry(callee).or_default().insert(entry);
@@ -478,7 +483,9 @@ fn is_pure(op: u8) -> bool {
 /// Equal values have equal numbers, and operands have smaller ones than what uses them.
 struct Values {
     list: Vec<Value>,
-    ids: HashMap<Value, ValueId>,
+    /// See `MAX_MADE`. Effects are counted here as well, and what other functions of the same program have made.
+    made: usize,
+    ids: HashMap<Value, ValueId, Seeded>,
     selector: [u8; 4],
     /// Expressions with the same number as a `Value::Returned`, to tell where in memory something is.
     same: HashMap<ValueId, ValueId>,
@@ -503,7 +510,8 @@ impl Values {
     fn new(selector: [u8; 4], heap: usize) -> Self {
         Self {
             list: Vec::new(),
-            ids: HashMap::new(),
+            made: 0,
+            ids: HashMap::default(),
             selector,
             same: HashMap::new(),
             loads: HashMap::new(),
@@ -520,7 +528,8 @@ impl Values {
         if let Some(&id) = self.ids.get(&value) {
             return id;
         }
-        // `MAX_WORK` keeps this far below 2^32.
+        // `MAX_MADE` keeps this far below 2^32.
+        self.made += 1;
         let id = ValueId(self.list.len() as u32);
         if let Value::Op { op, args } = &value
             && (*op == 0x51 || args.iter().any(|arg| self.loaded.contains(arg)))
@@ -1033,6 +1042,7 @@ impl Lifter<'_> {
         }
         let before = [false, true].map(|side| self.successor(block, side));
         let (effects, exit) = self.run(block)?;
+        self.values.made += effects.len();
         let draft = &mut self.blocks[block];
         (draft.effects, draft.exit) = (effects, exit);
         draft.visits += 1;
@@ -1100,7 +1110,7 @@ impl Lifter<'_> {
 
     fn spend(&mut self, work: usize) -> Result<(), LiftError> {
         self.work += work;
-        if self.work > MAX_WORK {
+        if self.work > MAX_WORK || self.values.made > MAX_MADE {
             return Err(LiftError::TooLarge);
         }
         Ok(())
@@ -1550,8 +1560,12 @@ impl Lifter<'_> {
 impl Lifter<'_> {
     /// The reachable blocks, numbered in reverse postorder, in the values as well. `functions` has the
     /// numbers of all functions that are called.
-    fn finish(self, functions: &BTreeMap<Entry, usize>) -> Lifted {
+    fn finish(mut self, functions: &BTreeMap<Entry, usize>) -> Lifted {
         let order = self.reverse_postorder();
+        // They take most of the memory, so there should not be two of each.
+        self.values.ids = HashMap::default();
+        let effects = |draft: &mut Draft| std::mem::take(&mut draft.effects);
+        let mut effects: Vec<_> = self.blocks.iter_mut().map(effects).collect();
         // An internal function can start with a loop, whose parameters are the arguments at first.
         let start = &self.blocks[0];
         let starts_with_params = start.incoming.get(&START).is_some_and(|state| {
@@ -1606,7 +1620,7 @@ impl Lifter<'_> {
             };
             Block {
                 pc: draft.pc,
-                effects: draft.effects.clone(),
+                effects: std::mem::take(&mut effects[block]),
                 exit,
             }
         });
