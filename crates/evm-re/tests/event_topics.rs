@@ -175,7 +175,7 @@ fn addresses_inside_the_creation_code_do_not_move_the_start_of_the_data() {
     // `gap` follows a `STOP` and is no JUMPDEST. The code behind it is never mentioned, as if a
     // constructor had stored its address.
     let code = asm(&format!(
-        "@child 15 50 6080 @data 5f 39 6080 5f 5f f0 50 5f 54 56 gap= fe 5b {} 00
+        "@child 15 50 6080 @data 5f 39 6080 5f 5f f0 50 5f go: 56 gap= fe 5b {} 00
          fe data= 602f 56 fe child: @gap 5f 52 {} 00",
         log(1),
         log(2)
