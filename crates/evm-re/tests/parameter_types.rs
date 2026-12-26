@@ -23,6 +23,7 @@ const SLT: u8 = 0x12;
 const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
 const AND: u8 = 0x16;
+const OR: u8 = 0x17;
 const NOT: u8 = 0x19;
 const SHL: u8 = 0x1b;
 const SHR: u8 = 0x1c;
@@ -44,6 +45,7 @@ const PUSH1: u8 = 0x60;
 const PUSH2: u8 = 0x61;
 const PUSH4: u8 = 0x63;
 const PUSH20: u8 = 0x73;
+const PUSH32: u8 = 0x7f;
 const DUP1: u8 = 0x80;
 const SWAP1: u8 = 0x90;
 const REVERT: u8 = 0xfd;
@@ -105,6 +107,36 @@ const VYPER_VALUES: &[(&str, &str)] = &[
     ("unread(uint256,address)", "uint256 address"),
 ];
 
+const VYPER_LISTS: &[(&str, &str)] = &[
+    (
+        "lists(address[],uint256[],bool)",
+        "address[] uint256[] bool",
+    ),
+    ("pairs(bool[2][],uint256)", "(bool,bool)[] uint256"),
+    (
+        "item((uint256,address,bytes),uint256,address)",
+        "(uint256,address,bytes) uint256 address",
+    ),
+    ("tagged((bytes16,address,bytes))", "(bytes16,address,bytes)"),
+    ("texts(bytes,uint256)", "bytes uint256"),
+    ("text(bytes)", "bytes"),
+    ("limit(uint256,address)", "uint256 address"),
+    (
+        "narrow(uint8,bool,bytes4,uint96)",
+        "uint8 bool bytes4 uint96",
+    ),
+    // The inner lists are read through a different offset each, and none is read far enough.
+    ("nested(address[][],bool)", "?[] bool"),
+];
+/// Solidity has no `decimal`. A value of 168 bits with a sign is encoded like one.
+const VYPER_DECIMALS: &[(&str, &str)] = &[
+    (
+        "ratio(fixed168x10,uint256,fixed168x10[2])",
+        "int168 uint256 int168 int168",
+    ),
+    ("amount(uint256,int128)", "uint256 int128"),
+];
+
 /// The types of one function each. The selectors are given, because not every dispatcher is recognized.
 fn types_of(code: &[u8], selectors: &[String]) -> Vec<String> {
     types_with(analyze_bytecode(code).0, code, selectors)
@@ -135,8 +167,6 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("since(uint32[])", _) if minor < 8 => Some("?[]"),
         // The decoder has rejected other numbers, so the optimizer removes the check that only an enum has.
         ("choose(uint8,address)", _) if mode == "via-ir-optimized" => Some("? address"),
-        // An index into two elements, checked like an enum with two members.
-        ("index(uint256)", "VyperProbe") if minor >= 3 && compiler != "0.3.1" => Some("?"),
         _ => None,
     }
 }
@@ -155,6 +185,8 @@ fn compiled_functions_have_the_types_of_their_source() {
             "StructProbe" => SOLC_STRUCTS,
             "ArrayProbe" => SOLC_ARRAYS,
             "MemberProbe" => SOLC_MEMBERS,
+            "VyperListProbe" => VYPER_LISTS,
+            "DecimalProbe" => VYPER_DECIMALS,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -170,7 +202,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 70);
+    assert_eq!(rows, 85);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -746,6 +778,134 @@ fn a_copied_array_of_constant_size_is_not_cleaned() {
     assert_eq!(program(&[PUSH1, LIST], DIV), "uint256 uint256");
     // It is a parameter wherever it is copied to.
     assert_eq!(program(&[CALLER], ADD), "? ?");
+}
+
+/// Runs `body` as a function of a compiler that is not solc, from byte 16 of the program.
+fn vyper(body: &[u8]) -> String {
+    types(&dispatch(0, body))
+}
+
+/// `if (condition on the stack) revert`, where `body` begins at byte 16 of the program.
+fn reject_if_set(body: &mut Vec<u8>) {
+    let end = 16 + body.len() as u8 + 6;
+    body.extend([ISZERO, PUSH1, end, JUMPI, PUSH0, REVERT, JUMPDEST]);
+    assert_eq!(16 + body.len(), usize::from(end) + 1);
+}
+
+#[test]
+fn several_checks_can_decide_one_jump() {
+    // if ((a >> 160 | b >> 8) != 0) revert
+    let checks = |start: u8| {
+        let mut body = vec![PUSH1, 4, CALLDATALOAD, PUSH1, 160, SHR];
+        body.extend([PUSH1, 36, CALLDATALOAD, PUSH1, 8, SHR, OR]);
+        let end = start + 16 + body.len() as u8 + 6;
+        body.extend([ISZERO, PUSH1, end, JUMPI, PUSH0, REVERT, JUMPDEST]);
+        body
+    };
+    assert_eq!(vyper(&checks(0)), "address uint8");
+    // The same condition in the source of a contract from solc.
+    assert_eq!(types(&solc(&checks(5))), "? ?");
+    // Packed into one word instead.
+    let packed = [&checks(0)[..13], &KEEP].concat();
+    assert_eq!(vyper(&packed), "? ?");
+}
+
+#[test]
+fn a_condition_that_is_joined_with_itself_is_looked_at_once() {
+    let mut body = vec![PUSH1, 4, CALLDATALOAD, PUSH1, 160, SHR];
+    for _ in 0..90 {
+        body.extend([DUP1, OR]);
+    }
+    reject_if_set(&mut body);
+    let start = Instant::now();
+    assert_eq!(vyper(&body), "address");
+    assert!(cpu_time(start) < Duration::from_secs(1));
+}
+
+/// `if (value < limit) revert` with a sign, for the first parameter, which is then stored.
+fn signed_limit(limit: [u8; 32]) -> String {
+    let mut body = vec![PUSH32];
+    body.extend(limit);
+    body.extend([PUSH1, 4, CALLDATALOAD, SLT]);
+    reject_if_set(&mut body);
+    body.extend([&first_parameter()[..], &KEEP].concat());
+    vyper(&body)
+}
+
+#[test]
+fn only_the_limits_of_a_decimal_show_one() {
+    // -(2**127) * 10**10
+    let mut limit = [0xff; 32];
+    limit[11..].copy_from_slice(&[
+        0xfe, 0xd5, 0xfa, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    assert_eq!(signed_limit(limit), "int168");
+    limit[31] = 1;
+    assert_eq!(signed_limit(limit), "uint256");
+}
+
+/// Compares the length of the list that the first parameter points to with a number, and reads the word at a
+/// distance from the length if it is not equal.
+fn read_after(length: u8, distance: u8, body: &mut Vec<u8>) {
+    let end = 16 + body.len() as u8 + 20;
+    body.extend([PUSH1, 4, CALLDATALOAD, PUSH1, 4, ADD, CALLDATALOAD]);
+    body.extend([PUSH1, length, EQ, PUSH1, end, JUMPI]);
+    body.extend([
+        PUSH1,
+        4,
+        CALLDATALOAD,
+        PUSH1,
+        4 + distance,
+        ADD,
+        CALLDATALOAD,
+    ]);
+    // `if (word >> 160 != 0) revert` would take more bytes than the distance to `end`.
+    assert_eq!(16 + body.len(), usize::from(end));
+    body.push(JUMPDEST);
+}
+
+#[test]
+fn an_element_is_as_large_as_the_step_of_each_round() {
+    let list = |rounds: &[(u8, u8)]| {
+        let mut body = vec![];
+        for &(length, distance) in rounds {
+            read_after(length, distance, &mut body);
+        }
+        vyper(&body)
+    };
+    assert_eq!(list(&[(0, 32), (1, 64), (2, 96)]), "?[]");
+    assert_eq!(list(&[(0, 32), (1, 96), (2, 160)]), "(?,?)[]");
+    // Constant indexes: two are no loop, and neither is what skips a number or moves by different steps.
+    assert_eq!(list(&[(0, 32), (1, 96)]), "?");
+    assert_eq!(list(&[(0, 32), (2, 96), (4, 160)]), "?");
+    assert_eq!(list(&[(0, 32), (1, 64), (2, 160)]), "?");
+}
+
+#[test]
+fn a_loop_that_was_left_early_hides_parameters() {
+    // for (at = 4; at != end; at += 32) if (calldataload(at) >> 160 != 0) revert
+    let addresses = |count: usize| {
+        let [high, low] = (4 + 32 * count as u16).to_be_bytes();
+        let mut body = vec![PUSH1, 4, JUMPDEST, DUP1, CALLDATALOAD, PUSH1, 160, SHR];
+        reject_if_set(&mut body);
+        body.extend([
+            PUSH1, 32, ADD, DUP1, PUSH2, high, low, EQ, ISZERO, PUSH1, 18, JUMPI,
+        ]);
+        vyper(&body)
+    };
+    assert_eq!(addresses(3), ["address"; 3].join(" "));
+    assert_eq!(addresses(11), ["address"; 11].join(" "));
+    assert_eq!(addresses(20), "?");
+}
+
+#[test]
+fn a_number_below_a_limit_is_no_enum_of_vyper() {
+    // if (value >= 100) revert, and a checked address, so that parameters are known to be checked
+    let mut body = vec![PUSH1, 100, PUSH1, 4, CALLDATALOAD, LT, ISZERO];
+    reject_if_set(&mut body);
+    body.extend([PUSH1, 36, CALLDATALOAD, PUSH1, 160, SHR]);
+    reject_if_set(&mut body);
+    assert_eq!(vyper(&body), "uint256 address");
 }
 
 #[test]
