@@ -380,6 +380,40 @@ impl Writer {
         self.op(&[OR, SWAP1, SSTORE]);
     }
 
+    /// Writes several values at once, as solc does with a struct: `s = a & 0xffff | 2 << 16 | (b & 0xff) << 32`
+    fn struct_store(&mut self) {
+        if self.target() {
+            return self.op(&[POP]);
+        }
+        self.number(0);
+        let mut at = 0;
+        while at < 32 {
+            let bytes = self.size().min(32 - at);
+            match self.rng.below(5) {
+                // This member is zero.
+                0 => {}
+                1 | 2 => {
+                    let member = [interesting(&mut self.rng), mask(bytes)];
+                    let member = compute(AND, &member).unwrap();
+                    let shifted = compute(SHL, &[Word::from(8 * at as u64), member]);
+                    self.push(shifted.unwrap());
+                    self.op(&[OR]);
+                }
+                _ => {
+                    self.value(2);
+                    self.push(mask(bytes));
+                    self.op(&[AND]);
+                    if at > 0 {
+                        self.shift(at, true);
+                    }
+                    self.op(&[OR]);
+                }
+            }
+            at += bytes;
+        }
+        self.op(&[SWAP1, SSTORE]);
+    }
+
     /// Reads some bytes of a word, and does something with them that does not matter.
     fn use_part(&mut self) {
         self.location();
@@ -446,7 +480,7 @@ impl Writer {
     }
 
     fn statement(&mut self) {
-        match self.rng.below(12) {
+        match self.rng.below(14) {
             0..=3 => {
                 if self.target() {
                     let word = match self.rng.below(3) {
@@ -464,6 +498,7 @@ impl Writer {
             4..=6 => self.packed_store(),
             7..=9 => self.use_part(),
             10 => self.use_length(),
+            11 | 12 => self.struct_store(),
             _ => self.check(),
         }
     }
@@ -982,6 +1017,29 @@ fn contradictions_are_not_declared() {
         let expected = format!("{expected} internal slot_0");
         assert_eq!(lines(&body), [expected], "{body}");
     }
+
+    // `if (uint8(s >> 32) != 0) {}`, and `s = uint16(argument) | literal << 32`. If other bytes of `s` are kept,
+    // the zeros in between can also be the high bytes of a `uint32`.
+    let truth = "5f5460201c60ff166022575b";
+    let kept = "5f546bffffffffffffffffffffffff1960401b1617";
+    for (literal, flag) in [("01", "bool"), ("02", "uint8")] {
+        for (others, number) in [("", "uint16"), (kept, "uint32")] {
+            let body = format!("{truth}60043561ffff1664{literal}0000000017{others}5f55");
+            let expected = [
+                format!("{number} internal slot_0"),
+                format!("{flag} internal slot_0_byte_4"),
+            ];
+            assert_eq!(lines(&body), expected, "{body}");
+        }
+    }
+    // The literal right behind it is another variable, also if nothing reads the two: `s = s & ~0xffffff |
+    // uint16(argument) | 2 << 16`. A word that nothing else is known of stays one.
+    let stored = "60043561ffff166202000017";
+    assert_eq!(
+        lines(&format!("{stored}62ffffff195f5416175f55")),
+        ["uint16 internal slot_0", "uint8 internal slot_0_byte_2",]
+    );
+    assert_eq!(lines(&format!("{stored}5f55")), ["uint256 internal slot_0"]);
 
     // A read of byte 16, and `caller`, which reaches into it, or `uint16(timestamp)`, which does not.
     let read = "5f5460801c60ff16608052";

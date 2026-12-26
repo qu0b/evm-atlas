@@ -308,9 +308,12 @@ struct Evidence {
     low_bit: bool,
     /// The length of a short text was taken from the lowest byte.
     short_length: bool,
-    /// The bits that are set in any of the literals that were written, from the lowest byte to the highest.
+    /// The bits that are set in any of the literal bytes that were written, from the lowest byte to the highest.
     literal_bits: [u8; 32],
-    /// One of them is neither a short text nor the length of a long one.
+    /// Literal bytes other than zero that were written next to something else. Each belongs to a variable, while
+    /// a word that is one literal can also be all members of a struct of which nothing else is known.
+    is_placed: [bool; 32],
+    /// A word that was written is neither a short text nor the length of a long one.
     no_text: bool,
     /// Bytes of one value that were written to this very word, not to one of several, while those behind them
     /// were cleared: a variable, or the lower bytes of one.
@@ -335,13 +338,20 @@ impl Evidence {
         self.written_whole |= other.written_whole;
         self.low_bit |= other.low_bit;
         self.short_length |= other.short_length;
-        self.add_literal(&other.literal_bits);
+        for (known, bits) in self.literal_bits.iter_mut().zip(other.literal_bits) {
+            *known |= bits;
+        }
+        for (known, is_placed) in self.is_placed.iter_mut().zip(other.is_placed) {
+            *known |= is_placed;
+        }
         self.no_text |= other.no_text;
     }
 
-    fn add_literal(&mut self, bits: &[u8; 32]) {
-        for (known, bits) in self.literal_bits.iter_mut().zip(bits) {
-            *known |= bits;
+    fn add_literals(&mut self, bytes: &Bytes) {
+        for (known, byte) in self.literal_bits.iter_mut().zip(bytes) {
+            if let Byte::Literal(bits) = byte {
+                *known |= bits;
+            }
         }
     }
 
@@ -442,6 +452,19 @@ impl Evidence {
         }
         if chosen.is_empty() {
             return whole;
+        }
+        let mut at = 0;
+        while at < 32 {
+            let is_left = |&at: &u8| self.is_placed[usize::from(at)] && !overlaps(&chosen, (at, 1));
+            let size = (at..32).take_while(is_left).count() as u8;
+            if size > 0 {
+                let traits = Traits {
+                    truth: self.literal_bits[usize::from(at)] == 1,
+                    ..Traits::default()
+                };
+                chosen.insert((at, size), traits);
+            }
+            at += size.max(1);
         }
         for (&(at, size), traits) in &mut chosen {
             traits.number |= size == 1 && self.literal_bits[usize::from(at)] > 1;
@@ -594,8 +617,7 @@ impl Terms {
     }
 
     fn constant(&mut self, word: Word) -> Term {
-        let bytes = word.to_be_bytes();
-        self.term(std::array::from_fn(|i| Byte::Literal(bytes[31 - i])))
+        self.term(literal_bytes(word))
     }
 
     fn word(&self, term: Term) -> Option<Word> {
@@ -1090,6 +1112,20 @@ impl Terms {
             }
         }
         let new_runs = runs(&new);
+        let literals = self.literals(value);
+        let evidence = self.evidence(location);
+        evidence.no_text |= !is_text(&bytes);
+        evidence.add_literals(&new);
+        for literal in literals {
+            let literal = literal_bytes(literal);
+            evidence.no_text |= !is_text(&literal);
+            evidence.add_literals(&literal);
+        }
+        if kept.contains(&true) || !new_runs.is_empty() {
+            for (is_placed, byte) in evidence.is_placed.iter_mut().zip(&new) {
+                *is_placed |= matches!(byte, Byte::Literal(1..));
+            }
+        }
         if !kept.contains(&true) && new_runs.len() < 2 {
             // The whole word. Zero clears a struct at once, and other literals can also be all
             // members of one.
@@ -1107,24 +1143,16 @@ impl Terms {
             } else if is_known && !self.keeps_part_of(value, location) {
                 self.evidence(location).written_whole = true;
             }
-            for literal in self.literals(value) {
-                let mut bits = literal.to_be_bytes();
-                bits.reverse();
-                let evidence = self.evidence(location);
-                evidence.add_literal(&bits);
-                evidence.no_text |= !is_text(literal);
-            }
             if let [run] = new_runs.as_slice()
                 && run.len < 32
             {
                 let traits = self.written_traits(run);
                 let is_exact = self.is_one_value(run, location);
-                let is_number = new.iter().all(|byte| !matches!(byte, Byte::Literal(1..)));
                 let evidence = self.evidence(location);
                 if run.at == 0 {
                     (evidence.widened.entry((0, run.len)).or_default()).merge(traits);
                 }
-                if is_exact && is_number {
+                if is_exact {
                     (evidence.parts.entry((run.at, run.len)).or_default()).merge(traits);
                 }
             }
@@ -1166,13 +1194,7 @@ impl Terms {
                 number: !is_one && literals[0] != ZERO,
                 ..Traits::default()
             };
-            let bits = std::array::from_fn(|i| match bytes[i] {
-                Byte::Literal(byte) if (start..end).contains(&(i as u8)) => byte,
-                _ => 0,
-            });
-            let evidence = self.evidence(location);
-            evidence.add_literal(&bits);
-            let vague = &mut evidence.vague;
+            let vague = &mut self.evidence(location).vague;
             vague.entry((start, end - start)).or_default().merge(traits);
             return;
         }
@@ -1184,9 +1206,12 @@ impl Terms {
             let places = if run.at + run.len == next {
                 &mut evidence.written
             } else {
-                // Zeros above it are its own high bytes, or another variable that is cleared.
-                let wide = (evidence.vague.entry((run.at, next - run.at))).or_default();
-                wide.merge(traits);
+                // Zeros above it are its own high bytes, or another variable that is cleared. Behind them comes
+                // another variable in any case.
+                let zeros =
+                    (run.at + run.len..next).take_while(|&at| bytes[usize::from(at)] == ZERO);
+                let wide = run.len + zeros.count() as u8;
+                (evidence.vague.entry((run.at, wide)).or_default()).merge(traits);
                 if is_exact {
                     (evidence.parts.entry((run.at, run.len)).or_default()).merge(traits);
                 }
@@ -1892,11 +1917,19 @@ impl Terms {
     }
 }
 
-/// Whether solc could store this in the slot of a `string`: a short text and `2 * length`, or `2 * length + 1`.
-fn is_text(word: Word) -> bool {
+fn literal_bytes(word: Word) -> Bytes {
     let bytes = word.to_be_bytes();
-    let len = usize::from(bytes[31]);
-    len % 2 == 1 || len < 64 && bytes[len / 2..31].iter().all(|&byte| byte == 0)
+    std::array::from_fn(|i| Byte::Literal(bytes[31 - i]))
+}
+
+/// Whether solc could store this in the slot of a `string`: a short text and `2 * length`, or `2 * length + 1`.
+fn is_text(bytes: &Bytes) -> bool {
+    let Byte::Literal(len) = bytes[0] else {
+        return true;
+    };
+    let unused = 32 - usize::from(len / 2).min(31);
+    let is_zero = |byte: &Byte| !matches!(byte, Byte::Literal(1..));
+    len % 2 == 1 || len < 64 && bytes[1..unused].iter().all(is_zero)
 }
 
 /// The size of the unsigned type with this largest value, 0 for `bool`.
