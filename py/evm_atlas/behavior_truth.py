@@ -984,6 +984,12 @@ def evaluate_behavior(
             else:
                 count(codehash, not_chosen=1)
     progress(f"{sum(len(seen) for *_, seen in pending)} calls to functions with a body")
+    if not pending and totals[None]["empty"]:
+        # Nothing would be wrong in the report, as nothing was compared.
+        raise ValueError(
+            f"none of {totals[None]['empty']} functions has a body; the engine may not write any, "
+            "or its `emit` does not pass the code on"
+        )
 
     def run(
         job: tuple[str, str, Body, list[Execution]],

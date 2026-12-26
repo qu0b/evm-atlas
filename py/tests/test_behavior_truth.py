@@ -564,6 +564,25 @@ def test_a_function_is_judged_by_the_calls_that_fit(tmp_path, monkeypatch, sent,
     assert report["misfits"] == [{"codehash": keccak_hex(b"\x01" + SOLC), "selector": SEL}]
 
 
+@pytest.mark.parametrize("statements", [0, 1])
+def test_an_engine_without_any_body_gets_no_score(tmp_path, monkeypatch, statements):
+    # Its report would say that nothing is wrong.
+    monkeypatch.setattr(behavior_truth, "_BYZANTIUM", 0)
+    calls = [frame(data=SEL), frame(data=OTHER)]
+    db = catalog(tmp_path / "active.db", [(A, b"\x01" + SOLC, 5)])
+    ast = tree(function("f", SEL), function("g", OTHER, statements))
+    compiled = Compiled(None, abi=[], runtime=b"\xaa", ast=ast)
+    monkeypatch.setattr(behavior_truth, "emit", lambda *_: "source")
+    monkeypatch.setattr(behavior_truth, "compile_skeleton", lambda *_: compiled)
+    node = Node({5: calls}, dict.fromkeys(("0x01" + SOLC.hex(), "0xaa"), {OTHER: result(ONE)}))
+    if statements:
+        report = evaluate_behavior(db, tmp_path, node, no_sigs=True)
+        assert (report["empty"], report["wrong"]) == (1, 0)
+    else:
+        with pytest.raises(ValueError, match="none of 2 functions has a body"):
+            evaluate_behavior(db, tmp_path, node, no_sigs=True)
+
+
 @pytest.mark.parametrize(
     "engine, outcome", [("time.sleep(60)", "EmitTimeout"), ("raise SystemExit(1)", "EmitFailed")]
 )
