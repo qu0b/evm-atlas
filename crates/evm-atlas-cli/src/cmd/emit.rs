@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["address", "codehash"])]
     pub bytecode: Option<String>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "codehash")]
     pub address: Option<String>,
     #[arg(long)]
     pub codehash: Option<String>,

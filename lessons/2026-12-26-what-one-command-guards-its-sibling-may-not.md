@@ -5,7 +5,7 @@
   before: a mutant can only change a rule that exists.
 - Scope: `progress show --db`, `progress rollup`, `dataset promote`; then `verify-submission` next to
   `promote`, and `ingest-jsonl` next to `fetch` and to the reader of segments
-- Yield, nine faults:
+- Yield, ten faults:
   - `stats` reads all its numbers from one snapshot of the catalog, `progress show --db` did not. It
     reads one table after the other, so next to an `ingest-jsonl` it reported states that the catalog
     never had: 6 contracts and 4 addresses, where every address had been added with a contract of its
@@ -33,6 +33,8 @@
     plain text to it, exit code 0, and nothing could read the file. It refuses the name now.
   - Exports write whole files. `--record-out` appends, and behind a last line without an end it
     made one invalid line of two valid records.
+  - `verify-submission` refuses `--bytecode` together with `--address`. `emit` and `disasm` ignored
+    the address, so the output looked as if it was about the contract there. They refuse it now.
 - Still open, a decision for the owner: such a record without a compiler counts in `progress rollup`,
   as the document and a test on `main` say. `promote` does not count it.
 - A report that cannot be read is written again. Unlike a manifest, it says nothing that the segments

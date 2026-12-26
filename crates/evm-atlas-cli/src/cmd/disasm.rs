@@ -8,8 +8,9 @@ use std::path::PathBuf;
 #[derive(clap::Args)]
 pub struct Args {
     /// Hex bytecode string (0x...), @path/to/file.hex, or - for stdin
+    #[arg(conflicts_with_all = ["address", "codehash"])]
     pub bytecode: Option<String>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "codehash")]
     pub address: Option<String>,
     #[arg(long)]
     pub codehash: Option<String>,

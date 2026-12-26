@@ -161,3 +161,27 @@ fn a_submission_is_verified_without_a_readable_analysis() {
         assert!(report.contains("verify-submission: ACCEPTED"), "{report}");
     }
 }
+
+/// Printing one of them would look like the answer for the other.
+#[test]
+fn a_command_about_one_contract_refuses_a_second_one() {
+    let catalog = Catalog::new("two");
+    let hash = keccak256_hex(&catalog.code);
+    let (address, codehash) = (["--address", ADDRESS], ["--codehash", &hash]);
+    for code in [&["emit", "--bytecode", "0x00"][..], &["disasm", "0x00"]] {
+        let command = &code[..1];
+        for args in [
+            [code, &address].concat(),
+            [code, &codehash].concat(),
+            [command, &address, &codehash].concat(),
+        ] {
+            let out = evm_atlas(&args, &catalog.db()).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{args:?}");
+            assert!(out.stdout.is_empty(), "{args:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("cannot be used with"), "{stderr}");
+        }
+        // The path of a catalog alone names no contract.
+        stdout(&mut evm_atlas(code, &catalog.db()));
+    }
+}
