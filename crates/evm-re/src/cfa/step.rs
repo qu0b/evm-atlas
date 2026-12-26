@@ -1,7 +1,7 @@
 use super::bounds::{BlockTest, Comparison};
 use super::domain::{
-    AbsState, AbsVal, HashOrder, HashedRange, Layout, MAX_STACK, OrderEvidence, ResolvedLogTopic,
-    StorageAccess, is_likely_bitmask,
+    AbsState, AbsVal, HashOrder, HashedRange, Layout, MAX_STACK, OrderEvidence, Position, Region,
+    ResolvedLogTopic, StorageAccess, is_likely_bitmask,
 };
 use super::hash_end::{Hashed, hash_ends};
 use super::values::{ValueId, Values, return_pcs};
@@ -294,15 +294,16 @@ pub(super) fn step_insn(
             state.stack.push(values.id(result));
         }
         0x01..=0x04 | 0x06 | 0x0a | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => {
-            let a = values.get(state.pop());
-            let c = values.get(state.pop());
+            let operands = [state.pop(), state.pop()];
+            let [a, c] = operands.map(|v| values.get(v));
             if matches!(b, 0x10 | 0x11) {
                 exit.compared = Some(Comparison {
                     pc: insn.pc,
                     operands: [a, c],
                 });
             }
-            state.stack.push(values.id(fold(b, a, c)));
+            let result = fold_hashes(b, operands, values).unwrap_or_else(|| fold(b, a, c));
+            state.stack.push(values.id(result));
         }
         0x35 => {
             let at = values.get(state.pop()).as_u64();
@@ -348,13 +349,23 @@ pub(super) fn step_insn(
                 end: known.and_then(|known| known.end),
                 is_literal: &|| program.has_literal_operands(insn.pc),
             };
-            let constant = state.hash_of_string(&hashed, values);
-            let address = constant.or_else(|| {
-                let order = program.hash_order;
-                let region = state.hash_region(&hashed, order, values, is_namespaced);
-                region.map(AbsVal::Region)
+            let constant = state.hash_of_constants(&hashed, values);
+            let constant = constant.map_or(ValueId::TOP, |hash| values.id(hash));
+            // Whole words are slots and keys.
+            let is_string =
+                !constant.is_unknown() && hashed.len.as_u64().is_some_and(|n| n % 0x20 != 0);
+            let region = if is_string {
+                None
+            } else {
+                state.hash_region(&hashed, program.hash_order, values, is_namespaced)
+            };
+            let address = region.map_or(constant, |region| {
+                values.id(AbsVal::Region(Region {
+                    position: Position::Start(constant),
+                    ..region
+                }))
             });
-            state.stack.push(values.id(address.unwrap_or(AbsVal::Top)));
+            state.stack.push(address);
         }
         0x54 | 0x55 => {
             let slot = values.get(state.pop());
@@ -442,6 +453,25 @@ fn fold_words(op: u8, a: &Word, b: &Word) -> Option<Word> {
     if is_slow { None } else { fold_binary(op, a, b) }
 }
 
+/// Whether this is a small negative number. solc subtracts a constant by adding one.
+fn is_negative(value: AbsVal) -> bool {
+    value.as_word32().is_some_and(|word| word[..8] == [0xff; 8])
+}
+
+/// What a formula computes from the hash of constants, such as the slot of a struct with a namespace. A sum is the
+/// address of an element or a member, and so stays one.
+fn fold_hashes(op: u8, operands: [ValueId; 2], values: &Values) -> Option<AbsVal> {
+    let is_hash = |&v: &ValueId| matches!(values.get(v), AbsVal::Region(_));
+    if !operands.iter().any(is_hash) {
+        return None;
+    }
+    let [a, c] = operands.map(|v| values.number(v));
+    if op == 0x01 && !is_negative(a) && !is_negative(c) {
+        return None;
+    }
+    a.as_word32().and(c.as_word32()).map(|_| fold(op, a, c))
+}
+
 /// Result of a two-operand opcode. `a` is the top of the stack and `c` the second item.
 fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
     match (&a, &c) {
@@ -468,7 +498,14 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
             AbsVal::Top
         }
         // A struct member or array element stays within its variable.
-        (AbsVal::Region(r), _) | (_, AbsVal::Region(r)) if op == 0x01 => AbsVal::Region(*r),
+        (AbsVal::Region(r), other) | (other, AbsVal::Region(r)) if op == 0x01 => {
+            // In front of the variable. `a[index - 1]` adds the index first.
+            if is_negative(*other) && matches!(r.position, Position::Start(_)) {
+                return AbsVal::Top;
+            }
+            let position = Position::Anywhere;
+            AbsVal::Region(Region { position, ..*r })
+        }
         (AbsVal::Const(x), AbsVal::Const(y)) => {
             fold_words(op, x, y).map_or(AbsVal::Top, AbsVal::Const)
         }
