@@ -1369,12 +1369,15 @@ pub(super) fn logged_topics(block: &[Instruction]) -> Vec<(&Instruction, [u8; 32
 }
 
 /// Where in the code each `CODECOPY` of a block reads, or `None` if the block does not determine it.
-/// A copy of zero bytes reads nothing.
-pub(super) fn copied_code(block: &[Instruction]) -> Vec<Option<usize>> {
+/// A copy of zero bytes reads nothing. The first number is the address of the instruction.
+pub(super) fn copied_code(block: &[Instruction]) -> Vec<(usize, Option<usize>)> {
     // Operands: destination, source, size. Reading past any possible code yields zeros.
     (operands(block, 0x39..=0x39, [1, 2]).into_iter())
         .filter(|(_, [_, size])| *size != Some(Word::ZERO))
-        .map(|(_, [source, _])| source.map(|word| word.as_usize().unwrap_or(usize::MAX)))
+        .map(|(insn, [source, _])| {
+            let source = source.map(|word| word.as_usize().unwrap_or(usize::MAX));
+            (insn.pc, source)
+        })
         .collect()
 }
 
