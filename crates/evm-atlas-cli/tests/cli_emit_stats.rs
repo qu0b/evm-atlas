@@ -159,7 +159,7 @@ fn emit_bytecode_stdout_and_out_file() {
     let dir = TempDir::new("emit-out");
     let stdout_run = run_in(
         dir.path(),
-        &["emit", "--bytecode", SAMPLE_BYTECODE_HEX],
+        &["emit", "--bytecode", SAMPLE_BYTECODE_HEX, "--no-sigs"],
         &[],
     );
     assert_success(&stdout_run, "emit --bytecode stdout");
@@ -182,7 +182,14 @@ fn emit_bytecode_stdout_and_out_file() {
     let out_path = dir.path().join(out_rel);
     let out_run = run_in(
         dir.path(),
-        &["emit", "--bytecode", SAMPLE_BYTECODE_HEX, "--out", out_rel],
+        &[
+            "emit",
+            "--bytecode",
+            SAMPLE_BYTECODE_HEX,
+            "--no-sigs",
+            "--out",
+            out_rel,
+        ],
         &[],
     );
     assert_success(&out_run, "emit --bytecode --out");
@@ -375,6 +382,12 @@ fn emit_no_sigs_and_sigs_db_fallback() {
     );
     assert_success(&baseline_run, "emit baseline");
     let baseline = stdout_str(&baseline_run);
+    assert!(baseline_run.stderr.is_empty());
+    // The names of common interfaces do not need a database.
+    assert!(baseline.contains("function totalSupply() external view"));
+    assert!(baseline.contains("event Transfer(address"), "{baseline}");
+    assert!(!baseline.contains("unresolved_"), "{baseline}");
+    assert!(!baseline.contains("UnknownEvent_"), "{baseline}");
 
     let corrupt = dir.path().join("corrupt.redb");
     std::fs::write(&corrupt, b"not a redb database").expect("write corrupt file");
@@ -382,7 +395,7 @@ fn emit_no_sigs_and_sigs_db_fallback() {
     let missing = dir.path().join("missing.redb");
     let missing_arg = missing.to_str().expect("utf-8 missing path");
 
-    // A missing or unreadable signature DB degrades to unsigned output with a warning.
+    // A missing or unreadable signature DB degrades to the output without one, with a warning.
     let missing_run = run_in(
         dir.path(),
         &[
@@ -431,7 +444,16 @@ fn emit_no_sigs_and_sigs_db_fallback() {
     assert_eq!(stdout_str(&env_missing_run), baseline);
     assert_sigs_warning(&env_missing_run);
 
-    // --no-sigs ignores both --sigs-db and EVM_ATLAS_SIGS_DB.
+    // --no-sigs ignores both --sigs-db and EVM_ATLAS_SIGS_DB, and names nothing.
+    let unnamed_run = run_in(
+        dir.path(),
+        &["emit", "--bytecode", SAMPLE_BYTECODE_HEX, "--no-sigs"],
+        &[],
+    );
+    assert_success(&unnamed_run, "emit --no-sigs");
+    let unnamed = stdout_str(&unnamed_run);
+    assert!(unnamed.contains("function unresolved_18160ddd() external view"));
+    assert!(unnamed.contains("UnknownEvent_ddf252ad"), "{unnamed}");
     let no_sigs_run = run_in(
         dir.path(),
         &[
@@ -445,7 +467,7 @@ fn emit_no_sigs_and_sigs_db_fallback() {
         &[("EVM_ATLAS_SIGS_DB", corrupt_arg)],
     );
     assert_success(&no_sigs_run, "emit --no-sigs with env and flag");
-    assert_eq!(stdout_str(&no_sigs_run), baseline);
+    assert_eq!(stdout_str(&no_sigs_run), unnamed);
     assert!(
         no_sigs_run.stderr.is_empty(),
         "unexpected stderr: {}",
