@@ -12,7 +12,11 @@ const MATRIX: &str = include_str!("fixtures/storage_types/matrix.txt");
 
 /// Contract, compiler, and runtime.
 fn rows() -> Vec<(&'static str, &'static str, Vec<u8>)> {
-    (MATRIX.lines().filter(|line| !line.starts_with('#')))
+    parse(MATRIX)
+}
+
+fn parse(matrix: &'static str) -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    (matrix.lines().filter(|line| !line.starts_with('#')))
         .map(|line| {
             let fields: Vec<&str> = line.split('|').collect();
             let [contract, compiler, runtime] = fields[..] else {
@@ -501,6 +505,180 @@ fn packed_elements_are_cleared_before_they_are_set() {
         storage(&format!("5f54 50 {element} {slot} 54 17 {slot} 55")),
         "uint256[] internal slot_0;"
     );
+}
+
+/// `storage`, for code that Solar built.
+fn storage_of_solar(body: &str) -> String {
+    let metadata = format!(
+        "fe a2 646970667358221220 {} 65736f6c617243000301 0034",
+        "11".repeat(32)
+    );
+    let code = asm(&format!(
+        "6080 6040 52 5f35 60e0 1c 63aabbccdd 14 @f 57 5f5ffd f: {body} 00 {metadata}"
+    ));
+    let name = analyze_bytecode(&code).0.metadata.and_then(|m| m.compiler);
+    assert_eq!(name.as_deref(), Some("solar"));
+    declared(&code).join(" ")
+}
+
+const ALONE: &[&str] = &[
+    "address internal slot_0;",
+    "uint256 internal slot_1;",
+    "bool internal slot_2;",
+    "uint256 internal slot_3;",
+    "uint8 internal slot_4;",
+    "uint256 internal slot_5;",
+    "uint64 internal slot_6;",
+    "uint256 internal slot_7;",
+    "mapping(address => bool) internal mapping_slot_8;",
+    "mapping(uint256 => address) internal mapping_slot_9;",
+    "mapping(address => mapping(address => uint256)) internal mapping_slot_a;",
+    "mapping(uint8 => uint64) internal mapping_slot_b;",
+];
+
+#[test]
+fn variables_that_are_alone_in_their_slot_are_narrow_for_solar_too() {
+    let rows = parse(include_str!("fixtures/storage_types/alone.txt"));
+    assert_eq!(rows.len(), 7);
+    for (contract, compiler, code) in rows {
+        let mut expected = if contract == "Alone" {
+            ALONE
+        } else {
+            LOOKALIKES
+        }
+        .to_vec();
+        if contract == "Lookalikes" {
+            // A number that only ever holds an address, and is only read as one.
+            expected[2] = "address internal slot_2;";
+            // Solar computes the addresses of its elements in a way that is not recognized.
+            expected.retain(|line| !line.starts_with("uint256[3]"));
+        }
+        // Which slots are found is not the question here, but what is said about them.
+        let found = declared(&code);
+        let is_right = |line: &&String| expected.contains(&line.as_str());
+        let right = found.iter().filter(is_right).count();
+        let least = if compiler.starts_with("solar") {
+            expected.len()
+        } else {
+            10
+        };
+        assert!(right >= least, "{contract} {compiler} {found:?}");
+        let wrong = found.iter().filter(|line| {
+            let name = line.split(' ').next_back().unwrap_or_default();
+            !is_right(line) && expected.iter().any(|line| line.ends_with(name))
+        });
+        assert_eq!(wrong.count(), 0, "{contract} {compiler} {found:?}");
+    }
+}
+
+/// The same code means different things: solc always keeps the other bytes of a slot.
+#[test]
+fn a_write_that_clears_the_slot_is_a_wide_one_for_solc_only() {
+    let write = |mask: &str| format!("6004 35 {mask} 5f 55");
+    let read = |mask: &str| format!("5f54 {mask} 6040 52");
+    let (narrow, byte) = ("5f19 6060 1c 16", "60ff 16");
+    for (body, solar, solc) in [
+        (write(narrow) + &read(narrow), "address", "uint256"),
+        (write(byte) + &read(byte), "uint8", "uint256"),
+        // Nothing is read, or less than was written, or all of it.
+        (write(narrow), "uint256", "uint256"),
+        (write(narrow) + &read(byte), "uint256", "uint256"),
+        (
+            write(narrow) + &read(narrow) + "5f54 6001 01 6040 52",
+            "uint256",
+            "uint256",
+        ),
+        // A word is written elsewhere.
+        (
+            write(narrow) + &read(narrow) + &write(""),
+            "uint256",
+            "uint256",
+        ),
+    ] {
+        assert_eq!(
+            storage_of_solar(&body),
+            format!("{solar} internal slot_0;"),
+            "{body}"
+        );
+        assert_eq!(storage(&body), format!("{solc} internal slot_0;"), "{body}");
+    }
+}
+
+/// Solar checks an argument by its high bytes or its largest value, several at once, and then uses it as it
+/// is, here from the calldata again. In code of solc, such a limit is one of the source.
+#[test]
+fn an_argument_that_passed_the_check_of_solar_is_narrow() {
+    let body = |check: &str| format!("{check} {}", mapping("6004 35"));
+    for (check, key) in [
+        ("6004 35 60a0 1c @r 57 @k 56 r: 5f5ffd k:", "address"),
+        (
+            "6004 35 60a0 1c 6024 36 10 17 @r 57 @k 56 r: 5f5ffd k:",
+            "address",
+        ),
+        (
+            "6024 35 60a0 1c 6004 35 60a0 1c 17 6044 36 10 17 @r 57 @k 56 r: 5f5ffd k:",
+            "address",
+        ),
+        (
+            "5f19 6060 1c 6004 35 11 @r 57 @k 56 r: 5f5ffd k:",
+            "address",
+        ),
+        ("60ff 6004 35 11 @r 57 @k 56 r: 5f5ffd k:", "uint8"),
+        (
+            "6001 6004 35 11 6024 36 10 17 @r 57 @k 56 r: 5f5ffd k:",
+            "bool",
+        ),
+        // It goes on where the high bytes are not zero.
+        ("6004 35 60a0 1c @k 57 5f5ffd k:", "uint256"),
+        ("60ff 6004 35 11 @k 57 5f5ffd k:", "uint256"),
+        // Of another argument, of low bytes that are zero, and below the limit instead of above.
+        ("6024 35 60a0 1c @r 57 @k 56 r: 5f5ffd k:", "uint256"),
+        ("6004 35 60a0 1b @r 57 @k 56 r: 5f5ffd k:", "uint256"),
+        ("6004 35 60ff 11 @r 57 @k 56 r: 5f5ffd k:", "uint256"),
+        // No type ends there.
+        ("60fe 6004 35 11 @r 57 @k 56 r: 5f5ffd k:", "uint256"),
+        ("61feff 6004 35 11 @r 57 @k 56 r: 5f5ffd k:", "uint256"),
+        // One of two is zero, not both.
+        (
+            "6004 35 60a0 1c 6024 35 16 @r 57 @k 56 r: 5f5ffd k:",
+            "uint256",
+        ),
+        // Only one of the ways to the use has the check.
+        (
+            "33 31 @k 57 6004 35 60a0 1c @r 57 @k 56 r: 5f5ffd k:",
+            "uint256",
+        ),
+    ] {
+        let found = storage_of_solar(&body(check));
+        assert!(
+            found.contains(&format!("mapping({key} =>")),
+            "{check}: {found}"
+        );
+        let found = storage(&body(check));
+        assert!(found.contains("mapping(uint256 =>"), "{check}: {found}");
+    }
+}
+
+/// `lt(0, x)` is how Solar loads a `bool`. For solc it compares a number. `byte(11, w)` is byte 20 from the
+/// low end for both.
+#[test]
+fn a_flag_can_be_tested_and_cut_out_in_other_ways() {
+    let returned = |body: &str| format!("{body} 5f 52 6020 5f f3");
+    let flag = returned("5f54 60ff 16 5f 10");
+    assert_eq!(storage_of_solar(&flag), "bool internal slot_0;");
+    assert_eq!(storage(&flag), "uint8 internal slot_0;");
+    let number = returned("5f54 60ff 16 6001 10");
+    assert_eq!(storage_of_solar(&number), "uint8 internal slot_0;");
+    let packed = returned("5f54 6060 1b 6060 1c 5f 52 5f54 600b 1a 6003 10");
+    for found in [storage_of_solar(&packed), storage(&packed)] {
+        assert_eq!(
+            found,
+            "address internal slot_0; uint8 internal slot_0_byte_20;"
+        );
+    }
+    // There is no such byte.
+    let nothing = returned("5f54 6060 1b 6060 1c 5f 52 5f54 6020 1a 6003 10");
+    assert_eq!(storage(&nothing), "address internal slot_0;");
 }
 
 /// Only solc is known to clean values like this, and without code there is nothing to read.

@@ -18,7 +18,7 @@
 //! for enums. Nothing is claimed for a slot whose accesses do not show the type or contradict each
 //! other.
 
-use super::returns::{MAX_STACK, is_solc};
+use super::returns::{MAX_STACK, is_solar, is_solc};
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
@@ -48,6 +48,10 @@ const MAX_CHOICE_SETS: usize = 4096;
 /// Depth of nested mappings, arrays, and structs, words of one struct, and variables in it.
 const MAX_TYPE_DEPTH: usize = 6;
 const MAX_STRUCT_WORDS: u64 = 64;
+/// Words looked at to find out what the condition of a branch says about arguments.
+const MAX_CONDITIONS: usize = 32;
+/// Arguments per path whose high bytes are known to be zero.
+const MAX_NARROWED: usize = 32;
 /// Indices per path that are known to be lower than the length of an array.
 const MAX_CHECKED: usize = 4;
 
@@ -156,6 +160,9 @@ enum Source {
     Address,
     /// Zero or one.
     Bool,
+    /// Whether this word of the calldata is above the largest value of this many bytes, or of a `bool` if
+    /// it is none.
+    Above(Term, u8),
     /// A number that was sign-extended from this many bytes.
     Signed(u8),
     Load(Location),
@@ -166,6 +173,12 @@ enum Source {
     /// One of several literals, see [`Terms::choices`].
     OneOf(u32),
     Operation(u8, Term, Term),
+}
+
+impl Source {
+    fn is_flag(self) -> bool {
+        matches!(self, Self::Bool | Self::Above(..))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -268,9 +281,10 @@ struct Evidence {
     packed: Places,
     read_whole: bool,
     written_whole: bool,
-    /// A narrower value was written without keeping the rest: either a number that was widened, or
-    /// the first of several variables that are written together.
-    widened: bool,
+    /// Narrower values that were written without keeping the rest. For solc, each is a number that was
+    /// widened, or the first of several variables that are written together. Solar also writes a variable
+    /// like this if it is alone in its slot.
+    widened: Places,
     /// The lowest bit was tested, which tells long texts from short ones.
     low_bit: bool,
     /// The length of a short text was taken from the lowest byte.
@@ -284,6 +298,7 @@ impl Evidence {
             (&mut self.written, &other.written),
             (&mut self.vague, &other.vague),
             (&mut self.packed, &other.packed),
+            (&mut self.widened, &other.widened),
         ] {
             for (place, traits) in others {
                 places.entry(*place).or_default().merge(*traits);
@@ -291,7 +306,6 @@ impl Evidence {
         }
         self.read_whole |= other.read_whole;
         self.written_whole |= other.written_whole;
-        self.widened |= other.widened;
         self.low_bit |= other.low_bit;
         self.short_length |= other.short_length;
     }
@@ -318,7 +332,7 @@ impl Evidence {
     }
 
     /// The variables in this word, by place.
-    fn variables(&self) -> Vec<Field> {
+    fn variables(&self, is_solar: bool) -> Vec<Field> {
         let value = |((byte, size), traits): (&(u8, u8), &Traits)| Field {
             word: 0,
             byte: *byte,
@@ -337,7 +351,10 @@ impl Evidence {
             }];
         }
         // Reading a word without a mask means less than keeping parts of it: assembly does that.
-        let is_widened = self.widened && self.read.keys().all(|(at, _)| *at == 0);
+        let widest = self.widened.keys().next_back();
+        let is_narrow = is_solar && widest.is_some_and(|place| self.read.contains_key(place));
+        let is_widened =
+            !self.widened.is_empty() && !is_narrow && self.read.keys().all(|(at, _)| *at == 0);
         if self.written_whole || ((self.read_whole || is_widened) && self.written.is_empty()) {
             return whole;
         }
@@ -347,7 +364,7 @@ impl Evidence {
         ) {
             return vec![value(*element)];
         }
-        let mut chosen = Places::new();
+        let (none, mut chosen) = (Places::new(), Places::new());
         let overlaps = |chosen: &Places, (at, size): (u8, u8)| {
             (chosen.keys()).any(|&(other, len)| at < other + len && other < at + size)
         };
@@ -355,6 +372,7 @@ impl Evidence {
             (false, &self.written),
             (false, &self.read),
             (true, &self.vague),
+            (true, if is_narrow { &self.widened } else { &none }),
         ] {
             let mut places: Vec<_> = places.iter().collect();
             places.sort_by_key(|((at, size), _)| (std::cmp::Reverse(*size), *at));
@@ -414,6 +432,8 @@ enum Shape {
 }
 
 struct Terms {
+    /// Solar built the code, not solc.
+    is_solar: bool,
     words: Vec<Bytes>,
     /// The values of `words` that are literals, and the sources of those that are exact copies.
     literals: Vec<Option<Word>>,
@@ -450,7 +470,7 @@ struct Terms {
 }
 
 impl Terms {
-    fn new(slots: impl Iterator<Item = u64>, targets: BTreeSet<u64>) -> Self {
+    fn new(slots: impl Iterator<Item = u64>, targets: BTreeSet<u64>, is_solar: bool) -> Self {
         let hash = |slot: u64| {
             let mut word = [0; 32];
             word[24..].copy_from_slice(&slot.to_be_bytes());
@@ -461,6 +481,7 @@ impl Terms {
             Word::from_be_bytes(hash)
         };
         Self {
+            is_solar,
             words: Vec::new(),
             literals: Vec::new(),
             copies: Vec::new(),
@@ -843,7 +864,7 @@ impl Terms {
             (0, 32, Source::Unknown | Source::OneOf(_)) => None,
             (0, 32, Source::Signed(size)) => Some(Key::Value(size, true, false)),
             (0, 32, _) => Some(Key::Full),
-            (0, 1, Source::Bool) => Some(Key::Bool),
+            (0, 1, flag) if flag.is_flag() => Some(Key::Bool),
             // The word of a bitmap: `i / 256`, not a `uint248`. Longer shifts mostly take a field out of
             // packed data, such as the address in the highest bytes.
             (0, 31, _) if first.from == 1 => Some(Key::Full),
@@ -975,8 +996,8 @@ impl Terms {
         let source = self.sources[run.source as usize].source;
         let is_load = matches!(source, Source::Load(_));
         Traits {
-            truth: source == Source::Bool,
-            number: source != Source::Bool,
+            truth: source.is_flag(),
+            number: !source.is_flag(),
             signed: source == Source::Signed(run.len),
             left: !is_load && run.from > 0 && run.from + run.len == 32,
         }
@@ -1015,7 +1036,9 @@ impl Terms {
                 && run.at == 0
                 && run.len < 32
             {
-                self.evidence(location).widened = true;
+                let traits = self.written_traits(run);
+                let widened = &mut self.evidence(location).widened;
+                widened.entry((0, run.len)).or_default().merge(traits);
             }
             self.record_use(value, Use::Spill);
             return;
@@ -1110,18 +1133,33 @@ impl Terms {
             0x1b if y.is_none() => whole_bytes.map(shift_left),
             0x1c if y.is_none() => whole_bytes.map(shift_right),
             0x16 | 0x17 => self.combine(op, a, b),
+            // `BYTE` counts from the high end.
+            0x1a if y.is_none() => x.map(|x| {
+                let at = x.as_usize().and_then(|n| 31usize.checked_sub(n));
+                std::array::from_fn(|i| at.filter(|_| i == 0).map_or(ZERO, |at| bytes[at]))
+            }),
             _ => None,
         };
         if let Some(bytes) = moved {
             return self.term(bytes);
         }
         if matches!(op, 0x10..=0x14) {
-            let is_test = op == 0x14 && literal == Some(Word::ZERO);
+            // Solar loads a `bool` with `0 < x`. For solc, that is a number.
+            let is_test = literal == Some(Word::ZERO)
+                && match op {
+                    0x14 => true,
+                    0x10 => self.is_solar && x == literal,
+                    _ => false,
+                };
             let usage = if is_test { Use::Truth } else { Use::Number };
             for operand in [a, b] {
                 self.record_use(operand, usage);
             }
-            return self.source(Source::Bool, 1);
+            let limit = y.filter(|_| self.is_solar && op == 0x11);
+            return match (limit.and_then(largest), self.whole(a)) {
+                (Some(size), Some(Source::Input(_))) => self.source(Source::Above(a, size), 1),
+                _ => self.source(Source::Bool, 1),
+            };
         }
         if op == 0x0b {
             return self.sign_extend(x, b);
@@ -1213,6 +1251,48 @@ impl Terms {
             && (self.cleaned.contains(&(raw, clean)) || bytes.all(is_masked))
     }
 
+    /// The words of the calldata that are narrow if `condition` is zero, with what is left of them.
+    ///
+    /// Solar checks an argument with `if shr(160, x) { revert(0, 0) }` or `if gt(x, 255) { .. }`, or with
+    /// several of these in an `or`, and then uses it as it is. solc compares it with the cleaned value, so
+    /// that a limit like this comes from the source and says nothing about the type.
+    fn narrowed_if_zero(&mut self, condition: Term) -> Vec<(Term, Term)> {
+        let mut found = Vec::new();
+        if !self.is_solar {
+            return found;
+        }
+        let mut work = vec![condition];
+        for _ in 0..MAX_CONDITIONS {
+            let Some(term) = work.pop() else { break };
+            if let Some(Source::Operation(0x17, a, b)) = self.whole(term) {
+                work.extend([a, b]);
+                continue;
+            }
+            let bytes = self.words[term as usize];
+            let &[run] = runs(&bytes).as_slice() else {
+                continue;
+            };
+            let source = self.sources[run.source as usize].source;
+            if let (Source::Above(raw, size), 0) = (source, run.at) {
+                let clean = match (size, self.whole(raw)) {
+                    (0, _) => self.source(Source::Bool, 1),
+                    (_, Some(input)) => self.source(input, size),
+                    _ => continue,
+                };
+                found.push((raw, clean));
+            } else if run.at == 0
+                && run.from > 0
+                && run.from + run.len == 32
+                && bytes[usize::from(run.len)..].iter().all(|b| *b == ZERO)
+                && matches!(source, Source::Input(_))
+            {
+                let raw = self.source(source, 32);
+                found.push((raw, self.source(source, run.from)));
+            }
+        }
+        found
+    }
+
     /// Whether this halves the word in a slot, as code that takes the length of a text does.
     fn halves(&self, op: u8, a: Term, b: Term) -> bool {
         let (word, by, two) = match op {
@@ -1260,7 +1340,7 @@ impl Terms {
             _ => return false,
         };
         let bytes = &self.words[factor as usize];
-        let is_flag = |byte| matches!(byte, Byte::Of(source, 0) if self.sources[source as usize].source == Source::Bool);
+        let is_flag = |byte| matches!(byte, Byte::Of(source, 0) if self.sources[source as usize].source.is_flag());
         is_flag(bytes[1]) && (0..32).all(|i| i == 1 || bytes[i] == ZERO)
     }
 
@@ -1289,9 +1369,7 @@ impl Terms {
     fn join_uncached(&mut self, a: Term, b: Term) -> Term {
         let (x, y) = (self.words[a as usize], self.words[b as usize]);
         let is_kind = |bytes: &Bytes, kind: fn(Source) -> bool| matches!(bytes[0], Byte::Of(source, 0) if kind(self.sources[source as usize].source));
-        let is_bool = |bytes: &Bytes| {
-            is_kind(bytes, |source| source == Source::Bool) && bytes[1..] == [ZERO; 31]
-        };
+        let is_bool = |bytes: &Bytes| is_kind(bytes, Source::is_flag) && bytes[1..] == [ZERO; 31];
         let is_literal_bool = |term| self.word(term).is_some_and(|word| word <= Word::ONE);
         if (is_bool(&x) && (is_bool(&y) || is_literal_bool(b)))
             || (is_literal_bool(a) && is_bool(&y))
@@ -1574,7 +1652,7 @@ impl Terms {
             places.any(|((_, place), _)| self.stride(base).map_or(*place, |n| place % n) == at)
         };
         let found = if bases.iter().any(is_known) {
-            self.evidence_at(bases, at).variables()
+            self.evidence_at(bases, at).variables(self.is_solar)
         } else {
             Vec::new()
         };
@@ -1622,6 +1700,21 @@ impl Terms {
     }
 }
 
+/// The size of the unsigned type with this largest value, 0 for `bool`.
+fn largest(word: Word) -> Option<u8> {
+    let size = (word.to_be_bytes().iter()).skip_while(|&&b| b == 0).count();
+    match word.as_usize() {
+        Some(1) => Some(0),
+        _ if (word.to_be_bytes().iter().rev())
+            .take(size)
+            .any(|&b| b != 0xff) =>
+        {
+            None
+        }
+        _ => (1..32).contains(&size).then_some(size as u8),
+    }
+}
+
 /// `2**(8 * n)` as `n`.
 fn byte_shift(word: Word) -> Option<usize> {
     let bytes = word.to_be_bytes();
@@ -1639,9 +1732,16 @@ struct Machine {
     appended: [Option<(Term, Term)>; 2],
     /// Indices that passed the check for an array of fixed size, with its length.
     checked: Vec<(Term, u64)>,
+    /// Words of the calldata whose high bytes were found to be zero, and what is left of them.
+    narrowed: BTreeMap<Term, Term>,
 }
 
 impl Machine {
+    /// The words that a copy of this state holds.
+    fn size(&self) -> usize {
+        self.stack.len() + self.memory.len() + self.narrowed.len()
+    }
+
     /// `index` was compared with the length of an array, which is a literal if the size is fixed.
     fn check(&mut self, index: Term, len: Option<u64>) {
         self.checked.retain(|&(known, _)| known != index);
@@ -1698,7 +1798,12 @@ impl Machine {
         });
         let checks = self.checked.len();
         (self.checked).retain(|check| other.checked.contains(check));
-        is_changed || self.memory.len() < cells || self.checked.len() < checks
+        let narrowed = self.narrowed.len();
+        (self.narrowed).retain(|raw, clean| other.narrowed.get(raw) == Some(clean));
+        is_changed
+            || self.memory.len() < cells
+            || self.checked.len() < checks
+            || self.narrowed.len() < narrowed
     }
 }
 
@@ -1714,6 +1819,8 @@ struct Program<'a> {
     cfg: &'a ControlFlowGraph,
     /// PCs of the comparisons of an index with the length of an array.
     checks: HashSet<usize>,
+    /// Where functions start. Those behind a jump table are not reached from PC 0.
+    entries: Vec<usize>,
 }
 
 /// Whether the block at `pc` is where solc goes with an index that is out of bounds: `INVALID` before
@@ -1814,7 +1921,17 @@ impl Program<'_> {
         let mut work: BTreeSet<(usize, Context)> = BTreeSet::new();
         states.insert((0, Vec::new(), 0), (Machine::default(), 0));
         work.insert((0, (0, Vec::new(), 0)));
-        while let Some((_, context)) = work.pop_first() {
+        let mut reached = HashSet::from([0]);
+        let mut entries = self.entries.iter();
+        loop {
+            let Some((_, context)) = work.pop_first() else {
+                let Some(&pc) = entries.find(|pc| !reached.contains(*pc)) else {
+                    return;
+                };
+                states.insert((pc, Vec::new(), 0), (Machine::default(), 0));
+                work.insert((0, (pc, Vec::new(), 0)));
+                continue;
+            };
             let Some(block) = self.cfg.blocks.get(&context.0) else {
                 continue;
             };
@@ -1822,15 +1939,16 @@ impl Program<'_> {
                 continue;
             };
             *visits += 1;
+            reached.insert(context.0);
             let mut machine = state.clone();
-            let cost = block.insn_end - block.insn_start
-                + (machine.stack.len() + machine.memory.len()) / 8;
+            let cost = block.insn_end - block.insn_start + machine.size() / 8;
             let Some(rest) = budget.checked_sub(cost) else {
                 *budget = 0;
                 return;
             };
             *budget = rest;
             let mut next = vec![block.end_pc];
+            let mut narrowed = Vec::new();
             for insn in &self.insns[block.insn_start..block.insn_end] {
                 let step = self.step(terms, &mut machine, insn);
                 if machine.stack.len() > MAX_STACK {
@@ -1850,6 +1968,8 @@ impl Program<'_> {
                         };
                         if holds == Some(true) {
                             next.clear();
+                        } else if let (None, Some(condition)) = (holds, condition) {
+                            narrowed = terms.narrowed_if_zero(condition);
                         }
                         if holds != Some(false) {
                             let targets = terms.one_of(target).unwrap_or_default();
@@ -1869,8 +1989,23 @@ impl Program<'_> {
             // Code that is done with an index is the same for all of them.
             let stack = &machine.stack;
             machine.checked.retain(|(index, _)| stack.contains(index));
-            let size = (machine.stack.len() + machine.memory.len()) / 8;
+            let size = machine.size() / 8;
+            // The first of the next blocks is where the condition was zero.
+            let where_zero = (!narrowed.is_empty()).then(|| {
+                let mut machine = machine.clone();
+                for (raw, clean) in narrowed {
+                    machine.replace(raw, clean);
+                    if machine.narrowed.len() < MAX_NARROWED {
+                        machine.narrowed.insert(raw, clean);
+                    }
+                }
+                machine
+            });
             for (number, pc) in next.into_iter().enumerate() {
+                let machine = where_zero
+                    .as_ref()
+                    .filter(|_| number == 0)
+                    .unwrap_or(&machine);
                 // A visit pays for itself and the two ways that a branch has. A jump can have many
                 // targets, and each may keep a state of its own.
                 let extra = if number < 2 { 0 } else { size };
@@ -1883,7 +2018,7 @@ impl Program<'_> {
                 while context.2 < MAX_VARIANTS
                     && states
                         .get(&context)
-                        .is_some_and(|(state, _)| *state != machine)
+                        .is_some_and(|(state, _)| state != machine)
                 {
                     context.2 += 1;
                 }
@@ -1894,7 +2029,7 @@ impl Program<'_> {
                     }
                     Entry::Occupied(mut known) => {
                         let (state, visits) = known.get_mut();
-                        if state.join(&machine, terms) {
+                        if state.join(machine, terms) {
                             work.insert((*visits, context));
                         }
                     }
@@ -1943,7 +2078,7 @@ impl Program<'_> {
                 terms.record_use(condition, Use::Truth);
                 return Step::Jump(target, Some(condition));
             }
-            (0x01..=0x07 | 0x0a | 0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1b | 0x1c, &[a, b]) => {
+            (0x01..=0x07 | 0x0a | 0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1c, &[a, b]) => {
                 if matches!(op.byte, 0x03 | 0x14 | 0x18) {
                     for (raw, clean) in [(a, b), (b, a)] {
                         if terms.is_cleaned(raw, clean) {
@@ -1981,7 +2116,10 @@ impl Program<'_> {
             },
             (0x20, &[from, len]) => self.hash(terms, machine, from, len),
             (0x30 | 0x32 | 0x33 | 0x41 | 0xf0 | 0xf5, _) => terms.source(Source::Address, 20),
-            (0x35, &[at]) => terms.source(Source::Input(at), 32),
+            (0x35, &[at]) => {
+                let word = terms.source(Source::Input(at), 32);
+                machine.narrowed.get(&word).copied().unwrap_or(word)
+            }
             (0x51, &[from]) => {
                 let known = terms.small(from).and_then(|at| machine.memory.get(&at));
                 known.copied().unwrap_or_else(|| terms.unknown())
@@ -2126,11 +2264,14 @@ fn storage_types_within(
         insns: &insns,
         cfg: &cfg,
         checks: index_checks(&insns, &cfg),
+        entries: (analysis.dispatch.functions.iter())
+            .map(|function| function.entry_pc)
+            .collect(),
     };
     let slots = (analysis.symbolic.storage_slots.iter())
         .filter_map(|slot| u64::from_str_radix(slot.slot.strip_prefix("0x")?, 16).ok());
     let targets = cfg.valid_jumpdests.iter().map(|&pc| pc as u64).collect();
-    let mut terms = Terms::new(slots, targets);
+    let mut terms = Terms::new(slots, targets, is_solar(analysis));
     program.run(&mut terms, budget);
     terms.join_members();
 
@@ -2311,7 +2452,7 @@ mod tests {
     }
 
     fn terms() -> Terms {
-        Terms::new(0..4, BTreeSet::new())
+        Terms::new(0..4, BTreeSet::new(), false)
     }
 
     /// Looking for the old value of a slot in a new one stops at a limit, and then assumes the worst.

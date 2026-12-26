@@ -824,7 +824,7 @@ impl Compiler {
         let name = metadata.and_then(|m| m.compiler.as_deref());
         match name {
             // It cleans a value where it is loaded, elements too, and its encoder relies on that.
-            Some("solar") => {
+            _ if is_solar(analysis) => {
                 return Some(Self {
                     encoder_cleans: false,
                     cleans_early: true,
@@ -851,7 +851,13 @@ impl Compiler {
     }
 }
 
-/// Whether solc built `code`, which `analysis` describes. Without metadata, its free memory pointer
+/// Whether Solar built this, by the metadata.
+pub(super) fn is_solar(analysis: &ContractAnalysis) -> bool {
+    let metadata = analysis.metadata.as_ref();
+    metadata.and_then(|m| m.compiler.as_deref()) == Some("solar")
+}
+
+/// Whether solc or Solar built `code`, which `analysis` describes. Without metadata, its free memory pointer
 /// gives it away.
 pub(super) fn is_solc(code: &[u8], analysis: &ContractAnalysis) -> bool {
     let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
