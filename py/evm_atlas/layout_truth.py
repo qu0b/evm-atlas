@@ -84,6 +84,21 @@ def _type(expression: Any) -> str:
     return str((known or {}).get("typeString"))
 
 
+def _assigned(function: Any) -> set[int]:
+    """The variables that get another value than their first one, in assembly too."""
+    found = set()
+    for node in _nodes(function):
+        if _is(node, "Assignment"):
+            targets = [node["leftHandSide"], *(node["leftHandSide"].get("components") or ())]
+            found |= {t.get("referencedDeclaration") for t in targets if t}
+        elif _is(node, "InlineAssembly"):
+            names = {r["src"]: r["declaration"] for r in node.get("externalReferences") or ()}
+            for part in _nodes(node.get("AST")):
+                if _is(part, "YulAssignment"):
+                    found |= {names.get(v["src"]) for v in part["variableNames"]}
+    return found - {None}
+
+
 class _Program:
     """The syntax trees of all files, and which functions the contract `name` in `file` can run."""
 
@@ -235,11 +250,16 @@ class _Program:
                 if _is(node, "VariableDeclarationStatement") and len(node["declarations"]) == 1:
                     if node["declarations"][0] and node.get("initialValue"):
                         local[node["declarations"][0]["id"]] = node["initialValue"]
+            # `slot = keccak256(abi.encodePacked(key, slot))` makes a store for each key.
+            changed = _assigned(function)
+            local = {number: value for number, value in local.items() if number not in changed}
             for struct, slot in self._assignments(function):
                 sites = [(slot, local)]
                 if isinstance(slot, int):
                     sites = [(local.get(slot), local)] if slot in local else []
-                    sites = sites or self._arguments(function, slot) or [(None, local)]
+                    if slot not in changed:
+                        sites = sites or self._arguments(function, slot)
+                    sites = sites or [(None, local)]
                 for expression, around in sites:
                     try:
                         at = self._number(expression, around)

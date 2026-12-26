@@ -77,6 +77,15 @@ contract Main is Base {
     function gone() public override {}
     function call(Base other) external { other.gone(); }
     function kept() public override { super.kept(); }
+    function keyed(string memory key) external {
+        bytes32 slot = keccak256("app.keyed");
+        slot = keccak256(abi.encodePacked(key, slot));
+        Other storage o; assembly { o.slot := slot } o.a = 1;
+    }
+    function inAssembly(uint key) external {
+        bytes32 slot = keccak256("app.keyed");
+        Other storage o; assembly { slot := add(slot, key) o.slot := slot } o.a = 1;
+    }
     function dead() private { Other storage o; assembly { o.slot := 33 } o.a = 1; }
 }
 """
@@ -125,7 +134,10 @@ def test_only_what_the_contract_itself_can_run_counts(real):
         ("Named", NAMED),
         ("Other", 88),
     }
-    assert (counts["structs"], counts["slots_not_constant"]) == (5, 1)  # the second is `any`
+    assert (counts["structs"], counts["slots_not_constant"]) == (
+        5,
+        3,
+    )  # `any`, `keyed`, `inAssembly`
 
 
 @needs_solc

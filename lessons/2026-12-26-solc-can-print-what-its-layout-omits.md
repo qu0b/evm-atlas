@@ -14,7 +14,10 @@
   - solc names the most derived contract with each variable, not the one that declares it. Every variable looked unused.
   - `IERC20(x).balanceOf(..)` names a function that the contract inherits itself, but it calls another contract.
   - Two contracts of one family can each have a private `s_owner`.
+  - `slot = keccak256(abi.encodePacked(key, slot))` changes a local variable, whose first value is no place then.
+- **Dev alone would have passed the engine patch for that fault.** All 19 mappings that it adds on dev are right. On blind it adds 20, and 3 of
+  them, in one contract, are at places where this truth has a value. Which of the two is wrong is open.
 - Retry of: 2026-12-26-the-sources-know-slots-that-no-layout-lists
 - Killed by: -
-- Worth retrying: yes, for solc before 0.6, whose syntax tree has assembly as text.
+- Worth retrying: yes, for solc before 0.6, whose syntax tree has assembly as text, and for the three mappings above.
 - Evidence: `py/tests/test_layout_truth.py`
