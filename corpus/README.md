@@ -5,7 +5,7 @@
 | Golden | `corpus/golden/` (in git, CI gate) | everyone |
 | Dev | off-git catalog | everyone: diagnose failures here |
 | Blind holdout | off-git catalog marked `holdout` | nobody: aggregate scores only |
-| Generated | made on demand by `generate-catalog`, and 20 contracts in `corpus/generated/` (in git, CI gate) | everyone |
+| Generated | made on demand by `generate-catalog`, and 28 contracts in `corpus/generated/` (in git, CI gate) | everyone |
 
 An engine change generalizes when dev **and** holdout improve. If golden or dev improves while the
 holdout stays flat or loses precision, treat the change as overfit.

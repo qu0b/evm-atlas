@@ -15,6 +15,7 @@ from typing import Any
 from .activity_truth import DEFAULT_BLOCKS, evaluate_activity, sample_active
 from .behavior_truth import evaluate_behavior
 from .call_truth import evaluate_calls, trace_calls
+from .called_activity import trace_activity
 from .code_truth import OPERATIONS
 from .compile_rate import measure_compile_rate
 from .cost import COMMANDS, DEFAULT_TIMEOUT_SECONDS, measure_costs
@@ -177,9 +178,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_created.add_argument("--rpc", default=None, help="Needs trace_block")
 
     p_activity = sub.add_parser(
-        "activity-eval", help="Score analyses against activity stored by sample-active"
+        "activity-eval",
+        help="Score analyses against activity stored by sample-active or trace-activity",
     )
     p_activity.add_argument("--db", type=Path, required=True)
+
+    p_trace_activity = sub.add_parser(
+        "trace-activity",
+        help="Call the functions of a catalog's contracts, and store what they do for activity-eval",
+    )
+    p_trace_activity.add_argument("--db", type=Path, required=True)
+    p_trace_activity.add_argument(
+        "--contracts", type=int, default=240, help="How many, spread over compilers"
+    )
+    p_trace_activity.add_argument("--block", type=int, default=None)
+    p_trace_activity.add_argument(
+        "--rpc", default=None, help="Needs debug_traceCall with overrides"
+    )
+    p_trace_activity.add_argument("--solc", default="solc", help="For the types in skeletons")
+    p_trace_activity.add_argument("--no-sigs", action="store_true")
+    p_trace_activity.add_argument("--jobs", type=int, default=4)
 
     p_trace_flow = sub.add_parser(
         "trace-flow", help="Add the jumps that calls took to a catalog made by sample-active"
@@ -711,6 +729,22 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.cmd == "activity-eval":
         print(json.dumps(evaluate_activity(args.db), indent=2))
+        return 0
+
+    if args.cmd == "trace-activity":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            stats = trace_activity(
+                args.db,
+                find_rust_cli(),
+                rpc,
+                args.solc,
+                no_sigs=args.no_sigs,
+                jobs=args.jobs,
+                contracts=args.contracts,
+                block=args.block,
+                progress=lambda line: print(line, file=sys.stderr, flush=True),
+            )
+        print(json.dumps(stats, indent=2))
         return 0
 
     if args.cmd == "trace-flow":

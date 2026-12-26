@@ -26,6 +26,9 @@
 - Killed by: -
 - Worth retrying: yes, with new blocks. It needs no ABI and no quota, and every draw is new code.
 - Traps:
+  - The dev half was added a second time from cached traces, with an index in place of the block number. Its contracts
+    are a random sample all the same, but every block looked like one of 2015. No score reads that number, so nothing
+    showed it until somebody printed it. After a draw, compare how the blocks of both halves are spread.
   - Clones with arguments behind the code differ in their opcode skeleton, because data is read as opcodes. They
     were about a fifth of the first sample and would have been in both splits. Compare only the part that can run.
   - A function "overlooked" by the engine can be no function: one contract was damaged before it was created, and its

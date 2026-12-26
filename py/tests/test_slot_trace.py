@@ -196,6 +196,18 @@ def test_hashes_of_a_large_base_behind_the_code():
     assert fold(code(at + 1), values=[entry]) == {"mappings": set(), "values": {entry}}
 
 
+def test_an_array_whose_length_was_read_too():
+    # Both constants are behind the code, and nothing says that the first one is a slot.
+    base = NAMESPACE + 0x1F
+    inner = keccak(word(KEY), word(base))
+    code = b"\xfe" + word(base) + word(keccak(word(base))) + word(inner) + SOLC
+    elements = [keccak(word(base)) + index for index in (0, 1, 255)]
+    assert fold(code, values=[base, *elements]) == {"mappings": set(), "values": {base}}
+    assert fold(code, values=elements) == {"mappings": set(), "values": set(elements)}
+    # An element of a mapping at that slot is no element of an array.
+    assert fold(code, values=[base, inner]) == {"mappings": set(), "values": {base, inner}}
+
+
 def test_constants_that_are_not_such_a_hash_stay_as_they_are():
     unexplained = keccak(word(KEY), word(3))  # neither the key nor slot 3 is in the code
     for slot in (unexplained, NAMESPACE, NAMESPACE + 1):

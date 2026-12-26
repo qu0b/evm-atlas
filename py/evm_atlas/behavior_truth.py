@@ -413,7 +413,7 @@ def replay(
     return _blame(pairs, other, lambda control: _run(rpc, call, (control,)))[0][1]
 
 
-def _trace_together(
+def trace_together(
     rpc: ArchiveRpcClient,
     calls: Sequence[Execution],
     codes: Sequence[Code],
@@ -460,18 +460,18 @@ def _run_together(
     rpc: ArchiveRpcClient, calls: Sequence[Execution], codes: Sequence[Code]
 ) -> list[list[Outcome]] | Refusal:
     """Return the outcome of each call with each of the codes."""
-    traces = _trace_together(rpc, calls, codes, _TRACER)
+    traces = trace_together(rpc, calls, codes, _TRACER)
     if not traces:
         return traces
     outcomes = [found for trace in traces if (found := outcomes_of(trace, len(calls)))]
     return outcomes if len(outcomes) == len(codes) else Refusal("calls did not finish")
 
 
-def _fill(
+def fill(
     rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code
 ) -> list[Execution] | Refusal:
     """Return the calls with the empty slots filled that the code reads in them, if there are any."""
-    traces = _trace_together(rpc, calls, [code], {"tracer": "prestateTracer"})
+    traces = trace_together(rpc, calls, [code], {"tracer": "prestateTracer"})
     if not traces:
         return traces
     account = traces[0].get(calls[0].account, {})
@@ -508,7 +508,7 @@ def replay_together(
     pairs = _compare(rpc, calls, code, other)
     empty = [call for call, pair in pairs if pair and pair[0].succeeded and pair[0].is_idle]
     if empty:
-        again = _fill(rpc, empty, code)
+        again = fill(rpc, empty, code)
         if again:
             pairs += _compare(rpc, again, code, other)
         elif isinstance(again, Refusal):
@@ -545,7 +545,7 @@ def replay_steered(
             pairs += _compare(rpc, group, code, other)
         if tried == limit:
             break
-        traces = _trace_together(rpc, group, [code], *tracers)
+        traces = trace_together(rpc, group, [code], *tracers)
         if not traces:
             pairs += _pairs(group, traces)  # it is not known where these calls could lead
             continue
@@ -670,7 +670,7 @@ def replay_called_back(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: C
     calling += [call for group in made.values() for call in group[1:] if call != group[0]]
     found: Pairs = []
     for call in calling[:_MAX_CALLED_BACK]:
-        traces = _trace_together(rpc, [call], [code], {"tracer": "prestateTracer"})
+        traces = trace_together(rpc, [call], [code], {"tracer": "prestateTracer"})
         if not traces:
             found.append((call, traces))
             continue
@@ -880,6 +880,70 @@ def shown(codehash: str, call: Execution, pair: Sequence[Outcome]) -> dict[str, 
     }
 
 
+class MadeUp(NamedTuple):
+    """Calls that nobody made, to contracts by codehash."""
+
+    codes: dict[str, bytes]
+    strata: dict[str, str]
+    contracts: dict[str, tuple[str, Any, bytes]]
+    """Address, ABI, and code of each contract. If nobody published an ABI, it is that of the skeleton."""
+    calls: dict[str, dict[str, list[Execution]]]
+    """By codehash and selector."""
+    block: int
+
+
+def make_up_calls(
+    db_path: Path,
+    cli_bin: Path,
+    rpc: ArchiveRpcClient,
+    solc: str,
+    *,
+    no_sigs: bool,
+    jobs: int,
+    contracts: int,
+    block: int | None,
+) -> MadeUp:
+    """Choose contracts, equally many of each compiler, and make up calls to their functions."""
+    conn = sqlite3.connect(db_path)
+    try:
+        stored = dict(conn.execute("SELECT codehash, bytecode_zstd FROM bytecodes"))
+        addresses = dict(conn.execute(_ADDRESSES))
+        verified = {codehash: row for codehash, *row in conn.execute(_VERIFIED)}
+    finally:
+        conn.close()
+
+    def compiler_of(codehash: str) -> str:
+        if codehash in verified:
+            return compiler_stratum(*verified[codehash][1:])
+        return embedded_compiler(decompress_code(stored[codehash]))
+
+    strata = {codehash: compiler_of(codehash) for codehash in addresses}
+    chosen = choose_evenly(strata, contracts)
+    codes = {codehash: decompress_code(stored[codehash]) for codehash in chosen}
+    block = block or rpc.block_number() - _DEPTH
+    version = evm_version(block - 1)
+    # Before #338, processes that look names up at the same time lose them.
+    names = nullcontext() if no_sigs else Lock()
+
+    def interface(codehash: str) -> list[Any]:
+        if codehash in verified:
+            abi, *compiler, _ = verified[codehash]
+            return with_implied_payable(as_hashed(json.loads(abi), codes[codehash]), *compiler)
+        # Nobody published an ABI, so the calls are made from what the skeleton declares.
+        try:
+            with names:
+                source = emit(cli_bin, db_path, codehash, no_sigs)
+        except EmitError:
+            return []  # `behavior-eval` counts it as failed
+        return compile_skeleton(solc, source, ("abi",), version).abi or []
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        abis = zip(chosen, pool.map(interface, chosen), strict=True)
+        known = {c: (addresses[c].lower(), abi, codes[c]) for c, abi in abis}
+    calls = calls_from_abi(rpc, known, block)
+    return MadeUp(codes, {c: strata[c] for c in chosen}, known, calls, block)
+
+
 def evaluate_behavior(
     db_path: Path,
     cli_bin: Path,
@@ -908,8 +972,6 @@ def evaluate_behavior(
             by_block.setdefault(number, {})[address.lower()] = codehash
         stored = dict(conn.execute("SELECT codehash, bytecode_zstd FROM bytecodes"))
         made_up = not by_block
-        addresses = dict(conn.execute(_ADDRESSES)) if made_up else {}
-        verified = {c: row for c, *row in (conn.execute(_VERIFIED) if made_up else ())}
         debug = {c for (c,) in conn.execute(_WITH_DEBUG_STRINGS)} if made_up else set()
     finally:
         conn.close()
@@ -917,35 +979,16 @@ def evaluate_behavior(
     # Before #338, processes that look names up at the same time lose them.
     names = nullcontext() if no_sigs else Lock()
     if made_up:
-
-        def compiler_of(codehash: str) -> str:
-            if codehash in verified:
-                return compiler_stratum(*verified[codehash][1:])
-            return embedded_compiler(decompress_code(stored[codehash]))
-
-        strata = {codehash: compiler_of(codehash) for codehash in addresses}
-        chosen = choose_evenly(strata, contracts)
-        strata = {codehash: strata[codehash] for codehash in chosen}
-        codes = {codehash: decompress_code(stored[codehash]) for codehash in chosen}
-        block = block or rpc.block_number() - _DEPTH
-        version = evm_version(block - 1)
-
-        def interface(codehash: str) -> list[Any]:
-            if codehash in verified:
-                abi, *compiler, _ = verified[codehash]
-                return with_implied_payable(as_hashed(json.loads(abi), codes[codehash]), *compiler)
-            # Nobody published an ABI, so the calls are made from what the skeleton declares.
-            try:
-                with names:
-                    source = emit(cli_bin, db_path, codehash, no_sigs)
-            except EmitError:
-                return []  # it is counted as failed below
-            return compile_skeleton(solc, source, ("abi",), version).abi or []
-
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            abis = zip(chosen, pool.map(interface, chosen), strict=True)
-            known = {c: (addresses[c].lower(), abi, codes[c]) for c, abi in abis}
-        calls = calls_from_abi(rpc, known, block)
+        codes, strata, known, calls, block = make_up_calls(
+            db_path,
+            cli_bin,
+            rpc,
+            solc,
+            no_sigs=no_sigs,
+            jobs=jobs,
+            contracts=contracts,
+            block=block,
+        )
         progress(f"calls to {len(calls)} contracts made up in front of block {block}")
     else:
         calls = observe_executions(rpc, by_block)

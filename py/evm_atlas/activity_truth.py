@@ -237,6 +237,24 @@ def known_code(
     return prints
 
 
+def store_activity(conn: sqlite3.Connection, activities: dict[str, Activity]) -> None:
+    """Add what contracts were seen doing, by codehash, to what is stored about them."""
+    with conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS observed_activity"
+            " (codehash TEXT PRIMARY KEY, activity_json TEXT NOT NULL)"
+        )
+        for codehash, activity in activities.items():
+            for (known,) in conn.execute(
+                "SELECT activity_json FROM observed_activity WHERE codehash = ?", (codehash,)
+            ).fetchall():
+                activity.update(Activity.from_json(known))
+            conn.execute(
+                "INSERT OR REPLACE INTO observed_activity VALUES (?, ?)",
+                (codehash, activity.to_json()),
+            )
+
+
 def sample_active(
     db_path: Path,
     split: str,
@@ -269,7 +287,7 @@ def sample_active(
 
     stats: Counter[str] = Counter(blocks=blocks, codes=len(seen))
     rows: list[dict[str, Any]] = []
-    activities: list[tuple[str, str]] = []
+    activities: dict[str, Activity] = {}
     for code, (address, block, activity) in seen.items():
         if not activity:
             stats["no_activity"] += 1
@@ -281,17 +299,12 @@ def sample_active(
             prints.add(code)
             activity.fold_slots(code)
             rows.append({"address": address, "bytecode": "0x" + code.hex(), "block_number": block})
-            activities.append((keccak_hex(code), activity.to_json()))
+            activities[keccak_hex(code)] = activity
     if rows:
         ingest_verified_contracts(rows, {}, db_path, cli_bin, source="trace")
         conn = sqlite3.connect(db_path)
         try:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS observed_activity"
-                " (codehash TEXT PRIMARY KEY, activity_json TEXT NOT NULL)"
-            )
-            conn.executemany("INSERT INTO observed_activity VALUES (?, ?)", activities)
-            conn.commit()
+            store_activity(conn, activities)
         finally:
             conn.close()
     stats["ingested"] = len(rows)

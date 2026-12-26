@@ -218,7 +218,9 @@ def fold_precomputed(found: dict[str, set[int]], code: bytes) -> dict[str, set[i
         return found
     keys = [key.to_bytes(32, "big") for key in _literals(code)]
     slots = [slot.to_bytes(32, "big") for slot in _constant_bases(code)]
-    resolver = SlotResolver(code, [*slots, *(key + slot for slot in slots for key in keys)])
+    # Whoever reads an element of an array mostly reads its length too, which is at the array's slot.
+    lengths = [slot.to_bytes(32, "big") for slot in found["values"]]
+    resolver = SlotResolver(code, [*slots, *lengths, *(k + slot for slot in slots for k in keys)])
     folded: dict[str, set[int]] = {kind: set() for kind in found}
     for kind, used in found.items():
         for slot in used:
