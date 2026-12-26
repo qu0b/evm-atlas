@@ -96,6 +96,11 @@ pub struct PromotionSummary {
     /// `rejected_details` as well.
     #[serde(default)]
     pub files_unrecognized: u64,
+    /// Contracts whose tier nobody can check: the record that gives it names a bundle that is missing
+    /// from `segments/bundles/`, or none. `progress` counts them all the same. Restoring the bundle,
+    /// or staging it again, removes a contract from this list.
+    #[serde(default)]
+    pub contracts_without_bundle: Vec<String>,
     pub manifest_path: String,
     pub progress_path: String,
     pub progress: ProgressReport,
@@ -406,6 +411,7 @@ fn promote_staging_saving_every(
         segments_promoted,
         segments_rejected,
         files_unrecognized: staged.unrecognized.len() as u64,
+        contracts_without_bundle: bundles.without_bundle,
         manifest_path: manifest_path.to_string_lossy().into_owned(),
         progress_path: progress_path.to_string_lossy().into_owned(),
         progress,
@@ -437,9 +443,10 @@ fn load_existing_submissions(
     chain_id: u64,
 ) -> Result<Promoted> {
     let mut tiers = BTreeMap::new();
+    let mut without_bundle = BTreeMap::new();
     let mut proven_artifacts = BTreeSet::new();
     let mut records = Vec::new();
-    let mut see = |codehash: Codehash, tier: VerificationTier| {
+    let see = |tiers: &mut BTreeMap<_, _>, codehash: Codehash, tier: VerificationTier| {
         let best = tiers
             .entry(format!("0x{}", hex::encode(codehash)))
             .or_insert(tier);
@@ -457,26 +464,28 @@ fn load_existing_submissions(
                     chain_id: chain,
                     codehash,
                     ..
-                } if chain == chain_id => see(codehash, VerificationTier::SourcifyRef),
+                } if chain == chain_id => see(&mut tiers, codehash, VerificationTier::SourcifyRef),
                 Row::Submission { codehash, record } => {
-                    let artifact = record.artifact_sha256;
-                    records.extend(artifact.map(|artifact| (codehash, record.tier, artifact)));
+                    records.push((codehash, record.tier, record.artifact_sha256));
                 }
                 _ => {}
             })?;
         }
     }
     for (codehash, tier, artifact) in records {
-        if !is_kept(&kept_path(bundles_dir, &artifact))? {
-            continue;
+        match artifact {
+            Some(artifact) if is_kept(&kept_path(bundles_dir, &artifact))? => {
+                if is_proven(tier) {
+                    proven_artifacts.insert(artifact);
+                }
+                see(&mut tiers, codehash, tier);
+            }
+            _ => see(&mut without_bundle, codehash, tier),
         }
-        if is_proven(tier) {
-            proven_artifacts.insert(artifact);
-        }
-        see(codehash, tier);
     }
     Ok(Promoted {
         tiers,
+        without_bundle,
         proven_artifacts,
     })
 }
