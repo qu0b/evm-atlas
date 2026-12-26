@@ -17,9 +17,10 @@
 //! What an instruction computes from its operands alone is a `Value`. Everything that reads or writes
 //! memory, storage, or the outside is an `Effect`, and they keep their number and order.
 //!
-//! What an effect reads from memory is listed as pieces of values if all of it is known, so a hash is a value
+//! What an effect reads from memory is listed as pieces of values as far as it is known, so a hash is a value
 //! over what is hashed. Right behind them there can be all that one copy wrote, of a length that only a run
-//! would tell: calldata that a proxy passes on, or the error of another contract.
+//! would tell: calldata that a proxy passes on, or the error of another contract. Or nothing is known about the
+//! rest: solc leaves the bytes that fill up the last word of a string as they are.
 //!
 //! Most code writes behind the free memory pointer of Solidity, which is such a number as well. That it stays
 //! away from the scratch space and from itself is assumed at first and shown for the result. Where that fails,
@@ -104,11 +105,31 @@ pub struct Piece {
     pub len: u8,
 }
 
-/// What an instruction reads from memory: the pieces, and right behind them all that was copied.
+/// What an instruction reads from memory: the pieces, and right behind them the rest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Data {
     pub pieces: Vec<Piece>,
-    pub copied: Option<Copied>,
+    pub rest: Rest,
+}
+
+impl Data {
+    /// The pieces, if they are all that is read.
+    pub fn whole(&self) -> Option<&[Piece]> {
+        (self.rest == Rest::Nothing).then_some(&self.pieces)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Rest {
+    /// The pieces are everything.
+    #[default]
+    Nothing,
+    Copied(Copied),
+    /// The same, and as many bytes as it takes to fill the last word. Those are not known, but should be zero.
+    Padded(Copied),
+    /// The operands tell how many bytes are read. If that depends on the run, the last pieces may already be
+    /// more than that.
+    Unknown,
 }
 
 /// All bytes that the `CALLDATACOPY`, `CODECOPY`, `EXTCODECOPY`, `RETURNDATACOPY`, or `MCOPY` at `pc` wrote when
@@ -124,8 +145,8 @@ pub struct Effect {
     pub pc: usize,
     pub op: u8,
     pub args: Vec<ValueId>,
-    /// The bytes that it reads from memory, if all of them are known: what is hashed, logged, copied within
-    /// memory, or passed to another contract. An `MLOAD` has none, its value is used instead of `result`.
+    /// The bytes that it reads from memory: what is hashed, logged, copied within memory, or passed to another
+    /// contract. `None` for everything else, and for an `MLOAD`, whose value is used instead of `result`.
     pub data: Option<Data>,
     /// Where it is known what an `MLOAD`, `KECCAK256`, or `RETURNDATASIZE` gives, nothing uses this.
     pub result: Option<ValueId>,
@@ -153,7 +174,7 @@ pub enum Exit {
     Halt {
         op: u8,
         args: Vec<ValueId>,
-        /// The bytes that it returns or reverts with, if all of them are known.
+        /// The bytes that it returns or reverts with. `None` for the others.
         data: Option<Data>,
     },
     /// Runs another function, and then goes on at `next`. Without `next`, it never returns.
@@ -1187,12 +1208,9 @@ impl Lifter<'_> {
                                     } = &mut state;
                                     self.load(pc, args[0], new, is_zero, memory)
                                 }),
-                                Some(Data {
-                                    pieces,
-                                    copied: None,
-                                }) if op == 0x20 => {
-                                    Some(self.values.id(Value::Hash(pieces.clone())))
-                                }
+                                Some(data) if op == 0x20 => data
+                                    .whole()
+                                    .map(|pieces| self.values.id(Value::Hash(pieces.to_vec()))),
                                 _ => None,
                             };
                             match op {
@@ -1492,8 +1510,10 @@ impl Function {
                 _ => None,
             };
             let data = block.effects.iter_mut().filter_map(|e| e.data.as_mut());
-            for copied in data.chain(end).filter_map(|data| data.copied.as_mut()) {
-                copied.block = numbers.get(copied.block).copied().unwrap_or(usize::MAX);
+            for data in data.chain(end) {
+                if let Rest::Copied(copied) | Rest::Padded(copied) = &mut data.rest {
+                    copied.block = numbers.get(copied.block).copied().unwrap_or(usize::MAX);
+                }
             }
         }
     }

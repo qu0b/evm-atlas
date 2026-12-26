@@ -9,7 +9,7 @@
 
 use super::free_pointer::POINTER;
 use super::summary::{Behind, MAX_PLACES};
-use super::{Copied, Data, Lifter, Piece, Value, ValueId, Values, number};
+use super::{Copied, Data, Lifter, Piece, Rest, Value, ValueId, Values, number};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Pieces that are tracked.
@@ -53,6 +53,8 @@ struct Entry {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Region {
     at: Address,
+    /// The value that is `at`.
+    start: ValueId,
     /// The address is at least this. 0 for one that is not known.
     lowest: usize,
     len: ValueId,
@@ -243,13 +245,20 @@ impl Memory {
     }
 
     /// The bytes in this range, if all of them are known. `zero` stands for what was never written.
-    fn read(
+    fn read(&self, from: Address, len: usize, zero: Option<ValueId>) -> Option<Vec<Piece>> {
+        let is_short = len <= MAX_READ;
+        let (pieces, is_all) = self.read_start(from, len, zero);
+        (is_all && is_short).then_some(pieces)
+    }
+
+    /// The bytes in this range up to the first one that is not known, and whether that is all of them.
+    fn read_start(
         &self,
         (base, start): Address,
         len: usize,
         zero: Option<ValueId>,
-    ) -> Option<Vec<Piece>> {
-        let stop = start.checked_add(i64::try_from(len).ok().filter(|_| len <= MAX_READ)?)?;
+    ) -> (Vec<Piece>, bool) {
+        let stop = start + len.min(MAX_READ) as i64;
         let zero = zero.filter(|_| base.is_none());
         let mut found: Vec<Piece> = Vec::new();
         let mut at = start;
@@ -263,7 +272,9 @@ impl Memory {
                 piece
             } else {
                 let len = self.untouched(at, stop).min(32) as u8;
-                let value = zero.filter(|_| len > 0)?;
+                let Some(value) = zero.filter(|_| len > 0) else {
+                    return (found, false);
+                };
                 Piece {
                     value,
                     skip: 0,
@@ -278,7 +289,7 @@ impl Memory {
                 _ => found.push(next),
             }
         }
-        Some(found)
+        (found, len <= MAX_READ)
     }
 }
 
@@ -323,6 +334,51 @@ impl Values {
         (Some(rest), offset)
     }
 
+    /// How many bytes there are from `from` to `region`, if `size` bytes from there on end where `region` ends,
+    /// or where the word is full in which it ends.
+    fn up_to_end(&self, from: Address, size: ValueId, region: &Region) -> Option<(usize, Rest)> {
+        let before = region.at.1 - from.1;
+        let (len, more) = self.address(region.len);
+        let (rest, by) = self.address(size);
+        let is_exact = (rest, by) == (len, more + before);
+        // `n + (len + 31 & ~31)`, where the compiler may have joined constants on both sides of the mask.
+        let mask = |id: ValueId| self.offset(id) == Some(-32);
+        let sum = rest.and_then(|id| match self.get(id) {
+            Value::Op { op: 0x16, args } if mask(args[1]) => Some(self.address(args[0])),
+            Value::Op { op: 0x16, args } if mask(args[0]) => Some(self.address(args[1])),
+            _ => None,
+        });
+        let is_padded = sum.is_some_and(|(base, n)| {
+            let words = n - more - 31;
+            base == len && words >= 0 && words % 32 == 0 && by + words == before
+        });
+        let rest = match () {
+            _ if region.at.0 != from.0 => return None,
+            _ if is_exact => Rest::Copied(region.by),
+            _ if is_padded => Rest::Padded(region.by),
+            _ => return None,
+        };
+        Some((usize::try_from(before).ok()?, rest))
+    }
+
+    /// Whether `at` is behind all that `region` covers. Its copy did not run out of gas, so the sum is no
+    /// larger than any other address.
+    fn is_behind(&self, at: ValueId, region: &Region) -> bool {
+        let (len, more) = self.address(region.len);
+        let (base, to) = self.address(at);
+        let (rest, by) = match region.at {
+            (None, from) => (base, to - from),
+            _ => match self.difference(at, region.start) {
+                Some((rest, by)) => {
+                    let (rest, more) = self.address(rest);
+                    (rest, by + more)
+                }
+                None => return false,
+            },
+        };
+        len.is_some() && rest == len && by >= more
+    }
+
     /// The word that these bytes make up, if all of them are constant.
     fn join_constants(&mut self, pieces: &[Piece]) -> Option<ValueId> {
         let mut bytes = Vec::with_capacity(32);
@@ -346,7 +402,7 @@ impl Values {
 }
 
 impl Lifter<'_> {
-    /// What the instruction reads from memory, if all of it is known. Has to run before `write_memory`.
+    /// What the instruction reads from memory, if it reads any. Has to run before `write_memory`.
     pub(super) fn read_memory(
         &mut self,
         op: u8,
@@ -370,22 +426,22 @@ impl Lifter<'_> {
         // An internal function does not know what its callers wrote.
         let zero = self.entry.is_none().then(|| self.values.constant([0; 32]));
         let from = self.values.address(args[at]);
-        let known = size.and_then(|size| memory.read(from, size, zero));
-        let copied = known.is_none().then_some(memory.region).flatten();
-        let pieces = known.or_else(|| {
-            // Everything up to the end of the copy.
-            let region = copied.filter(|region| region.at.0 == from.0)?;
-            let before = region.at.1 - from.1;
-            let (rest, more) = self.values.address(region.len);
-            let is_all = self.values.address(args[len]) == (rest, more + before);
-            let before = usize::try_from(before).ok().filter(|_| is_all)?;
-            memory.read(from, before, zero)
-        })?;
+        let copied = memory.region.and_then(|region| {
+            let (before, rest) = self.values.up_to_end(from, args[len], &region)?;
+            Some((memory.read(from, before, zero)?, rest))
+        });
+        // Of zeros that were never written it may read fewer if the size is not known.
+        let (start, is_all) = match size {
+            Some(size) => memory.read_start(from, size, zero),
+            None => (memory.read_start(from, MAX_READ, None).0, false),
+        };
+        let (pieces, rest) = match copied {
+            _ if is_all => (start, Rest::Nothing),
+            Some(copied) => copied,
+            None => (start, Rest::Unknown),
+        };
         self.work += pieces.len();
-        Some(Data {
-            pieces,
-            copied: copied.map(|region| region.by),
-        })
+        Some(Data { pieces, rest })
     }
 
     /// The smallest and the largest address where an access at `at` can succeed.
@@ -477,13 +533,23 @@ impl Lifter<'_> {
             return;
         }
         // Writing beyond the largest address runs out of gas.
-        let target = self.target(at, len, is_zero);
+        let mut target = self.target(at, len, is_zero);
         let written = memory.written;
-        memory.erase(target);
+        // Code clears the word behind a string that it copied. What comes before is not affected.
+        let before = memory.region;
+        if let Some(region) = before.filter(|region| self.values.is_behind(at, region)) {
+            let all = self.target(region.start, None, is_zero);
+            memory.erase(all);
+            memory.region = before;
+            target.range.0 = target.range.0.max(region.lowest);
+        } else {
+            memory.erase(target);
+        }
         let (base, start) = target.at;
         let lowest = target.range.0;
         let region = Region {
             at: target.at,
+            start: at,
             lowest,
             // The last operand of every copy.
             len: args[args.len() - 1],
@@ -548,11 +614,7 @@ impl Lifter<'_> {
                 self.work += len / 32;
             }
             0x5e => {
-                let Some(Data {
-                    pieces,
-                    copied: None,
-                }) = read
-                else {
+                let Some(pieces) = read.and_then(Data::whole) else {
                     memory.region = Some(region);
                     return;
                 };

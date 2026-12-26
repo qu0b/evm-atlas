@@ -3,7 +3,8 @@
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::ssa::{
-    Data, Exit, Function, LiftError, Piece, Program, Value, ValueId, lift, lift_with_calls,
+    Copied, Data, Exit, Function, LiftError, Piece, Program, Rest, Value, ValueId, lift,
+    lift_with_calls,
 };
 
 const ADD: u8 = 0x01;
@@ -84,10 +85,11 @@ fn bytes(function: &Function, data: &[Piece]) -> String {
     out.join(",")
 }
 
-/// The same with `copy(operands)` for the bytes of a copy.
+/// The same with `copy(operands)` for the bytes of a copy, `padding` for what fills its last word, and `unknown`
+/// for the rest.
 fn all_bytes(function: &Function, data: &Data) -> String {
     let mut out = bytes(function, &data.pieces);
-    if let Some(by) = data.copied {
+    let mut copy = |by: Copied| {
         let mut effects = function.blocks[by.block].effects.iter();
         let copy = effects.find(|effect| effect.pc == by.pc).expect("a copy");
         let args: Vec<String> = copy.args.iter().map(|&id| show(function, id)).collect();
@@ -103,6 +105,16 @@ fn all_bytes(function: &Function, data: &Data) -> String {
         let from = &args[if copy.op == 0x3c { 2 } else { 1 }..];
         out += if out.is_empty() { "" } else { "," };
         out += &format!("{name}({})", from.join(","));
+    };
+    match data.rest {
+        Rest::Nothing => {}
+        Rest::Copied(by) => copy(by),
+        Rest::Padded(by) => {
+            copy(by);
+            out += ",padding";
+        }
+        Rest::Unknown if out.is_empty() => out += "unknown",
+        Rest::Unknown => out += ",unknown",
     }
     out
 }
@@ -110,10 +122,7 @@ fn all_bytes(function: &Function, data: &Data) -> String {
 /// Storage writes, logs, and what is returned or reverted with, if that is anything, in the order of the blocks.
 fn facts(function: &Function) -> Vec<String> {
     let mut out = Vec::new();
-    let data = |data: &Option<Data>| match data {
-        Some(data) => all_bytes(function, data),
-        None => "unknown".into(),
-    };
+    let data = |data: &Option<Data>| all_bytes(function, data.as_ref().expect("reads memory"));
     for block in &function.blocks {
         for effect in &block.effects {
             match effect.op {
@@ -332,9 +341,14 @@ fn a_copy_of_unknown_length_is_only_known_as_a_whole() {
     let anywhere = [&argument(1)[..], &argument(2), &[MSTORE]].concat();
     let one = [&argument(1)[..], &[0x60, 4, MSTORE8]].concat();
     let second = copy(2, &argument(1));
-    for change in [&anywhere, &one, &second, &put(100, 1)] {
+    for (change, start) in [
+        (&anywhere, ""),
+        (&one, "a1[31..32],"),
+        (&second, ""),
+        (&put(100, 1), ""),
+    ] {
         let found = told(&[&copied, change, &revert(4, &length)]);
-        assert_eq!(found, ["revert unknown"], "{change:?}");
+        assert_eq!(found, [format!("revert {start}unknown")], "{change:?}");
     }
     let before = [&argument(1)[..], &[0x60, 3, MSTORE8]].concat();
     assert_eq!(told(&[&copied, &before, &revert(4, &length)]), [known]);
@@ -393,7 +407,10 @@ fn a_function_between_a_copy_and_its_use_can_change_it() {
     let told_with_argument = |body: &[u8]| around(&argument(0), body);
     let known = "revert calldata(0x,a0)";
     assert_eq!(told_with_argument(&put(0x60, 0)), [known]);
-    assert_eq!(told_with_argument(&put(0x61, 0)), ["revert unknown"]);
+    assert_eq!(
+        told_with_argument(&put(0x61, 0)),
+        ["revert a0[31..32],unknown"]
+    );
     let anywhere = [&argument(0)[..], &argument(1), &[MSTORE]].concat();
     assert_eq!(told_with_argument(&anywhere), ["revert unknown"]);
     // The function may have called something, so the size of the return data can be another one.
@@ -436,18 +453,18 @@ fn a_caller_knows_what_an_encoding_function_wrote() {
     // The end is not what it seems, or only sometimes.
     let mut longer = encode;
     longer[10] = 65;
-    assert_eq!(encoded(&longer, &[]), "log unknown");
+    assert_eq!(encoded(&longer, &[]), "log a0,0x5,unknown");
     let maybe = [
         &encode[..12],
         &skip_if_argument_3(&[0x60, 32, 0x90, 0x03]),
         &encode[12..],
     ]
     .concat();
-    assert_eq!(encoded(&maybe, &[]), "log unknown");
+    assert_eq!(encoded(&maybe, &[]), "log a0,0x5,unknown");
     // One of the words is only written sometimes.
     let write = [0x60, 5, 0x81, 0x60, 32, ADD, MSTORE];
     let partly = [&encode[..2], &skip_if_argument_3(&write), &encode[9..]].concat();
-    assert_eq!(encoded(&partly, &[]), "log unknown");
+    assert_eq!(encoded(&partly, &[]), "log a0,unknown");
     // Something else is written over it, by the caller or by the function itself.
     let anywhere = [&argument(2)[..], &argument(3), &[MSTORE]].concat();
     assert_eq!(encoded(&encode, &anywhere), "log unknown");
@@ -500,7 +517,87 @@ fn a_length_that_is_a_difference_is_the_sum_of_the_parts() {
     let sum = [&argument(0)[..], &[ADD]].concat();
     assert_eq!(told(&[&code(&sum)]), ["revert 0x2,calldata(0x,a0)"]);
     let less = [&argument(0)[..], &[0x90, 0x03]].concat();
-    assert_eq!(told(&[&code(&less)]), ["revert unknown"]);
+    assert_eq!(told(&[&code(&less)]), ["revert 0x2,unknown"]);
+}
+
+/// solc clears the word behind a string that it copied, and encodes whole words.
+#[test]
+fn a_write_behind_a_copy_leaves_it_as_it_is() {
+    let round = |n: u8| [0x60, n, ADD, 0x60, 31, NOT, 0x16];
+    let clear = |len: &[u8], at: &[u8]| [&[PUSH0][..], len, at, &[ADD, MSTORE]].concat();
+    // mstore(p, a1); calldatacopy(p + 32, 0, a0); middle; revert(p, size)
+    let load = [0x60, 0x40, MLOAD];
+    let known_pointer = vec![0x60, 0x80, 0x60, 0x40, MSTORE];
+    let two = [
+        &known_pointer[..],
+        &skip_if_argument_3(&[0x60, 0xa0, 0x60, 0x40, MSTORE]),
+    ];
+    for pointer in [known_pointer.clone(), two.concat()] {
+        let code = |middle: &[u8], size: &[u8]| {
+            let start = [&pointer[..], &argument(1), &load, &[MSTORE]].concat();
+            let copy = [
+                &argument(0)[..],
+                &[PUSH0],
+                &load,
+                &[0x60, 32, ADD, CALLDATACOPY],
+            ];
+            told(&[&start, &copy.concat(), middle, size, &load, &[REVERT]]).remove(0)
+        };
+        let behind = |n: u8| [&load[..], &[0x60, n, ADD]].concat();
+        let (exact, padded) = ([0x60, 32, ADD], round(63));
+        let all = "revert a1,calldata(0x,a0)";
+        let size = |more: &[u8]| [&argument(0)[..], more].concat();
+        assert_eq!(code(&[], &size(&exact)), all);
+        // At the end of the copy, or further on.
+        for n in [32, 33, 64] {
+            let middle = clear(&argument(0), &behind(n));
+            assert_eq!(code(&middle, &size(&exact)), all, "{n}");
+            assert_eq!(
+                code(&middle, &size(&padded)),
+                format!("{all},padding"),
+                "{n}"
+            );
+        }
+        // The last byte of the copy, or behind a copy of another length.
+        for middle in [
+            clear(&argument(0), &behind(31)),
+            clear(&argument(2), &behind(32)),
+        ] {
+            assert_eq!(code(&middle, &size(&exact)), "revert unknown", "{middle:?}");
+        }
+        // The constant can stand on both sides, but it has to be the right one.
+        let outside = [&round(31)[..], &[0x60, 32, ADD]].concat();
+        assert_eq!(code(&[], &size(&outside)), format!("{all},padding"));
+        for n in [31, 62, 64, 95] {
+            assert_eq!(code(&[], &size(&round(n))), "revert a1,unknown", "{n}");
+        }
+        let other_mask = [0x60, 63, ADD, 0x60, 15, NOT, 0x16];
+        assert_eq!(code(&[], &size(&other_mask)), "revert a1,unknown");
+    }
+}
+
+/// solc writes the text of an error, but not what fills its last word.
+#[test]
+fn what_comes_before_unknown_bytes_is_known() {
+    let load = [0x60, 0x40, MLOAD];
+    let text =
+        |at: u8, len: u8| [&[0x60, len, 0x60, 0][..], &load, &[0x60, at, ADD, 0x39]].concat();
+    let start = [0x60, 0x80, 0x60, 0x40, MSTORE];
+    let revert = |len: u8| [&[0x60, len][..], &load, &[REVERT]].concat();
+    let word = [&argument(0)[..], &load, &[MSTORE]].concat();
+    // An external function knows that nobody wrote there before, unless it may have done so itself.
+    let calls = call(&[PUSH0], &[PUSH0]);
+    let anywhere = [&argument(1)[..], &argument(2), &[MSTORE]].concat();
+    let code = |before: &[u8]| {
+        let found = told(&[&start, before, &word, &text(32, 3), &revert(64)]);
+        found.last().expect("the end").clone()
+    };
+    let zeros = "0".repeat(58);
+    assert_eq!(code(&calls), format!("revert a0,608060{zeros}"));
+    let used = [&argument(1)[..], &[PUSH0], &load, &[CALLDATACOPY]].concat();
+    assert_eq!(code(&used), "revert a0,608060,unknown");
+    // This can change the pointer as well.
+    assert_eq!(code(&anywhere), "revert unknown");
 }
 
 /// The bytes of the code are known, and those behind it are zero.

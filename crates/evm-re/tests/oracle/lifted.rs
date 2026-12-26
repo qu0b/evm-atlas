@@ -7,7 +7,7 @@ use crate::{CONTRACT_STEPS, Claims, GENERATED_STEPS, compiled, in_parallel, pars
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::ssa::{
-    Data, Exit, Function, LiftError, Piece, Program, Value, ValueId, lift, lift_with_calls,
+    Data, Exit, Function, LiftError, Piece, Program, Rest, Value, ValueId, lift, lift_with_calls,
 };
 use evm_re::ir::structure::{Condition, Statement, StructureError, structure};
 use evm_re::opcode::decode_opcode;
@@ -172,23 +172,42 @@ impl Runner<'_> {
             return;
         };
         let Some(data) = data else {
+            self.defect = Some(format!("{op:#x} reads memory"));
             return;
         };
-        let (at, len) = (self.value(args[at]).as_usize(), self.value(args[len]));
+        let is_constant = matches!(self.frame.function.value(args[len]), Value::Const(_));
+        let (at, len) = (
+            self.value(args[at]).as_usize(),
+            self.value(args[len]).as_usize(),
+        );
         let mut expected = self.bytes(&data.pieces);
-        if let Some(by) = data.copied {
+        if let Rest::Copied(by) | Rest::Padded(by) = data.rest {
             match self.frame.copied.get(&(by.block, by.pc)) {
                 Some(bytes) => expected.extend(bytes),
                 None => self.defect = Some(format!("{by:?} did not run before {op:#x}")),
             }
         }
+        let is_right_size = match data.rest {
+            Rest::Nothing | Rest::Copied(_) => len == Some(expected.len()),
+            Rest::Padded(by) => {
+                let copied = &self.frame.copied[&(by.block, by.pc)];
+                let padding = copied.len().next_multiple_of(32) - copied.len();
+                len == Some(expected.len() + padding)
+            }
+            // Nobody should have to ask whether something is missing.
+            Rest::Unknown if is_constant => len.is_none_or(|len| len > expected.len()),
+            Rest::Unknown => {
+                expected.truncate(len.unwrap_or(usize::MAX));
+                true
+            }
+        };
         let mut memory = at.unwrap_or(usize::MAX)..;
         let found = memory.by_ref().take(expected.len());
         let found = found.map(|at| self.machine.memory.get(at).copied().unwrap_or(0));
         // What starts beyond all memory fails, whatever it reads.
         let fails = at.is_none_or(|at| at > 1 << 20);
         let is_equal = found.eq(expected.iter().copied());
-        if len.as_usize() != Some(expected.len()) || !(is_equal || fails) {
+        if !is_right_size || !(is_equal || fails) {
             self.defect = Some(format!("{op:#x} does not read {data:?}"));
         }
     }
@@ -429,10 +448,13 @@ struct Tally {
     calls: usize,
     blocks: usize,
     params: usize,
-    /// Effects and ends that read from memory by opcode, and those that say what.
-    reads: BTreeMap<u8, (usize, usize)>,
+    /// Effects and ends that read from memory by opcode, those that say what, and those that only say how it
+    /// starts, with 4 bytes or more.
+    reads: BTreeMap<u8, (usize, usize, usize)>,
     /// How many of those that are known end with a copy.
     copied: usize,
+    /// The same with what fills the last word.
+    padded: usize,
     /// Functions that were not lifted, and why.
     failures: Vec<String>,
     differences: Vec<String>,
@@ -460,8 +482,9 @@ impl Tally {
         self.blocks += other.blocks;
         self.params += other.params;
         self.copied += other.copied;
-        for (op, (all, known)) in other.reads {
-            self.count_reads(op, all, known);
+        self.padded += other.padded;
+        for (op, new) in other.reads {
+            self.count_reads(op, new);
         }
         self.failures.extend(other.failures);
         self.differences.extend(other.differences);
@@ -567,10 +590,11 @@ impl Tally {
         None
     }
 
-    fn count_reads(&mut self, op: u8, all: usize, known: usize) {
+    fn count_reads(&mut self, op: u8, (all, known, starts): (usize, usize, usize)) {
         let count = self.reads.entry(op).or_default();
         count.0 += all;
         count.1 += known;
+        count.2 += starts;
     }
 
     fn count_function(&mut self, function: &Function) {
@@ -584,9 +608,15 @@ impl Tally {
                 .chain(end)
                 .filter(|(op, _)| read_range(*op).is_some())
             {
-                self.count_reads(op, 1, usize::from(data.is_some()));
-                let is_copied = data.as_ref().is_some_and(|data| data.copied.is_some());
-                self.copied += usize::from(is_copied);
+                let Some(Data { pieces, rest }) = data else {
+                    panic!("{op:#x} reads memory");
+                };
+                let is_known = *rest != Rest::Unknown;
+                let len: usize = pieces.iter().map(|piece| usize::from(piece.len)).sum();
+                let starts = usize::from(!is_known && len >= 4);
+                self.count_reads(op, (1, usize::from(is_known), starts));
+                self.copied += usize::from(matches!(rest, Rest::Copied(_)));
+                self.padded += usize::from(matches!(rest, Rest::Padded(_)));
             }
         }
         self.blocks += function.blocks.len();
@@ -835,7 +865,7 @@ fn free_pointers_are_only_trusted_as_far_as_the_code_allows() {
     });
     let total = Tally::sum(results);
     assert_eq!(total.differences, [""; 0]);
-    let (all, known) = total.reads[&0x20];
+    let (all, known, _) = total.reads[&0x20];
     assert!(total.runs > 90_000 && known * 3 > all, "{total:?}");
 }
 
@@ -872,7 +902,7 @@ fn copy_program(rng: &mut Rng) -> Vec<u8> {
     code.push(0x5b);
     let (mut last_at, mut last_length) = (vec![0x5f], vec![0x5f]);
     for _ in 0..5 + rng.below(12) {
-        let part: Vec<u8> = match rng.below(12) {
+        let part: Vec<u8> = match rng.below(14) {
             0..=3 => {
                 (last_at, last_length) = (address(rng), length(rng));
                 let (from, copy) = match rng.below(6) {
@@ -896,7 +926,15 @@ fn copy_program(rng: &mut Rng) -> Vec<u8> {
                     0 => 1,
                     _ => before,
                 };
-                let len = [&last_length[..], &[0x60, more, 0x01]].concat();
+                // Whole words, with the constant on either side of the mask, or not quite.
+                let round = |n: u8| vec![0x60, n, 0x01, 0x60, 0x1f, 0x19, 0x16];
+                let rounded = match rng.below(6) {
+                    0 => [round(31), vec![0x60, more, 0x01]].concat(),
+                    1 => round(31u8.wrapping_add(more)),
+                    2 => round(rng.pick(&[30, 32, 63])),
+                    _ => vec![0x60, more, 0x01],
+                };
+                let len = [&last_length[..], &rounded].concat();
                 // `(at - before + len) - (at - before)` is what solc computes.
                 let from = [&[0x60, before][..], &last_at, &[0x03]].concat();
                 let len = match rng.below(2) {
@@ -910,6 +948,17 @@ fn copy_program(rng: &mut Rng) -> Vec<u8> {
                 let end = [&[0x5a][..], &[rng.pick(&[0xf4, 0xfa]), 0x50]].concat();
                 let written = [vec![0x60, 0x20 * rng.below(2) as u8], address(rng)].concat();
                 [written, length(rng), address(rng), vec![0x60, 1], end].concat()
+            }
+            // Write behind the last copy, or into it: `mstore(at + len + n, x)`.
+            11 | 12 => {
+                let n = rng.pick(&[0, 0, 0, 1, 32, 0xff]);
+                let end = match n {
+                    0 => vec![],
+                    0xff => vec![0x60, 1, 0x90, 0x03],
+                    _ => vec![0x60, n, 0x01],
+                };
+                let value: &[u8] = rng.pick(&[&[0x5f][..], &[0x60, 4, 0x35]]);
+                [value, &last_length, &last_at, &[0x01], &end, &[0x52]].concat()
             }
             // Move the pointer behind the copy, or use the size that an earlier turn left.
             _ => match rng.below(3) {
@@ -938,7 +987,7 @@ fn copy_program(rng: &mut Rng) -> Vec<u8> {
 
 #[test]
 fn copies_are_only_known_while_nothing_changes_them() {
-    let seeds: Vec<u64> = (0..scaled(600)).collect();
+    let seeds: Vec<u64> = (0..scaled(750)).collect();
     // The machine takes the size of return data from these as well, as words modulo 5.
     let pool = [0, 0, 1, 2, 3, 4, 7, 0x20, 0x21, 0x3f, 0x60].map(|n: u64| U256::from(n));
     let returned = AtomicUsize::new(0);
@@ -970,7 +1019,10 @@ fn copies_are_only_known_while_nothing_changes_them() {
     // Without return data, a size that is out of date would not be noticed.
     let returned = returned.into_inner();
     assert!(returned > 3_000, "{returned}");
-    assert!(total.runs > 18_000 && total.copied > 600, "{total:?}");
+    assert!(
+        total.runs > 18_000 && total.copied > 600 && total.padded > 200,
+        "{total:?}"
+    );
 }
 
 /// Code with labels, each of which is one of the functions or a place to return to.
@@ -1156,7 +1208,7 @@ fn what_a_function_did_is_known_to_its_caller() {
     });
     let total = Tally::sum(results);
     assert_eq!(total.differences, [""; 0]);
-    let (all, known) = total.reads[&0xa0];
+    let (all, known, _) = total.reads[&0xa0];
     assert!(total.runs > 18_000 && total.calls > 2_000, "{total:?}");
     assert!(known > 300, "{known} of {all}");
 }
@@ -1310,7 +1362,13 @@ fn damaged(lifted: &Lifted) -> Vec<(&'static str, Lifted)> {
             Exit::Halt { data, .. } => data.as_mut(),
             _ => None,
         });
-        data.any(|data| data.copied.take().is_some())
+        data.any(|data| {
+            let is_copied = matches!(data.rest, Rest::Copied(_));
+            if is_copied {
+                data.rest = Rest::Nothing;
+            }
+            is_copied
+        })
     });
     change("swapped arms", &|_, body| {
         first(body, &mut |statement| match statement {
