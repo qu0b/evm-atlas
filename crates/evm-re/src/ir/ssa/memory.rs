@@ -7,7 +7,7 @@
 //!
 //! The last copy with an unknown length or unknown bytes is kept as a whole, until something may write to it.
 
-use super::free_pointer::POINTER;
+use super::free_pointer::{FREE, POINTER};
 use super::summary::{Behind, MAX_PLACES};
 use super::{Copied, Data, Lifter, Piece, Rest, Value, ValueId, Values, number};
 use std::collections::{BTreeMap, BTreeSet};
@@ -379,6 +379,45 @@ impl Values {
         len.is_some() && rest == len && by >= more
     }
 
+    /// Where a pointer plus a constant is, if this is that and something else, which may be a small number: the
+    /// counter of a loop, for instance.
+    fn behind_pointer(&self, (base, offset): Address) -> Option<(Address, ValueId)> {
+        let base = base?;
+        let is_argument = |id: ValueId| matches!(self.get(id), Value::Argument(_));
+        let is_base = |id: ValueId| self.pointers.contains_key(&id) || is_argument(id);
+        if let Value::Op { op: 0x01, args } = self.get(base) {
+            for (pointer, more) in [(args[0], args[1]), (args[1], args[0])] {
+                let (Some(pointer), by) = self.address(pointer) else {
+                    continue;
+                };
+                if is_base(pointer) && offset + by >= 0 && self.may_be_small(more, 0) {
+                    return Some(((Some(pointer), offset + by), more));
+                }
+            }
+        }
+        let is_constant = offset >= FREE as i64 && !is_base(base) && self.may_be_small(base, 0);
+        is_constant.then_some(((None, offset), base))
+    }
+
+    /// Whether this may be shown to be small when the function is known.
+    fn may_be_small(&self, id: ValueId, depth: usize) -> bool {
+        let of = |id: ValueId| depth < 8 && self.may_be_small(id, depth + 1);
+        match self.get(id) {
+            _ if self.pointers.contains_key(&id) => false,
+            Value::Const(word) => number(word).is_some(),
+            Value::Param { .. } | Value::Argument(_) | Value::Returned { .. } => true,
+            Value::Op { op, args } => match op {
+                0x01 | 0x02 => args.iter().all(|&id| of(id)),
+                0x04 => of(args[0]),
+                0x16 => args.iter().any(|&id| of(id)),
+                0x1c => of(args[1]),
+                0x36 | 0x38 => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// The word that these bytes make up, if all of them are constant.
     fn join_constants(&mut self, pieces: &[Piece]) -> Option<ValueId> {
         let mut bytes = Vec::with_capacity(32);
@@ -454,15 +493,37 @@ impl Lifter<'_> {
         self.values.range(at, &limits, 0, &mut self.work)
     }
 
-    /// What a write of `len` bytes at `at` hits.
+    /// Take for granted that the write here is behind `pointer`, because that is one and `more` is small.
+    fn assume(&mut self, pointer: Option<ValueId>, more: ValueId) {
+        let (block, pc) = self.here;
+        let sums = self.values.sums.entry(block).or_default();
+        sums.push((pc, pointer, more));
+    }
+
+    /// What a write of `len` bytes at `at` hits. That can be more if it is only known what is in front of it.
     pub(super) fn target(
         &mut self,
         at: ValueId,
         len: Option<usize>,
         is_zero: &BTreeMap<ValueId, bool>,
     ) -> Target {
-        let range = self.range(at, is_zero);
-        let at = self.values.address(at);
+        let mut range = self.range(at, is_zero);
+        let mut len = len;
+        let mut at = self.values.address(at);
+        if self.doubted.is_some_and(|d| !d.contains(&self.here.1)) {
+            let sum = self.values.behind_pointer(at);
+            if let Some((behind, more)) = sum.filter(|(to, _)| range.0 == 0 || to.0.is_some()) {
+                self.assume(behind.0, more);
+                let is_pointer = |id| self.values.pointers.contains_key(&id);
+                let base = if behind.0.is_some_and(is_pointer) {
+                    FREE
+                } else {
+                    0
+                };
+                range = (base + behind.1 as usize, usize::MAX);
+                (at, len) = (behind, None);
+            }
+        }
         let argument = at.0.and_then(|base| match self.values.get(base) {
             Value::Argument(n) => Some(*n),
             _ => None,
@@ -533,22 +594,21 @@ impl Lifter<'_> {
             return;
         }
         // Writing beyond the largest address runs out of gas.
-        let mut target = self.target(at, len, is_zero);
         let written = memory.written;
         // Code clears the word behind a string that it copied. What comes before is not affected.
         let before = memory.region;
-        if let Some(region) = before.filter(|region| self.values.is_behind(at, region)) {
-            let all = self.target(region.start, None, is_zero);
-            memory.erase(all);
-            memory.region = before;
-            target.range.0 = target.range.0.max(region.lowest);
-        } else {
-            memory.erase(target);
-        }
-        let (base, start) = target.at;
-        let lowest = target.range.0;
+        let before = before.filter(|region| self.values.is_behind(at, region));
+        let target = match before {
+            Some(region) => self.target(region.start, None, is_zero),
+            None => self.target(at, len, is_zero),
+        };
+        memory.erase(target);
+        memory.region = before.or(memory.region);
+        let own = self.values.address(at);
+        let (base, start) = own;
+        let lowest = target.range.0.max(before.map_or(0, |region| region.lowest));
         let region = Region {
-            at: target.at,
+            at: own,
             start: at,
             lowest,
             // The last operand of every copy.
@@ -558,7 +618,7 @@ impl Lifter<'_> {
         match op {
             0x52 => {
                 let (value, skip, len) = (args[1], 0, 32);
-                memory.insert(target.at, lowest, Piece { value, skip, len });
+                memory.insert(own, lowest, Piece { value, skip, len });
                 // Vyper before 0.3.4 moves the selector to the end of a word: `mstore(28, calldataload(0))`.
                 if base.is_none()
                     && let Some(at) = lowest.checked_sub(28)
@@ -581,12 +641,12 @@ impl Lifter<'_> {
             }
             0x53 => {
                 let (value, skip, len) = (args[1], 31, 1);
-                memory.insert(target.at, lowest, Piece { value, skip, len });
+                memory.insert(own, lowest, Piece { value, skip, len });
             }
             // Vyper since 0.3.10 looks up functions in a table behind the code.
             0x39 => {
                 let from = self.values.as_const(args[1]).and_then(number);
-                let len = target.len.filter(|&len| len <= MAX_READ);
+                let len = len.filter(|&len| len <= MAX_READ);
                 let (Some(from), Some(len)) = (from, len) else {
                     memory.region = Some(region);
                     return;

@@ -168,7 +168,8 @@ impl Lifter<'_> {
             let at = self.behind(base, offset);
             let target = self.target(at, Some(usize::from(*len)), is_zero);
             let (skip, len) = (*skip, *len);
-            memory.insert(target.at, target.range.0, Piece { value, skip, len });
+            let at = self.values.address(at);
+            memory.insert(at, target.range.0, Piece { value, skip, len });
         }
         let results = summary.results.iter();
         let results = results.map(|formula| self.values.evaluate(formula.as_ref()?, args));

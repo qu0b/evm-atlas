@@ -34,7 +34,7 @@ mod summary;
 use crate::cfa::{Word, fold_binary, fold_unary};
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
-use free_pointer::{Lifted, Pointers};
+use free_pointer::{Lifted, Pointers, Sums};
 use memory::Memory;
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::fmt;
@@ -51,6 +51,8 @@ const MAX_SAME_CALLS: usize = 8;
 /// Runs of one block before what is known at its start can only become less.
 const MAX_FREE_VISITS: usize = 16;
 const MAX_STACK: usize = 1_024;
+/// Instructions of an ending that is copied. `revert(mload(0x40), end - mload(0x40))` has 8.
+const MAX_ENDING: usize = 16;
 /// How often a function is lifted again because a free memory pointer cannot be trusted.
 const MAX_ROUNDS: usize = 4;
 
@@ -311,7 +313,7 @@ fn with_pointer(
         functions = lift((round < MAX_ROUNDS).then_some(&doubted))?;
     }
     let functions = functions.into_iter();
-    Ok(functions.map(|(function, _)| function).collect())
+    Ok(functions.map(|lifted| lifted.function).collect())
 }
 
 /// The same with internal functions of their own instead of copies, which also covers recursion.
@@ -474,6 +476,8 @@ struct Values {
     same: HashMap<ValueId, ValueId>,
     /// Taken for addresses of at least 0x80, see `free_pointer`.
     pointers: Pointers,
+    /// Taken for addresses behind a pointer, see `free_pointer`.
+    sums: Sums,
 }
 
 impl Values {
@@ -484,6 +488,7 @@ impl Values {
             selector,
             same: HashMap::new(),
             pointers: Pointers::new(),
+            sums: Sums::new(),
         }
     }
 
@@ -698,8 +703,15 @@ impl Values {
     }
 }
 
-/// Address, stack height, and the return addresses on the stack and in memory by position.
-type Context = (usize, usize, Vec<(usize, usize)>, Vec<(usize, usize)>);
+/// Address, stack height, the return addresses on the stack and in memory by position, and where an ending
+/// that has a copy for each edge comes from.
+type Context = (
+    usize,
+    usize,
+    Vec<(usize, usize)>,
+    Vec<(usize, usize)>,
+    Option<EdgeId>,
+);
 
 /// What is known when a block is entered.
 #[derive(Debug, Clone, PartialEq)]
@@ -823,7 +835,10 @@ struct Lifter<'a> {
     /// The internal function that is lifted, if it is one.
     entry: Option<Entry>,
     finds_calls: bool,
-    /// Loads that are no longer trusted to give a pointer, or `None` if no load is. See `free_pointer`.
+    /// The block and the program counter that are looked at.
+    here: (usize, usize),
+    /// Loads that are no longer trusted to give a pointer, and writes that are no longer trusted to be behind
+    /// one, or `None` if none is. See `free_pointer`.
     doubted: Option<&'a BTreeSet<usize>>,
     /// What is known about the functions that are called here.
     callees: BTreeMap<Entry, Callee>,
@@ -857,6 +872,7 @@ impl<'a> Lifter<'a> {
             work: 0,
             entry,
             finds_calls,
+            here: (0, 0),
             doubted: None,
             callees: BTreeMap::new(),
             calls: BTreeMap::new(),
@@ -1024,14 +1040,29 @@ impl Lifter<'_> {
         self.return_addresses.contains(&target).then_some(target)
     }
 
-    /// The block for code at `pc` that is entered in `state`.
-    fn block(&mut self, pc: usize, state: &State) -> Result<usize, LiftError> {
+    /// Whether the code at `pc` only returns or reverts with what is in memory. Compilers keep one copy of such
+    /// code for all errors. Here each edge that leads to it has its own, so that they are not mixed up.
+    fn is_ending(&self, pc: usize) -> bool {
+        let code = self.cfg.blocks.get(&pc);
+        let code = code.map(|code| &self.insns[code.insn_start..code.insn_end]);
+        let code = code.filter(|code| code.len() <= MAX_ENDING);
+        let Some((last, before)) = code.and_then(|code| code.split_last()) else {
+            return false;
+        };
+        let is_quiet = |op: u8| matches!(op, 0x50 | 0x51 | 0x5b | 0x5f..=0x9f) || is_pure(op);
+        matches!(last.opcode.byte, 0xf3 | 0xfd)
+            && before.iter().all(|insn| is_quiet(insn.opcode.byte))
+    }
+
+    /// The block for code at `pc` that is entered in `state` along `edge`.
+    fn block(&mut self, edge: EdgeId, pc: usize, state: &State) -> Result<usize, LiftError> {
         let on_stack = state.stack.iter().enumerate();
         let on_stack = on_stack.filter_map(|(at, &id)| Some((at, self.return_address(id)?)));
         let on_stack: Vec<(usize, usize)> = on_stack.collect();
         let in_memory = state.memory.words();
         let in_memory = in_memory.filter_map(|(at, id)| Some((at, self.return_address(id)?)));
-        let context = (pc, state.stack.len(), on_stack, in_memory.collect());
+        let edge = self.is_ending(pc).then_some(edge);
+        let context = (pc, state.stack.len(), on_stack, in_memory.collect(), edge);
         if let Some(&block) = self.ids.get(&context) {
             return Ok(block);
         }
@@ -1079,7 +1110,7 @@ impl Lifter<'_> {
                 .is_zero
                 .retain(|&id, _| tested.contains(&id) || is_limited(id));
         }
-        let block = self.block(pc, &state)?;
+        let block = self.block(edge, pc, &state)?;
         let old = self.blocks[block].incoming.get(&edge);
         if old != Some(&state) {
             self.blocks[block].incoming.insert(edge, state);
@@ -1144,7 +1175,9 @@ impl Lifter<'_> {
         };
         let next = code.end_pc;
         self.work += stack.len() + code.insn_end - code.insn_start;
+        self.values.sums.remove(&block);
         for insn in &insns[code.insn_start..code.insn_end] {
+            self.here = (block, insn.pc);
             let op = insn.opcode.byte;
             let depth = match op {
                 0x80..=0x8f => usize::from(op - 0x7f),
@@ -1489,7 +1522,14 @@ impl Lifter<'_> {
         function.drop_unused_params();
         function.follow_known_branches();
         function.drop_unused_params();
-        (function, self.values.pointers)
+        let sums = self.values.sums.into_iter();
+        Lifted {
+            function,
+            pointers: self.values.pointers,
+            sums: sums
+                .filter(|&(block, _)| numbers[block] != usize::MAX)
+                .collect(),
+        }
     }
 }
 

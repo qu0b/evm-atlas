@@ -5,6 +5,9 @@
 //! This is an induction over the steps of a call. It holds at each load if the pointer was set before, and if
 //! all that wrote to it since then stored a constant of at least 0x80, or a pointer plus something of at most
 //! `MAX_BITS` bits. No call has the gas for enough additions to exceed 256 bits.
+//!
+//! Loops that copy write at `pointer + 32 + i`. That this is behind the pointer is taken for granted as well,
+//! and shown the same way: a counter that starts small and only grows by small numbers stays small.
 
 use super::{Edge, Effect, Exit, Function, Value, ValueId, number};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +17,10 @@ pub(super) const POINTER: usize = 0x40;
 pub(super) const FREE: usize = 0x80;
 
 const MAX_BITS: usize = 128;
+/// What a counter starts with and what is added to it has at most this many bits.
+const MAX_STEP_BITS: usize = 64;
+/// Sums and products of counters that are looked at together.
+const MAX_COUNTERS: usize = 4;
 /// Operands of operands that are looked at for the size of a number.
 const MAX_DEPTH: usize = 8;
 /// Values that are looked at in one program.
@@ -25,23 +32,41 @@ type Claim = (usize, ValueId);
 /// Values that were taken for pointers, and the program counters of the loads that gave them.
 pub(super) type Pointers = BTreeMap<ValueId, BTreeSet<usize>>;
 
-pub(super) type Lifted = (Function, Pointers);
+/// Writes that were taken to be behind a pointer, or a constant if there is none, because what is added to it is
+/// small: by block, each with its program counter, the pointer, and the number that is added.
+pub(super) type Sums = BTreeMap<usize, Vec<(usize, Option<ValueId>, ValueId)>>;
 
-/// The program counters of loads that cannot be shown to give a pointer, even if only the others are trusted.
-/// If there are none, everything that was taken for granted holds.
+/// A function and all that was taken for granted to lift it.
+pub(super) struct Lifted {
+    pub(super) function: Function,
+    pub(super) pointers: Pointers,
+    pub(super) sums: Sums,
+}
+
+/// The program counters of loads that cannot be shown to give a pointer and of writes that cannot be shown to be
+/// behind one, even if only the others are trusted. If there are none, everything that was taken for granted holds.
 pub(super) fn doubtful(functions: &[Lifted]) -> BTreeSet<usize> {
     let mut checker = Checker {
         functions,
         doubted: BTreeSet::new(),
         shown: BTreeSet::new(),
+        counters: BTreeMap::new(),
         work: 0,
     };
     loop {
         let mut new = loads_before_sets(functions, &checker.steps());
-        for (n, (_, pointers)) in functions.iter().enumerate() {
-            for (&id, loads) in pointers {
+        for (n, lifted) in functions.iter().enumerate() {
+            for (&id, loads) in &lifted.pointers {
                 if !loads.is_subset(&checker.doubted) && !checker.is_pointer((n, id)) {
                     new.extend(loads);
+                }
+            }
+            for &(pc, pointer, more) in lifted.sums.values().flatten() {
+                let holds = checker.doubted.contains(&pc)
+                    || (pointer.is_none_or(|id| checker.is_pointer((n, id)))
+                        && checker.is_small((n, more), 0));
+                if !holds {
+                    new.insert(pc);
                 }
             }
         }
@@ -84,7 +109,7 @@ fn loads_before_sets(functions: &[Lifted], steps: &Steps) -> BTreeSet<usize> {
     };
     let mut is_changed = true;
     while std::mem::take(&mut is_changed) {
-        for (n, (function, _)) in functions.iter().enumerate() {
+        for (n, Lifted { function, .. }) in functions.iter().enumerate() {
             for (at, block) in function.blocks.iter().enumerate() {
                 let ends_set = after(is_set[n][at], &steps[n][at]);
                 let mut behind = ends_set;
@@ -180,13 +205,15 @@ struct Checker<'a> {
     /// Loads that are not trusted any more.
     doubted: BTreeSet<usize>,
     shown: BTreeSet<Claim>,
+    /// Whether these are small whatever is trusted.
+    counters: BTreeMap<Claim, bool>,
     work: usize,
 }
 
 impl Checker<'_> {
     fn steps(&mut self) -> Steps {
         let functions = self.functions.iter().enumerate();
-        let steps = functions.map(|(n, (function, _))| {
+        let steps = functions.map(|(n, Lifted { function, .. })| {
             let blocks = function.blocks.iter().map(|block| {
                 let steps = block.effects.iter().filter_map(|effect| {
                     if self.is_trusted(n, effect) {
@@ -203,7 +230,9 @@ impl Checker<'_> {
 
     /// Whether the result of this effect is used as a pointer because it was loaded from `POINTER`.
     fn is_trusted(&self, n: usize, effect: &Effect) -> bool {
-        let (function, pointers) = &self.functions[n];
+        let Lifted {
+            function, pointers, ..
+        } = &self.functions[n];
         let is_load = effect.op == 0x51 && function.small(effect.args[0]) == Some(POINTER);
         let is_pointer = effect.result.is_some_and(|id| pointers.contains_key(&id));
         is_load && is_pointer && !self.doubted.contains(&effect.pc)
@@ -211,7 +240,7 @@ impl Checker<'_> {
 
     /// Whether this leaves a pointer at `POINTER`, if it writes there.
     fn write(&mut self, n: usize, effect: &Effect) -> Option<bool> {
-        let function = &self.functions[n].0;
+        let function = &self.functions[n].function;
         let args = &effect.args;
         let (at, len) = match effect.op {
             0x52 => (args[0], Some(32)),
@@ -255,10 +284,11 @@ impl Checker<'_> {
     }
 
     /// Whether this follows from what is added to `waiting`.
-    fn follows(&self, (n, id): Claim, waiting: &mut Vec<Claim>) -> bool {
-        let function = &self.functions[n].0;
+    fn follows(&mut self, (n, id): Claim, waiting: &mut Vec<Claim>) -> bool {
+        let function = &self.functions[n].function;
         let is_free = |id: ValueId| function.small(id).is_some_and(|at| at >= FREE);
-        let is_small = |id: ValueId| function.bits(id, 0) <= MAX_BITS;
+        let mut is_small =
+            |id: ValueId| function.bits(id, 0) <= MAX_BITS || self.is_small((n, id), 0);
         match function.value(id) {
             Value::Const(_) if is_free(id) => {}
             Value::Op { op: 0x01, args } => match args[..] {
@@ -281,33 +311,12 @@ impl Checker<'_> {
                     _ => return false,
                 }
             }
-            Value::Param { .. } => {
-                let edges = function.blocks.iter().flat_map(|block| block.exit.edges());
-                let new = edges.flat_map(|edge: &Edge| &edge.assign);
-                let new = new.filter(|(param, _)| *param == id);
-                waiting.extend(new.map(|&(_, new)| (n, new)));
-            }
+            Value::Param { .. } => self.push_new((n, id), waiting),
             Value::Argument(at) => {
-                for (caller, (function, _)) in self.functions.iter().enumerate() {
-                    for block in &function.blocks {
-                        if let Exit::Call { function, args, .. } = &block.exit
-                            && *function == n
-                        {
-                            waiting.push((caller, args[*at]));
-                        }
-                    }
-                }
+                self.push_arguments((n, *at), waiting);
             }
             Value::Returned { block, index } => {
-                // The block may be gone. Nothing uses the value then.
-                let call = function.blocks.get(*block).map(|block| &block.exit);
-                if let Some(&Exit::Call { function, .. }) = call {
-                    for block in &self.functions[function].0.blocks {
-                        if let Exit::Return(items) = &block.exit {
-                            waiting.push((function, items[*index]));
-                        }
-                    }
-                }
+                self.push_returned((n, *block, *index), waiting);
             }
             Value::Result { .. } => match function.origin(id) {
                 // Nothing sets it, so nothing uses it either.
@@ -315,6 +324,104 @@ impl Checker<'_> {
                 Some(effect) if self.is_trusted(n, effect) => {}
                 Some(_) => return false,
             },
+            _ => return false,
+        }
+        true
+    }
+
+    /// All that edges set a parameter to.
+    fn push_new(&self, (n, id): Claim, waiting: &mut Vec<Claim>) {
+        let blocks = &self.functions[n].function.blocks;
+        let edges = blocks.iter().flat_map(|block| block.exit.edges());
+        let new = edges.flat_map(|edge: &Edge| &edge.assign);
+        let new = new.filter(|(param, _)| *param == id);
+        waiting.extend(new.map(|&(_, new)| (n, new)));
+    }
+
+    /// What all callers pass for this argument of function `n`.
+    fn push_arguments(&self, (n, at): (usize, usize), waiting: &mut Vec<Claim>) {
+        for (caller, Lifted { function, .. }) in self.functions.iter().enumerate() {
+            for block in &function.blocks {
+                if let Exit::Call { function, args, .. } = &block.exit
+                    && *function == n
+                {
+                    waiting.push((caller, args[at]));
+                }
+            }
+        }
+    }
+
+    /// What the function that `block` calls can return.
+    fn push_returned(&self, (n, block, index): (usize, usize, usize), waiting: &mut Vec<Claim>) {
+        // The block may be gone. Nothing uses the value then.
+        let call = self.functions[n].function.blocks.get(block);
+        if let Some(&Exit::Call { function, .. }) = call.map(|block| &block.exit) {
+            for block in &self.functions[function].function.blocks {
+                if let Exit::Return(items) = &block.exit {
+                    waiting.push((function, items[index]));
+                }
+            }
+        }
+    }
+
+    /// Whether this value has at most `MAX_BITS` bits: a sum of a few counters, maybe times a small constant.
+    fn is_small(&mut self, claim: Claim, depth: usize) -> bool {
+        let (n, id) = claim;
+        let function = &self.functions[n].function;
+        if depth < MAX_COUNTERS
+            && let Value::Op { op, args } = function.value(id)
+        {
+            let small = |id: ValueId| function.small(id).is_some_and(|n| n <= 0xff);
+            match (op, &args[..]) {
+                (0x01, &[a, b]) => {
+                    return self.is_small((n, a), depth + 1) && self.is_small((n, b), depth + 1);
+                }
+                (0x02, &[a, b] | &[b, a]) if small(b) => {
+                    return self.is_small((n, a), depth + 1);
+                }
+                _ => {}
+            }
+        }
+        if let Some(&known) = self.counters.get(&claim) {
+            return known;
+        }
+        let mut waiting = vec![claim];
+        let mut seen = BTreeSet::new();
+        let mut is_small = true;
+        while let Some(claim) = waiting.pop().filter(|_| is_small) {
+            if seen.insert(claim) {
+                self.work += 1;
+                is_small = self.work <= MAX_WORK && self.counts(claim, &mut waiting);
+            }
+        }
+        self.counters.insert(claim, is_small);
+        is_small
+    }
+
+    /// Whether this value is a small number, or one of `waiting` with a small number added or less than that.
+    /// Every step of the call adds at most one, so that they do not make it large.
+    fn counts(&self, (n, id): Claim, waiting: &mut Vec<Claim>) -> bool {
+        let function = &self.functions[n].function;
+        let is_step = |id: ValueId| function.bits(id, 0) <= MAX_STEP_BITS;
+        if is_step(id) {
+            return true;
+        }
+        match function.value(id) {
+            Value::Op { op, args } => match (op, &args[..]) {
+                (0x01, &[a, b] | &[b, a]) if is_step(b) => waiting.push((n, a)),
+                (0x16, &[a, b] | &[b, a]) if matches!(function.value(b), Value::Const(_)) => {
+                    waiting.push((n, a));
+                }
+                (0x04, &[a, _]) | (0x1c, &[_, a]) => waiting.push((n, a)),
+                _ => return false,
+            },
+            Value::Param { .. } => self.push_new((n, id), waiting),
+            Value::Argument(at) => self.push_arguments((n, *at), waiting),
+            Value::Returned { block, index } => {
+                self.push_returned((n, *block, *index), waiting);
+            }
+            // Nothing sets it, so nothing uses it either.
+            Value::Result { .. } => return function.origin(id).is_none(),
             _ => return false,
         }
         true

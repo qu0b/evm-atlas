@@ -354,10 +354,18 @@ fn a_copy_of_unknown_length_is_only_known_as_a_whole() {
     assert_eq!(told(&[&copied, &before, &revert(4, &length)]), [known]);
     // On one path only, or with the operands of another copy on the other one.
     let maybe = skip_if_argument_3(&copied);
-    assert_eq!(told(&[&maybe, &revert(4, &length)]), ["revert unknown"]);
+    let mut found = told(&[&maybe, &revert(4, &length)]);
+    found.sort();
+    assert_eq!(found, [known, "revert unknown"]);
     let again = skip_if_argument_3(&copied);
     let either = told(&[&copied, &again, &revert(4, &length)]);
-    assert_eq!(either, ["revert unknown"]);
+    // Each way to the end has its own.
+    assert_eq!(either, [known, known]);
+    // An event is only there once.
+    let log = [&length[..], &[0x60, 4, 0xa0, 0]].concat();
+    for paths in [[&maybe[..], &[]], [&copied, &again]] {
+        assert_eq!(told(&[paths[0], paths[1], &log])[0], "log unknown");
+    }
 }
 
 /// Each call has other return data, but what was copied stays.
@@ -574,6 +582,92 @@ fn a_write_behind_a_copy_leaves_it_as_it_is() {
         let other_mask = [0x60, 63, ADD, 0x60, 15, NOT, 0x16];
         assert_eq!(code(&[], &size(&other_mask)), "revert a1,unknown");
     }
+}
+
+/// `for (i = start; i < argument 0; i = step(i)) mstore(p + 32 + i, argument 2)`, where `p` is the free pointer.
+fn copy_loop(start: &[u8], step: &[u8]) -> Vec<u8> {
+    let body = [
+        &argument(2)[..],
+        &[0x81, 0x60, 0x40, MLOAD, ADD, 0x60, 32, ADD, MSTORE],
+        step,
+    ]
+    .concat();
+    let len = body.len() as u8;
+    [
+        start,
+        &[0x5b, 0x60, 4, CALLDATALOAD, 0x81, 0x10, 0x15],
+        &[0x60, len + 8, 0x58, ADD, JUMPI],
+        &body,
+        &[0x60, len + 14, 0x58, 0x03, 0x56, 0x5b, 0x50],
+    ]
+    .concat()
+}
+
+/// A loop writes further and further behind the pointer, which changes neither the pointer nor what comes first.
+#[test]
+fn a_loop_that_copies_keeps_what_is_in_front_of_it() {
+    let load = [0x60, 0x40, MLOAD];
+    let one = vec![0x60, 0x80, 0x60, 0x40, MSTORE];
+    let two = [
+        &one[..],
+        &skip_if_argument_3(&[0x60, 0xa0, 0x60, 0x40, MSTORE]),
+    ]
+    .concat();
+    let first = [&argument(1)[..], &load, &[MSTORE]].concat();
+    let end = [&[0x60, 64][..], &load, &[REVERT]].concat();
+    for pointer in [&one, &two] {
+        let code = |start: &[u8], step: &[u8]| {
+            let found = told(&[pointer, &first, &copy_loop(start, step), &end]);
+            found.last().expect("the end").clone()
+        };
+        let next = [0x60, 32, ADD];
+        assert_eq!(code(&[PUSH0], &next), "revert a1,unknown");
+        assert_eq!(code(&[0x60, 5], &[0x60, 1, ADD]), "revert a1,unknown");
+        // It starts anywhere, grows by any number, by itself, or shrinks.
+        let any = [&argument(3)[..], &[ADD]].concat();
+        for (start, step) in [
+            (&argument(3)[..], &next[..]),
+            (&[PUSH0], &any),
+            (&[0x60, 1], &[0x80, ADD]),
+            (&[0x60, 1], &[0x60, 3, 0x02]),
+            (&[PUSH0], &[0x60, 32, 0x90, 0x03]),
+        ] {
+            assert_eq!(code(start, step), "revert unknown", "{start:?} {step:?}");
+        }
+    }
+}
+
+/// The optimizer keeps one copy of `revert(p, end - p)` for all errors.
+#[test]
+fn errors_with_a_common_ending_are_told_apart() {
+    let load = [0x60, 0x40, MLOAD];
+    // The end is on the stack.
+    let error = |n: u8, len: u8| {
+        let write = [&argument(n)[..], &load, &[MSTORE]].concat();
+        [&write[..], &load, &[0x60, len, ADD]].concat()
+    };
+    let start = [0x60, 0x80, 0x60, 0x40, MSTORE];
+    let (first, second) = (error(0, 32), error(1, 4));
+    // if (argument 3) { first } else { second }; revert(p, end - p)
+    let code = |between: &[u8]| {
+        let other = second.len() as u8;
+        let choice = [&argument(3)[..], &[0x60, other + 8, 0x58, ADD, JUMPI]].concat();
+        let over = [0x60, first.len() as u8 + 4, 0x58, ADD, 0x56, 0x5b];
+        let ending = [
+            &[0x5b][..],
+            between,
+            &load,
+            &[0x80, 0x91, 0x03, 0x90, REVERT],
+        ]
+        .concat();
+        let mut found = told(&[&start, &choice, &second, &over, &first, &ending]);
+        found.sort();
+        found
+    };
+    assert_eq!(code(&[]), ["revert a0", "revert a1[0..4]"]);
+    // It stays one block if it does more than that.
+    let effect = [PUSH0, PUSH0, SSTORE];
+    assert_eq!(code(&effect), ["0x = 0x", "revert unknown"]);
 }
 
 /// solc writes the text of an error, but not what fills its last word.
