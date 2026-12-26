@@ -24,7 +24,8 @@ pub struct Args {
     /// Also check the constructor, which runtime bytecode does not show: the code that created the
     /// contract with the arguments behind it, as hex (0x...) or @path/to/file.hex. This is the
     /// `input` of the transaction, or what a factory gave to CREATE or CREATE2. If it does not match,
-    /// the submission is rejected.
+    /// the submission is rejected. That it created this contract is not checked: compare the arguments
+    /// with the immutables in the report.
     #[arg(long)]
     pub creation_bytecode: Option<String>,
     /// SQLite atlas database used to look up target runtime bytecode by codehash or --address.
@@ -140,7 +141,10 @@ fn left_out(report: &VerificationReport) -> String {
     for part in &report.not_checked {
         let how = match part {
             NotChecked::Constructor => " (--creation-bytecode compares it)",
-            NotChecked::Sources | NotChecked::Functions | NotChecked::Files => "",
+            NotChecked::Sources
+            | NotChecked::Functions
+            | NotChecked::NamesAndComments
+            | NotChecked::Files => "",
         };
         lines += &format!("not_checked: {}{how}\n", part.explain());
     }
@@ -255,6 +259,7 @@ pub fn run(args: Args) -> Result<()> {
             artifact_sha256: Some(sha256_hex(
                 &submission.without(&report.unused_files).published()?,
             )),
+            not_checked: Some(report.not_checked_for_codehash()),
         };
         append_line(record_out, &serde_json::to_string(&rec)?)
             .with_context(|| format!("failed to write {}", record_out.display()))?;

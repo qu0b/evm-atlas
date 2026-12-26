@@ -4,7 +4,8 @@
 //! source with `owner = msg.sender` and one with a fixed owner have the same `codehash`. The code that
 //! created a contract has the constructor in it, so it belongs to an address and not to a `codehash`.
 //! It is the `input` of the transaction that created the contract, or what a factory gave to `CREATE`
-//! or `CREATE2`.
+//! or `CREATE2`. Nothing runs here, so other arguments than the real ones match as well: the report has
+//! them next to the immutables.
 
 use super::compiler::CompiledRuntime;
 use super::solc::compile_creation_with_solc;
@@ -21,6 +22,10 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreationReport {
     pub matches: bool,
+    /// What it confirms and the runtime code does not, for the contract that it created. Others with
+    /// the same `codehash` can have another constructor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirms: Vec<NotChecked>,
     /// Absent if they match, and if the compiled creation code does not contain the runtime code.
     pub first_mismatch_offset: Option<usize>,
     /// What follows the compiled code: the ABI-encoded arguments of the constructor. Nobody checks
@@ -159,22 +164,31 @@ pub fn verify_submission_with_creation(
     let returned = Returned::new(submission, &compiled, target_runtime)?;
     let compiler = compilers.select(submission)?;
     let matches = |compiled: &CompiledRuntime| compare(creation_code, compiled, &returned).matches;
-    let creation = if is_vyper(submission) {
+    let compiled = if is_vyper(submission) {
         compile_creation_with_vyper(submission, compiler, matches)
     } else {
         compile_creation_with_solc(submission, compiler, creation_code.len(), matches)
     }
     .context("failed to compile the creation code")?;
-    let creation = compare(creation_code, &creation, &returned);
+    let mut creation = compare(creation_code, &compiled, &returned);
+    // Vyper has no digest of the source in the runtime code, and since 0.4.1 one behind the constructor.
+    // Those of solc are of other contracts.
+    let has_same_digest = is_vyper(submission)
+        && !compiled.embedded_digests.is_empty()
+        && creation.source_digests.is_empty();
     let mut report = if creation.matches {
+        let (confirms, not_checked) = report.not_checked.iter().partition(|part| match part {
+            NotChecked::Constructor => true,
+            NotChecked::NamesAndComments => has_same_digest,
+            _ => false,
+        });
+        creation.confirms = confirms;
         VerificationReport {
             reason: format!(
                 "{}; the constructor matches the creation code",
                 report.reason
             ),
-            not_checked: (report.not_checked.iter().copied())
-                .filter(|part| *part != NotChecked::Constructor)
-                .collect(),
+            not_checked,
             ..report
         }
     } else {

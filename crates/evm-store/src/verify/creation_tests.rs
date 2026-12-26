@@ -147,6 +147,7 @@ fn a_constructor_matches_and_its_arguments_are_reported() {
         };
         let expected = CreationReport {
             matches: true,
+            confirms: Vec::new(),
             first_mismatch_offset: None,
             constructor_arguments: format!("0x{}", "07".repeat(32)),
             library_values: libraries,
@@ -433,7 +434,10 @@ mod with_fake_compiler {
             let ran = with_argument(&on_chain.creation);
             let report = verify(&case, &output, &on_chain.runtime, &ran);
             assert!(report.accepted, "{name}: {}", report.reason);
-            assert_eq!(report.not_checked, [], "{name}");
+            // Here the end of Vyper's code does not change with the source, so it confirms nothing.
+            let unknown = case.is_vyper().then_some(NotChecked::NamesAndComments);
+            let unknown = Vec::from_iter(unknown);
+            assert_eq!(report.not_checked, unknown, "{name}");
             assert!(
                 report
                     .reason
@@ -461,7 +465,7 @@ mod with_fake_compiler {
                 assert!(report.accepted, "{name}: {}", report.reason);
                 assert_eq!(
                     (report.unused_files, report.not_checked),
-                    (vec![unused], vec![])
+                    (vec![unused], unknown)
                 );
             }
 
@@ -499,9 +503,22 @@ mod with_fake_compiler {
             // What is on chain has other comments.
             let report = verify(&case, &output, &on_chain.runtime, &on_chain.creation);
             assert!(report.accepted, "{name}: {}", report.reason);
+            assert_eq!(report.not_checked, [NotChecked::NamesAndComments], "{name}");
             let creation = report.creation.unwrap();
             let expected = usize::from(case.0["compiler_version"] != "0.3.10");
             assert_eq!(creation.source_digests.len(), expected, "{name}");
+
+            // The same comments: since 0.4.1, the creation code of Vyper confirms them, and only that.
+            if expected == 1 && case.is_vyper() {
+                let same = hex::decode(sha256_hex(output.as_bytes())).unwrap();
+                let at = *creation.source_digests.keys().next().unwrap();
+                let mut ran = on_chain.creation.clone();
+                ran[at..at + 32].copy_from_slice(&same);
+                let report = verify(&case, &output, &on_chain.runtime, &ran);
+                assert!(report.accepted, "{name}: {}", report.reason);
+                assert_eq!(report.not_checked, [], "{name}");
+                assert_eq!(report.creation.unwrap().source_digests, BTreeMap::new());
+            }
 
             // A constant does not change, so it is not a digest, whatever it looks like.
             let constant = case.0["output"].to_string();
