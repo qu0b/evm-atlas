@@ -86,6 +86,22 @@ impl Names {
         }
     }
 
+    /// The depths at which `name` lies, as far as values are tracked.
+    fn copies(&self, name: usize) -> impl Iterator<Item = usize> {
+        let written = self.stack.iter().rev().enumerate();
+        let written = written.filter(move |(_, of)| **of == name);
+        let copies = written.map(|(depth, _)| depth);
+        copies
+            .chain(self.untouched(name))
+            .take_while(|&depth| depth < MAX_STACK)
+    }
+
+    /// The depth of an item from before that no instruction has moved.
+    fn untouched(&self, name: usize) -> Option<usize> {
+        let below = name.checked_sub(self.next_entry)?;
+        Some(self.stack.len() + below)
+    }
+
     fn swap(&mut self, upper: usize, lower: usize) {
         let missing = (lower + 1).saturating_sub(self.stack.len());
         let end = self.next_entry + missing;
@@ -161,14 +177,12 @@ impl BlockTest {
         // comes behind its operand, and only the innermost condition can be from before the block.
         let innermost = chain.len() - 1;
         let mut copies = vec![Vec::new(); chain.len()];
-        for depth in 0..MAX_STACK {
-            let name = names.at(depth);
-            if name == condition {
-                copies[innermost].push(depth);
-            } else if let Ok(at) = chain[..innermost].binary_search_by(|of| name.cmp(of)) {
+        for (depth, name) in names.stack.iter().rev().take(MAX_STACK).enumerate() {
+            if let Ok(at) = chain[..innermost].binary_search_by(|of| name.cmp(of)) {
                 copies[at].push(depth);
             }
         }
+        copies[innermost].extend(names.copies(condition));
         let mut test = Self {
             is_negated: innermost % 2 == 1,
             ..Self::default()
@@ -182,11 +196,7 @@ impl BlockTest {
                 });
             }
         }
-        let copies = |of: usize| {
-            (0..MAX_STACK)
-                .filter(|&depth| names.at(depth) == of)
-                .collect()
-        };
+        let copies = |of: usize| names.copies(of).collect();
         if let Some(op @ (LT | GT)) = opcode(condition) {
             test.comparison = Some(Compared {
                 pc: block[condition].pc,
