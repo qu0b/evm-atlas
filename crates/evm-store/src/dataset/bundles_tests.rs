@@ -882,6 +882,65 @@ fn contracts_whose_bundle_is_missing_are_listed() {
     );
 }
 
+#[test]
+fn the_best_earlier_result_on_the_same_chain_decides_what_is_skipped() {
+    let targets: Vec<Vec<u8>> = (0..4).map(dispatcher).collect();
+    let setup = Setup::new("best-earlier", &targets);
+    setup.stage("0-first", &targets[0], &targets[0], json!({}));
+    setup.promote("out", 1, Duration::MAX).unwrap();
+    let digest = sha256_hex(&setup.published("0-first"));
+
+    let record = |target: usize, tier: &str| {
+        json!({
+            "codehash": keccak256_hex(&targets[target]), "tier": tier, "submitter": "old",
+            "license": "MIT", "artifact_sha256": digest,
+        })
+        .to_string()
+    };
+    let records = [
+        record(1, "candidate_compiled"),
+        record(1, "bytecode_exact"),
+        record(2, "bytecode_exact"),
+        record(2, "candidate_compiled"),
+    ];
+    let segments = setup.segments("out");
+    fs::write(segments.join("submissions/old.ndjson"), records.join("\n")).unwrap();
+    let elsewhere = json!({
+        "chain_id": 10, "address": format!("0x{}", "44".repeat(20)),
+        "codehash": keccak256_hex(&targets[3]), "match_type": "exact_match",
+    });
+    let references = segments.join("sourcify-refs/s.ndjson");
+    fs::write(references, elsewhere.to_string()).unwrap();
+    for (name, target) in ["1-worse-first", "2-better-first", "3-other-chain"]
+        .iter()
+        .zip(&targets[1..])
+    {
+        setup.stage(name, target, target, json!({}));
+    }
+
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(summary.bundles_skipped_duplicate, 3);
+    assert_eq!(summary.bundles_accepted, 1);
+    let accepted = sha256_hex(&setup.published("3-other-chain"));
+    assert!(kept_path(&segments.join("bundles"), &accepted).is_file());
+}
+
+/// A bundle that is there but cannot be read is not a missing one: the contract would be listed as
+/// one without a bundle, and the next submission for it would be published in its place.
+#[test]
+fn a_published_bundle_that_cannot_be_read_is_an_error() {
+    let targets = [dispatcher(0)];
+    let setup = Setup::new("unreadable-kept", &targets);
+    setup.stage("0", &targets[0], &targets[0], json!({}));
+    setup.promote("out", 1, Duration::MAX).unwrap();
+    let digest = sha256_hex(&setup.published("0"));
+    let kept = kept_path(&setup.segments("out").join("bundles"), &digest);
+    fs::remove_file(&kept).unwrap();
+    fs::create_dir(&kept).unwrap();
+    let err = setup.promote("out", 1, Duration::MAX).unwrap_err();
+    assert!(format!("{err:#}").contains(&digest), "{err:#}");
+}
+
 /// The digest of a record becomes the name of a file. Any file that exists would make the contract
 /// look like one whose bundle is published, and reading a pipe never ends.
 #[test]

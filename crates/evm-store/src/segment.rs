@@ -32,11 +32,15 @@ const MAX_ROW_BYTES: usize = 64 * 1024;
 /// address of its own, which do not compress, so real segments stay below 20. A file of blank lines
 /// reaches 30,000.
 const MAX_EXPANSION: u64 = 200;
-const FREE_EXPANSION_BYTES: u64 = 16 << 20;
+const FREE_EXPANSION_BYTES: u64 = FREE_BYTES;
 
 /// How much compressed data may be read before its content appears, beyond twice the content so
 /// far. A skippable frame has up to 4 GiB without content, which need no space in a sparse file.
-const FREE_OVERHEAD_BYTES: u64 = 16 << 20;
+const FREE_OVERHEAD_BYTES: u64 = FREE_BYTES;
+
+/// Smaller in tests, because hashing 16 MiB takes seconds without optimization. It must stay above
+/// what `zstd` reads at once, 128 KiB.
+const FREE_BYTES: u64 = if cfg!(test) { 1 << 19 } else { 16 << 20 };
 
 /// Sourcify's names for a verified contract.
 const SOURCIFY_MATCH_TYPES: &[&str] = &["exact_match", "match"];

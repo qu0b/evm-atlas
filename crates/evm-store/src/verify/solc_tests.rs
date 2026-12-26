@@ -440,9 +440,31 @@ fn bundle_settings_reach_the_compiler_or_are_refused() {
         assert!(err.to_string().contains(key), "{err}");
     }
 
-    let mut both = bundle(&fixture, "Vault");
-    both.optimizer_runs = Some(200);
-    assert!(build_solc_standard_json(&both).is_err());
+    let both = |change: &dyn Fn(&mut SubmissionBundle)| {
+        let mut b = bundle(&fixture, "Vault");
+        change(&mut b);
+        build_solc_standard_json(&b).unwrap_err().to_string()
+    };
+    for err in [
+        both(&|b| b.optimizer_runs = Some(200)),
+        both(&|b| b.evm_version = Some("paris".into())),
+        both(&|b| b.via_ir = true),
+    ] {
+        assert!(err.contains("set one or the other"), "{err}");
+    }
+
+    // A bundle without `compiler_settings` has a field for each of the usual ones.
+    let mut short = bundle(&fixture, "Vault");
+    short.compiler_settings = None;
+    let settings = |b: &SubmissionBundle| Value::Object(solc_settings(b).unwrap());
+    assert_eq!(settings(&short), json!({"optimizer": {"enabled": false}}));
+    short.via_ir = true;
+    short.optimizer_runs = Some(1);
+    short.evm_version = Some("paris".into());
+    let expected = json!({
+        "viaIR": true, "optimizer": {"enabled": true, "runs": 1}, "evmVersion": "paris",
+    });
+    assert_eq!(settings(&short), expected);
 }
 
 #[test]
