@@ -7,7 +7,9 @@ use crate::progress::{
     IndexedContractRef, SegmentKind, SegmentManifestEntry, SourcifyRef, VerifiedSubmissionRecord,
 };
 use crate::sha256::Sha256;
-use crate::verify::{VerificationTier, is_allowed_submission_license};
+use crate::verify::{
+    MAX_RECORD_TEXT_LEN, VerificationTier, is_allowed_submission_license, is_record_text,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -15,7 +17,6 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) type Codehash = [u8; 32];
 pub(crate) type Address = [u8; 20];
@@ -83,10 +84,23 @@ fn parse_json<T: DeserializeOwned>(name: &str, line: &[u8]) -> Result<T> {
     serde_json::from_slice(line).with_context(|| format!("invalid {name}"))
 }
 
+/// References must not carry copies of what they refer to, such as verified source code, whose
+/// license may forbid that. Unknown fields are errors already.
+fn check_texts<'a>(texts: impl IntoIterator<Item = (&'a str, Option<&'a String>)>) -> Result<()> {
+    for (name, text) in texts {
+        ensure!(
+            text.is_none_or(|text| is_record_text(text)),
+            "{name} has control characters or more than {MAX_RECORD_TEXT_LEN} bytes"
+        );
+    }
+    Ok(())
+}
+
 fn parse_row(kind: SegmentKind, line: &[u8]) -> Result<Row> {
     Ok(match kind {
         SegmentKind::Indexed => {
             let row: IndexedContractRef = parse_json("IndexedContractRef", line)?;
+            check_texts(row.bytecode_ref.texts())?;
             Row::Indexed {
                 chain_id: row.chain_id,
                 address: parse_address(&row.address)?,
@@ -102,6 +116,11 @@ fn parse_row(kind: SegmentKind, line: &[u8]) -> Result<Row> {
                 "invalid match_type {:?} (expected one of {SOURCIFY_MATCH_TYPES:?})",
                 row.match_type
             );
+            check_texts([
+                ("compiler", row.compiler.as_ref()),
+                ("compiler_version", row.compiler_version.as_ref()),
+                ("metadata_cid", row.metadata_cid.as_ref()),
+            ])?;
             Row::Sourcify {
                 chain_id: row.chain_id,
                 address: parse_address(&row.address)?,
@@ -285,24 +304,39 @@ pub(crate) struct TempFile(PathBuf);
 
 impl TempFile {
     pub(crate) fn create(dir: &Path) -> Result<(Self, File)> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".segment-{}-{n}.tmp", std::process::id()));
-        let file =
-            File::create(&path).with_context(|| format!("failed to write {}", path.display()))?;
-        Ok((Self(path), file))
+        let mut n = 0u64;
+        loop {
+            // Processes in different containers or on different hosts can have the same id, so only
+            // a file that did not exist is ours.
+            let path = dir.join(format!(".segment-{}-{n}.tmp", std::process::id()));
+            match File::create_new(&path) {
+                Ok(file) => return Ok((Self(path), file)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("failed to write {}", path.display()));
+                }
+            }
+        }
     }
 
-    pub(crate) fn rename(self, to: &Path) -> Result<()> {
-        fs::rename(&self.0, to).with_context(|| format!("failed to replace {}", to.display()))
+    pub(crate) fn rename(mut self, to: &Path) -> Result<()> {
+        // Otherwise a power failure can leave the new name with an empty file.
+        File::open(&self.0)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("failed to write {}", self.0.display()))?;
+        fs::rename(&self.0, to).with_context(|| format!("failed to replace {}", to.display()))?;
+        // Another process may already use the old name again, so `drop` must not remove it.
+        self.0.clear();
+        Ok(())
     }
 }
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        // Fails after `rename`, when there is nothing left to remove.
-        let _ = fs::remove_file(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
     }
 }
 
@@ -319,7 +353,9 @@ fn write_rows<T: Serialize>(out: impl Write, rows: impl Iterator<Item = Result<T
         serde_json::to_writer(&mut out, &row?)?;
         out.write_all(b"\n")?;
     }
-    out.flush()?;
+    // Flushing `out` would also flush the encoder below it, which ends a block of zstd too early. The
+    // same rows would then have another hash than after `promote_segment`.
+    out.into_inner().map_err(|err| err.into_error())?;
     Ok(())
 }
 
@@ -345,8 +381,30 @@ pub(crate) fn write_segment<T: Serialize>(
     finish_segment(temp, compressed, path, kind, by_hash_in, |_| Ok(()))
 }
 
+/// Remembers an error of the reader and ends there, so that a copy only fails if writing does.
+struct Source<R> {
+    reader: R,
+    error: Option<io::Error>,
+}
+
+impl<R: Read> Read for Source<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.reader.read(buf) {
+            Err(err) if err.kind() != io::ErrorKind::Interrupted => {
+                self.error = Some(err);
+                Ok(0)
+            }
+            result => result,
+        }
+    }
+}
+
 /// Copy an untrusted segment into `dest_dir`, compressed and named after its hash, if it passes
 /// every check, `confirm` included.
+///
+/// Only the content is copied, and compressed again. A compressed file can hold any other data where
+/// decoders skip it, such as source code that must not be published. The same content also gets the
+/// same name, however it was compressed.
 ///
 /// It is checked twice. The first check comes before anything is written, because a sparse file of
 /// any size costs its owner nothing, but its copy would fill our disk. The second one reads the
@@ -362,21 +420,29 @@ pub(crate) fn promote_segment(
     let checked = open_staged(staged).and_then(|file| {
         let same_file = file.try_clone()?;
         let entry = read_open_segment(same_file, is_compressed(staged), staged, kind, |_| Ok(()))?;
-        Ok((file, entry.compressed_bytes))
+        Ok((file, entry))
     });
-    let (mut source, size) = match checked {
+    let (mut file, entry) = match checked {
         Ok(checked) => checked,
         Err(err) => return Ok(Err(err)),
     };
-    source.rewind()?;
-    let mut source = source.take(size);
-    let (temp, mut file) = TempFile::create(dest_dir)?;
-    if is_compressed(staged) {
-        io::copy(&mut source, &mut file)
+    file.rewind()?;
+    let file = file.take(entry.compressed_bytes);
+    let reader: Box<dyn Read> = if is_compressed(staged) {
+        Box::new(zstd::stream::read::Decoder::new(file)?)
     } else {
-        zstd::stream::copy_encode(&mut source, &mut file, 3).map(|()| 0)
+        Box::new(file)
+    };
+    let mut source = Source {
+        reader: reader.take(entry.uncompressed_bytes),
+        error: None,
+    };
+    let (temp, mut copy) = TempFile::create(dest_dir)?;
+    zstd::stream::copy_encode(&mut source, &mut copy, 3)
+        .with_context(|| format!("failed to copy {}", staged.display()))?;
+    if let Some(err) = source.error {
+        return Ok(Err(err).with_context(|| format!("failed to read {}", staged.display())));
     }
-    .with_context(|| format!("failed to copy {}", staged.display()))?;
     let dest_dir = Some(dest_dir);
     Ok(finish_segment(temp, true, staged, kind, dest_dir, confirm))
 }

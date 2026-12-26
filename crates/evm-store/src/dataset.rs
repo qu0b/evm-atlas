@@ -13,7 +13,7 @@ use crate::segment::{
     NO_ADDRESS, Row, TempFile, collect_segment_files, collect_staged_files, is_segment_name,
     parent_dir, promote_segment, read_segment, write_segment,
 };
-use crate::verify::{Compilers, VerificationTier, shorten};
+use crate::verify::{Compilers, VerificationTier, shorten, verify_submission_with_compiler};
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
 use anyhow::{Context, Result, bail};
 use bundles::{BundleQueue, Promoted};
@@ -191,6 +191,9 @@ pub fn export_indexed_segment(
 /// Export zero-source-duplication [`SourcifyRef`] rows from SQLite `verified_ground_truth`. Ground
 /// truth from elsewhere (contracts compiled for a test catalog, for example) is not on Sourcify.
 /// `full_match` and `partial_match` are Sourcify's former names for `exact_match` and `match`.
+///
+/// Ground truth does not say which chain it is about. If the catalog only has addresses of a
+/// contract on other chains, nothing shows that it exists on this one, and it is left out.
 pub fn export_sourcify_refs_segment(
     store: &AtlasStore,
     out_path: &Path,
@@ -205,6 +208,8 @@ pub fn export_sourcify_refs_segment(
          FROM verified_ground_truth v \
          LEFT JOIN addresses a ON a.codehash = v.codehash AND a.chain_id = ?1 \
          WHERE v.source_provider GLOB 'sourcify*' \
+           AND (a.address IS NOT NULL \
+                OR NOT EXISTS (SELECT 1 FROM addresses o WHERE o.codehash = v.codehash)) \
          ORDER BY v.codehash ASC, a.address ASC",
     )?;
     let rows = stmt.query_map([chain_id as i64], |r| {
@@ -323,6 +328,7 @@ fn promote_staging_saving_every(
         files: &bundle_files,
         store,
         compilers: &opts.compilers,
+        verify: verify_submission_with_compiler,
         sourcify_dir: &sourcify_dest,
         submissions_dir: &submissions_dest,
         chain_id: opts.chain_id,
@@ -1114,6 +1120,53 @@ mod tests {
         assert!(reasons[1].contains("--solc"), "{reasons:?}");
         assert_eq!(summary.progress.totals.covered_unique_codehashes, 0);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_verified_contract_is_only_exported_for_chains_where_it_is_known() {
+        let root = temp_dir("chains");
+        let mut store = AtlasStore::open_in_memory().unwrap();
+        // The first contract is on chains 1 and 10, the second on chain 1, the third nowhere.
+        for (address, code, chain) in [
+            (Some([1; 20]), 1, 1),
+            (Some([2; 20]), 1, 10),
+            (Some([3; 20]), 2, 1),
+            (None, 3, 1),
+        ] {
+            let address = address.map(|a| format!("0x{}", hex::encode(a)));
+            let contract = store
+                .upsert_bytecode(&[0x60, code, 0x00], address.as_deref(), None, "rpc", None)
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE addresses SET chain_id = ?1 WHERE address = ?2",
+                    (chain, address),
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT OR IGNORE INTO verified_ground_truth (codehash, source_provider, abi_json) \
+                     VALUES (?1, 'sourcify_v2', '[]')",
+                    [&contract.codehash],
+                )
+                .unwrap();
+        }
+        let out = root.join("refs.ndjson");
+        for (chain, expected) in [(1, vec![0, 1, 3]), (10, vec![0, 2]), (5, vec![0])] {
+            export_sourcify_refs_segment(&store, &out, chain).unwrap();
+            let mut addresses = Vec::new();
+            read_segment(&out, SegmentKind::SourcifyRefs, |row| {
+                if let Row::Sourcify { address, .. } = row {
+                    addresses.push(address[0]);
+                }
+            })
+            .unwrap();
+            addresses.sort_unstable();
+            assert_eq!(addresses, expected, "chain {chain}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

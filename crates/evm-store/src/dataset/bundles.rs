@@ -9,13 +9,15 @@ use super::{
 use crate::progress::VerifiedSubmissionRecord;
 use crate::segment::open_staged;
 use crate::verify::{
-    Compilers, SubmissionBundle, VerificationTier, sha256_hex, verify_submission_with_compiler,
+    Compilers, SubmissionBundle, VerificationReport, VerificationTier, sha256_hex, shorten,
 };
 use crate::{AtlasStore, normalize_hex_lower};
 use anyhow::{Result, bail};
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -98,10 +100,15 @@ impl State {
     }
 }
 
+/// How a bundle is compared with its target, see [`crate::verify::verify_submission_with_compiler`].
+pub(super) type Verify =
+    fn(&SubmissionBundle, target_runtime: &[u8], &Compilers) -> Result<VerificationReport>;
+
 pub(super) struct BundleQueue<'a> {
     pub files: &'a [PathBuf],
     pub store: Option<AtlasStore>,
     pub compilers: &'a Compilers,
+    pub verify: Verify,
     pub sourcify_dir: &'a Path,
     pub submissions_dir: &'a Path,
     pub chain_id: u64,
@@ -115,6 +122,7 @@ impl BundleQueue<'_> {
             files: self.files,
             store: self.store.map(Mutex::new),
             compilers: self.compilers,
+            verify: self.verify,
             submissions_dir: self.submissions_dir,
             save_interval: self.save_interval,
             state: Mutex::new(State::new(load_existing_submissions(
@@ -143,6 +151,7 @@ struct Worker<'a> {
     /// SQLite connections cannot be used by two threads at once.
     store: Option<Mutex<AtlasStore>>,
     compilers: &'a Compilers,
+    verify: Verify,
     submissions_dir: &'a Path,
     save_interval: Duration,
     state: Mutex<State>,
@@ -270,8 +279,13 @@ impl Worker<'_> {
             .bytecode_by_codehash(&bundle.codehash)
             .map_err(|err| format!("store lookup failed: {err}"))?
             .ok_or_else(|| format!("target codehash {} not found in store", bundle.codehash))?;
-        let report = verify_submission_with_compiler(&bundle, &target, self.compilers)
-            .map_err(|err| err.to_string())?;
+        // Without this, a bug that one bundle triggers would end the promotion of all, on every run.
+        // Nothing that the threads share is locked or changed in here.
+        let report = catch_unwind(AssertUnwindSafe(|| {
+            (self.verify)(&bundle, &target, self.compilers)
+        }))
+        .map_err(|panic| format!("bug in the verifier: {}", panic_message(panic.as_ref())))?
+        .map_err(|err| err.to_string())?;
         if !report.accepted {
             return Err(report.reason);
         }
@@ -288,6 +302,13 @@ impl Worker<'_> {
             artifact_sha256: Some(artifact_sha256),
         })
     }
+}
+
+/// The message of a panic. It may quote the input, so it is cut like those of compilers.
+fn panic_message(panic: &(dyn Any + Send)) -> String {
+    let text = panic.downcast_ref::<&str>().copied();
+    let text = text.or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+    shorten(text.unwrap_or("panic without a message"))
 }
 
 #[cfg(all(test, unix))]

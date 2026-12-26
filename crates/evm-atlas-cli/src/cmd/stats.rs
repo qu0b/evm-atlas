@@ -1,6 +1,6 @@
+use crate::util::print;
 use anyhow::Result;
 use evm_store::AtlasStore;
-use std::io::{self, Write};
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -38,14 +38,5 @@ pub fn run(args: Args) -> Result<()> {
     } else {
         format!("{}\n", serde_json::to_string_pretty(&st)?)
     };
-
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    if let Err(err) = out.write_all(output.as_bytes()).and_then(|()| out.flush()) {
-        if err.kind() == io::ErrorKind::BrokenPipe {
-            return Ok(());
-        }
-        return Err(err.into());
-    }
-    Ok(())
+    print(&output)
 }

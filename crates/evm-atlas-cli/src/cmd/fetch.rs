@@ -26,7 +26,7 @@ const TRACE_GAS: &str = "0xf4240";
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// One or more Ethereum addresses (0x...)
+    /// One or more addresses (0x...) on the chain of the node. A database holds one chain
     #[arg(required = true)]
     pub addresses: Vec<String>,
     #[arg(long, env = "ETH_RPC_URL", default_value = "http://127.0.0.1:8545")]
@@ -176,6 +176,14 @@ fn block_of_tag(client: &reqwest::blocking::Client, rpc: &str, tag: &str) -> Res
     };
     let number = number.as_str().and_then(parse_block_num);
     number.map(Some).context("the node sent no block number")
+}
+
+/// The chain that the node is on. Without it, the code of any network would be stored as mainnet's.
+fn chain_of_node(client: &reqwest::blocking::Client, rpc: &str) -> Result<u64> {
+    rpc_call(client, rpc, "eth_chainId", json!([]))?
+        .as_str()
+        .and_then(parse_block_num)
+        .context("the node sent no chain ID")
 }
 
 struct Fetcher<'a> {
@@ -350,10 +358,10 @@ impl Fetcher<'_> {
         }
 
         if self.json {
-            println!("{}", serde_json::to_string_pretty(&analysis)?);
+            crate::util::print(&format!("{}\n", serde_json::to_string_pretty(&analysis)?))?;
         } else {
-            println!(
-                "{} -> codehash={} len={}B insns={} blocks={} funcs={} events={} proxy={:?}{}",
+            crate::util::print(&format!(
+                "{} -> codehash={} len={}B insns={} blocks={} funcs={} events={} proxy={:?}{}\n",
                 addr,
                 &analysis.codehash[..14],
                 analysis.raw_len,
@@ -366,7 +374,7 @@ impl Fetcher<'_> {
                     .as_deref()
                     .map(|p| format!(" impl={p}"))
                     .unwrap_or_default()
-            );
+            ))?;
         }
         Ok(proxy_impl)
     }
@@ -398,7 +406,9 @@ pub fn run(args: Args) -> Result<()> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()?;
-    let mut store = AtlasStore::open(&args.db)?;
+    let chain_id =
+        chain_of_node(&client, &args.rpc).context("failed to look up the chain of the node")?;
+    let mut store = AtlasStore::open(&args.db)?.on_chain(chain_id)?;
     let mut fetcher = Fetcher {
         client: &client,
         rpc: &args.rpc,

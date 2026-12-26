@@ -192,6 +192,19 @@ pub fn normalize_selector(input: &str) -> Result<String> {
     Ok(format!("0x{}", body.to_ascii_lowercase()))
 }
 
+/// Write to stdout. If nobody reads it any more, as after `| head`, the rest is dropped without an
+/// error. `println!` panics then, and if the disk is full.
+pub fn print(text: &str) -> Result<()> {
+    use std::io::{ErrorKind, Write, stdout};
+    let mut out = stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(err) if err.kind() != ErrorKind::BrokenPipe => {
+            Err(err).context("failed to write to stdout")
+        }
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

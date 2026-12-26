@@ -1,10 +1,10 @@
-use crate::util::load_bytecode_arg;
+use crate::util::{load_bytecode_arg, print};
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
 use evm_store::progress::VerifiedSubmissionRecord;
 use evm_store::verify::{Compilers, SubmissionBundle, sha256_hex, verify_submission_with_compiler};
 use std::fs;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -148,22 +148,10 @@ pub fn run(args: Args) -> Result<()> {
         )
     };
 
-    write_stdout_ignore_broken_pipe(&output)?;
+    print(&output)?;
 
     if !report.accepted {
         bail!("submission rejected: {}", report.reason);
-    }
-    Ok(())
-}
-
-fn write_stdout_ignore_broken_pipe(output: &str) -> Result<()> {
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    if let Err(err) = out.write_all(output.as_bytes()).and_then(|()| out.flush()) {
-        if err.kind() == io::ErrorKind::BrokenPipe {
-            return Ok(());
-        }
-        return Err(err.into());
     }
     Ok(())
 }

@@ -168,6 +168,12 @@ fn verification_promotion_and_rollup_refuse_the_same_rows() {
         (submissions, "tier", json!("unresolved"), false),
         (submissions, "license", json!("BUSL-1.1"), false),
         (submissions, "codehash", json!("0x12"), false),
+        // Copies of a source have no place in a reference, whatever the field is called.
+        (indexed, "sources", json!({"A.sol": "contract A {}"}), false),
+        (refs, "sources", json!({"A.sol": "contract A {}"}), false),
+        (refs, "contract A {}", Value::Null, false),
+        (submissions, "sources", json!("contract A {}"), false),
+        (refs, "compiler", Value::Null, true),
     ];
     let dir = TempDir::new("same_rows");
     let dest = TempDir::new("same_rows_dest");
@@ -195,6 +201,98 @@ fn verification_promotion_and_rollup_refuse_the_same_rows() {
             assert_eq!(dest.names(), before, "{row}");
         }
     }
+}
+
+#[test]
+fn every_text_of_a_reference_is_short() {
+    let bytecode_refs = [
+        json!({"kind": "xatu", "network": "", "table": "", "partition": "", "url": ""}),
+        json!({"kind": "sourcify", "chain_id": 1, "address": "", "match_type": ""}),
+        json!({"kind": "rpc", "block_number": 1, "tx_hash": ""}),
+        json!({"kind": "blob", "sha256": "", "url": "", "cid": ""}),
+    ];
+    let texts = [
+        ("a".repeat(MAX_RECORD_TEXT_LEN), true),
+        ("a".repeat(MAX_RECORD_TEXT_LEN + 1), false),
+        ("contract A {\n}".to_string(), false),
+    ];
+    let mut checked = 0;
+    for (text, ok) in texts {
+        for bytecode_ref in &bytecode_refs {
+            let mut row = valid_row(SegmentKind::Indexed);
+            for (name, value) in bytecode_ref.as_object().unwrap() {
+                if value != "" {
+                    continue;
+                }
+                row["bytecode_ref"] = bytecode_ref.clone();
+                row["bytecode_ref"][name] = json!(text);
+                let parsed = parse_row(SegmentKind::Indexed, row.to_string().as_bytes());
+                assert_eq!(parsed.is_ok(), ok, "{row}");
+                checked += 1;
+            }
+            row["bytecode_ref"] = bytecode_ref.clone();
+            row["bytecode_ref"]["code"] = json!("0x00");
+            assert!(parse_row(SegmentKind::Indexed, row.to_string().as_bytes()).is_err());
+        }
+        for name in ["compiler", "compiler_version", "metadata_cid"] {
+            let mut row = valid_row(SegmentKind::SourcifyRefs);
+            row[name] = json!(text);
+            let parsed = parse_row(SegmentKind::SourcifyRefs, row.to_string().as_bytes());
+            assert_eq!(parsed.is_ok(), ok, "{row}");
+        }
+    }
+    assert_eq!(checked, 3 * 10);
+}
+
+/// Processes in two containers can have the same id, and then try the same names.
+#[test]
+fn temporary_files_of_other_processes_are_left_alone() {
+    let dir = TempDir::new("same_pid");
+    let name = |n: u32| format!(".segment-{}-{n}.tmp", std::process::id());
+    for n in 0..3 {
+        dir.file(&name(n), b"theirs");
+    }
+    let (temp, mut file) = TempFile::create(&dir.0).unwrap();
+    file.write_all(b"ours").unwrap();
+    let renamed = dir.0.join("out");
+    temp.rename(&renamed).unwrap();
+    let (theirs, _) = TempFile::create(&dir.0).unwrap();
+
+    let (dropped, _) = TempFile::create(&dir.0).unwrap();
+    let removed = dropped.0.clone();
+    drop(dropped);
+    assert!(!removed.exists() && theirs.0.exists());
+    assert_eq!(fs::read(&renamed).unwrap(), b"ours");
+    for n in 0..3 {
+        assert_eq!(fs::read(dir.0.join(name(n))).unwrap(), b"theirs");
+    }
+
+    let (failing, _) = TempFile::create(&dir.0).unwrap();
+    let left = failing.0.clone();
+    assert!(failing.rename(&dir.0.join("missing/out")).is_err());
+    assert!(!left.exists());
+}
+
+/// As soon as a file has its final name, others can take the old one, and must be able to keep it.
+#[test]
+fn a_temporary_name_can_be_used_again_at_once() {
+    let dir = TempDir::new("reused");
+    std::thread::scope(|scope| {
+        for thread in 0..4 {
+            let dir = &dir.0;
+            scope.spawn(move || {
+                let target = dir.join(format!("out{thread}"));
+                for i in 0..100 {
+                    let text = format!("{thread} {i}");
+                    let (temp, mut file) = TempFile::create(dir).unwrap();
+                    file.write_all(text.as_bytes()).unwrap();
+                    temp.rename(&target).unwrap();
+                    assert_eq!(fs::read_to_string(&target).unwrap(), text);
+                }
+            });
+        }
+    });
+    assert_eq!(dir.names().len(), 4);
 }
 
 #[test]
@@ -477,7 +575,72 @@ fn unusual_but_honest_compression_is_accepted() {
         .unwrap()
         .unwrap();
     assert_eq!(entry.content_sha256, sha256_hex(&ndjson(500)));
-    assert_eq!(fs::read(&entry.path).unwrap(), packed);
+    assert_eq!(fs::read(&entry.path).unwrap(), zstd(&ndjson(500)));
+}
+
+#[test]
+fn only_the_content_of_a_staged_segment_is_published() {
+    let staging = TempDir::new("content_staging");
+    let dest = TempDir::new("content_dest");
+    // More than one block of zstd.
+    let rows = ndjson(3000);
+    let secret = b"contract Licensed {}";
+    let hidden = [&skippable_header(secret.len() as u32), &secret[..]].concat();
+    let (first, second) = rows.split_at(rows.len() / 2);
+    let level = |level| zstd::stream::encode_all(&rows[..], level).unwrap();
+    let files = [
+        ("plain.ndjson", rows.clone()),
+        ("fast.ndjson.zst", level(1)),
+        ("small.ndjson.zst", level(19)),
+        ("before.ndjson.zst", [&hidden[..], &level(3)].concat()),
+        ("behind.ndjson.zst", [&level(3)[..], &hidden].concat()),
+        (
+            "between.ndjson.zst",
+            [&zstd(first)[..], &hidden, &zstd(second)].concat(),
+        ),
+    ];
+    // What `dataset export-indexed` writes keeps its name.
+    let exported = staging.0.join("exported.ndjson.zst");
+    let entries = (0..3000).map(|i| Ok(row(i)));
+    let exported = write_segment(&exported, SegmentKind::Indexed, entries).unwrap();
+    assert_eq!(exported.content_sha256, sha256_hex(&rows));
+    let staged = files.map(|(name, bytes)| staging.file(name, &bytes));
+    for staged in staged.iter().chain([&PathBuf::from(&exported.path)]) {
+        let entry = promote_segment(staged, SegmentKind::Indexed, &dest.0, |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.sha256, exported.sha256, "{}", staged.display());
+    }
+    let name = format!("{}.ndjson.zst", exported.sha256);
+    assert_eq!(dest.names(), std::slice::from_ref(&name));
+    let published = fs::read(dest.0.join(&name)).unwrap();
+    assert_eq!(published, zstd(&rows));
+}
+
+#[test]
+fn a_source_that_cannot_be_read_is_not_an_error_of_the_copy() {
+    struct Failing(u8);
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0 += 1;
+            match self.0 {
+                1 => Err(io::ErrorKind::Interrupted.into()),
+                2 => {
+                    buf[0] = b'x';
+                    Ok(1)
+                }
+                _ => Err(io::Error::other("damaged")),
+            }
+        }
+    }
+    let mut source = Source {
+        reader: Failing(0),
+        error: None,
+    };
+    let mut copy = Vec::new();
+    zstd::stream::copy_encode(&mut source, &mut copy, 3).unwrap();
+    assert_eq!(zstd::stream::decode_all(&copy[..]).unwrap(), b"x");
+    assert_eq!(source.error.unwrap().to_string(), "damaged");
 }
 
 #[test]
@@ -490,14 +653,16 @@ fn the_limit_on_overhead_grows_with_the_content() {
     };
     // Text that hardly compresses, so that few rows are enough.
     let mut rows = Vec::new();
-    for i in 0..400 {
+    for i in 0..23_000 {
         let mut row = serde_json::to_value(row(i)).unwrap();
-        let url: String = (0..60_000).map(|_| noise()).collect();
-        row["bytecode_ref"]["url"] = url.into();
+        for name in ["network", "table", "partition", "url"] {
+            let text: String = (0..MAX_RECORD_TEXT_LEN).map(|_| noise()).collect();
+            row["bytecode_ref"][name] = text.into();
+        }
         rows.extend((row.to_string() + "\n").into_bytes());
     }
     let packed = zstd(&rows);
     assert!(packed.len() as u64 > FREE_OVERHEAD_BYTES + (1 << 20));
     let entry = verify(&dir.file("a.ndjson.zst", &packed)).unwrap();
-    assert_eq!(entry.row_count, 400);
+    assert_eq!(entry.row_count, 23_000);
 }
