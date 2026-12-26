@@ -60,6 +60,14 @@ _EVM_VERSIONS: dict[str, Version] = {
     "shanghai": (0, 8, 20),
     "cancun": (0, 8, 25),
 }
+# Steps of the Yul optimizer, by the first solc that has them.
+_YUL_STEPS: dict[Version, str] = {
+    (0, 6, 7): "acdefghijlmnorstuvxCDILMOTUV",
+    (0, 7, 2): "p",
+    (0, 8, 4): "F",
+    (0, 8, 12): "E",
+    (0, 8, 13): "S",
+}
 _VALUE_TYPES = (
     *("uint256", "uint256", "address", "address", "bool", "bytes32"),
     *("uint128", "uint64", "uint8", "int256", "int24", "bytes4"),
@@ -146,6 +154,26 @@ def random_settings(rng: random.Random, version: Version) -> dict[str, Any]:
     return settings
 
 
+def random_yul_steps(rng: random.Random, version: Version) -> str:
+    """Draw a pipeline for the Yul optimizer: the one that is common, none, or steps in any order."""
+    if rng.random() < 0.3:
+        return "u"  # Projects shorten the pipeline to this to compile faster with via-IR.
+    known = "".join(steps for first, steps in _YUL_STEPS.items() if version >= first)
+
+    def steps(count: int, depth: int) -> str:
+        text = "".join(rng.choices(known, k=rng.randint(0, count)))
+        if depth and rng.random() < 0.7:
+            # solc repeats what is in brackets until the code gets no smaller.
+            text += f"[{steps(count, depth - 1)}]{steps(count, depth - 1)}"
+        return text
+
+    pipeline = steps(rng.choice([0, 3, 20]), 2 if version >= (0, 8, 10) else 1)
+    if version >= (0, 8, 18) and rng.random() < 0.5:
+        # Without a colon, solc appends steps of its own that clean up.
+        pipeline += ":" + steps(3, 0)
+    return pipeline
+
+
 def rare_settings(rng: random.Random, version: Version) -> dict[str, Any]:
     """Like `random_settings`, with options that change the generated code and are hardly ever used."""
     settings = random_settings(rng, version)
@@ -164,6 +192,8 @@ def rare_settings(rng: random.Random, version: Version) -> dict[str, Any]:
             details["yul"] = "viaIR" in settings or rng.random() < 0.5
             if details["yul"]:
                 details["yulDetails"] = {"stackAllocation": rng.random() < 0.7}
+                if version >= (0, 6, 7) and rng.random() < 0.5:
+                    details["yulDetails"]["optimizerSteps"] = random_yul_steps(rng, version)
         settings["optimizer"]["details"] = details
     return settings
 

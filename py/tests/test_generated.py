@@ -14,7 +14,13 @@ import pytest
 
 from evm_atlas import cli, generated
 from evm_atlas.code_truth import own_code
-from evm_atlas.generated import Compiler, load_compiler, random_settings, rare_settings
+from evm_atlas.generated import (
+    Compiler,
+    load_compiler,
+    random_settings,
+    random_yul_steps,
+    rare_settings,
+)
 from evm_atlas.split import keccak_hex
 
 VERSIONS = [
@@ -697,8 +703,45 @@ def test_rare_settings_are_those_that_the_version_supports(version):
     assert bool(details) == (version >= (0, 5, 5))
     assert any("yul" in d for d in details) == (version >= (0, 6, 0))
     assert any("inliner" in d for d in details) == (version >= (0, 8, 5))
+    pipelines = [d["yulDetails"].get("optimizerSteps") for d in details if d.get("yul")]
+    assert any(p is not None for p in pipelines) == (version >= (0, 6, 7))
     # via-IR needs the Yul optimizer to make room on the stack.
     assert all(s["optimizer"].get("details", {}).get("yul", True) for s in drawn if "viaIR" in s)
+
+
+def _depth_of_brackets(pipeline):
+    depth = deepest = 0
+    for char in pipeline:
+        depth += {"[": 1, "]": -1}.get(char, 0)
+        assert depth >= 0
+        deepest = max(deepest, depth)
+    assert depth == 0
+    return deepest
+
+
+@pytest.mark.parametrize(
+    ("version", "newest_step", "missing_steps", "depth"),
+    [
+        ((0, 6, 7), "V", "pFES", 1),
+        ((0, 7, 2), "p", "FES", 1),
+        ((0, 8, 4), "F", "ES", 1),
+        ((0, 8, 9), "F", "ES", 1),
+        ((0, 8, 10), "F", "ES", 2),
+        ((0, 8, 12), "E", "S", 2),
+        ((0, 8, 13), "S", "", 2),
+        ((0, 8, 17), "S", "", 2),
+        ((0, 8, 18), "S", "", 2),
+    ],
+)
+def test_yul_pipelines_have_what_the_version_supports(version, newest_step, missing_steps, depth):
+    drawn = [random_yul_steps(random.Random(seed), version) for seed in range(300)]
+    assert any(newest_step in p for p in drawn)
+    assert not any(step in p for p in drawn for step in missing_steps)
+    assert max(map(_depth_of_brackets, drawn)) == depth
+    assert max(p.count(":") for p in drawn) == (version >= (0, 8, 18))
+    assert all("[" not in p.partition(":")[2] for p in drawn)
+    # The pipeline that projects use, and none at all.
+    assert {"u", ""} <= set(drawn)
 
 
 def _installed_solc():
