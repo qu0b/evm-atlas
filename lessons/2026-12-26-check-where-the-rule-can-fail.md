@@ -16,8 +16,8 @@
 - Dropped: a test in CI with compiled contracts that hold no data, and a `JUMPDEST` behind them that nothing names,
   so that the walk has to decide. It passed. Of 15 planted faults, the older tests notice 13 and the new one 7,
   all of which the older ones notice too. The fixture had 36 KB.
-- The mistake on the way: a second round of calls got through 175 contracts, all of which the first round had
-  called already. It printed no error. Only counting distinct contracts over both rounds showed it.
+- The mistake on the way: a second round of calls got through 175 contracts, and the first round had called 169 of
+  them already. It printed no error. Only counting distinct contracts over both rounds showed it.
 - Retry of: 2026-12-25-data-is-not-code.md
 - Killed by: -
 - Worth retrying: yes, after each change of the walk. Count first in how many cases the rule does anything.
