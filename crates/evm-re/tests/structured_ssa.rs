@@ -1217,13 +1217,11 @@ fn compiled_conditions_are_the_ones_of_the_source() {
     assert!(exact >= 60, "{exact} of 80");
 }
 
-/// How long it takes to lift this, and how often it writes to memory.
+/// How much CPU time it takes to lift this, and how often it writes to memory.
 fn time_to_lift(code: &[u8]) -> (std::time::Duration, usize) {
     let insns = disassemble(code);
     let cfg = ControlFlowGraph::build(&insns);
-    let start = std::time::Instant::now();
-    let function = lift(code, &insns, &cfg, SELECTOR).expect("lifts");
-    let took = start.elapsed();
+    let (function, took) = timing::timed(|| lift(code, &insns, &cfg, SELECTOR).expect("lifts"));
     let effects = function.blocks.iter().flat_map(|block| &block.effects);
     (took, effects.filter(|effect| effect.op == MSTORE).count())
 }
