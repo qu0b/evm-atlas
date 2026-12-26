@@ -1737,6 +1737,9 @@ impl<'a> Speller<'a> {
 mod tests {
     use super::super::storage_types::Field;
     use super::*;
+
+    static NO_ASKERS: [String; 4] = [const { String::new() }; 4];
+    static NO_SIGNATURES: BTreeMap<String, Vec<String>> = BTreeMap::new();
     use crate::analyze_bytecode;
 
     fn value(name: &str, size: u8) -> StorageType {
@@ -1781,6 +1784,10 @@ mod tests {
             uses_arguments: false,
             uses_loader: false,
             uses_panic: false,
+            ask: &NO_ASKERS,
+            asks: [false; 4],
+            answers: Vec::new(),
+            signatures: &NO_SIGNATURES,
             can_wrap: false,
             is_checked: false,
             pending: Vec::new(),
@@ -2200,7 +2207,14 @@ mod tests {
         let analysis = analyze_bytecode(&[0]).0;
         let loader = |taken: &[&str], variables: &[Variable]| {
             let taken = taken.iter().map(ToString::to_string).collect();
-            let bodies = Bodies::new(&[0], &analysis, variables, std::iter::empty(), &taken);
+            let bodies = Bodies::new(
+                &[0],
+                &analysis,
+                variables,
+                std::iter::empty(),
+                &taken,
+                &NO_SIGNATURES,
+            );
             bodies.loader
         };
         assert_eq!(loader(&["load"], &[]), "_load");
@@ -2277,6 +2291,7 @@ mod tests {
             variables,
             std::iter::empty(),
             &BTreeSet::new(),
+            &NO_SIGNATURES,
         );
         let returns: Vec<_> = types(returns).into_iter().map(Some).collect();
         let body = bodies.body(&function, params.as_deref(), Some(&returns))?;
@@ -2343,8 +2358,14 @@ mod tests {
             let code = hex::decode(code.replace(' ', "")).unwrap();
             let analysis = analyze_bytecode(&code).0;
             let function = entry(Mutability::View);
-            let mut bodies =
-                Bodies::new(&code, &analysis, &[], std::iter::empty(), &BTreeSet::new());
+            let mut bodies = Bodies::new(
+                &code,
+                &analysis,
+                &[],
+                std::iter::empty(),
+                &BTreeSet::new(),
+                &NO_SIGNATURES,
+            );
             let params = types(&vec!["uint256"; params]);
             let body = bodies.body(&function, Some(&params), Some(&vec![None; count]))?;
             assert!(body.returns.is_none() && !body.names_results);
@@ -2505,6 +2526,67 @@ mod tests {
             body(&code, Mutability::View, Some(&["bool"; 6]), &results)
         };
         assert!(flag(10).is_some_and(|body| body.starts_with("require(arg0); ")));
+    }
+
+    /// Asks the contract at address 1 with four times `1` and then `argument`, and returns the answer. A call that
+    /// fails goes on with `failed`, and one that returns less than 32 bytes with `short`.
+    fn asking(argument: &str, failed: &str, short: &str) -> String {
+        let mut code = "63 11223344 60e0 1b 5f 52 ".replace(' ', "");
+        for at in [0x04, 0x24, 0x44, 0x64] {
+            code += &format!("600160{at:02x}52");
+        }
+        code += &format!("{argument} 6084 52 6020 5f 60a4 5f 6001 5a fa").replace(' ', "");
+        for (condition, other) in [("", failed), ("601f3d11", short)] {
+            let other = other.replace(' ', "");
+            let after = (code.len() + condition.len() + other.len()) / 2 + 3;
+            code += &format!("{condition}60{after:02x}57{other}5b");
+        }
+        code + "60205ff3"
+    }
+
+    #[test]
+    fn a_call_is_as_deep_in_the_stack_as_solc_makes_it() {
+        let spelled = |params: usize, results: &[&str]| {
+            let code = asking("6004 35", "3d 5f 5f 3e 3d 5f fd", "5f 5f fd");
+            let params = vec!["uint256"; params];
+            body(&code, Mutability::View, Some(&params), results)
+        };
+        let expected = "uint256 answer0 = _ask(address(1), \
+            abi.encodeWithSelector(0x11223344, 1, 1, 1, 1, arg0)); return answer0;";
+        // Eight words wait: the answer, the way back, the target, the selector, and four arguments.
+        assert_eq!(
+            spelled(7, &["uint256"]).map(
+                |body| body.replace("0x0000000000000000000000000000000000000001", "address(1)")
+            ),
+            Some(expected.to_string())
+        );
+        assert_eq!(spelled(8, &["uint256"]), None);
+    }
+
+    #[test]
+    fn a_failed_call_passes_all_its_data_on() {
+        let spelled = |failed: &str, short: &str| {
+            let code = asking("6001", failed, short);
+            body(&code, Mutability::View, Some(&[]), &["uint256"]).is_some()
+        };
+        let (bubble, empty) = ("3d 5f 5f 3e 3d 5f fd", "5f 5f fd");
+        assert!(spelled(bubble, empty));
+        assert!(spelled("3d 5f 6080 3e 3d 6080 fd", empty));
+        for failed in [
+            empty,
+            "3d 5f 5f 3e 6004 5f fd",        // some of it
+            "3d 5f 5f 3e 3d 6001 fd",        // from another place
+            "3d 6001 5f 3e 3d 5f fd",        // without the first byte
+            "3d 5f 5f 3e 5f 51 50 3d 5f fd", // reads what is there now
+            "3d 5f fd",                      // what was in memory before
+            "3d 5f 5f 3e 3d 5f f3",          // as a result
+            "",                              // goes on
+        ] {
+            assert!(!spelled(failed, empty), "{failed}");
+        }
+        for short in ["6001 5f fd", "6020 5f f3", ""] {
+            assert!(!spelled(bubble, short), "{short}");
+        }
     }
 
     #[test]

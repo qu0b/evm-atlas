@@ -127,7 +127,8 @@ pub(super) struct Sources {
     terms: HashMap<Bytes, Term>,
     list: Vec<(Source, u8)>,
     numbers: HashMap<Source, u32>,
-    calls: Vec<Request>,
+    /// Calls of other contracts, and how deep their sources are nested.
+    calls: Vec<(Request, u8)>,
     others: u32,
 }
 
@@ -153,9 +154,10 @@ impl Sources {
 
     /// The number of `call`.
     fn call(&mut self, call: Request) -> u32 {
-        let known = self.calls.iter().position(|known| *known == call);
+        let known = self.calls.iter().position(|(known, _)| *known == call);
         known.unwrap_or_else(|| {
-            self.calls.push(call);
+            let depth = self.depth_of(&call.target).max(self.depth_of(&call.data));
+            self.calls.push((call, depth));
             self.calls.len() - 1
         }) as u32
     }
@@ -181,7 +183,7 @@ impl Sources {
     }
 
     pub(super) fn called(&self, call: u32) -> &Request {
-        &self.calls[call as usize]
+        &self.calls[call as usize].0
     }
 
     fn depth(&self, term: Term) -> u8 {
@@ -202,8 +204,7 @@ impl Sources {
             Source::Load(a) | Source::Data(a) | Source::Behind(a, _) => 1 + self.depth(a),
             Source::IsZero(a) | Source::IsNotZero(a) | Source::CodeSize(a) => 1 + self.depth(a),
             Source::Returned(call, _) | Source::FailureSize(call) => {
-                let Request { target, data, .. } = self.called(call);
-                1 + self.depth_of(target).max(self.depth_of(data))
+                1 + self.calls[call as usize].1
             }
             Source::Hash(a, b)
             | Source::Compared(_, a, b)
@@ -914,6 +915,7 @@ impl Program<'_> {
                             // Reading more than there is fails, and all gas is lost.
                             let end = from.checked_add(count).filter(|&end| end <= len)?;
                             let to = room(a, count)?;
+                            *budget = budget.checked_sub(end / 32)?;
                             let data = sources.returned(outcome, end);
                             memory[to..to + count].copy_from_slice(&data[from..]);
                         }
@@ -1303,6 +1305,7 @@ mod tests {
             calldata: &[],
             is_payable: false,
             storage: &[],
+            behind: 0,
         };
         program.follow(&call, &mut Sources::default(), budget, forks)
     }
