@@ -14,6 +14,7 @@ const AND: u8 = 0x16;
 const CALLDATALOAD: u8 = 0x35;
 const POP: u8 = 0x50;
 const SLOAD: u8 = 0x54;
+const SHR: u8 = 0x1c;
 const PUSH1: u8 = 0x60;
 const PUSH32: u8 = 0x7f;
 const SWAP1: u8 = 0x90;
@@ -107,6 +108,25 @@ fn other_differences_are_no_slots() {
     // An unknown word is no index: `calldataload(4) - (-slot)` may be any slot.
     let unknown = [PUSH1, 4, CALLDATALOAD, SUB, SLOAD, POP, STOP];
     assert!(storage(&[&[PUSH32][..], &high, &unknown].concat()).is_empty());
+}
+
+#[test]
+fn the_upper_bits_of_a_word_are_an_index() {
+    // `sload(slot + (calldataload(4) >> distance))`
+    let high = word(HIGH);
+    let program = |distance: u8, tail: &[u8]| {
+        let index = [PUSH1, 4, CALLDATALOAD, PUSH1, distance, SHR];
+        storage(&[&index[..], tail].concat())
+    };
+    let element = [&[PUSH32][..], &high, &[ADD, SLOAD, POP, STOP]].concat();
+    for distance in [128, 224, 248, 250, 255] {
+        assert_eq!(program(distance, &element), [format!("{HIGH} r")]);
+    }
+    // More than 128 bits are left, so the sum may be any slot. The number alone is no slot either.
+    for distance in [0, 1, 96, 127] {
+        assert!(program(distance, &element).is_empty(), "{distance}");
+    }
+    assert!(program(250, &[SLOAD, POP, STOP]).is_empty());
 }
 
 #[test]

@@ -461,6 +461,11 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
         {
             number
         }
+        _ if op == 0x1c
+            && let Some(number) = c.upper_bits(a) =>
+        {
+            number
+        }
         _ if op == 0x1a
             && let Some(byte) = c.byte_at(a) =>
         {
