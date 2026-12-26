@@ -539,7 +539,7 @@ const ALONE: &[&str] = &[
 #[test]
 fn variables_that_are_alone_in_their_slot_are_narrow_for_solar_too() {
     let rows = parse(include_str!("fixtures/storage_types/alone.txt"));
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), 8);
     for (contract, compiler, code) in rows {
         let mut expected = if contract == "Alone" {
             ALONE
@@ -580,6 +580,12 @@ fn a_write_that_clears_the_slot_is_a_wide_one_for_solc_only() {
     for (body, solar, solc) in [
         (write(narrow) + &read(narrow), "address", "uint256"),
         (write(byte) + &read(byte), "uint8", "uint256"),
+        // Of two sizes, the wider one counts.
+        (
+            write(byte) + &write(narrow) + &read(narrow),
+            "address",
+            "uint256",
+        ),
         // Nothing is read, or less than was written, or all of it.
         (write(narrow), "uint256", "uint256"),
         (write(narrow) + &read(byte), "uint256", "uint256"),
@@ -635,6 +641,7 @@ fn an_argument_that_passed_the_check_of_solar_is_narrow() {
         ("6024 35 60a0 1c @r 57 @k 56 r: 5f5ffd k:", "uint256"),
         ("6004 35 60a0 1b @r 57 @k 56 r: 5f5ffd k:", "uint256"),
         ("6004 35 60ff 11 @r 57 @k 56 r: 5f5ffd k:", "uint256"),
+        ("60ff 6004 35 10 @r 57 @k 56 r: 5f5ffd k:", "uint256"),
         // No type ends there.
         ("60fe 6004 35 11 @r 57 @k 56 r: 5f5ffd k:", "uint256"),
         ("61feff 6004 35 11 @r 57 @k 56 r: 5f5ffd k:", "uint256"),
@@ -657,6 +664,33 @@ fn an_argument_that_passed_the_check_of_solar_is_narrow() {
         let found = storage(&body(check));
         assert!(found.contains("mapping(uint256 =>"), "{check}: {found}");
     }
+}
+
+/// More ways than are kept apart lead to the use, and one of them has no check.
+#[test]
+fn a_way_without_the_check_counts_among_many_with_it() {
+    for unchecked in 0..6 {
+        // Each way stores another number, so that no two states are the same.
+        let ways: String = (0..6)
+            .map(|way| {
+                let check = if way == unchecked { "" } else { "6004 35 60a0 1c @r 57" };
+                format!("60{way:02x} 34 14 @w{way} 57 @n{way} 56 w{way}: 60{way:02x} 6040 52 {check} @k 56 n{way}: ")
+            })
+            .collect();
+        let found = storage_of_solar(&format!("{ways} r: 5f5ffd k: {}", mapping("6004 35")));
+        assert!(found.contains("mapping(uint256 =>"), "{unchecked}: {found}");
+    }
+}
+
+/// With many `runs`, Solar jumps to functions through a table, and the walk from the start ends there.
+#[test]
+fn functions_behind_a_jump_table_are_looked_at() {
+    let rows = parse(include_str!("fixtures/storage_types/alone.txt"));
+    let row = rows
+        .iter()
+        .find(|(_, compiler, _)| compiler.ends_with("table"));
+    let (_, _, code) = row.expect("a runtime with a table");
+    assert_eq!(declared(code), ALONE);
 }
 
 /// `lt(0, x)` is how Solar loads a `bool`. For solc it compares a number. `byte(11, w)` is byte 20 from the
