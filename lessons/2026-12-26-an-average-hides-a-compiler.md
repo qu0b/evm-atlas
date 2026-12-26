@@ -17,6 +17,7 @@ cases, on the dev catalog and on the blind holdout.
   0.4.10, so the code itself shows how old it is.
 - **Uses of a word belong to the instruction that has loaded it.** The `note` modifier of MakerDAO logs
   `calldataload(4)` as a whole, whatever the type is. The decoder loads each parameter first, and only that load counts.
+  This holds for solc only: Vyper and Solar load a parameter wherever the source uses it.
 - **Solar checks a `bool` with `x > 1`,** which is also how a source limits a number. It is a check where it is one condition
   with the size of the calldata, or where the code cuts the value off at the same limit afterwards.
 
@@ -27,7 +28,10 @@ code comes from a narrow type.
 - Looking for newer instructions with a linear sweep. 20 of 169 old contracts have such a byte in the data behind the
   code. Only instructions that ran count.
 - Counting a memory word as what was stored there after a call wrote its result over it. With `ecrecover(hash, ..)`, the
-  hash became an `address`.
+  hash became an `address`. My first repair only forgot the word, and then it could be taken for an element of a list
+  that had been copied to memory in front of it. A small program shows this, no contract of dev did.
+- Scoring single values alone, which leaves out all functions with lists and structs. Scored as whole parameter lists, one
+  `address[]` of dev is a `uint256[]` now and was unknown before (solc 0.6, 0x53836f417e). The cause is not known.
 - The first test programs imitated Vyper with one-byte labels, which it never writes (0 of 594 contracts of dev).
 
 **Still wrong:** an index of a narrow type in solc up to 0.3.0 (it is compared with the length uncleaned), a word that

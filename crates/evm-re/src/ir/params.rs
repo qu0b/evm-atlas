@@ -443,7 +443,13 @@ impl Evidence {
                 (!is_open).then_some(Cleanup::Uint(256))
             }
             // The decoder has loaded the word first. Assembly that loads it again gets all bits.
-            _ => (self.first_uses.read(compiler).narrow()).or_else(|| {
+            // Other compilers load a parameter wherever they need it.
+            _ => (self
+                .first_uses
+                .read(compiler)
+                .narrow()
+                .filter(|_| compiler.is_solc))
+            .or_else(|| {
                 let uses = self.uses.read(compiler);
                 if uses.used {
                     Some(Cleanup::Uint(256))
@@ -1586,6 +1592,23 @@ impl Machine {
         }
     }
 
+    /// Something that is not known is written here, such as the result of a call.
+    fn overwrite(&mut self, start: usize, len: usize) {
+        self.forget(start, len);
+        self.is_written = true;
+        for at in (0..len.min(32 * MAX_MEMORY_WORDS)).step_by(32) {
+            self.store_unknown(start.saturating_add(at), 32.min(len - at));
+        }
+    }
+
+    /// Remembered as well, since what is not in `memory` can be an element of an array that was copied there.
+    fn store_unknown(&mut self, at: usize, len: usize) {
+        if self.memory.len() < MAX_MEMORY_WORDS {
+            let value = Value::Unknown;
+            self.memory.insert(at, Stored { value, len });
+        }
+    }
+
     /// What the code does with a number that is not among those it was compared with. `op` halts.
     fn halt(&self, op: u8, calldata: &mut Calldata) {
         let Some((word, is_last)) = self.decided_by else {
@@ -1903,10 +1926,13 @@ impl<'a> Runner<'a> {
             0x38 => number(self.code.len()),
             0x51 => {
                 let address = machine.stack.pop()?;
-                let stored = known(address).map(|at| machine.load(at));
-                match stored.filter(|&value| value != Value::Unknown) {
-                    Some(value) => value,
-                    None => machine.load_copied(calldata, calldata.place(address)),
+                let at = known(address);
+                let is_stored = at.is_some_and(|at| machine.memory.contains_key(&at));
+                let stored = at.map_or(Value::Unknown, |at| machine.load(at));
+                if is_stored || stored != Value::Unknown {
+                    stored
+                } else {
+                    machine.load_copied(calldata, calldata.place(address))
                 }
             }
             0x52 => {
@@ -2053,7 +2079,7 @@ impl<'a> Runner<'a> {
                 if let Some((to, len)) = written
                     && let (Some(to), Some(len)) = (known(operands[to]), known(operands[len]))
                 {
-                    machine.forget(to, len);
+                    machine.overwrite(to, len);
                 }
                 // EXTCODECOPY, RETURNDATACOPY, MSTORE8, MCOPY, and the calls
                 machine.is_written |=

@@ -117,6 +117,7 @@ const SOLC_OLD: &[(&str, &str)] = &[
     ("report(bytes15)", "bytes15"),
     ("step(uint8)", "uint8"),
     ("pay(address,uint256)", "address uint256"),
+    ("add(uint256)", "uint256"),
     ("keep(uint256)", "uint256"),
 ];
 const SOLAR_VALUES: &[(&str, &str)] = &[
@@ -203,7 +204,9 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         // The inner lists are read through a different offset each, and none is read far enough.
         ("nested(address[][],bool)", _) if mode != "venom" => Some("?[] bool"),
         // The code leaves the unused bits in the argument, and only the result is cleaned, or nothing.
-        ("balanceOf(address)" | "count(uint64)" | "next(uint8)", "OldProbe") if is_uncleaned => {
+        ("balanceOf(address)" | "count(uint64)" | "next(uint8)" | "add(uint256)", "OldProbe")
+            if is_uncleaned =>
+        {
             Some("?")
         }
         ("isLast(bytes4)" | "report(bytes15)", "OldProbe") if minor < 3 => Some("?"),
@@ -449,6 +452,23 @@ fn the_first_load_of_a_parameter_is_the_decoders() {
     assert_eq!(types(&solc(&[&cleaned[..], &raw].concat())), "address");
     // A `uint256` that something converts later.
     assert_eq!(types(&solc(&[&raw[..], &cleaned].concat())), "uint256");
+    // Vyper loads a parameter wherever the source uses it, so the first use can be the conversion.
+    assert_eq!(
+        types(&dispatch(0, &[&cleaned[..], &raw].concat())),
+        "uint256"
+    );
+}
+
+#[test]
+fn a_check_can_load_the_value_twice() {
+    // if (x != address(x)) revert
+    let mut body = [&first_parameter()[..], &address_mask(), &[AND]].concat();
+    body.extend(first_parameter());
+    body.push(EQ);
+    let end = 16 + body.len() as u8 + 6;
+    body.extend([PUSH1, end, JUMPI, PUSH0, PUSH0, REVERT, JUMPDEST]);
+    body.extend([&first_parameter()[..], &KEEP].concat());
+    assert_eq!(types(&dispatch(0, &body)), "address");
 }
 
 /// The same as [`solc`], without an instruction that solc before 0.4.7 did not know.
@@ -479,8 +499,11 @@ fn old_solc_cleans_an_argument_only_where_it_matters() {
     }
     // A variable that has a slot of its own.
     assert_eq!(used(&keep), "uint256");
-    let cleaned = [&[DUP1, PUSH1, 0xff, AND][..], &keep, &sum].concat();
-    assert_eq!(used(&cleaned), "uint8");
+    let cut = [&[DUP1, PUSH1, 0xff, AND][..], &keep].concat();
+    assert_eq!(used(&[&cut[..], &sum].concat()), "uint8");
+    // Moved to its place in a slot that it shares.
+    let moved = [&[PUSH1, 128, PUSH1, 2, EXP, MUL][..], &keep].concat();
+    assert_eq!(used(&[&cut[..], &moved].concat()), "uint8");
 }
 
 #[test]
@@ -501,6 +524,24 @@ fn what_a_call_returns_is_not_what_was_stored_there() {
     // As with `ecrecover(hash, ..)`, whose result is written over the hash.
     assert_eq!(types(&program(0)), "?");
     assert_eq!(types(&program(32)), "address");
+}
+
+#[test]
+fn what_a_call_returns_is_no_element_of_a_list() {
+    // The list is copied to LIST, and the call returns a word at `out`, behind it in the same memory.
+    let program = |out: u8| {
+        let mut body = copy_list();
+        body.extend([&FIRST_ELEMENT[..], &address_mask(), &[AND], &KEEP].concat());
+        body.extend([
+            PUSH1, 32, PUSH1, out, PUSH1, 0, PUSH1, 0, PUSH1, 0, PUSH1, 1,
+        ]);
+        body.extend([GAS, CALL, POP, PUSH1, LIST + 32, MLOAD]);
+        body.extend(KEEP);
+        types(&solc(&body))
+    };
+    assert_eq!(program(LIST + 32), "address[]");
+    // Another place, so this is the second element, with all of its bits.
+    assert_eq!(program(LIST + 64), "uint256[]");
 }
 
 #[test]
