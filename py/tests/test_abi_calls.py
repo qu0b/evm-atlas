@@ -485,11 +485,12 @@ def test_verified_contracts_are_called_from_their_abi(tmp_path, monkeypatch, cap
     contracts = [(code, [*ENTRIES.values(), odd], "0.4.11"), (b"\x03", [], "0.8.20")]
     db = verified_catalog(tmp_path / "verified.db", contracts, split)
     conn = sqlite3.connect(db)
-    built = json.dumps({"compilerSettings": {"debug": {"revertStrings": "debug"}}})
-    conn.execute(
-        "UPDATE verified_ground_truth SET sources_json = ? WHERE codehash = ?",
-        (built, keccak_hex(code)),
-    )
+    for built, strings in ((code, "debug"), (b"\x03", "strip")):
+        details = json.dumps({"compilerSettings": {"debug": {"revertStrings": strings}}})
+        conn.execute(
+            "UPDATE verified_ground_truth SET sources_json = ? WHERE codehash = ?",
+            (details, keccak_hex(built)),
+        )
     conn.commit()
     conn.close()
     owner = "0x" + OWNER[2:].zfill(64)
@@ -522,11 +523,8 @@ def test_verified_contracts_are_called_from_their_abi(tmp_path, monkeypatch, cap
     assert (report["contracts"], report["empty"], report["functions"]) == (2, 1, 6)
     assert (report["block"], report["coverage"], report["have_body"]) == (30_000_000, None, 0.8333)
     assert set(versions) == {evm_version(30_000_000)}
-    # A skeleton explains failures like solc did in the original. The other contract has no functions.
-    assert settings[:2] in (["debug", "debug"], [None, "debug"]) and set(settings) <= {
-        "debug",
-        None,
-    }
+    # A skeleton explains failures like solc did in the original.
+    assert sorted(map(str, settings)) == ["None", "debug", "debug"]
     if split == "dev":
         assert [f["selector"] for f in report["failures"]] == [SELECTORS["wrong"]]
         assert set(report["by_stratum"]) == {"solidity 0.4", "solidity 0.8"}

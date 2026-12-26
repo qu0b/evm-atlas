@@ -173,7 +173,12 @@ def origin(tmp_path, split=None):
     db = catalog(tmp_path / "origin.db", rows, split)
     conn = sqlite3.connect(db)
     conn.execute("CREATE TABLE verified_ground_truth (codehash, compiler, compiler_version)")
-    versions = [("solc", "0.8.20"), ("solc", "v0.8.28+commit"), ("solc", "0.4.10"), ("vyper", "1")]
+    versions = [
+        ("solc", "0.8.20"),
+        ("solc", "v0.8.28+commit"),
+        ("solc", "0.4.10"),
+        ("vyper", "0.8.20"),
+    ]
     for code, (compiler, version) in zip(codes, versions, strict=True):
         conn.execute(
             "INSERT INTO verified_ground_truth VALUES (?, ?, ?)",
