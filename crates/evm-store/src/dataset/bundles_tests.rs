@@ -882,6 +882,30 @@ fn contracts_whose_bundle_is_missing_are_listed() {
     );
 }
 
+/// The digest of a record becomes the name of a file. Any file that exists would make the contract
+/// look like one whose bundle is published, and reading a pipe never ends.
+#[test]
+fn a_record_cannot_name_another_file_as_its_bundle() {
+    let targets = [dispatcher(0)];
+    let setup = Setup::new("other-file", &targets);
+    let segments = setup.segments("out");
+    fs::create_dir_all(segments.join("submissions")).unwrap();
+    fs::create_dir_all(segments.join("bundles")).unwrap();
+    fs::write(segments.join("other.json"), "{}").unwrap();
+    let promote_record = |name: &str, digest: &str| {
+        let record = json!({
+            "codehash": keccak256_hex(&targets[0]), "tier": "bytecode_exact", "submitter": "mallory",
+            "license": "MIT", "artifact_sha256": digest,
+        });
+        fs::write(segments.join("submissions").join(name), record.to_string()).unwrap();
+        setup.promote("out", 1, Duration::MAX)
+    };
+    let summary = promote_record("0.ndjson", &"ab".repeat(32)).unwrap();
+    assert_eq!(summary.contracts_without_bundle.len(), 1);
+    let err = promote_record("1.ndjson", "../other").expect_err("refused");
+    assert!(format!("{err:#}").contains("artifact_sha256"), "{err:#}");
+}
+
 /// The files are listed once, and the last one may be read hours later. Until then, whoever can write
 /// to a directory in `staging/` can replace it by a link to one that only the promoter can read.
 #[test]

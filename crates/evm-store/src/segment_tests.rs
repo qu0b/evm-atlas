@@ -168,6 +168,19 @@ fn verification_promotion_and_rollup_refuse_the_same_rows() {
         (submissions, "tier", json!("unresolved"), false),
         (submissions, "license", json!("BUSL-1.1"), false),
         (submissions, "codehash", json!("0x12"), false),
+        (submissions, "submitter", json!(" "), false),
+        (submissions, "submitter", json!("a b"), true),
+        (submissions, "artifact_sha256", Value::Null, true),
+        (submissions, "artifact_sha256", json!(codehash[2..]), true),
+        (submissions, "artifact_sha256", json!(codehash), false),
+        (submissions, "artifact_sha256", json!(codehash[3..]), false),
+        (
+            submissions,
+            "artifact_sha256",
+            json!(codehash[2..].to_uppercase()),
+            false,
+        ),
+        (submissions, "artifact_sha256", json!(""), false),
         // Copies of a source have no place in a reference, whatever the field is called.
         (indexed, "sources", json!({"A.sol": "contract A {}"}), false),
         (refs, "sources", json!({"A.sol": "contract A {}"}), false),
@@ -204,7 +217,7 @@ fn verification_promotion_and_rollup_refuse_the_same_rows() {
 }
 
 #[test]
-fn every_text_of_a_reference_is_short() {
+fn every_text_of_a_row_is_short() {
     let bytecode_refs = [
         json!({"kind": "xatu", "network": "", "table": "", "partition": "", "url": ""}),
         json!({"kind": "sourcify", "chain_id": 1, "address": "", "match_type": ""}),
@@ -240,8 +253,27 @@ fn every_text_of_a_reference_is_short() {
             let parsed = parse_row(SegmentKind::SourcifyRefs, row.to_string().as_bytes());
             assert_eq!(parsed.is_ok(), ok, "{row}");
         }
+        for name in [
+            "submitter",
+            "compiler",
+            "compiler_version",
+            "pass_name",
+            "model",
+        ] {
+            let mut row = valid_row(SegmentKind::Submissions);
+            row[name] = json!(text);
+            let parsed = parse_row(SegmentKind::Submissions, row.to_string().as_bytes());
+            assert_eq!(parsed.is_ok(), ok, "{row}");
+        }
     }
     assert_eq!(checked, 3 * 10);
+    // Blanks around a license are ignored, however many there are.
+    for (blanks, ok) in [(1, true), (MAX_RECORD_TEXT_LEN, false)] {
+        let mut row = valid_row(SegmentKind::Submissions);
+        row["license"] = json!("MIT".to_string() + &" ".repeat(blanks));
+        let parsed = parse_row(SegmentKind::Submissions, row.to_string().as_bytes());
+        assert_eq!(parsed.is_ok(), ok, "{row}");
+    }
 }
 
 /// Processes in two containers can have the same id, and then try the same names.
