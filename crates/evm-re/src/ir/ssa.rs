@@ -363,10 +363,7 @@ impl<'a> Contract<'a> {
             self.spent.work += costs.work;
             self.spent.made += costs.made;
             // Only one result at a time is in memory.
-            let functions = match result {
-                Err(LiftError::TooLarge) => self.check().and(Err(LiftError::TooLarge)),
-                result => result,
-            }?;
+            let functions = result?;
             self.spent.work += functions.iter().map(|lifted| lifted.work).sum::<usize>();
             let heap = free_pointer::heap_start(self.code);
             let (new, work) = free_pointer::doubtful(&functions, heap);
@@ -1834,9 +1831,16 @@ mod tests {
         ];
         let insns = disassemble(&code);
         let cfg = ControlFlowGraph::build(&insns);
-        let contract = Contract::new(&code, &insns, &cfg);
-        let mut lifter = Lifter::new(&contract, [0; 4], None, false, None);
+        let mut contract = Contract::new(&code, &insns, &cfg);
+        let trusted = Doubts::new();
+        let mut lifter = Lifter::new(&contract, [0; 4], None, false, Some(&trusted));
         assert_eq!(lifter.explore(), Ok(()));
-        assert!(lifter.finish(&BTreeMap::new()).work > 0);
+        let work = lifter.work;
+        let lifted = lifter.finish(&BTreeMap::new());
+        let branches = lifted.work;
+        let (doubted, proof) = free_pointer::doubtful(&[lifted], 0x80);
+        assert!(branches > 0 && proof > 0 && doubted.is_empty());
+        assert!(contract.lift([0; 4]).is_ok());
+        assert_eq!(contract.spent.work, work + branches + proof);
     }
 }

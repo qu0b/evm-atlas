@@ -233,6 +233,20 @@ fn a_contract_whose_functions_take_much_work() {
     fails_as_a_whole(&contract(40, 1, body), 40, "work");
 }
 
+/// The limit also ends contracts none of whose functions is too large.
+#[test]
+fn a_contract_whose_functions_are_only_too_large_together() {
+    let code = contract(100, 1, |_, _| {
+        [&[0x34][..], &[0x54; 20_000], &[0x00]].concat()
+    });
+    for results in lift_all(&code, 100, 15, "together") {
+        let lifted = results.iter().take_while(|r| r.is_ok()).count();
+        assert!((30..100).contains(&lifted), "{lifted}");
+        let mut rest = results[lifted..].iter();
+        assert!(rest.all(|r| *r == Err(LiftError::ContractTooLarge)));
+    }
+}
+
 /// What contracts really have does not come near the limit, and no function changes what another one becomes.
 #[test]
 fn a_contract_with_many_ordinary_functions() {
@@ -267,8 +281,9 @@ fn a_contract_with_many_ordinary_functions() {
 /// passes it on.
 #[test]
 fn pointers_that_are_passed_on_by_many_edges() {
-    let code = contract(1, 1, |_, start| blocks_with_many_edges(30, 300, start));
-    for results in lift_all(&code, 1, 3, "edges") {
-        assert!(results[0].is_ok(), "{results:?}");
+    // Asking again and again would count as well, and then the limit is reached after a few of these.
+    let code = contract(12, 1, |_, start| blocks_with_many_edges(30, 300, start));
+    for results in lift_all(&code, 12, 15, "edges") {
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
     }
 }
