@@ -813,8 +813,10 @@ impl AbsState {
                         root(slot, Layout::SlotThenKey, true)
                     })
             }
-            // Several whole words are the `abi.encode` of a custom address scheme.
-            Some(len) if len < 0x20 || len % 0x20 == 0 => None,
+            // Several whole words are often the `abi.encode` of a custom address scheme, which stores a length
+            // or a pointer afterwards. A key of this length has the slot right behind it, stored last.
+            Some(len) if len < 0x20 => None,
+            Some(len) if len % 0x20 == 0 && (hashed.behind_last_store)() != Some(0x20) => None,
             // Vyper hashes a string on its own, and then the slot with that hash.
             _ if order == HashOrder::SlotFirst => None,
             // A `string` or `bytes` key has any length, and solc stores the slot last, right behind
@@ -834,7 +836,15 @@ impl AbsState {
                 }
                 let may_be_zero = length.is_some() || end == Some(0x20);
                 nested(last_store).or_else(|| {
-                    let slot = last_store.map(AbsVal::element_base).filter(is_slot);
+                    // `layout at` and diamonds place variables at any number. Then the word has to end the
+                    // hashed range, and it is not the end of a text of whole words.
+                    let is_text = |w: &AbsVal| {
+                        let printable = |b: &u8| matches!(b, 0x20..0x7f);
+                        w.as_word32().is_none_or(|w| w.iter().all(printable))
+                    };
+                    let ends_there = end == Some(0x20);
+                    let slot = last_store.map(AbsVal::element_base);
+                    let slot = slot.filter(|w| is_slot(w) || (ends_there && !is_text(w)));
                     root(slot, Layout::KeyThenSlot, false)
                         .filter(|r| may_be_zero || r.root != [0; 32])
                 })
