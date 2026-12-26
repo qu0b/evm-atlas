@@ -5,7 +5,7 @@ use evm_store::{
     AtlasStore,
     sigs::{
         SigLookup, SigMap, SigsError, builtin_event_sig, builtin_function_sig,
-        put_standard_names_first, remove_false_names,
+        put_standard_names_first, remove_false_names, sigs_db_from_env,
     },
 };
 use std::io::{self, Write};
@@ -13,17 +13,19 @@ use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["address", "codehash"])]
     pub bytecode: Option<String>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "codehash")]
     pub address: Option<String>,
     #[arg(long)]
     pub codehash: Option<String>,
     #[arg(long, default_value = "data/atlas.db")]
     pub db: PathBuf,
     /// Optional path to a redb 4-byte/event signature database (`sigs.redb`). Names of common
-    /// interfaces, such as ERC-20, are known without one
-    #[arg(long, env = "EVM_ATLAS_SIGS_DB", hide_env_values = true)]
+    /// interfaces, such as ERC-20, are known without one. Without this option, the one that the
+    /// environment variable `EVM_ATLAS_SIGS_DB` names is used, unless the variable is empty
+    // Not `env` of clap: it refuses an empty variable, even with `--no-sigs`.
+    #[arg(long)]
     pub sigs_db: Option<PathBuf>,
     /// Write the generated Solidity skeleton to this file instead of stdout
     #[arg(long)]
@@ -52,7 +54,8 @@ pub fn run(args: Args) -> Result<()> {
     let (fn_names, ev_names) = if args.no_sigs {
         Default::default()
     } else {
-        resolve_names(&analysis, args.sigs_db.as_deref())?
+        let sigs_db = args.sigs_db.or_else(sigs_db_from_env);
+        resolve_names(&analysis, sigs_db.as_deref())?
     };
 
     let skeleton = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);

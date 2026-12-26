@@ -377,3 +377,62 @@ fn help_names_the_variable_without_its_value() {
         assert!(!help.contains("/private/place"), "{help}");
     }
 }
+
+/// `EVM_ATLAS_SIGS_DB=` in a shell and `${EVM_ATLAS_SIGS_DB:-}` in a script set an empty variable.
+#[test]
+fn an_empty_variable_names_no_database() {
+    let dir = TempDir::new("empty-variable");
+    let path = dir.0.join("sigs.redb");
+    write_names(&path);
+    let bytecode = token_bytecode();
+    let emit = |variable: Option<&Path>, options: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_evm-atlas"));
+        command
+            .args(["emit", "--bytecode", &bytecode])
+            .args(options)
+            .env_remove("EVM_ATLAS_SIGS_DB");
+        if let Some(variable) = variable {
+            command.env("EVM_ATLAS_SIGS_DB", variable);
+        }
+        command.output().expect("run evm-atlas")
+    };
+    let empty = Some(Path::new(""));
+    for options in [&[][..], &["--no-sigs"]] {
+        let (without, with_empty) = (emit(None, options), emit(empty, options));
+        assert!(without.status.success(), "{without:?}");
+        assert_eq!(with_empty, without, "{options:?}");
+    }
+    // One that is not empty is used, unless the option names another database.
+    let missing = dir.0.join("missing.redb");
+    let warns = |output: &Output| String::from_utf8_lossy(&output.stderr).contains("missing.redb");
+    assert_named(&emit(Some(&path), &[]));
+    assert!(warns(&emit(Some(&missing), &[])));
+    let option = ["--sigs-db", path.to_str().expect("UTF-8 path")];
+    assert_named(&emit(Some(&missing), &option));
+    // An empty option is a mistake of the caller.
+    assert_eq!(emit(None, &["--sigs-db", ""]).status.code(), Some(2));
+}
+
+/// One of them was ignored, and the output did not say which.
+#[test]
+fn a_contract_is_named_in_one_way() {
+    let hash = format!("0x{}", "11".repeat(32));
+    let address = ["--address", "0x0000000000000000000000000000000000000001"];
+    let codehash = ["--codehash", &hash];
+    for (command, bytecode) in [("emit", &["--bytecode", "0x00"][..]), ("disasm", &["0x00"])] {
+        let inputs = [bytecode, &address, &codehash];
+        for (first, second) in [(0, 1), (0, 2), (1, 2), (2, 1)] {
+            let output = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+                .arg(command)
+                .args(inputs[first])
+                .args(inputs[second])
+                .env_remove("EVM_ATLAS_SIGS_DB")
+                .output()
+                .expect("run evm-atlas");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{command}: {stderr}");
+            assert!(stderr.contains("cannot be used with"), "{stderr}");
+            assert!(output.stdout.is_empty(), "{command} {first} {second}");
+        }
+    }
+}

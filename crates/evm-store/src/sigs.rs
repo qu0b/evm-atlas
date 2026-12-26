@@ -79,6 +79,14 @@ fn or_warn<T: Default>(result: Result<T, SigsError>) -> T {
     })
 }
 
+/// The database that the environment variable `EVM_ATLAS_SIGS_DB` names. An empty variable names none,
+/// which is what `EVM_ATLAS_SIGS_DB=` in a shell and `${EVM_ATLAS_SIGS_DB:-}` in a script mean.
+pub fn sigs_db_from_env() -> Option<PathBuf> {
+    std::env::var_os("EVM_ATLAS_SIGS_DB")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Candidate signatures per looked-up key.
 pub type SigMap = BTreeMap<String, Vec<String>>;
 
@@ -112,11 +120,11 @@ impl SigLookup {
         })
     }
 
-    /// Open `path` (or `EVM_ATLAS_SIGS_DB` env var) if set. A database that cannot be opened is
+    /// Open `path` (or [`sigs_db_from_env`]) if set. A database that cannot be opened is
     /// reported on stderr and treated as absent; use [`Self::open`] to handle the error instead.
     pub fn open_optional(path: Option<&Path>) -> Self {
         path.map(PathBuf::from)
-            .or_else(|| std::env::var_os("EVM_ATLAS_SIGS_DB").map(PathBuf::from))
+            .or_else(sigs_db_from_env)
             .map(|path| or_warn(Self::open(&path)))
             .unwrap_or_default()
     }
