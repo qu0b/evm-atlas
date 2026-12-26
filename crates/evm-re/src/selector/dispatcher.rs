@@ -748,6 +748,8 @@ struct Machine {
     matched: Option<[u8; 4]>,
     /// What the path has done with chain state.
     effects: Effects,
+    /// A call or creation may have left return data. Until the first one there is none (EIP-211).
+    may_have_return_data: bool,
 }
 
 impl Machine {
@@ -759,6 +761,7 @@ impl Machine {
             value_rejected: false,
             matched: None,
             effects: Effects::default(),
+            may_have_return_data: false,
         }
     }
 
@@ -766,6 +769,7 @@ impl Machine {
     fn anywhere() -> Self {
         Self {
             memory: Memory::unknown(),
+            may_have_return_data: true,
             ..Self::at_call_start()
         }
     }
@@ -776,6 +780,7 @@ impl Machine {
             value_rejected: self.value_rejected,
             matched: self.matched,
             effects: self.effects,
+            may_have_return_data: self.may_have_return_data,
             ..Self::anywhere()
         }
     }
@@ -1823,6 +1828,12 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
             m.push(word.map_or(Value::Unknown, Value::constant));
         }
         0x34 => m.push(Value::call_value()),
+        // Solar and code written by hand use it as a zero that costs less than `PUSH1 0`.
+        0x3d => m.push(if m.may_have_return_data {
+            Value::Unknown
+        } else {
+            Value::ZERO
+        }),
         0x35 => {
             let offset = m.pop();
             m.push(if offset.as_word() == Some(Word::ZERO) {
@@ -1882,6 +1893,7 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
             for _ in 0..insn.opcode.outputs {
                 m.push(Value::Unknown);
             }
+            m.may_have_return_data |= matches!(op, 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa);
             // Storage writes, logs, creates, and calls (which also write their output).
             if matches!(op, 0x55 | 0x5d | 0xa0..=0xa4 | 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa) {
                 m.memory.clobber();
