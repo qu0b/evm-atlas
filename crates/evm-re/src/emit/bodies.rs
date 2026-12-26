@@ -6,6 +6,9 @@
 //! variables, and if everything that decides which way the call goes is such an expression too. So the
 //! body does what the code does in every state of the chain. Everything else keeps an empty body.
 //!
+//! The optimizer often removes what shows the type of a result, above all of constants. The word is known
+//! nevertheless, so the body returns it in `assembly`, and no type is claimed.
+//!
 //! The code for a text in storage branches on its length. There the call is followed once for each of
 //! some lengths, which are chosen to cover both ways to store a text.
 
@@ -604,9 +607,8 @@ impl<'a> Speller<'a> {
         let known_types = match (known_types, len) {
             (Some(types), _) => types,
             (None, 0) => &[],
-            (None, 32) => &one,
-            // More words may be the encoding of something that has no fixed size.
-            _ => return None,
+            // More words than one may be the encoding of something that has no fixed size.
+            (None, _) => &one,
         };
         if len != 32 * known_types.len() || returned.iter().any(|data| data.len() != len) {
             return None;
@@ -651,7 +653,7 @@ impl<'a> Speller<'a> {
         let returns = match returns {
             Results::Types(types) => &types[..],
             Results::Word => {
-                let word = word_at(data, 0).filter(|_| data.len() == 32)?;
+                let word = word_at(data, 0)?;
                 let value = self.spell(&word, "uint256")?;
                 return Some(Ending::Other(match known(&word) {
                     Some(_) => format!("assembly {{ mstore(0, {value}) return(0, 32) }}"),
@@ -1094,6 +1096,79 @@ mod tests {
     }
 
     #[test]
+    fn results_only_have_a_type_that_the_words_show() {
+        let variables = variables(vec![
+            value("address", 20),
+            value("bool", 1),
+            value("uint64", 8),
+            value("bytes4", 4),
+        ]);
+        let params = types(&["address", "bool", "uint256"]);
+        let mut speller = speller(&variables, &params);
+        let slots: Vec<Bytes> = (0..4).map(|n| speller.sources.load(&number(n))).collect();
+        let owner = piece(&slots[0], 0, 20, 0);
+        let (stored, count) = (piece(&slots[1], 0, 1, 0), piece(&slots[2], 0, 8, 0));
+        let tag = piece(&slots[3], 0, 4, 28);
+        let [who, flag, n] = [(0, "address"), (1, "bool"), (2, "uint256")]
+            .map(|(number, ty)| speller.argument(number, ty).unwrap());
+        let question = speller.sources.binary(0x14, &owner, &who);
+        let sum = speller.sources.unknown();
+        let word = |bytes: &Bytes| bytes.iter().rev().copied().collect::<Vec<Byte>>();
+        let mut found = |ways: &[&[Bytes]], known: Option<&[Option<&str>]>| {
+            let data: Vec<Vec<Byte>> = (ways.iter())
+                .map(|words| words.iter().flat_map(word).collect())
+                .collect();
+            let data: Vec<&[Byte]> = data.iter().map(Vec::as_slice).collect();
+            let known: Option<Vec<Option<AbiType>>> = known.map(|known| {
+                (known.iter())
+                    .map(|name| name.map(AbiType::from_return))
+                    .collect()
+            });
+            Some(match speller.results(&data, known.as_deref())? {
+                Results::Word => "a word".to_string(),
+                Results::Types(types) => super::super::types::canonical_list(&types),
+            })
+        };
+        let (zero, large) = (number(0), literal(Word::from_be_bytes([0xff; 32])));
+        let some = |text: &str| Some(text.to_string());
+        for (word, expected) in [
+            (owner, "address"),
+            (who, "address"),
+            (flag, "bool"),
+            (question, "bool"),
+            (tag, "bytes4"),
+            // A number may have been a narrower one, and a flag from storage would have been cleaned.
+            (count, "a word"),
+            (n, "a word"),
+            (stored, "a word"),
+            (zero, "a word"),
+            (sum, "a word"),
+        ] {
+            assert_eq!(found(&[&[word]], None), some(expected));
+            assert_eq!(found(&[&[word]], Some(&[None])), some(expected));
+        }
+        // All ways have to agree, and a constant has to be a value of the type.
+        assert_eq!(found(&[&[owner], &[zero]], None), some("address"));
+        assert_eq!(found(&[&[owner], &[who]], None), some("address"));
+        assert_eq!(found(&[&[owner], &[large]], None), some("a word"));
+        assert_eq!(found(&[&[owner], &[flag]], None), some("a word"));
+        assert_eq!(found(&[&[owner], &[]], None), None);
+        assert_eq!(found(&[&[], &[]], None), some(""));
+        // Several words may be the encoding of one array, unless their number is known.
+        assert_eq!(found(&[&[owner, flag]], None), None);
+        let two = |first, second| Some([first, second]);
+        let mut both = |known: Option<[Option<&str>; 2]>, words: [Bytes; 2]| {
+            found(&[&words], known.as_ref().map(|known| &known[..]))
+        };
+        assert_eq!(both(two(None, None), [owner, flag]), some("address,bool"));
+        let given = two(Some("uint8"), None);
+        assert_eq!(both(given, [zero, owner]), some("uint8,address"));
+        assert_eq!(both(given, [owner, zero]), None);
+        let one: &[Option<&str>] = &[None];
+        assert_eq!(found(&[&[owner, flag]], Some(one)), None);
+    }
+
+    #[test]
     fn an_element_has_the_place_of_a_declared_one() {
         let field = |word, byte, ty| Field { word, byte, ty };
         let variables = variables(vec![
@@ -1216,6 +1291,14 @@ mod tests {
         let body = |mutability| body(returned, mutability, Some(&[]), &["uint256"]);
         assert_eq!(body(Mutability::View).as_deref(), Some("return 0;"));
         assert_eq!(body(Mutability::Payable), None);
+    }
+
+    #[test]
+    fn results_that_are_not_declared_are_not_dropped() {
+        let body = |code, returns: &[&str]| body(code, Mutability::View, Some(&[]), returns);
+        assert_eq!(body("602a 5f 52 6020 5f f3", &[]), None);
+        assert_eq!(body("5f 5f f3", &[]).as_deref(), Some("return;"));
+        assert_eq!(body("5f 5f f3", &["uint256"]), None);
     }
 
     #[test]
