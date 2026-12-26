@@ -652,12 +652,41 @@ fn an_argument_that_passed_the_check_of_solar_is_narrow() {
             "6001 6004 35 11 6024 36 10 17 @r 57 @k 56 r: 5f5ffd k:",
             "bool",
         ),
+        // `bytesN` by its low bytes. Both versions of Solar write this for every N.
+        ("6004 35 6020 1b @r 57 @k 56 r: 5f5ffd k:", "bytes4"),
+        // With the check of the length, which has no byte in common with the shifted word.
+        (
+            "6004 35 6020 1b 6024 36 10 17 @r 57 @k 56 r: 5f5ffd k:",
+            "bytes4",
+        ),
+        ("6004 35 60a0 1b @r 57 @k 56 r: 5f5ffd k:", "bytes20"),
+        ("6004 35 60f8 1b @r 57 @k 56 r: 5f5ffd k:", "bytes31"),
+        (
+            "6024 35 60a0 1c 6004 35 6020 1b 17 6044 36 10 17 @r 57 @k 56 r: 5f5ffd k:",
+            "bytes4",
+        ),
+        // The same where it goes on if they are not zero, of another argument, and of a part of a byte.
+        ("6004 35 6020 1b @k 57 5f5ffd k:", "uint256"),
+        ("6024 35 6020 1b @r 57 @k 56 r: 5f5ffd k:", "uint256"),
+        ("6004 35 601f 1b @r 57 @k 56 r: 5f5ffd k:", "uint256"),
+        // Conditions of the source: a number that is zero, a multiple of 256, one below 256, and one byte of it.
+        ("6004 35 @r 57 @k 56 r: 5f5ffd k:", "uint256"),
+        ("6004 35 60ff 16 @r 57 @k 56 r: 5f5ffd k:", "uint256"),
+        ("6004 35 60ff 19 16 @r 57 @k 56 r: 5f5ffd k:", "uint256"),
+        (
+            "6004 35 6008 1c 60ff 16 @r 57 @k 56 r: 5f5ffd k:",
+            "uint256",
+        ),
+        // The lowest and the highest four bytes are not tested.
+        (
+            "6004 35 6020 1c 6040 1b @r 57 @k 56 r: 5f5ffd k:",
+            "uint256",
+        ),
         // It goes on where the high bytes are not zero.
         ("6004 35 60a0 1c @k 57 5f5ffd k:", "uint256"),
         ("60ff 6004 35 11 @k 57 5f5ffd k:", "uint256"),
-        // Of another argument, of low bytes that are zero, and below the limit instead of above.
+        // Of another argument, and below the limit instead of above.
         ("6024 35 60a0 1c @r 57 @k 56 r: 5f5ffd k:", "uint256"),
-        ("6004 35 60a0 1b @r 57 @k 56 r: 5f5ffd k:", "uint256"),
         ("6004 35 60ff 11 @r 57 @k 56 r: 5f5ffd k:", "uint256"),
         ("60ff 6004 35 10 @r 57 @k 56 r: 5f5ffd k:", "uint256"),
         // No type ends there.
@@ -729,13 +758,18 @@ fn the_size_of_returned_data_can_be_a_slot() {
 }
 
 /// A function that is only known from the report runs after the code in front of the jump table, so
-/// `RETURNDATASIZE` is zero there unless that code makes a call.
+/// `RETURNDATASIZE` is zero there unless that code makes a call. This holds for Solar, which jumps from its
+/// dispatcher to each function. In other code, something may run in between.
 #[test]
 fn a_call_before_a_jump_table_counts_for_the_functions_behind_it() {
-    let found = |before: &str, zero: &str| {
+    let metadata = format!(
+        "fe a2 646970667358221220 {} 65736f6c617243000301 0034",
+        "11".repeat(32)
+    );
+    let found = |before: &str, zero: &str, metadata: &str| {
         let code = |test: &str| {
             asm(&format!(
-                "6080 6040 52 5f54 50 {before} 5f35 60e0 1c 63aabbccdd {test} 5f5ffd f: {zero} 54 {ADDRESS} 16 {USE} 00"
+                "6080 6040 52 5f54 50 {before} 5f35 60e0 1c 63aabbccdd {test} 5f5ffd f: {zero} 54 {ADDRESS} 16 {USE} 00 {metadata}"
             ))
         };
         let analysis = analyze_bytecode(&code("14 @f 57")).0;
@@ -758,8 +792,60 @@ fn a_call_before_a_jump_table_counts_for_the_functions_behind_it() {
         (call, "3d", "uint256"),
     ] {
         let expected = format!("{expected} internal slot_0;");
-        assert_eq!(found(before, zero), expected, "{before} | {zero}");
+        assert_eq!(
+            found(before, zero, &metadata),
+            expected,
+            "{before} | {zero}"
+        );
     }
+    for (zero, expected) in [("5f", "address"), ("3d", "uint256")] {
+        assert_eq!(found("", zero, ""), format!("{expected} internal slot_0;"));
+    }
+}
+
+/// Solar moves an element with `sstore(b, and(sload(a), mask))`, which looks like clearing what is above the
+/// value in the same element.
+#[test]
+fn a_moved_element_of_solar_has_nothing_above_it() {
+    let element = |from: &str| format!("6004 35 {from}5f5f52 6020 5f 20 01");
+    let (a, b) = (element(""), element("6001 03 "));
+    let clean = format!("54 {ADDRESS} 16");
+    // The length is read first, as every access to an array does.
+    let moved = format!("5f54 50 {b} {clean} {a} 55 00");
+    assert_eq!(storage_of_solar(&moved), "address[] internal slot_0;");
+
+    // The same slot, and a variable above it that something else reads.
+    let above = format!("{a} 54 60a0 1c 5f52 6020 5f f3");
+    for body in [
+        format!("5f54 50 {a} {clean} {a} 55 {above}"),
+        format!("5f54 50 {b} {clean} {a} 55 {above}"),
+    ] {
+        let found = storage_of_solar(&body);
+        for member in ["address word_0;", "uint96 word_0_byte_20;"] {
+            assert!(found.contains(member), "{body}: {found}");
+        }
+    }
+
+    // Byte 20 is cleared and the bytes above it are kept, so this is no move. They may be unused.
+    let mask = "60ff 60a0 1b 19";
+    let flag = storage_of_solar(&format!(
+        "5f54 50 {a} 54 {mask} 16 {a} 55 {a} 54 60a0 1c 60ff 16 5f52 6020 5f f3"
+    ));
+    assert!(flag.contains("word_0_byte_20;"), "{flag}");
+    assert!(!flag.contains("word_0_byte_21"), "{flag}");
+
+    // A new value above the address is a variable. So is what solc clears, which keeps the rest of a slot.
+    let set = storage_of_solar(&format!("5f54 50 {a} {clean} 6024 35 60a0 1b 17 {a} 55 00"));
+    assert!(set.contains("uint96 word_0_byte_20;"), "{set}");
+    let of_solc = storage(&moved);
+    assert!(of_solc.contains("uint96 word_0_byte_20;"), "{of_solc}");
+
+    // A fixed slot is only one place, so there it does clear a variable.
+    let cleared = storage_of_solar(&format!("5f {clean} 5f 55 00"));
+    assert!(
+        cleared.contains("uint96 internal slot_0_byte_20;"),
+        "{cleared}"
+    );
 }
 
 /// `lt(0, x)` is how Solar loads a `bool`. For solc it compares a number. `byte(11, w)` is byte 20 from the

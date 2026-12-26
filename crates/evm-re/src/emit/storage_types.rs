@@ -1043,6 +1043,15 @@ impl Terms {
             self.record_use(value, Use::Spill);
             return;
         }
+        // Solar moves an element with `sstore(b, and(sload(a), mask))`. All elements have one location here, so
+        // this looks like clearing what is above the value in the same element. It can be either.
+        let is_element = !matches!(self.bases[location.0], Base::Slot(_));
+        let low = kept.iter().take_while(|kept| **kept).count();
+        let is_low = low > 0 && !kept[low..].contains(&true);
+        if self.is_solar && is_element && is_low && new.iter().all(|byte| *byte == ZERO) {
+            self.record_use(value, Use::Spill);
+            return;
+        }
         let new_term = self.term(new);
         self.record_use(new_term, Use::Number);
 
@@ -1253,9 +1262,10 @@ impl Terms {
 
     /// The words of the calldata that are narrow if `condition` is zero, with what is left of them.
     ///
-    /// Solar checks an argument with `if shr(160, x) { revert(0, 0) }` or `if gt(x, 255) { .. }`, or with
-    /// several of these in an `or`, and then uses it as it is. solc compares it with the cleaned value, so
-    /// that a limit like this comes from the source and says nothing about the type.
+    /// Solar checks an argument with `if shr(160, x) { revert(0, 0) }`, `if gt(x, 255) { .. }`, or for a
+    /// `bytes4` with `if shl(32, x) { .. }`, or with several of these in an `or`, and then uses it as it is.
+    /// solc compares it with the cleaned value, so that a limit like this comes from the source and says
+    /// nothing about the type.
     fn narrowed_if_zero(&mut self, condition: Term) -> Vec<(Term, Term)> {
         let mut found = Vec::new();
         if !self.is_solar {
@@ -1268,26 +1278,27 @@ impl Terms {
                 work.extend([a, b]);
                 continue;
             }
-            let bytes = self.words[term as usize];
-            let &[run] = runs(&bytes).as_slice() else {
-                continue;
-            };
-            let source = self.sources[run.source as usize].source;
-            if let (Source::Above(raw, size), 0) = (source, run.at) {
-                let clean = match (size, self.whole(raw)) {
-                    (0, _) => self.source(Source::Bool, 1),
-                    (_, Some(input)) => self.source(input, size),
-                    _ => continue,
-                };
-                found.push((raw, clean));
-            } else if run.at == 0
-                && run.from > 0
-                && run.from + run.len == 32
-                && bytes[usize::from(run.len)..].iter().all(|b| *b == ZERO)
-                && matches!(source, Source::Input(_))
-            {
-                let raw = self.source(source, 32);
-                found.push((raw, self.source(source, run.from)));
+            // Bytes that do not meet are put together without an `or`. All of them are zero.
+            for run in runs(&self.words[term as usize]) {
+                let source = self.sources[run.source as usize].source;
+                if let Source::Above(raw, size) = source {
+                    let clean = match (size, self.whole(raw)) {
+                        (0, _) => self.source(Source::Bool, 1),
+                        (_, Some(input)) => self.source(input, size),
+                        _ => continue,
+                    };
+                    found.push((raw, clean));
+                } else if run.len < 32 && matches!(source, Source::Input(_)) {
+                    let raw = self.source(source, 32);
+                    if run.at == 0 && run.from + run.len == 32 {
+                        found.push((raw, self.source(source, run.from)));
+                    } else if run.from == 0 && run.at + run.len == 32 {
+                        // Only the highest bytes are left, where `bytesN` are kept.
+                        let mut clean = self.words[raw as usize];
+                        clean[..usize::from(run.len)].fill(ZERO);
+                        found.push((raw, self.term(clean)));
+                    }
+                }
             }
         }
         found
@@ -1957,10 +1968,11 @@ impl Program<'_> {
                 let Some(&pc) = entries.find(|pc| !reached.contains(*pc)) else {
                     return;
                 };
-                // This is behind one of the jumps that could not be followed from the start.
+                // This is behind one of the jumps that could not be followed from the start. Solar jumps from
+                // its dispatcher to each function. In other code, a call may hide in between.
                 is_dispatcher = false;
                 let machine = Machine {
-                    called,
+                    called: called || !terms.is_solar,
                     ..Machine::default()
                 };
                 states.insert((pc, Vec::new(), 0), (machine, 0));
@@ -2506,7 +2518,7 @@ mod tests {
         let table = || vec![0x5f, 0x35, 0x56];
         // JUMPDEST, RETURNDATASIZE, SLOAD, POP, STOP
         let entry = [0x5b, 0x3d, 0x54, 0x50, 0x00];
-        let reads_slot = |code: &[&[u8]], entries: &[usize]| {
+        let reads = |is_solar: bool, code: &[&[u8]], entries: &[usize]| {
             let start = |part: usize| 5 + code[..part].iter().map(|part| part.len()).sum::<usize>();
             let bytes = contract(&code.concat());
             let insns = disassemble(&bytes);
@@ -2519,10 +2531,14 @@ mod tests {
                 entries: entries.iter().map(|&part| start(part)).collect(),
             };
             let targets = cfg.valid_jumpdests.iter().map(|&pc| pc as u64).collect();
-            let mut terms = Terms::new(0..4, targets, false);
+            let mut terms = Terms::new(0..4, targets, is_solar);
             program.run(&mut terms, &mut { MAX_WORK });
             !terms.evidence.is_empty()
         };
+        let reads_slot = |code: &[&[u8]], entries: &[usize]| reads(true, code, entries);
+        // Only of Solar it is known that nothing else runs in between.
+        assert!(reads_slot(&[&table(), &entry], &[1]));
+        assert!(!reads(false, &[&table(), &entry], &[1]));
         for (op, is_call) in [(0xf1, true), (0xf0, true), (0x14, false)] {
             assert_eq!(
                 reads_slot(&[&act(op), &table(), &entry], &[2]),
