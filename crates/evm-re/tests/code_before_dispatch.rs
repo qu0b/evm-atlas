@@ -1,6 +1,7 @@
-//! Code in front of the dispatcher runs in each call of a function, so what it writes counts.
+//! Code in front of the dispatcher runs in each call of a function, so what it writes and reads counts.
 //!
-//! No compiler writes there, but assembly can, and `view` would hide such a write from the report.
+//! No compiler does that on its own, except for libraries, but assembly and the fallbacks of proxies
+//! can. `view` would hide such a write from the report, and `pure` such a read.
 
 use evm_re::analyze_bytecode;
 use evm_re::selector::Mutability;
@@ -72,13 +73,27 @@ fn a_write_before_the_dispatcher_is_a_write_of_each_function() {
 }
 
 #[test]
-fn code_that_writes_nothing_on_the_way_to_a_function_changes_nothing() {
+fn a_read_before_the_dispatcher_is_a_read_of_each_function() {
+    for before in [
+        "5f5450",                     // SLOAD
+        "5f5c50",                     // TLOAD
+        "3350",                       // CALLER
+        "5a50",                       // GAS that no call uses
+        "5f5f5f5f335afa50",           // STATICCALL to the caller
+        "3615 @skip 57 5f5450 skip:", // SLOAD if there is calldata
+    ] {
+        assert_eq!(mutability(before), [Mutability::View; 2], "{before}");
+    }
+}
+
+#[test]
+fn code_that_leaves_state_alone_on_the_way_to_a_function_changes_nothing() {
     for before in [
         "",
         "60806040525f50",       // memory
-        "5f5450",               // SLOAD
-        "5f5f5f5f335afa50",     // STATICCALL
+        "363450503d50",         // sizes and the value of the call
         "5f5f5f5f5f60025af150", // CALL to a builtin
+        "5f5f5f5f60025afa50",   // STATICCALL to a builtin
         // solc makes a library compare its own address with the one it was deployed at.
         "73111111111111111111111111111111111111111130145f52",
     ] {
@@ -89,9 +104,12 @@ fn code_that_writes_nothing_on_the_way_to_a_function_changes_nothing() {
 
 /// The proxy pattern in which only the admin gets to the functions: the write is on the other path.
 #[test]
-fn a_write_on_a_path_that_never_gets_to_a_function_does_not_count() {
+fn only_what_happens_on_the_path_to_a_function_counts() {
     let before = "5f5433 14 @admin 57
         5f5f5f5f 731111111111111111111111111111111111111111 5af4 5f5ff3 admin:";
+    // Each call reads the admin.
+    assert_eq!(mutability(before), [Mutability::View; 2]);
+    let before = "36 @functions 57 5f54 5f5260205ff3 functions:";
     assert_eq!(mutability(before), [Mutability::View, Mutability::Pure]);
 }
 
