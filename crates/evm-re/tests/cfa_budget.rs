@@ -11,6 +11,7 @@ const ADD: u8 = 0x01;
 const LT: u8 = 0x10;
 const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
+const AND: u8 = 0x16;
 const SHL: u8 = 0x1b;
 const CALLER: u8 = 0x33;
 const TIMESTAMP: u8 = 0x42;
@@ -112,6 +113,31 @@ fn long_blocks_use_up_the_budget_sooner() {
     // Every fourth state at most is one of the long block, and it takes 22,000 instructions.
     assert!(long.states_explored > 70, "{}", long.states_explored);
     assert!(long.states_explored < 2_400, "{}", long.states_explored);
+}
+
+/// A jump table with 256 entries that all lead back to it, each with its own address on the stack.
+fn table_that_leads_to_itself() -> Vec<u8> {
+    let mut code = Code::default();
+    code.label("start").ops(&[TIMESTAMP]).push(0xff).ops(&[AND]);
+    code.push(3).ops(&[SHL]).push_label("entry0");
+    code.ops(&[ADD, JUMP]);
+    for i in 0..256 {
+        let entry = format!("entry{i}");
+        // Eight bytes.
+        code.label(&entry).push_label(&entry);
+        code.push_label("start").ops(&[JUMP]);
+    }
+    code.finish()
+}
+
+#[test]
+fn every_state_behind_a_table_uses_up_the_budget() {
+    let cfa = whole_contract(&table_that_leads_to_itself());
+    assert!(cfa.hit_state_cap);
+    // All 256 entries were followed. The states that were made must not outnumber the budget by much, and
+    // most of them never get their turn.
+    assert!(cfa.states_explored > 256, "{}", cfa.states_explored);
+    assert!(cfa.states_explored < 1_000, "{}", cfa.states_explored);
 }
 
 #[test]

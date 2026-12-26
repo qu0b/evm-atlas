@@ -90,6 +90,18 @@ impl<'a> Program<'a> {
         namespaces.contains(&base)
     }
 
+    /// Whether the two instructions in front of `pc` push literals, which are the operands at `pc`.
+    fn has_literal_operands(&self, pc: usize) -> bool {
+        let at = self.insns.partition_point(|insn| insn.pc < pc);
+        let operands = at
+            .checked_sub(2)
+            .and_then(|start| self.insns.get(start..at));
+        operands.is_some_and(|two| {
+            two.iter()
+                .all(|insn| matches!(insn.opcode.byte, 0x5f..=0x7f))
+        })
+    }
+
     /// Bytes from the start of the word stored last to the end of the range hashed at `pc`.
     fn hash_end(&self, pc: usize) -> Option<i64> {
         let ends = self.hash_ends.get_or_init(|| hash_ends(self.insns));
@@ -294,6 +306,7 @@ pub(super) fn step_insn(
                 len,
                 // Only storage accesses need it, and every function is explored with a `Program` of its own.
                 behind_last_store: &|| facts.as_ref().and_then(|_| program.hash_end(insn.pc)),
+                is_literal: &|| program.has_literal_operands(insn.pc),
             };
             let constant = state.hash_of_string(&hashed, values);
             let address = constant.or_else(|| {
