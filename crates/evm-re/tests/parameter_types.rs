@@ -31,10 +31,12 @@ const CALLER: u8 = 0x33;
 const CALLDATALOAD: u8 = 0x35;
 const CALLDATASIZE: u8 = 0x36;
 const CALLDATACOPY: u8 = 0x37;
+const RETURNDATACOPY: u8 = 0x3e;
 const EXTCODESIZE: u8 = 0x3b;
 const POP: u8 = 0x50;
 const MLOAD: u8 = 0x51;
 const MSTORE: u8 = 0x52;
+const MSTORE8: u8 = 0x53;
 const SLOAD: u8 = 0x54;
 const SSTORE: u8 = 0x55;
 const JUMP: u8 = 0x56;
@@ -125,8 +127,7 @@ const VYPER_LISTS: &[(&str, &str)] = &[
         "narrow(uint8,bool,bytes4,uint96)",
         "uint8 bool bytes4 uint96",
     ),
-    // The inner lists are read through a different offset each, and none is read far enough.
-    ("nested(address[][],bool)", "?[] bool"),
+    ("nested(address[][],bool)", "address[][] bool"),
 ];
 /// Solidity has no `decimal`. A value of 168 bits with a sign is encoded like one.
 const VYPER_DECIMALS: &[(&str, &str)] = &[
@@ -167,6 +168,8 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("since(uint32[])", _) if minor < 8 => Some("?[]"),
         // The decoder has rejected other numbers, so the optimizer removes the check that only an enum has.
         ("choose(uint8,address)", _) if mode == "via-ir-optimized" => Some("? address"),
+        // The inner lists are read through a different offset each, and none is read far enough.
+        ("nested(address[][],bool)", _) if mode != "venom" => Some("?[] bool"),
         _ => None,
     }
 }
@@ -822,45 +825,67 @@ fn a_condition_that_is_joined_with_itself_is_looked_at_once() {
     assert!(cpu_time(start) < Duration::from_secs(1));
 }
 
-/// `if (value < limit) revert` with a sign, for the first parameter, which is then stored.
-fn signed_limit(limit: [u8; 32]) -> String {
+/// `if (value < limit) revert` with a sign, for the first parameter, which is then stored. For a body that
+/// begins at byte `start + 16`.
+fn signed_limit(start: u8, limit: [u8; 32]) -> Vec<u8> {
     let mut body = vec![PUSH32];
     body.extend(limit);
     body.extend([PUSH1, 4, CALLDATALOAD, SLT]);
-    reject_if_set(&mut body);
+    let end = start + 16 + body.len() as u8 + 6;
+    body.extend([ISZERO, PUSH1, end, JUMPI, PUSH0, REVERT, JUMPDEST]);
     body.extend([&first_parameter()[..], &KEEP].concat());
-    vyper(&body)
+    body
 }
 
 #[test]
 fn only_the_limits_of_a_decimal_show_one() {
     // -(2**127) * 10**10
     let mut limit = [0xff; 32];
-    limit[11..].copy_from_slice(&[
-        0xfe, 0xd5, 0xfa, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ]);
-    assert_eq!(signed_limit(limit), "int168");
+    limit[11..16].copy_from_slice(&[0xfe, 0xd5, 0xfa, 0x0e, 0]);
+    limit[16..].fill(0);
+    assert_eq!(vyper(&signed_limit(0, limit)), "int168");
+    // solc has no `decimal`.
+    assert_eq!(types(&solc(&signed_limit(5, limit))), "uint256");
     limit[31] = 1;
-    assert_eq!(signed_limit(limit), "uint256");
+    assert_eq!(vyper(&signed_limit(0, limit)), "uint256");
+}
+
+#[test]
+fn what_was_not_written_is_zero_until_something_else_is() {
+    // mstore(0, 0), `write`, if (mload(16) == 0) stop, and a parameter is read. Half of the word was stored.
+    let program = |write: &[u8]| {
+        let mut body = vec![PUSH0, PUSH0, MSTORE];
+        body.extend(write);
+        body.extend([PUSH1, 16, MLOAD]);
+        let end = 16 + body.len() as u8 + 4;
+        body.extend([PUSH1, end, JUMPI, STOP, JUMPDEST]);
+        body.extend([&first_parameter()[..], &KEEP].concat());
+        vyper(&body)
+    };
+    assert_eq!(program(&[]), "");
+    assert_eq!(program(&[PUSH1, 1, CALLDATASIZE, MSTORE]), "uint256");
+    assert_eq!(program(&[PUSH1, 1, PUSH1, 32, MSTORE8]), "uint256");
+    let copy = [PUSH1, 32, PUSH0, CALLDATASIZE, CALLDATACOPY];
+    assert_eq!(program(&copy), "uint256");
+    let returned = [PUSH1, 32, PUSH0, PUSH1, 32, RETURNDATACOPY];
+    assert_eq!(program(&returned), "uint256");
+    // mstore(16, 1), mstore(0, 0) leaves the last bytes of the first word.
+    let read = [PUSH1, 1, PUSH1, 16, MSTORE, PUSH0, PUSH0, MSTORE];
+    assert_eq!(program(&read), "uint256");
 }
 
 /// Compares the length of the list that the first parameter points to with a number, and reads the word at a
-/// distance from the length if it is not equal.
+/// distance from the length if it is not equal, after the length itself.
 fn read_after(length: u8, distance: u8, body: &mut Vec<u8>) {
-    let end = 16 + body.len() as u8 + 20;
-    body.extend([PUSH1, 4, CALLDATALOAD, PUSH1, 4, ADD, CALLDATALOAD]);
+    let again = [PUSH1, 4, CALLDATALOAD, PUSH1, 4, ADD, CALLDATALOAD, POP];
+    body.extend(&again[..7]);
+    let end = 16 + body.len() as u8 + 6 + 2 * again.len() as u8;
     body.extend([PUSH1, length, EQ, PUSH1, end, JUMPI]);
-    body.extend([
-        PUSH1,
-        4,
-        CALLDATALOAD,
-        PUSH1,
-        4 + distance,
-        ADD,
-        CALLDATALOAD,
-    ]);
-    // `if (word >> 160 != 0) revert` would take more bytes than the distance to `end`.
-    assert_eq!(16 + body.len(), usize::from(end));
+    // The length again, as a loop over a list in memory does, and the element.
+    body.extend(again);
+    body.extend(again);
+    let at = body.len() - 4;
+    body[at] = 4 + distance;
     body.push(JUMPDEST);
 }
 
@@ -882,20 +907,75 @@ fn an_element_is_as_large_as_the_step_of_each_round() {
 }
 
 #[test]
+fn a_list_with_a_limit_is_no_struct() {
+    // Checks an address, asks for room or not, and follows an offset behind the offset at 36.
+    let program = |has_limit: bool| {
+        let mut body = vec![PUSH1, 4, CALLDATALOAD, PUSH1, 160, SHR];
+        reject_if_set(&mut body);
+        let data = [PUSH1, 36, CALLDATALOAD, PUSH1, 4, ADD];
+        if has_limit {
+            body.extend([&data[..], &[CALLDATALOAD, PUSH1, 5, LT]].concat());
+            reject_if_set(&mut body);
+        }
+        body.extend(data);
+        body.extend([DUP1, PUSH1, 32, ADD, CALLDATALOAD, ADD, CALLDATALOAD, POP]);
+        vyper(&body)
+    };
+    assert_eq!(program(true), "address ?");
+    assert_eq!(program(false), "address (?,?)");
+}
+
+#[test]
 fn a_loop_that_was_left_early_hides_parameters() {
     // for (at = 4; at != end; at += 32) if (calldataload(at) >> 160 != 0) revert
-    let addresses = |count: usize| {
+    let program = |count: usize, asks: bool| {
         let [high, low] = (4 + 32 * count as u16).to_be_bytes();
-        let mut body = vec![PUSH1, 4, JUMPDEST, DUP1, CALLDATALOAD, PUSH1, 160, SHR];
+        let mut body = vec![];
+        if asks {
+            body.extend([PUSH2, high, low, CALLDATASIZE, LT]);
+            reject_if_set(&mut body);
+        }
+        let start = 16 + body.len() as u8 + 2;
+        body.extend([PUSH1, 4, JUMPDEST, DUP1, CALLDATALOAD, PUSH1, 160, SHR]);
         reject_if_set(&mut body);
         body.extend([
-            PUSH1, 32, ADD, DUP1, PUSH2, high, low, EQ, ISZERO, PUSH1, 18, JUMPI,
+            PUSH1, 32, ADD, DUP1, PUSH2, high, low, EQ, ISZERO, PUSH1, start, JUMPI,
         ]);
         vyper(&body)
     };
+    let addresses = |count| program(count, false);
     assert_eq!(addresses(3), ["address"; 3].join(" "));
     assert_eq!(addresses(11), ["address"; 11].join(" "));
     assert_eq!(addresses(20), "?");
+    // The size of the calldata shows how many there are, but not what they are.
+    let types = [["address"; 12].join(" "), ["?"; 8].join(" ")].join(" ");
+    assert_eq!(program(20, true), types);
+}
+
+#[test]
+fn many_offsets_inside_of_offsets_are_counted_once() {
+    // if (calldatasize < 0xff04) revert, then each parameter is an offset to offsets that are followed.
+    let mut body = vec![PUSH2, 0xff, 4, CALLDATASIZE, LT];
+    reject_if_set(&mut body);
+    for parameter in 0..40 {
+        let [high, low] = (4 + 32 * parameter as u16).to_be_bytes();
+        body.extend([PUSH2, high, low, CALLDATALOAD, PUSH1, 4, ADD]);
+        for member in 0..10 {
+            body.extend([DUP1, DUP1, PUSH1, 32 * (member % 7), ADD, CALLDATALOAD]);
+            body.extend([ADD, CALLDATALOAD, POP]);
+        }
+        body.push(POP);
+    }
+    let start = Instant::now();
+    let code = dispatch(0, &body);
+    for _ in 0..20 {
+        types(&code);
+    }
+    assert!(
+        cpu_time(start) < Duration::from_secs(4),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]

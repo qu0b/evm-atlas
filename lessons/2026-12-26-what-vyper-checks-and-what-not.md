@@ -3,8 +3,7 @@
 - Tried: random contracts with random parameter lists, compiled by 20 Vyper releases from 0.2.3 to 0.5.0b1, against
   their ABIs. Every parameter, member, and element is read, so each wrong type is a fault (re-flow stream)
 - Scope: `ir/params.rs`; a list counts as right only if all of its types are
-- Yield, right / claimed / all: 458 / 545 / 679 to 645 / 645 / 679 on 135 contracts that were generated after the last
-  change. Dev 12,830 / 12,901 to 12,831 / 12,899 of 13,408, blind holdout 13,220 / 13,297 to 13,226 / 13,293 of 13,759.
+- Yield, right / claimed / all: 458 / 545 / 679 to 644 / 644 / 679 on 135 contracts that no rule was written for. Dev 12,830 / 12,901 to 12,831 / 12,899 of 13,408, blind holdout 13,220 / 13,297 to 13,230 / 13,297 of 13,759.
   Real contracts gain little, because lists, structs, and `decimal` are rare in their parameters
 - **What a release does not check, run as compiled code with a value that does not fit:**
   - Before 0.3.0 no member of a struct is checked, and no `decimal`. Both are taken for a `uint256`, and nothing in the
@@ -23,9 +22,10 @@
     this, a list in a list became a list of structs with one member.
   - **0.5 joins checks with `OR`** and jumps once. `x | x` leads to the same operands twice, so each pair is looked at once.
     A program of 90 such pairs takes forever without that.
-  - An array of more than 12 elements was cut off with the loop that checks it, and reported as if it were complete.
+  - An array of more than 12 elements was cut off with the loop that checks it, and reported as if it were complete, or
+    filled up with `uint256`. No random contract had such an array; a planted mistake that no test noticed showed it.
 - **`x < 100` is no doubt in Vyper.** That rule exists for the enums of solc. Vyper has no `Panic`.
-- Open: `Bytes[1]` next to a list with one element, and a list in a list (`?`)
+- Open: `Bytes[1]` next to a list with one element, and most lists in lists (`?`)
 - Retry of: 2026-12-26-enums-by-how-the-code-halts
 - Killed by: -
 - Worth retrying: joining what is known about the elements behind different offsets, for lists in lists

@@ -1185,12 +1185,13 @@ impl Calldata {
         if compiler.asks_for_heads {
             return Some(size);
         }
+        let offsets: Vec<_> = (self.words.iter().enumerate())
+            .filter(|(_, w)| w.parent.is_none() && w.evidence.is_offset)
+            .map(|(id, w)| (w.at, self.least_words(id as WordId, 0)))
+            .collect();
         let behind = |heads: usize| -> usize {
-            let end = 32 * heads as i64;
-            (self.words.iter().enumerate())
-                .filter(|(_, w)| w.parent.is_none() && w.at < end && w.evidence.is_offset)
-                .map(|(id, _)| self.least_words(id as WordId, 0))
-                .sum()
+            let inside = offsets.iter().filter(|(at, _)| *at < 32 * heads as i64);
+            inside.map(|(_, words)| words).sum()
         };
         (0..=size.min(MAX_PARAMETER_WORDS)).find(|&heads| heads + behind(heads) == size)
     }
@@ -1204,8 +1205,9 @@ impl Calldata {
             count = heads;
         }
         // A loop over an array of constant size among the parameters, which the run left before its end.
-        let is_cut_loop = self.size.is_none() && self.loads.values().any(|l| l.len() >= MAX_VISITS);
-        let is_unseen = self.is_cut_off && self.words.is_empty() || is_cut_loop;
+        let is_cut_loop = self.loads.values().any(|words| words.len() >= MAX_VISITS);
+        let is_unseen = self.is_cut_off && self.words.is_empty();
+        let is_unseen = is_unseen || is_cut_loop && self.size.is_none();
         if count > MAX_PARAMETER_WORDS || is_unseen {
             return vec![UNKNOWN_TYPE.to_string()];
         }
@@ -1224,6 +1226,7 @@ impl Calldata {
             let is_alone = !is_unread(at + 1) && (at == 0 || !is_unread(at - 1));
             is_unread(at)
                 && !self.is_unfinished
+                && !is_cut_loop
                 && compiler.checks
                 && (is_alone || !compiler.is_solc)
         };
@@ -1269,12 +1272,10 @@ struct Machine {
 
 impl Machine {
     /// The length of an array was compared with a number. A loop does so with one after the other.
-    fn begin_round(&mut self, (array, n): (WordId, usize)) {
-        let last = self.rounds.iter().position(|(of, _)| *of == array);
-        let before = last.map(|at| self.rounds.swap_remove(at).1);
-        let is_next = n <= 1 || before.is_some_and(|before| before + 1 == n);
-        if is_next && self.rounds.len() < MAX_COPIED {
-            self.rounds.push((array, n));
+    fn begin_round(&mut self, round: (WordId, usize)) {
+        self.rounds.retain(|(array, _)| *array != round.0);
+        if self.rounds.len() < MAX_COPIED {
+            self.rounds.push(round);
         }
     }
 
@@ -1932,30 +1933,18 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
         compares,
         asks_for_heads: false,
     };
-    // Vyper since 0.4.0. Without metadata, a parameter that the older versions would not have asked for shows it.
-    compiler.asks_for_heads = is_vyper_since_0_4(analysis)
-        || functions.iter().any(|(_, calldata)| {
-            let size = calldata.size.map(|size| (size / 32) as usize);
-            let heads = size.and_then(|size| calldata.heads(size, compiler));
-            // The older versions would have asked for fewer or more.
-            heads.map_or(calldata.size == Some(calldata.end()), |heads| {
-                calldata.end() > 32 * heads as i64
-            })
-        });
+    // Vyper since 0.4.0, which does not name itself in the runtime. A parameter shows it that the older versions
+    // would not have asked for, or a size that they would not have.
+    compiler.asks_for_heads = functions.iter().any(|(_, calldata)| {
+        let size = calldata.size.map(|size| (size / 32) as usize);
+        let heads = size.and_then(|size| calldata.heads(size, compiler));
+        heads.map_or(calldata.size == Some(calldata.end()), |heads| {
+            calldata.end() > 32 * heads as i64
+        })
+    });
     (functions.iter())
         .map(|(selector, calldata)| (selector.clone(), calldata.types(compiler)))
         .collect()
-}
-
-fn is_vyper_since_0_4(analysis: &ContractAnalysis) -> bool {
-    let metadata = analysis.metadata.as_ref();
-    let version = metadata.filter(|m| m.compiler.as_deref() == Some("vyper"));
-    let version = version.and_then(|m| m.compiler_version.as_deref());
-    version.is_some_and(|v| {
-        !["0.1.", "0.2.", "0.3."]
-            .iter()
-            .any(|old| v.starts_with(old))
-    })
 }
 
 /// Whether the compiler checks parameters unless it is told not to: Vyper, and solc since 0.8.0.
