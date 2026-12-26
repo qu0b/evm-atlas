@@ -324,10 +324,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also draw solc settings that hardly any contract uses, such as the SSA code generator",
     )
-    p_generate.add_argument(
+    only = p_generate.add_mutually_exclusive_group()
+    only.add_argument(
         "--sizes",
-        action="store_true",
+        action="store_const",
+        const="sizes",
+        dest="only",
         help="Only functions that do something else at certain sizes, each next to one that does not",
+    )
+    only.add_argument(
+        "--flags",
+        action="store_const",
+        const="flags",
+        dest="only",
+        help="Only functions that use a small number, each next to one that uses a flag in that way",
     )
 
     p_names = sub.add_parser(
@@ -679,7 +689,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             seed=args.seed,
             jobs=args.jobs,
             rare=args.rare_settings,
-            sizes=args.sizes,
+            only=args.only,
         )
         print(json.dumps(stats, indent=2))
         return 0

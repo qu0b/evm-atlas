@@ -83,7 +83,7 @@ def test_the_layout_says_that_every_variable_is_written():
 @pytest.mark.skipif(_installed_solc() is None, reason="needs solc")
 def test_solc_accepts_every_program_and_no_stricter_mutability():
     compiler = _installed_solc()
-    contracts, rejected = generated.generate_contracts([compiler], 6, seed=1, sizes=True)
+    contracts, rejected = generated.generate_contracts([compiler], 6, seed=1, only="sizes")
     assert rejected == {}
     for made in contracts:
         assert made.storage_layout["exact"]
@@ -97,22 +97,26 @@ def test_only_compilers_that_know_the_syntax_are_accepted(tmp_path, version):
     if version == "vyper":
         compiler = generated.Compiler("path", "0.4.3", "vyper")
     with pytest.raises(ValueError, match=r"need solc 0\.7\.0"):
-        generated.generate_contracts([compiler], 1, seed=1, sizes=True)
+        generated.generate_contracts([compiler], 1, seed=1, only="sizes")
 
 
 def test_the_command_passes_the_option_on(tmp_path, monkeypatch, capsys):
     seen = []
 
-    def generate(compiler, rng, *, rare, sizes):
-        seen.append((rare, sizes))
+    def generate(compiler, rng, *, rare, only):
+        seen.append((rare, only))
         return generated.Generated(compiler, {}, "source", b"\x01", [], None)
 
     monkeypatch.setattr(generated, "generate_contract", generate)
     monkeypatch.setattr(generated, "ingest_verified_contracts", lambda *_, **__: None)
     monkeypatch.setattr(generated, "find_rust_cli", lambda: None)
     argv = ["generate-catalog", "--db", str(tmp_path / "g.db"), "--count", "1", "--seed", "1"]
-    assert cli.main([*argv, "--sizes", "--solc", write_solc(tmp_path / "solc", {})]) == 0
-    assert seen == [(False, True)]
+    solc = write_solc(tmp_path / "solc", {})
+    for only in ("sizes", "flags"):
+        assert cli.main([*argv, f"--{only}", "--solc", solc]) == 0
+        assert seen.pop() == (False, only)
+    with pytest.raises(SystemExit):
+        cli.main([*argv, "--sizes", "--flags", "--solc", solc])
     capsys.readouterr()
 
 

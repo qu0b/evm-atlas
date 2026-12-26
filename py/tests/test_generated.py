@@ -637,8 +637,8 @@ def test_crashing_solc_is_a_rejection(tmp_path):
 def test_generate_catalog_replaces_rejected_programs(tmp_path, monkeypatch, capsys):
     calls = []
 
-    def generate(compiler, rng, *, rare, sizes):
-        assert not sizes
+    def generate(compiler, rng, *, rare, only):
+        assert only is None
         calls.append((compiler.path, rare))
         draw = rng.random()
         if draw < 0.5:
