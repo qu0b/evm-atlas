@@ -32,7 +32,8 @@ use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
 use crate::selector::word::Word;
 use crate::selector::{FunctionEntry, Mutability};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 /// Instructions followed per contract and per call.
 const MAX_CONTRACT_WORK: usize = 400_000;
@@ -378,7 +379,7 @@ impl<'a> Bodies<'a> {
         let is_too_wide = speller.params.len() > MAX_PARAMETERS
             || speller.results > MAX_RESULTS
             || speller.params.len() + speller.results > MAX_REACH;
-        if is_too_wide && !matches!(end, Some(End::Revert(_))) {
+        if is_too_wide && !matches!(end, Some(End::Revert(_) | End::Invalid)) {
             return None;
         }
         let ending = end.and_then(|end| {
@@ -531,7 +532,7 @@ fn selector(signature: &str) -> [u8; 4] {
 fn returned_data<'a>(end: &'a End, found: &mut Vec<&'a [Byte]>) {
     match end {
         End::Return(data) => found.push(data),
-        End::Revert(_) | End::Forwarded(_) => {}
+        End::Revert(_) | End::Forwarded(_) | End::Invalid => {}
         End::Called(_, end) => returned_data(end, found),
         End::Either(either) => either.1.iter().for_each(|end| returned_data(end, found)),
     }
@@ -620,6 +621,17 @@ fn literal_value(word: Word, ty: &str) -> Option<String> {
     let len = width(ty, "bytes").filter(|&len| len != 20)?;
     let is_value = bytes[len..].iter().all(|&byte| byte == 0);
     is_value.then(|| format!("0x{}", hex::encode(&bytes[..len])))
+}
+
+/// `word` as the hash of the slot that it is the hash of, which is where the elements of an array start.
+/// Only the first slots are recognized.
+fn hashed_slot(word: Word) -> Option<String> {
+    static HASHES: LazyLock<HashMap<Word, u8>> = LazyLock::new(|| {
+        let hash = |slot: u8| keccak(&Word::new(slot.into()).to_be_bytes());
+        (0..=u8::MAX).map(|slot| (hash(slot), slot)).collect()
+    });
+    let slot = HASHES.get(&word)?;
+    Some(format!("uint256(keccak256(abi.encode({slot})))"))
 }
 
 /// An address as solc wants it, with the check in the case of its letters (EIP-55).
@@ -746,7 +758,12 @@ impl<'a> Speller<'a> {
         match end {
             End::Return(data) => self.checked(|speller| speller.returned(data, returns)),
             End::Revert(data) if has_signature => self.checked(|speller| speller.reverted(data)),
-            End::Revert(_) | End::Forwarded(_) => None,
+            // With a wrong signature, it may be the arguments that the code refuses.
+            End::Invalid if has_signature => self.checked(|_| {
+                let failure = "assembly { invalid() }";
+                Some(Ending::Failure(failure.to_string()))
+            }),
+            End::Revert(_) | End::Forwarded(_) | End::Invalid => None,
             End::Called(call, end) => self.asked(*call, false, |speller| {
                 speller.ending(end, has_signature, returns)
             }),
@@ -1334,8 +1351,14 @@ impl<'a> Speller<'a> {
                 let is_whole = self.argument(number, &ty)? == *word;
                 self.uses_arguments = true;
                 let behind = self.params.len() - number as usize;
-                self.reach = self.reach.max(behind + self.results + self.waiting);
-                is_whole.then(|| (format!("{ARGUMENT}{number}"), ty))
+                let shift = CONSTANT * usize::from(!is_whole && run.from > 0);
+                self.reach = (self.reach).max(behind + self.results + self.waiting + shift);
+                let name = format!("{ARGUMENT}{number}");
+                match (is_whole, ty.as_str()) {
+                    (true, _) => Some((name, ty)),
+                    (false, "uint256") => part(run, name),
+                    _ => None,
+                }
             }
             Source::Load(slot) => {
                 let slot = self.sources.bytes(slot);
@@ -1361,15 +1384,39 @@ impl<'a> Speller<'a> {
             Source::Environment(op) => {
                 let (expression, ty) = match op {
                     0x30 => ("address(this)", "address"),
+                    0x32 => ("tx.origin", "address"),
                     0x33 => ("msg.sender", "address"),
+                    0x3a => ("tx.gasprice", "uint256"),
+                    0x41 => ("block.coinbase", "address"),
                     0x42 => ("block.timestamp", "uint256"),
                     0x43 => ("block.number", "uint256"),
+                    0x45 => ("block.gaslimit", "uint256"),
                     0x46 => ("block.chainid", "uint256"),
                     _ => return None,
                 };
                 self.uses_state = true;
                 (run.at == 0 && run.from == 0 && run.len == if ty == "address" { 20 } else { 32 })
                     .then(|| (expression.to_string(), ty.to_string()))
+            }
+            Source::About(op, word) if run.at == 0 && run.len == 32 => {
+                self.uses_state = true;
+                let word = self.sources.bytes(word);
+                Some(match op {
+                    0x40 => {
+                        let number = self.spell(&word, "uint256")?;
+                        (format!("blockhash({number})"), "bytes32".to_string())
+                    }
+                    _ => {
+                        let mut target = self.spell(&word, "address")?;
+                        if target.starts_with("0x") {
+                            target = format!("address({target})");
+                        }
+                        match op {
+                            0x31 => (format!("{target}.balance"), "uint256".to_string()),
+                            _ => (format!("{target}.codehash"), "bytes32".to_string()),
+                        }
+                    }
+                })
             }
             Source::Returned(call, word) => {
                 let number = (self.answers.iter()).position(|(known, _)| *known == call)?;
@@ -1385,7 +1432,14 @@ impl<'a> Speller<'a> {
                 )
             }
             Source::Gas(_) | Source::CodeSize(_) | Source::FailureSize(_) => None,
-            Source::Hash(..) | Source::Data(_) | Source::Behind(..) => None,
+            Source::About(..) => None,
+            Source::Hash(..) | Source::Data(_) | Source::Behind(..) => {
+                let whole = self.sources.word(run.source, 32);
+                let word = self.inside(CONSTANT * usize::from(run.from > 0), |speller| {
+                    speller.slot(&whole)
+                })?;
+                part(run, word)
+            }
             Source::Computed(op @ (0x16 | 0x17), a, b) => (run.at == 0)
                 .then(|| self.both(op, [a, b], true))?
                 .map(|expression| (expression, "bool".to_string())),
@@ -1434,8 +1488,18 @@ impl<'a> Speller<'a> {
                 false => Check::InRange(result),
             });
         }
-        let is_turned = matches!(op, 0x01 | 0x02 | 0x18) && known(&a).is_some();
-        let (a, b) = if is_turned { (b, a) } else { (a, b) };
+        // solc often subtracts the negative of a place. That is the same if nothing checks it.
+        let negative = known(&b).and_then(|word| Word::apply(0x03, Word::ZERO, word));
+        let place = negative.filter(|&word| op == 0x03 && hashed_slot(word).is_some());
+        let (operator, a, b) = match place {
+            Some(place) if !self.is_checked => ("+", literal(place), a),
+            _ if matches!(op, 0x01 | 0x02 | 0x18)
+                && known(&a).is_some_and(|word| hashed_slot(word).is_none()) =>
+            {
+                (operator, b, a)
+            }
+            _ => (operator, a, b),
+        };
         let (left, is_wide) = self.inside(RIGHT_SIDE, |speller| speller.number(&a))?;
         if op == 0x18 && b == [Byte::Literal(0xff); 32] {
             return Some(match is_wide {
@@ -1456,7 +1520,10 @@ impl<'a> Speller<'a> {
     /// `word` as an operand, and whether its type is `uint256`. It is a number of a smaller type otherwise.
     fn number(&mut self, word: &Bytes) -> Option<(String, bool)> {
         if let Some(word) = known(word) {
-            return Some((literal_value(word, "uint256")?, false));
+            return match hashed_slot(word) {
+                Some(place) => Some((place, true)),
+                None => Some((literal_value(word, "uint256")?, false)),
+            };
         }
         let (expression, ty) = self.typed(word)?;
         let is_wide = matches!(ty.as_str(), "uint256" | "int256" | "bytes32");
@@ -1572,10 +1639,11 @@ impl<'a> Speller<'a> {
     /// The number `slot`, of type `uint256`.
     fn slot(&mut self, slot: &Bytes) -> Option<String> {
         if let Some(slot) = known(slot) {
-            return literal_value(slot, "uint256");
+            return hashed_slot(slot).or_else(|| literal_value(slot, "uint256"));
         }
-        let run = self.sources.run(slot).filter(|run| run.len == 32)?;
+        let run = self.sources.run(slot)?;
         let hashed = match run.source {
+            Source::Hash(..) | Source::Data(_) | Source::Behind(..) if run.len < 32 => return None,
             Source::Behind(start, by) => {
                 let start = self.sources.bytes(start);
                 let start = self.inside(CONSTANT, |speller| speller.slot(&start))?;
@@ -1590,7 +1658,8 @@ impl<'a> Speller<'a> {
                 let second = self.inside(HASHED, |speller| speller.preimage(second))?;
                 format!("uint256(keccak256(abi.encode({first}, {second})))")
             }
-            _ => return None,
+            // An element of an array, or a place that the caller or another variable names.
+            _ => self.spell(slot, "uint256")?,
         };
         (hashed.len() <= MAX_SLOT).then_some(hashed)
     }
@@ -1853,8 +1922,8 @@ mod tests {
     }
 
     #[test]
-    fn an_argument_is_only_named_as_a_whole() {
-        let params = types(&["uint64", "bytes4", "bool"]);
+    fn an_argument_is_named_as_a_whole_or_as_a_part_of_a_number() {
+        let params = types(&["uint64", "bytes4", "bool", "uint256"]);
         let mut speller = speller(&[], &params);
         let whole = speller.argument(0, "uint64").unwrap();
         assert_eq!(speller.spell(&whole, "uint256").as_deref(), Some("arg0"));
@@ -1865,6 +1934,21 @@ mod tests {
         let flag = speller.argument(2, "bool").unwrap();
         assert_eq!(speller.spell(&flag, "bool").as_deref(), Some("arg2"));
         assert_eq!(speller.spell(&flag, "uint256"), None);
+        // A part of a number is a number, but only where it ends up at the end of the word.
+        let word = speller.argument(3, "uint256").unwrap();
+        let some = |text: &str| Some(text.to_string());
+        let mut spell = |part: Bytes, ty: &str| speller.spell(&part, ty);
+        assert_eq!(spell(word, "uint256"), some("arg3"));
+        assert_eq!(spell(piece(&word, 0, 1, 0), "uint8"), some("uint8(arg3)"));
+        assert_eq!(
+            spell(piece(&word, 0, 20, 0), "address"),
+            some("address(uint160(arg3))")
+        );
+        assert_eq!(
+            spell(piece(&word, 4, 2, 0), "uint256"),
+            some("uint16(arg3 >> 32)")
+        );
+        assert_eq!(spell(piece(&word, 0, 1, 1), "uint256"), None);
     }
 
     #[test]
@@ -2178,9 +2262,39 @@ mod tests {
         let unknown = speller.sources.unknown();
         let of_unknown = place(&mut speller, &number(3), &unknown);
         let part = piece(&of_tag, 0, 31, 0);
-        for slot in [n, unknown, of_unknown, part] {
+        for slot in [unknown, of_unknown, part] {
             assert_eq!(load(&mut speller, &slot), None);
         }
+        // Whatever else can be written is a place as well.
+        assert_eq!(load(&mut speller, &n), some("_load(arg0)"));
+        let people = literal(keccak(&Word::new(5).to_be_bytes()));
+        assert_eq!(
+            load(&mut speller, &people),
+            some("_load(uint256(keccak256(abi.encode(5))))")
+        );
+        // Nothing checks the sum, which is only the same in `unchecked`.
+        let element = speller.sources.binary(0x01, &people, &n);
+        speller.is_checked = true;
+        assert_eq!(load(&mut speller, &element), None);
+        speller.is_checked = false;
+        assert_eq!(
+            load(&mut speller, &element),
+            some("_load(arg0 + uint256(keccak256(abi.encode(5))))")
+        );
+        assert!(speller.can_wrap);
+        // Subtracting the negative of a place is only the same sum if nothing checks it.
+        let negative = known(&people).and_then(|word| Word::apply(0x03, Word::ZERO, word));
+        let negative = literal(negative.unwrap());
+        let element = speller.sources.binary(0x03, &n, &negative);
+        assert_eq!(
+            load(&mut speller, &element),
+            some("_load(uint256(keccak256(abi.encode(5))) + arg0)")
+        );
+        speller.is_checked = true;
+        let sum = speller.sources.term(&element);
+        speller.in_range.push(sum);
+        let checked = load(&mut speller, &element).unwrap();
+        assert!(checked.starts_with("_load(arg0 - 0x"), "{checked}");
         // Each hash contains the last one twice, so its text would double.
         let mut slot = of_tag;
         let mut lengths = Vec::new();

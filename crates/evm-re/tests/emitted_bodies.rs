@@ -65,7 +65,6 @@ const OTHERS: &[&str] = &[
     "logged()",
     "asked(address)",
     "low()",
-    "element(uint256)",
     "shortName()",
     "longName()",
     "named()",
@@ -85,6 +84,19 @@ const CHOOSERS: &[(&str, &[&str])] = &[
         ],
     ),
     ("flipped()", &["return slot_4 ^ 1;"]),
+    (
+        "element(uint256)",
+        &[
+            "unchecked { if (arg0 >= _load(5)) { assembly { invalid() } } \
+             return _load(arg0 + uint256(keccak256(abi.encode(5)))); }",
+            "unchecked { if (arg0 >= _load(5)) { assembly { invalid() } } \
+             return _load(uint256(keccak256(abi.encode(5))) + arg0); }",
+            "unchecked { if (arg0 >= _load(5)) { _panic(0x32); } \
+             return _load(arg0 + uint256(keccak256(abi.encode(5)))); }",
+            "unchecked { if (arg0 >= _load(5)) { _panic(0x32); } \
+             return _load(uint256(keccak256(abi.encode(5))) + arg0); }",
+        ],
+    ),
     (
         "either()",
         &["if (!slot_0_byte_20) { return 0; } return slot_4;"],
@@ -227,9 +239,6 @@ const CONDITIONS: &[(&str, &[&str], usize)] = &[
 
 /// What depends on something that a body cannot say, or does more on one of its ways.
 const LOOKALIKES: &[&str] = &[
-    "isOrigin()",
-    "hasFunds(address)",
-    "isLucky()",
     "hasGas()",
     "writes(uint256)",
     "calls(address)",
@@ -365,7 +374,9 @@ fn function(skeleton: &str, selector: &str) -> (String, String) {
 fn typed_body(skeleton: &str, signature: &str) -> String {
     let (declaration, body) = function(skeleton, &selector(signature));
     let is_typed = declaration.contains(" returns (");
-    assert!(!is_typed || !body.contains("assembly"), "{body}");
+    // `INVALID` can only be written in `assembly` as well, and it returns nothing.
+    let returned = body.replace("assembly { invalid() }", "");
+    assert!(!is_typed || !returned.contains("assembly"), "{body}");
     (body.replace("assembly { mstore(0, ", "return ")).replace(") return(0, 32) }", ";")
 }
 
@@ -673,7 +684,13 @@ fn conditions_that_a_body_cannot_say_give_none() {
     let rows = rows("Lookalikes");
     assert_eq!(rows.len(), 12);
     let mut controls = 0;
-    let signatures = [LOOKALIKES, &["padded(uint256)", "isFar()", "isOdd()"]].concat();
+    let others = ["isOrigin()", "hasFunds(address)", "isLucky()"];
+    let signatures = [
+        LOOKALIKES,
+        &["padded(uint256)", "isFar()", "isOdd()"],
+        &others,
+    ]
+    .concat();
     for (compiler, code) in rows {
         let skeleton = skeleton(&code, &analyze_bytecode(&code).0, &signatures);
         for signature in LOOKALIKES {
@@ -681,6 +698,13 @@ fn conditions_that_a_body_cannot_say_give_none() {
             assert!(declaration.contains(" returns ("), "{declaration}");
             assert_eq!(body, "", "{compiler}: {declaration}");
         }
+        // What the chain says about a word can be said.
+        let [is_origin, has_funds, is_lucky] =
+            others.map(|signature| function(&skeleton, &selector(signature)).1);
+        assert_eq!(is_origin, "return tx.origin == slot_0;", "{compiler}");
+        assert_eq!(has_funds, "return arg0.balance > 5;", "{compiler}");
+        let is_known = is_lucky.contains("blockhash(block.number - 1)");
+        assert!(is_known, "{compiler}: {is_lucky}");
         // The optimizer looks at the lowest bit instead, which a body cannot say.
         let (_, body) = function(&skeleton, &selector("isOdd()"));
         assert!(

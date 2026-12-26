@@ -50,6 +50,8 @@ pub(super) enum Source {
     Computed(u8, Term, Term),
     /// What an instruction without operands gives, the same during the whole call.
     Environment(u8),
+    /// What an instruction says about a word: `BALANCE`, `EXTCODEHASH`, or `BLOCKHASH`.
+    About(u8, Term),
     /// What `GAS` gives, with a number of its own.
     Gas(u32),
     /// The size of the code at an address.
@@ -202,7 +204,10 @@ impl Sources {
     pub(super) fn word(&mut self, source: Source, len: usize) -> Bytes {
         let depth = match source {
             Source::Load(a) | Source::Data(a) | Source::Behind(a, _) => 1 + self.depth(a),
-            Source::IsZero(a) | Source::IsNotZero(a) | Source::CodeSize(a) => 1 + self.depth(a),
+            Source::IsZero(a)
+            | Source::IsNotZero(a)
+            | Source::CodeSize(a)
+            | Source::About(_, a) => 1 + self.depth(a),
             Source::Returned(call, _) | Source::FailureSize(call) => {
                 1 + self.calls[call as usize].1
             }
@@ -663,6 +668,8 @@ pub(super) enum End {
     Called(u32, Box<End>),
     /// `REVERT` with the data that a call failed with.
     Forwarded(u32),
+    /// `INVALID`, which solc before 0.8 uses for `assert` and its own checks. All gas is lost.
+    Invalid,
 }
 
 /// What the last call has returned.
@@ -820,6 +827,7 @@ impl Program<'_> {
             };
             let result = match op.byte {
                 0x00 => return Some(End::Return(Vec::new())),
+                0xfe => return Some(End::Invalid),
                 0xf3 | 0xfd => {
                     let len = small(b)?;
                     let from = room(a, len)?;
@@ -971,8 +979,18 @@ impl Program<'_> {
                     let end = after(sources, outcome, Word::ONE, size)?;
                     return Some(End::Called(asked, Box::new(end)));
                 }
-                0x30 | 0x33 => sources.word(Source::Environment(op.byte), 20),
-                0x42 | 0x43 | 0x46 => sources.word(Source::Environment(op.byte), 32),
+                0x30 | 0x32 | 0x33 | 0x41 => sources.word(Source::Environment(op.byte), 20),
+                0x3a | 0x42 | 0x43 | 0x45 | 0x46 => sources.word(Source::Environment(op.byte), 32),
+                0x31 | 0x3f | 0x40 => {
+                    let about = if op.byte == 0x40 { *a } else { address(a) };
+                    let about = sources.term(&about);
+                    sources.word(Source::About(op.byte, about), 32)
+                }
+                0x47 => {
+                    let this = sources.word(Source::Environment(0x30), 20);
+                    let this = sources.term(&this);
+                    sources.word(Source::About(0x31, this), 32)
+                }
                 0x50 | 0x5b => continue,
                 0x51 => {
                     let from = room(a, 32)?;
@@ -1036,16 +1054,7 @@ impl Program<'_> {
                 }
                 0x58 => literal(Word::new(insn.pc as u128)),
                 // What these give is not known, but they have no effect.
-                0x08
-                | 0x09
-                | 0x31
-                | 0x32
-                | 0x3a
-                | 0x3f..=0x41
-                | 0x44
-                | 0x45
-                | 0x47..=0x4a
-                | 0x5c => sources.other(false),
+                0x08 | 0x09 | 0x44 | 0x48..=0x4a | 0x5c => sources.other(false),
                 _ => return None,
             };
             stack.push(result);
@@ -1205,8 +1214,7 @@ mod tests {
             "5f 5f 5f 5f 5f 5f fa",    // STATICCALL
             "5f 5f 5f f0",             // CREATE
             "5f ff",                   // SELFDESTRUCT
-            "fe",
-            "50", // nothing on the stack
+            "50",                      // nothing on the stack
             "80",
             "6004 35",       // an argument that the call does not have
             "5f 54 51",      // memory at an unknown place
@@ -1216,8 +1224,29 @@ mod tests {
         ] {
             assert!(!ends(start), "{start}");
         }
+        assert_eq!(follow("fe", &[], &mut 1000).0, Some(End::Invalid));
         assert!(follow("61ff", &[], &mut 1000).0.is_none());
         assert!(follow("5b", &[], &mut 1000).0.is_none());
+    }
+
+    /// The same words about the chain are the same source, and others are not.
+    #[test]
+    fn what_is_asked_about_a_word_depends_on_the_word() {
+        let same = |first: &str, second: &str| {
+            let (word, _) = word(&format!("{first} {second} 14")).unwrap();
+            known(&word) == Some(Word::ONE)
+        };
+        assert!(same("5f 54 31", "5f 54 31"));
+        assert!(same("30 31", "47")); // the balance of this contract
+        assert!(same("5f 54 40", "5f 54 40") && same("5f 54 3f", "5f 54 3f"));
+        assert!(!same("5f 54 31", "6001 54 31"));
+        assert!(!same("5f 54 31", "5f 54 3f") && !same("33 31", "47"));
+        // Only the address counts, but the whole number of a block.
+        let dirty = "5f 54 6001 60a0 1b 01";
+        assert!(!same("5f 54 40", &format!("{dirty} 40")));
+        assert!(same("33 31", "33 6001 60a0 1b 17 31"));
+        assert!(!same("32", "33") && !same("3a", "45") && !same("41", "30"));
+        assert!(!same("48", "48") && !same("44", "44"));
     }
 
     /// Only the size of the calldata is known to be behind it, for calls of any size.
@@ -1332,9 +1361,15 @@ mod tests {
         assert_eq!(again("15 15", "5f 10"), Some(2)); // 0 < x
         assert_eq!(again("15", "6001 90 10"), Some(2)); // x < 1
         // Another question, or the other answer.
-        assert_eq!(again("", "15"), None);
-        assert_eq!(again("15", ""), None);
-        assert_eq!(again("", "6007 14"), None);
+        assert_eq!(again("", "6007 14"), Some(3));
+        let fails = |first: &str, second: &str| {
+            let code = format!(
+                "5f 54 {first} @on 57 5f 5f fd on: 5f 54 {second} @end 57 5f 5f 55 end: 00"
+            );
+            ways(&code, 2, &mut 1000).is_none()
+        };
+        assert!(!fails("", "") && !fails("15", "15"));
+        assert!(fails("", "15") && fails("15", ""));
     }
 
     /// Each side knows the answer, also where it was computed before.
