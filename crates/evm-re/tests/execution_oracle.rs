@@ -215,6 +215,8 @@ fn violations(claims: &Claims, input: &Input, run: &Run) -> Vec<String> {
                 out.push(format!("edge: {:#x} -> {:#x}", step[0], step[1]));
             }
         }
+    }
+    if !partial {
         let guarded = |pc: &&usize| claims.cfa.callvalue_guarded_blocks.contains(pc);
         let entered = executed.iter().find(guarded).filter(|_| pays);
         out.extend(entered.map(|pc| format!("callvalue guard: block {pc:#x}")));
@@ -450,7 +452,7 @@ fn generated_programs_stay_within_the_reachable_set() {
         let mut rng = Rng(seed);
         let code = program(&mut rng);
         let claims = Claims::new(&code);
-        if claims.from_start.1 || claims.cfa.hit_state_cap {
+        if claims.from_start.1 {
             return None;
         }
         let mut jumps = 0;

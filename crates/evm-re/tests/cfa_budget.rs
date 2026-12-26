@@ -14,6 +14,7 @@ const ISZERO: u8 = 0x15;
 const AND: u8 = 0x16;
 const SHL: u8 = 0x1b;
 const CALLER: u8 = 0x33;
+const CALLVALUE: u8 = 0x34;
 const TIMESTAMP: u8 = 0x42;
 const POP: u8 = 0x50;
 const MLOAD: u8 = 0x51;
@@ -27,6 +28,7 @@ const DUP1: u8 = 0x80;
 const DUP2: u8 = 0x81;
 const LOG1: u8 = 0xa1;
 const STOP: u8 = 0x00;
+const REVERT: u8 = 0xfd;
 
 /// Bytecode with jump targets by name.
 #[derive(Default)]
@@ -283,4 +285,83 @@ fn truncated_programs_never_panic() {
             analyze_bytecode(&code[..len]);
         }
     }
+}
+
+/// `f` can be entered by anybody who sends no ether, and with any value through `other_way`.
+fn guard_that_one_path_avoids(other_way: impl FnOnce(&mut Code)) -> (Vec<u8>, usize) {
+    let mut code = Code::default();
+    code.ops(&[TIMESTAMP]).push_label("other").ops(&[JUMPI]);
+    code.ops(&[CALLVALUE, ISZERO]).push_label("f").ops(&[JUMPI]);
+    code.push(0).push(0).ops(&[REVERT]);
+    code.label("other");
+    other_way(&mut code);
+    code.label("f").ops(&[STOP]);
+    let f = code.labels["f"];
+    (code.finish(), f)
+}
+
+/// More states than any budget allows, and at the same time a long way, on which `before` runs first and
+/// `after` last.
+fn long_way(code: &mut Code, before: impl FnOnce(&mut Code), after: impl FnOnce(&mut Code)) {
+    code.ops(&[TIMESTAMP]).push_label("long").ops(&[JUMPI]);
+    code.push_label("end").push_label("g").ops(&[JUMP]);
+    code.label("g");
+    for site in 0..12 {
+        let (back, skip) = (format!("back{site}"), format!("skip{site}"));
+        code.ops(&[TIMESTAMP]).push_label(&skip).ops(&[JUMPI]);
+        code.push_label(&back).push_label("g").ops(&[JUMP]);
+        code.label(&back).label(&skip);
+    }
+    code.ops(&[JUMP]).label("end").ops(&[STOP]);
+    code.label("long");
+    before(code);
+    code.ops(&[JUMPDEST; 2_000]);
+    after(code);
+}
+
+#[test]
+fn a_guard_is_only_claimed_if_no_waiting_path_avoids_it() {
+    let is_guarded = |other_way: &dyn Fn(&mut Code), is_long: bool| {
+        let (code, f) = guard_that_one_path_avoids(other_way);
+        let cfa = whole_contract(&code);
+        assert_eq!(cfa.hit_state_cap, is_long);
+        cfa.callvalue_guarded_blocks.contains(&f)
+    };
+    let to_f = |code: &mut Code| {
+        code.push_label("f").ops(&[JUMP]);
+    };
+    let stop = |code: &mut Code| {
+        code.ops(&[STOP]);
+    };
+    assert!(!is_guarded(&to_f, false));
+    assert!(is_guarded(&stop, false));
+
+    // Now the budget does not suffice for the way to `f`, which may be written where it ends.
+    assert!(!is_guarded(&|code| long_way(code, |_| {}, to_f), true));
+    // Or where it starts, and then only the state that waits knows it.
+    let on_stack = |code: &mut Code| {
+        let push = |code: &mut Code| {
+            code.push_label("f");
+        };
+        long_way(code, push, |code| {
+            code.ops(&[JUMP]);
+        });
+    };
+    assert!(!is_guarded(&on_stack, true));
+    let in_memory = |code: &mut Code| {
+        let store = |code: &mut Code| {
+            code.push_label("f").push(0).ops(&[MSTORE]);
+        };
+        long_way(code, store, |code| {
+            code.push(0).ops(&[MLOAD, JUMP]);
+        });
+    };
+    assert!(!is_guarded(&in_memory, true));
+    // A long way that leads elsewhere, or that no ether can take, changes nothing.
+    assert!(is_guarded(&|code| long_way(code, |_| {}, stop), true));
+    let guarded = |code: &mut Code| {
+        code.ops(&[CALLVALUE]).push_label("end").ops(&[JUMPI]);
+        long_way(code, |_| {}, to_f);
+    };
+    assert!(is_guarded(&guarded, true));
 }
