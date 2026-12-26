@@ -57,8 +57,11 @@ _MAX_PEOPLE = 8
 # Requests sent at once. Each contains the whole code, and nodes limit the size.
 _BATCH = 8
 _RANDOM_CONTROLS = 64
-# Least common multiple of 1 to 22. Vyper looks in the list at `selector % size`, so this far away is
-# a selector that is compared with the same ones, if there are up to 22 lists.
+# Vyper looks for a selector in the list at `selector % lists`. So many selectors in a row reach each
+# list of up to so many. It takes about as many lists as functions, and no contract has room for more.
+_IN_A_ROW = 256
+# Where so many calls would be too slow: least common multiple of 1 to 22. This far away is a selector
+# that is compared with the same ones, if there are up to 22 lists.
 _SAME_REMAINDER = 232_792_560
 
 # The distinct `pc:next pc` of each JUMP and JUMPI in the calls that the outermost code makes, but not
@@ -125,12 +128,6 @@ def neighbours(selector: str) -> list[str]:
     value = int(selector, 16)
     near = [(value + step) % (1 << 32) for step in (1, 2, -1, -2, _SAME_REMAINDER)]
     return [f"0x{other:08x}" for other in (*near, value ^ 1 << 31)]
-
-
-def same_list(selector: str) -> set[str]:
-    """Selectors that Vyper looks for in the same list as this one, for each number of lists up to 255."""
-    value = int(selector, 16)
-    return {f"0x{(value + lists * 65_537) % (1 << 32):08x}" for lists in range(23, 256)}
 
 
 class Attempt(NamedTuple):
@@ -261,20 +258,9 @@ def overlooked(
     Only a stranger calls them, once. Most constants are no selector of the contract, and trying each
     in all circumstances would take longer than everything else. The storage is empty, because a
     diamond knows the selectors that are stored there, which no analysis of the code can find.
-
-    What seems to be one is asked again together with those that a table of Vyper sends the same way.
-    Hardly anything is, so this can be more thorough than for the functions that the engine reports.
     """
     unnamed = possible_selectors(code) - known
-    alone = Attempt(without_storage=True)
-    found = answered(rpc, account, code, unnamed, known, block, only=alone)
-    for selector in sorted(found or ()):
-        others = same_list(selector)
-        again = answered(rpc, account, code, {selector}, known, block, only=alone, controls=others)
-        if again is None:
-            return None
-        found = found - {selector} | again
-    return found
+    return answered(rpc, account, code, unnamed, known, block, only=Attempt(without_storage=True))
 
 
 def answered(
@@ -286,7 +272,6 @@ def answered(
     block: int,
     *,
     only: Attempt | None = None,
-    controls: Iterable[str] = (),
 ) -> set[str] | None:
     """Return those of the `asked` selectors that the code tells from unknown ones.
 
@@ -297,22 +282,23 @@ def answered(
     - in a transaction of their own, as an earlier call can leave a lock in transient storage;
     - by each address that the code knows, or in a transaction that it started.
 
-    With `only`, they are called in no other circumstances than those. `controls` are more selectors to
-    compare with.
+    With `only`, they are called in no other circumstances than those.
     """
     rng = random.Random(account)
     some = [f"0x{rng.getrandbits(32):08x}" for _ in range(_RANDOM_CONTROLS)]
+    first = rng.randrange((1 << 32) - _IN_A_ROW)
+    row = [f"0x{first + step:08x}" for step in range(_IN_A_ROW)]
     left, usual = set(asked), set()
     attempts = [only or Attempt()]
     is_first = True
     while left and attempts:
         attempt = attempts.pop(0)
         # A transaction for each is slow, and the jumps that all of them took before still count.
-        unknown = set(some[:4] if attempt.together == 1 else some)
-        unknown |= {other for selector in left for other in neighbours(selector)}.union(controls)
+        unknown = set(some[:4] if attempt.together == 1 else some + row)
+        unknown |= {other for selector in left for other in neighbours(selector)}
         unknown -= known | asked
-        # By turns, so that each transaction starts with an unknown one. Some contracts do something for
-        # the first call only, such as paying a new caller.
+        # By turns, so that an unknown one comes first and after each other one. Some contracts do something
+        # for the first call only, such as paying a new caller, and some functions change what later calls do.
         turns = zip_longest(sorted(unknown), sorted(left))
         selectors = [selector for turn in turns for selector in turn if selector]
         taken = _jumps(rpc, account, code, attempt, selectors, block)

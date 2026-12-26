@@ -205,37 +205,31 @@ def test_a_table_for_some_bits_is_not_a_comparison(shift):
     assert not [s for s in asked if answered(Node(), A, code, {s}, {s}, 30_000_000)]
 
 
-def wrongly_found(lists):
-    """Ask for one selector per list of a contract that has as many lists and no functions."""
+@pytest.mark.parametrize("lists", [1, 7, 22, 64, 67, 101, 149, 254, 256])
+def test_choosing_a_list_by_the_remainder_is_not_a_comparison(lists):
+    # This contract has as many lists and no functions.
     # Vyper jumps to a list like this. Jumping there does not mean that the list has the selector.
-    head = f"60{lists:02x}60003560e01c068001600f0156"  # jump to 15 + 2 * (sig % lists)
+    head = f"61{lists:04x}60003560e01c06800160100156"  # jump to 16 + 2 * (sig % lists)
     code = bytes.fromhex(head + "5b00" * lists)
-    asked = [f"0x{0x5000 + at:08x}" for at in range(lists)]
-    return sum(answered(Node(), A, code, {s}, {s}, 30_000_000) == {s} for s in asked)
+    asked = [f"0x{0x5000 + at:08x}" for at in range(0, lists, 6)]
+    # One at a time, as together the neighbours of some reach the lists of others.
+    assert not [s for s in asked if answered(Node(), A, code, {s}, {s}, 30_000_000)]
+    # Neither is a constant behind that code, such as the seconds of a week, overlooked.
+    assert overlooked(Node(), A, code + bytes.fromhex("6300093a80"), set(), 30_000_000) == set()
 
 
-def test_choosing_a_list_by_the_remainder_is_not_a_comparison():
-    assert [wrongly_found(lists) for lists in (1, 7, 16, 22, 64)] == [0] * 5
-    # With more lists, unless a power of two, only random selectors help. They do not find all of them.
-    assert 0 < wrongly_found(67) < 33
-
-
-@pytest.mark.parametrize("lists", [67, 101, 254])
-def test_a_constant_with_a_list_of_its_own_is_not_overlooked(lists):
-    # The contract from above, with a constant behind it such as the seconds of a week.
-    head = bytes.fromhex(f"60{lists:02x}60003560e01c068001600f0156" + "5b00" * lists)
-
-    def code(value):
-        return head + b"\x63" + value.to_bytes(4, "big")
-
-    values = range(0x93A80, 0x93A80 + 9)
-    by_chance = [v for v in values if answered(Node(), A, code(v), {hex8(v)}, set(), 30_000_000)]
-    assert by_chance  # otherwise this shows nothing
-    assert not [v for v in by_chance if overlooked(Node(), A, code(v), set(), 30_000_000)]
-
-
-def hex8(value):
-    return f"0x{value:08x}"
+def test_a_function_in_a_list_is_found():
+    # Each of 67 lists compares with one selector: jump to 32 + 32 * (sig % 67).
+    head = bytes.fromhex("604360003560e01c0660051b60200156").ljust(32, b"\0")
+    known = {f"0x{0x5000 + at:08x}" for at in range(67)}
+    lists = [
+        bytes.fromhex(f"5b60003560e01c63{selector[2:]}146108805700").ljust(32, b"\0")
+        for selector in sorted(known, key=lambda selector: int(selector, 16) % 67)
+    ]
+    code = head + b"".join(lists) + b"\x5b\x00"
+    assert code[0x880] == 0x5B
+    others = {f"0x{0x5000 + 67 + at:08x}" for at in range(67)}
+    assert answered(Node(), A, code, known | others, known | others, 30_000_000) == known
 
 
 def test_many_selectors_are_asked_in_several_calls():
@@ -284,12 +278,19 @@ def test_a_lock_that_an_earlier_call_left_does_not_matter():
     assert answered(Node(), A, code, {X, Z}, {X, Z}, 30_000_000) == {X}
 
 
-def test_the_first_call_is_one_with_an_unknown_selector():
+def test_what_only_the_first_call_does_is_no_function():
     # if (tload(2)) stop; tstore(2, 1), as in a fallback that pays each caller once
     code = bytes.fromhex("60025c600b57" + "600160025d" + "5b00")
-    node = Node()
-    assert answered(node, A, code, {X}, {X}, 30_000_000) == set()
-    assert 1 < node.most < _MAX_TOGETHER  # one transaction
+    assert answered(Node(), A, code, {X}, {X}, 30_000_000) == set()
+
+
+def test_what_a_function_changes_does_not_make_the_next_one_exist():
+    # if (sig == X) tstore(2, 1); else if (tload(2)) goto the end. An unknown selector has to follow X, too.
+    code = bytes.fromhex(
+        "60003560e01c8063" + X[2:] + "14601757" + "60025c601e5700" + "5b600160025d00" + "5b00"
+    )
+    assert code[0x17] == code[0x1E] == 0x5B
+    assert answered(Node(), A, code, {X, Z}, {X, Z}, 30_000_000) == {X}
 
 
 def test_a_node_that_cannot_trace_judges_nothing():
@@ -341,10 +342,13 @@ def test_a_constant_is_overlooked_only_if_the_code_compares_calldata_with_it():
     assert overlooked(node, A, only_pushed, set(), 30_000_000) == set()
     assert overlooked(node, A, dispatcher(X, Y), {X}, 30_000_000) == {Y}
     assert overlooked(node, A, dispatcher(X, Y), {X, Y}, 30_000_000) == set()
+    # Two that are next to each other must not count as unknown for each other.
+    assert overlooked(node, A, dispatcher(X, Y), set(), 30_000_000) == {X, Y}
     calls = len(node.senders)
     code = dispatcher(X, before=ONLY_FOR_THE_ADMIN)
     assert overlooked(node, A, code, set(), 30_000_000) == set()
-    assert len(node.senders) == calls + 1  # no other circumstances are tried
+    # 64 + 256 unknown ones, six neighbours, and X. No other circumstances are tried.
+    assert len(node.senders) == calls + 3
 
 
 def test_a_function_that_only_the_storage_knows_is_not_overlooked():

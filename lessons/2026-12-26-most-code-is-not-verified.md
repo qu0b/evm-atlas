@@ -18,6 +18,9 @@
   - It called the functions in question first, and some contracts do something for the first call only.
 - The search for overlooked functions on 4,246 dev contracts, 93,134 functions: none. The first run named nine
   constants of Vyper contracts, such as the seconds of a week. Each had a list of the selector table to itself.
+  The same made 16 of 300 invented selectors "exist" in twelve large Vyper contracts, if asked one at a time. Asked
+  together, none did, as they are controls for each other: a check of a scorer has to ask the way the scorer does.
+  Calling 256 unknown selectors in a row reaches every list, and now none of the 300 exists.
 - Not explained: one overlooked function on the created half of the holdout, for `main` and the merge alike. It
   may only be looked at when dev shows one.
 - Killed by: -
