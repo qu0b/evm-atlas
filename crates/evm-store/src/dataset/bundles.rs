@@ -42,11 +42,25 @@ pub(super) fn read_bundle(staging: &Path, path: &Path) -> Result<Vec<u8>> {
 pub(super) struct Promoted {
     /// The best tier of each codehash.
     pub tiers: BTreeMap<String, VerificationTier>,
+    /// The best tier that a record without its bundle gives each codehash.
+    pub without_bundle: BTreeMap<String, VerificationTier>,
     /// Digests of the bundles that proved one.
     pub proven_artifacts: BTreeSet<String>,
 }
 
 impl Promoted {
+    /// The contracts that would have a lower tier if only records with a bundle counted.
+    fn unpublished(self) -> Vec<String> {
+        let Self {
+            tiers,
+            mut without_bundle,
+            ..
+        } = self;
+        without_bundle
+            .retain(|codehash, tier| tiers.get(codehash).is_none_or(|t| t.rank() < tier.rank()));
+        without_bundle.into_keys().collect()
+    }
+
     /// Whether a bundle can be skipped. Once this is true it stays true.
     fn covers(&self, artifact_sha256: Option<&str>, codehash: Option<&str>) -> bool {
         // The same sources and settings give the same result again.
@@ -65,6 +79,7 @@ pub(super) struct Outcome {
     pub rejected: Vec<RejectedBundle>,
     pub not_checked: Vec<RejectedBundle>,
     pub segments: u64,
+    pub without_bundle: Vec<String>,
 }
 
 /// Why a bundle was not accepted.
@@ -188,6 +203,7 @@ impl BundleQueue<'_> {
             return Err(err);
         }
         state.outcome.segments += save_records(&mut state.records, self.submissions_dir)?;
+        state.outcome.without_bundle = state.promoted.unpublished();
         Ok(state.outcome)
     }
 }

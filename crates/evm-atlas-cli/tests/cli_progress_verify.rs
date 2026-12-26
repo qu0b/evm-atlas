@@ -1041,5 +1041,22 @@ fn a_promoted_bundle_can_be_verified_again_without_staging() {
         .unwrap();
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["tier"], "bytecode_exact", "{report}");
+
+    // If the bundle gets lost, nobody can do that any more, and the next promotion says so.
+    let line = format!("without a published bundle: 1 contracts, the first is {codehash}");
+    let promote = || {
+        let out = Command::new(cli_bin())
+            .current_dir(&root)
+            .args(["dataset", "promote", "--staging", "staging"])
+            .args(["--segments", "segments", "--index", "index"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(!promote().contains("published bundle"));
+    fs::remove_file(&kept[0]).unwrap();
+    let text = promote();
+    assert!(text.contains(&line), "{text}");
     let _ = fs::remove_dir_all(&root);
 }

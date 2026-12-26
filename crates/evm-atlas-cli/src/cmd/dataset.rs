@@ -205,11 +205,18 @@ pub fn run(args: Args) -> Result<()> {
                 withdrawn: a.withdrawn,
                 chain_id: a.chain_id,
             })?;
+            let without_bundle = match &summary.contracts_without_bundle[..] {
+                [] => String::new(),
+                [first, ..] => format!(
+                    "  without a published bundle: {} contracts, the first is {first}\n",
+                    summary.contracts_without_bundle.len()
+                ),
+            };
             let out = if a.json {
                 format!("{}\n", serde_json::to_string_pretty(&summary)?)
             } else {
                 format!(
-                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={} not_checked={}\n  segments: promoted={} rejected={}\n  files not recognized: {}\n  manifest: {}\n  progress: {}\n\n{}",
+                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={} not_checked={}\n  segments: promoted={} rejected={}\n  files not recognized: {}\n{without_bundle}  manifest: {}\n  progress: {}\n\n{}",
                     summary.staged_bundles_checked,
                     summary.bundles_accepted,
                     summary.bundles_skipped_duplicate,

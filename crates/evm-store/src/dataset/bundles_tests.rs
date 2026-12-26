@@ -230,6 +230,7 @@ fn worker<'a>(files: &'a [PathBuf], compilers: &'a Compilers, segments: &'a Path
         save_interval: Duration::ZERO,
         state: Mutex::new(State::new(Promoted {
             tiers: BTreeMap::new(),
+            without_bundle: BTreeMap::new(),
             proven_artifacts: BTreeSet::new(),
         })),
     }
@@ -767,6 +768,78 @@ fn the_bundle_of_an_old_record_is_checked_before_it_is_published() {
     assert_eq!(
         (again.bundles_accepted, again.bundles_skipped_duplicate),
         (0, 1)
+    );
+}
+
+/// Without its bundle, a record is a claim that nobody can check. Progress counts it all the same, so
+/// a lost `segments/bundles/` would not show anywhere.
+#[test]
+fn contracts_whose_bundle_is_missing_are_listed() {
+    let targets: Vec<Vec<u8>> = (0..6).map(dispatcher).collect();
+    let [lost, kept, lower, no_digest, sourcify, better] =
+        [0, 1, 2, 3, 4, 5].map(|i| keccak256_hex(&targets[i]));
+    let setup = Setup::new("without-bundle", &targets);
+    setup.stage("0-lost", &targets[0], &targets[0], json!({}));
+    setup.stage("1-kept", &targets[1], &targets[1], json!({}));
+    // Selectors alone give T3, and this one is published.
+    setup.stage("2-lower", &targets[2], &targets[1], json!({}));
+    setup.stage("5-better", &targets[5], &targets[5], json!({}));
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(summary.bundles_accepted, 4);
+    assert_eq!(summary.contracts_without_bundle, Vec::<String>::new());
+
+    let segments = setup.segments("out");
+    let digest = |name: &str| sha256_hex(&setup.published(name));
+    let bundles = segments.join("bundles");
+    fs::remove_file(kept_path(&bundles, &digest("0-lost"))).unwrap();
+    let missing = Some("ab".repeat(32));
+    let records = [
+        (&lower, "bytecode_exact", &missing),
+        (&no_digest, "bytecode_exact", &None),
+        (&sourcify, "bytecode_exact", &missing),
+        // The better record is published, so nothing depends on this one.
+        (&better, "candidate_compiled", &missing),
+    ]
+    .map(|(codehash, tier, digest)| {
+        json!({
+            "codehash": codehash, "tier": tier, "submitter": "old", "license": "MIT",
+            "artifact_sha256": digest,
+        })
+        .to_string()
+    });
+    fs::write(segments.join("submissions/old.ndjson"), records.join("\n")).unwrap();
+    let reference = json!({
+        "chain_id": 1, "address": format!("0x{}", "44".repeat(20)), "codehash": sourcify,
+        "match_type": "exact_match",
+    });
+    fs::write(
+        segments.join("sourcify-refs/s.ndjson"),
+        reference.to_string(),
+    )
+    .unwrap();
+
+    let sorted = |hashes: &[&String]| {
+        let set: BTreeSet<String> = hashes.iter().map(|&hash| hash.clone()).collect();
+        Vec::from_iter(set)
+    };
+    // Nothing is staged, as after a cleanup.
+    let staged = setup.root.join("staging");
+    let aside = setup.root.join("aside");
+    fs::rename(&staged, &aside).unwrap();
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(
+        summary.contracts_without_bundle,
+        sorted(&[&lost, &lower, &no_digest])
+    );
+    assert!(!summary.contracts_without_bundle.contains(&kept));
+
+    // The bundle of the first one is published again. For the third one there is only a lower tier.
+    fs::rename(&aside, &staged).unwrap();
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(summary.bundles_accepted, 1);
+    assert_eq!(
+        summary.contracts_without_bundle,
+        sorted(&[&lower, &no_digest])
     );
 }
 
