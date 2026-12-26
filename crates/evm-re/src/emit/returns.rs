@@ -473,6 +473,11 @@ struct Memory {
 }
 
 impl Memory {
+    /// How much there is to copy and compare.
+    fn tracked(&self) -> usize {
+        self.cells.len() + self.beyond.len() + self.offsets.len()
+    }
+
     /// Make the bytes from `start` to `end` unknown.
     fn forget(&mut self, region: Region, start: usize, end: usize) {
         let first = (region, start.saturating_sub(31));
@@ -494,8 +499,13 @@ impl Memory {
             Some((region, at, true)) => {
                 let end = len.map_or(usize::MAX, |len| at.saturating_add(len));
                 self.forget(region, at, end);
-                self.offsets
-                    .retain(|&(r, offset)| r != region || offset + 32 <= at || offset >= end);
+                // Most stores meet none, and looking at all of them for each store adds up.
+                let first = (region, at.saturating_sub(31));
+                while let Some(&met) = (self.offsets.range(first..).next())
+                    .filter(|&&(r, offset)| r == region && offset < end)
+                {
+                    self.offsets.remove(&met);
+                }
             }
             Some((region, at, false)) => self.forget(region, at, usize::MAX),
             None => {
@@ -906,7 +916,7 @@ impl Program<'_> {
                 continue; // Running off the end of the code is an implicit `STOP`.
             };
             let cost = block.insn_end - block.insn_start
-                + (machine.stack.len() + machine.memory.cells.len()) / 8;
+                + (machine.stack.len() + machine.memory.tracked()) / 8;
             let Some(rest) = left.checked_sub(cost) else {
                 left = 0;
                 break;
@@ -1318,5 +1328,33 @@ mod tests {
             let (shallow, deep) = (spent(10), spent(1_000));
             assert!(deep > 3 * shallow, "{shallow}, {deep}");
         }
+    }
+
+    /// Words stored at 200 unknown addresses are part of the state that each block starts with.
+    #[test]
+    fn vague_stores_cost_extra_at_every_block() {
+        let spent = |stores: u8| {
+            let code = contract(1, |_| {
+                // JUMPDEST, PUSH1 0x40, MLOAD, PUSH0, SLOAD, DUP2, ADD: a pointer to somewhere behind
+                // the free memory pointer. DUP2, DUP2, SUB: the distance.
+                let mut body = vec![
+                    0x5b, 0x60, 0x40, 0x51, 0x5f, 0x54, 0x81, 0x01, 0x81, 0x81, 0x03,
+                ];
+                for i in 0..stores {
+                    // DUP1, DUP3, PUSH2 32 * i, ADD, MSTORE
+                    body.extend([0x80, 0x82, 0x61, i >> 3, i << 5, 0x01, 0x52]);
+                }
+                body.extend([0x5b; 500]);
+                body.extend(RETURN_WORD);
+                body
+            });
+            let analysis = analyze_bytecode(&code).0;
+            assert_eq!(analysis.dispatch.functions.len(), 1);
+            let mut budget = MAX_CONTRACT_WORK;
+            return_types_within(&code, &analysis, &mut budget);
+            MAX_CONTRACT_WORK - budget
+        };
+        let (few, many) = (spent(1), spent(200));
+        assert!(many > 10 * few, "{few}, {many}");
     }
 }

@@ -52,6 +52,10 @@ const MAX_EXACT_VISITS: usize = 8;
 /// the budget is spent. Counting visits per block instead would also hit blocks that many functions
 /// share.
 const MAX_EXACT_BACKWARD_JUMPS: u32 = 64;
+/// How many tracked bytes of memory a path copies for the price of one instruction.
+const COPIED_BYTES_PER_INSTRUCTION: usize = 4;
+/// How many hash steps are evaluated for the price of one instruction.
+const STEPS_PER_INSTRUCTION: usize = 128;
 
 /// Instructions evaluated behind the first state change of an unmatched call. Here and in the next
 /// budget, entering a block costs extra for the state that must be compared with earlier visits.
@@ -115,7 +119,39 @@ struct HashStep {
 }
 
 /// A value computed from the selector and constants only. No steps means the selector itself.
-type SelectorHash = Rc<[HashStep]>;
+///
+/// States hold many of these and are looked up at every block, so the digest is taken only once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectorHash {
+    digest: u64,
+    steps: Rc<[HashStep]>,
+}
+
+impl FromIterator<HashStep> for SelectorHash {
+    fn from_iter<I: IntoIterator<Item = HashStep>>(steps: I) -> Self {
+        let steps: Rc<[HashStep]> = steps.into_iter().collect();
+        let mut hasher = DefaultHasher::new();
+        steps.hash(&mut hasher);
+        Self {
+            digest: hasher.finish(),
+            steps,
+        }
+    }
+}
+
+impl Hash for SelectorHash {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.digest.hash(state);
+    }
+}
+
+impl std::ops::Deref for SelectorHash {
+    type Target = [HashStep];
+
+    fn deref(&self) -> &[HashStep] {
+        &self.steps
+    }
+}
 
 /// The four selector bytes at the top of a word.
 fn selector_mask() -> Word {
@@ -170,7 +206,7 @@ impl Predicate {
         else {
             return None;
         };
-        let aligned = match hash.as_ref() {
+        let aligned = match &**hash {
             [] => *constant,
             [LEFT_ALIGN] => Word::apply(0x1c, SELECTOR_SHIFT, *constant)
                 .filter(|&selector| left_align(selector) == *constant)?,
@@ -342,10 +378,10 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
         match other {
             Value::CalldataHead => {
                 if is_shift_down(op, word, constant_on_top) {
-                    return Value::Selector(Rc::from([]));
+                    return Value::Selector(SelectorHash::from_iter([]));
                 }
                 if op == 0x16 && word == selector_mask() {
-                    return Value::Selector(Rc::from([LEFT_ALIGN]));
+                    return Value::Selector(SelectorHash::from_iter([LEFT_ALIGN]));
                 }
                 // The whole word equals `selector || 0..0`: the arguments decide as well.
                 if matches!(op, 0x14 | 0x03 | 0x18)
@@ -354,7 +390,7 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
                     let equal = Some(true);
                     return Value::Condition(Rc::new(Condition {
                         predicate: Predicate::Selector {
-                            hash: Rc::from([LEFT_ALIGN]),
+                            hash: SelectorHash::from_iter([LEFT_ALIGN]),
                             op: 0x14,
                             constant: word,
                             from_code: a.is_from_code() || b.is_from_code(),
@@ -392,7 +428,7 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
                     }));
                 }
                 // Only 32 bits can be set, so the compiler's cleanup masks change nothing.
-                let occupied = match hash.as_ref() {
+                let occupied = match &**hash {
                     [] => Some(Word::new(u32::MAX.into())),
                     [LEFT_ALIGN] => Some(selector_mask()),
                     _ => None,
@@ -402,11 +438,11 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
                 {
                     return other.clone();
                 }
-                if hash.as_ref() == [LEFT_ALIGN] && is_shift_down(op, word, constant_on_top) {
-                    return Value::Selector(Rc::from([]));
+                if **hash == [LEFT_ALIGN] && is_shift_down(op, word, constant_on_top) {
+                    return Value::Selector(SelectorHash::from_iter([]));
                 }
                 if hash.is_empty() && op == 0x02 && word == left_align(Word::ONE) {
-                    return Value::Selector(Rc::from([LEFT_ALIGN]));
+                    return Value::Selector(SelectorHash::from_iter([LEFT_ALIGN]));
                 }
                 if hash.len() < MAX_HASH_STEPS {
                     let step = HashStep {
@@ -666,7 +702,7 @@ impl Memory {
             },
             // `calldata[0..4]` right-aligned after 28 zero bytes is the shifted selector.
             _ if constant_len == 28 && word == [0; 32] && holds_selector_at(28) => {
-                Value::Selector(Rc::from([]))
+                Value::Selector(SelectorHash::from_iter([]))
             }
             Byte::Calldata(0) if holds_selector_at(0) => Value::CalldataHead,
             Byte::Of(value, 0)
@@ -699,6 +735,8 @@ struct Fact {
     predicate: Predicate,
     holds: bool,
     rest: Facts,
+    /// Hash steps to evaluate for this fact and all older ones.
+    steps: usize,
 }
 
 /// Unlinks iteratively: a long dispatcher chain must not recurse once per comparison.
@@ -713,11 +751,20 @@ impl Drop for Facts {
 
 impl Facts {
     fn with(&self, predicate: Predicate, holds: bool) -> Self {
+        let own = match &predicate {
+            Predicate::Selector { hash, .. } => 1 + hash.len(),
+            Predicate::ValueIsZero => 1,
+        };
         Self(Some(Rc::new(Fact {
             predicate,
             holds,
             rest: self.clone(),
+            steps: own + self.steps(),
         })))
+    }
+
+    fn steps(&self) -> usize {
+        self.0.as_ref().map_or(0, |fact| fact.steps)
     }
 
     /// Whether `selector` can take this path, judged by its equality facts: comparisons already
@@ -915,6 +962,8 @@ struct Walker<'a> {
     /// Paths behind a state change. They wait, so they cannot use up the dispatcher's budget.
     late: VecDeque<Path>,
     found: Dispatcher,
+    /// Hash steps evaluated to check selectors against the facts of their path, not yet paid for.
+    checked_steps: usize,
     /// Constants compared with the selector, whatever the result is used for.
     candidates: BTreeSet<u32>,
 }
@@ -969,7 +1018,7 @@ pub(super) fn rejects_value(
     limits: &mut Limits,
 ) -> bool {
     let mut paths = vec![(entry_pc, Machine::anywhere())];
-    let mut seen = HashSet::new();
+    let mut seen = Visits::default();
     let mut visits: HashMap<usize, usize> = HashMap::new();
     let mut budget = MAX_VALUE_CHECK_INSTRUCTIONS;
     let mut value_decided = false;
@@ -982,7 +1031,7 @@ pub(super) fn rejects_value(
         if *visit > MAX_EXACT_VISITS {
             machine = Machine::anywhere();
         }
-        if !seen.insert((pc, machine.clone())) {
+        if seen.count(pc, &machine) > 1 {
             continue;
         }
         let cost = machine.weight() + block.insn_end - block.insn_start;
@@ -1164,6 +1213,24 @@ impl UnknownJumps {
     }
 }
 
+/// Whether each address of the code is a `JUMPDEST`. Every constant on the stack is looked up at every
+/// block, and collecting them takes longer than following a small function.
+pub(super) struct Jumpdests(Vec<bool>);
+
+impl Jumpdests {
+    pub(super) fn new(insns: &[Instruction], cfg: &ControlFlowGraph) -> Self {
+        let mut found = vec![false; insns.last().map_or(0, |insn| insn.pc + 1)];
+        for pc in &cfg.valid_jumpdests {
+            found[*pc] = true;
+        }
+        Self(found)
+    }
+
+    fn contains(&self, pc: usize) -> bool {
+        self.0.get(pc) == Some(&true)
+    }
+}
+
 /// Follow every path through the function at `entry_pc`, with at most `max_work`. A result leaves
 /// nothing out.
 ///
@@ -1173,16 +1240,11 @@ impl UnknownJumps {
 pub(super) fn follow_all_paths(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
+    jumpdests: &Jumpdests,
     entry_pc: usize,
     max_work: usize,
     limits: &mut Limits,
 ) -> Result<Body, Unfollowed> {
-    // Every constant on the stack is looked up at every block.
-    let mut is_jumpdest = vec![false; insns.last().map_or(0, |insn| insn.pc + 1)];
-    for pc in &cfg.valid_jumpdests {
-        is_jumpdest[*pc] = true;
-    }
-    let is_jumpdest = |pc: usize| is_jumpdest.get(pc) == Some(&true);
     let mut body = Body::default();
     let mut other_calls = BTreeSet::new();
     let mut states: HashMap<CallSite, Vec<Value>> = HashMap::new();
@@ -1196,7 +1258,7 @@ pub(super) fn follow_all_paths(
         };
         let addresses = (machine.stack.iter().rev().enumerate())
             .filter_map(|(depth, value)| Some((depth, value.as_usize()?)))
-            .filter(|(_, address)| is_jumpdest(*address))
+            .filter(|(_, address)| jumpdests.contains(*address))
             .collect();
         match states.entry((pc, addresses)) {
             hash_map::Entry::Vacant(entry) => drop(entry.insert(machine.stack.clone())),
@@ -1252,7 +1314,7 @@ pub(super) fn follow_all_paths(
                 match target {
                     // A known target that is no `JUMPDEST` halts.
                     Value::Const { .. } => {
-                        if let Some(pc) = target.as_usize().filter(|pc| is_jumpdest(*pc)) {
+                        if let Some(pc) = target.as_usize().filter(|pc| jumpdests.contains(*pc)) {
                             unknown.known_elsewhere.insert(insn.pc);
                             next.push(pc);
                         }
@@ -1389,6 +1451,7 @@ pub(super) fn unmatched_calls(
         queue: VecDeque::new(),
         late: VecDeque::new(),
         found: Dispatcher::default(),
+        checked_steps: 0,
         candidates: BTreeSet::new(),
     };
     // Whatever the code compares with is somewhere in it.
@@ -1421,6 +1484,7 @@ pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -
         queue: VecDeque::new(),
         late: VecDeque::new(),
         found: Dispatcher::default(),
+        checked_steps: 0,
         candidates: BTreeSet::new(),
     };
     walker.enter(0, Machine::at_call_start(), History::default());
@@ -1562,6 +1626,7 @@ impl Walker<'_> {
                 (&mut instructions, MAX_INSTRUCTIONS)
             };
             let mut step = Step::Next;
+            let memory = Rc::as_ptr(&path.machine.memory.contents);
             while matches!(step, Step::Next) && path.insn < block.insn_end {
                 *spent += 1;
                 if *spent > limit {
@@ -1575,13 +1640,19 @@ impl Walker<'_> {
                     self.candidates.extend(condition.predicate.selector());
                 }
             }
+            if memory != Rc::as_ptr(&path.machine.memory.contents) {
+                // The first write after a fork made a copy.
+                *spent += path.machine.memory.contents.bytes.len() / COPIED_BYTES_PER_INSTRUCTION;
+            }
             if let Step::Fork(_, _, bound) = &step {
                 // Each fork is a path to store and resume, so it spends the same budget. It has a stack
-                // of its own, but shares the memory.
+                // of its own, but shares the memory until it writes to it.
                 let size = 1 + path.machine.stack.len() / 16;
                 *spent = spent.saturating_add(*bound as usize * size);
             }
             self.follow(path, step, block.end_pc);
+            let checked = std::mem::take(&mut self.checked_steps) / STEPS_PER_INSTRUCTION;
+            instructions = instructions.saturating_add(checked);
         }
     }
 
@@ -1637,7 +1708,8 @@ impl Walker<'_> {
             entry: None,
             differs: false,
         }]);
-        let mut seen = HashSet::new();
+        // Paths that differ from the baseline are counted apart.
+        let mut seen = [Visits::default(), Visits::default()];
         let mut visits: HashMap<usize, usize> = HashMap::new();
         while let Some(mut path) = paths.pop_front() {
             let Some(block) = self.cfg.blocks.get(&path.pc) else {
@@ -1653,7 +1725,7 @@ impl Walker<'_> {
                 path.machine = path.machine.forget();
             }
             *budget = budget.checked_sub(path.machine.weight())?;
-            if !seen.insert((path.pc, path.machine.clone(), path.differs)) {
+            if seen[usize::from(path.differs)].count(path.pc, &path.machine) > 1 {
                 continue;
             }
             behavior.blocks.insert(path.pc);
@@ -1895,6 +1967,7 @@ impl Walker<'_> {
             }
             if let Some((constant, from_code)) = proven {
                 let selector = constant.as_u128().and_then(|v| u32::try_from(v).ok());
+                self.checked_steps += history.facts.steps();
                 let Some(selector) = selector.filter(|&s| history.facts.admit(s)) else {
                     continue;
                 };
