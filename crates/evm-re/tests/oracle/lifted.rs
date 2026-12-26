@@ -1418,14 +1418,89 @@ fn what_a_function_did_is_known_to_its_caller() {
     assert!(known > 300, "{known} of {all}");
 }
 
+/// How a loop differs from the ones that solc writes. None of them copies all that it seems to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Odd {
+    /// Another number is added in each turn.
+    Step,
+    /// It ends at another number of bytes, or starts to count at one.
+    Limit,
+    /// It copies from a little further on.
+    Offset,
+    /// One more write in each turn.
+    Write,
+    /// A function that it calls in each turn writes something.
+    Call,
+    /// Each word is also written to the next place, where the next turn writes.
+    Twice,
+    /// The function writes something before the loop, perhaps over what it copies.
+    WriteBefore,
+    /// The function that calls it does.
+    WriteInCaller,
+    /// One turn writes nothing.
+    Skip,
+    /// One turn is the last one, whatever is left.
+    Leave,
+    /// Some calls return before anything is copied.
+    Return,
+    /// One turn adds another number.
+    OtherStep,
+    /// One turn copies something else.
+    OtherSource,
+    /// Only one byte of each word is written.
+    Byte,
+    /// Each turn looks up where to copy from.
+    Source,
+    /// Each turn looks up where to write.
+    Target,
+    /// The last word has another mask.
+    Mask,
+    /// The last word is completed with bytes from elsewhere, is another one, or is written elsewhere.
+    Last,
+}
+
+const ODDS: [Odd; 18] = [
+    Odd::Step,
+    Odd::Limit,
+    Odd::Offset,
+    Odd::Write,
+    Odd::Call,
+    Odd::Twice,
+    Odd::WriteBefore,
+    Odd::WriteInCaller,
+    Odd::Skip,
+    Odd::Leave,
+    Odd::Return,
+    Odd::OtherStep,
+    Odd::OtherSource,
+    Odd::Byte,
+    Odd::Source,
+    Odd::Target,
+    Odd::Mask,
+    Odd::Last,
+];
+
 /// Loops that copy memory in the two ways of solc, in functions of their own, and one more that copies an object with
-/// its length in front. Now and then something is different: another step, offset, limit, or mask, one more write, or
-/// source and target overlap. The caller reads what was copied.
-fn copy_loop_program(rng: &mut Rng) -> Vec<u8> {
+/// its length in front. Two of three have something `Odd`. What was copied is read from its start or from further on.
+/// If `is_plain`, all have, but source and target do not overlap, and most of what is read is what was copied.
+fn copy_loop_program(rng: &mut Rng, is_plain: bool) -> Vec<u8> {
     let mut asm = Assembler::default();
-    let [copy, encode] = [asm.label(), asm.label()];
+    let [copy, encode, poke] = [asm.label(), asm.label(), asm.label()];
     let is_counted = rng.below(2) == 0;
-    // Once in `n` times, one of these.
+    let odds = ODDS.into_iter().filter(|odd| match odd {
+        Odd::Twice | Odd::Byte | Odd::Source | Odd::Target => is_counted,
+        Odd::Mask | Odd::Last => !is_counted,
+        _ => true,
+    });
+    let odds: Vec<Odd> = odds.collect();
+    let odd = (is_plain || rng.below(3) > 0).then(|| rng.pick(&odds));
+    let unless = |rng: &mut Rng, is: Odd, usual: u8, others: &[u8]| {
+        if odd == Some(is) {
+            rng.pick(others)
+        } else {
+            usual
+        }
+    };
     let rarely = |rng: &mut Rng, n: usize, usual: u8, others: &[u8]| match rng.below(n) {
         0 => rng.pick(others),
         _ => usual,
@@ -1433,6 +1508,13 @@ fn copy_loop_program(rng: &mut Rng) -> Vec<u8> {
     let argument = |rng: &mut Rng| vec![0x60, 4 + 32 * rng.below(3) as u8, 0x35];
     // A pointer, and an object at 0x80.
     asm.code.extend([0x61, 0x02, 0x00, 0x60, 0x40, 0x52]);
+    if is_plain {
+        // What is not copied is not zero.
+        for at in [0, 0x20, 0x40, 0x60] {
+            asm.code
+                .extend([&[0x7f; 33][..], &[0x61, 0x02, at, 0x52]].concat());
+        }
+    }
     asm.code.extend([0x60, 1 + rng.below(2) as u8]);
     let start = asm.label();
     asm.place(start);
@@ -1445,7 +1527,8 @@ fn copy_loop_program(rng: &mut Rng) -> Vec<u8> {
         asm.code.extend([&word[..], &[0x60, at, 0x52]].concat());
     }
     for _ in 0..1 + rng.below(3) {
-        let to = match rng.below(6) {
+        let to = match rng.below(if is_plain { 1 } else { 6 }) {
+            _ if is_plain => vec![0x60, 0x40, 0x51],
             0 => vec![0x60, rng.pick(&[0x20, 0x60, 0xa0, 0xa4, 0xc0])],
             1 => vec![0x61, 0x01, rng.pick(&[0, 4, 0x20])],
             _ => vec![0x60, 0x40, 0x51],
@@ -1453,9 +1536,13 @@ fn copy_loop_program(rng: &mut Rng) -> Vec<u8> {
         let size = match rng.below(4) {
             0 => [&argument(rng)[..], &[0x60, 0x7f, 0x16]].concat(),
             1 => vec![0x60, 0x80, 0x51],
+            _ if is_plain => vec![0x60, rng.pick(&[0x20, 0x24, 0x40, 0x44])],
             _ => vec![0x60, rng.pick(&[0, 4, 0x20, 0x24, 0x40, 0x44, 0x60])],
         };
-        let from = vec![0x60, rarely(rng, 4, 0xa0, &[0x80, 0x84, 0xa4, 0xc0])];
+        let from = match rng.below(4) {
+            0 if !is_plain => vec![0x60, rng.pick(&[0x80, 0x84, 0xa4, 0xc0])],
+            _ => vec![0x60, 0xa0],
+        };
         // What is read is where the copy starts, and how long it is.
         let read = if rng.below(2) == 0 {
             asm.call(encode, &[&[0x60, 0x80], &to]);
@@ -1470,14 +1557,33 @@ fn copy_loop_program(rng: &mut Rng) -> Vec<u8> {
             asm.call(copy, &args);
             size
         };
-        let more = rarely(rng, 3, 0, &[1, 0x1c, 0x20]);
+        let more = if is_plain {
+            0
+        } else {
+            rarely(rng, 3, 0, &[1, 0x1c, 0x20])
+        };
+        let is_later = matches!(odd, Some(Odd::Limit | Odd::Offset | Odd::Twice | Odd::Last));
+        let skipped = if is_plain {
+            // Where a wrong guess would show.
+            if is_later { rng.pick(&[0, 0x20]) } else { 0 }
+        } else {
+            rarely(rng, 4, 0, &[4, 0x20, 0x24])
+        };
         let op: &[u8] = if rng.below(2) == 0 {
             &[0x20, 0x50]
         } else {
             &[0xa0]
         };
-        asm.code
-            .extend([&read[..], &[0x60, more, 0x01], &to, op].concat());
+        asm.code.extend(
+            [
+                &read[..],
+                &[0x60, more, 0x01],
+                &to,
+                &[0x60, skipped, 0x01],
+                op,
+            ]
+            .concat(),
+        );
         if rng.below(4) == 0 {
             asm.code
                 .extend([&argument(rng)[..], &[0x60, rng.pick(&[0xa0, 0xc0]), 0x52]].concat());
@@ -1489,6 +1595,14 @@ fn copy_loop_program(rng: &mut Rng) -> Vec<u8> {
 
     // [back, object, to] -> [end]
     asm.place(encode);
+    let write = [
+        &argument(rng)[..],
+        &[0x60, rng.pick(&[0xa0, 0xc0, 0xe0]), 0x52],
+    ]
+    .concat();
+    if odd == Some(Odd::WriteInCaller) {
+        asm.code.extend(&write);
+    }
     if is_counted {
         // Each argument is pushed on top of the others and of the address to return to.
         asm.call(copy, &[&[0x82, 0x60, 0x20, 0x01], &[0x83], &[0x85, 0x51]]);
@@ -1499,85 +1613,213 @@ fn copy_loop_program(rng: &mut Rng) -> Vec<u8> {
     asm.code.extend([0x90, 0x51, 0x01, 0x90, 0x56]);
 
     asm.place(copy);
-    let step = rarely(rng, 12, 0x20, &[0x40, 0x1f, 0x21]);
-    let offset = rarely(rng, 10, 0, &[1, 0x20]);
-    let other = match rng.below(8) {
-        0 => [
-            &argument(rng)[..],
-            &[0x60, rng.pick(&[0, 0xa0, 0xc0, 0xe0]), 0x52],
-        ]
-        .concat(),
-        1 => vec![0x60, rng.pick(&[0xa0, 0xc0]), 0x51, 0x50],
+    match odd {
+        Some(Odd::WriteBefore) => asm.code.extend(&write),
+        Some(Odd::Return) => {
+            let is_early = argument(rng);
+            asm.only_if(&is_early, |asm| {
+                asm.code.extend([0x50, 0x50, 0x50, 0x56]);
+            });
+        }
+        _ => {}
+    }
+    let step = unless(rng, Odd::Step, 0x20, &[0x40, 0x1f, 0x21]);
+    let offset = unless(rng, Odd::Offset, 0, &[1, 0x20]);
+    let other = match odd {
+        // Also single bytes, and copies of nothing.
+        Some(Odd::Write) => match rng.below(6) {
+            0 => vec![0x60, 7, 0x60, rng.pick(&[0xa0, 0xc4]), 0x53],
+            1 => vec![0x60, rng.pick(&[0, 0x20]), 0x5f, 0x60, 0xc0, 0x37],
+            // To where it copies to.
+            2 => vec![0x60, 7, 0x61, 0x02, rng.pick(&[0, 4, 0x20]), 0x53],
+            3 => vec![0x60, 0x20, 0x5f, 0x61, 0x02, rng.pick(&[0, 4, 0x20]), 0x37],
+            4 => vec![0x60, 7, 0x61, 0x02, rng.pick(&[0, 4, 0x20]), 0x52],
+            _ => write.clone(),
+        },
+        // Reading is not odd.
+        _ if rng.below(8) == 0 => vec![0x60, rng.pick(&[0xa0, 0xc0]), 0x51, 0x50],
         _ => Vec::new(),
     };
     let is_before = rng.below(2) == 0;
+    // An address that is another one in each turn, on top of `i`.
+    let looked_up = |base: u8| {
+        [
+            0x80, 0x60, 4, 0x01, 0x35, 0x60, 0x60, 0x16, 0x60, base, 0x01,
+        ]
+    };
     let [turn, end] = [asm.label(), asm.label()];
-    if is_counted {
-        // [back, from, to, size, i]
-        asm.code.extend([0x60, rarely(rng, 12, 0, &[0x20, 1])]);
-        asm.place(turn);
-        asm.code.extend([0x81, 0x81, 0x10, 0x15]);
-        asm.push(end);
-        asm.code.push(0x57);
-        asm.code.extend(if is_before { &other[..] } else { &[] });
-        asm.code
-            .extend([0x80, 0x84, 0x01, 0x60, offset, 0x01, 0x51]);
-        asm.code.extend([0x81, 0x84, 0x01, 0x52]);
-        asm.code.extend(if is_before { &[] } else { &other[..] });
-        asm.code.extend([0x60, step, 0x01]);
+    // What tells the turns apart, on top of the stack in front of each turn.
+    let is_chosen: Vec<u8> = match (rng.below(3), is_counted) {
+        (0, _) => argument(rng),
+        // i == 0x20, i == 0
+        (1, true) => vec![0x80, 0x60, 0x20, 0x14],
+        (_, true) => vec![0x80, 0x15],
+        // size < 0x40, size > 0x40
+        (1, false) => vec![0x60, 0x40, 0x83, 0x10],
+        (_, false) => vec![0x60, 0x40, 0x83, 0x11],
+    };
+    // Copies one word.
+    let word = |offset: u8| -> Vec<u8> {
+        if !is_counted {
+            return vec![0x81, 0x60, offset, 0x01, 0x51, 0x81, 0x52];
+        }
+        let from = match odd {
+            Some(Odd::Source) => [&looked_up(0xa0)[..], &[0x81, 0x01]].concat(),
+            _ => vec![0x80, 0x84, 0x01],
+        };
+        let to = match odd {
+            // Below `i` is the word.
+            Some(Odd::Target) => [
+                &[0x81][..],
+                &looked_up(0x80),
+                &[0x01, 0x61, 0x01, 0x80, 0x01],
+            ]
+            .concat(),
+            _ => vec![0x81, 0x84, 0x01],
+        };
+        let store = if odd == Some(Odd::Byte) { 0x53 } else { 0x52 };
+        [&from[..], &[0x60, offset, 0x01, 0x51], &to, &[store]].concat()
+    };
+    // Goes to the next turn.
+    let next = |asm: &mut Assembler, step: u8| {
+        if is_counted {
+            asm.code.extend([0x60, step, 0x01]);
+        } else {
+            asm.code
+                .extend([0x60, 0x20, 0x01, 0x90, 0x60, step, 0x01, 0x90]);
+            asm.code.extend([0x91, 0x60, 0x20, 0x90, 0x03, 0x91]);
+        }
         asm.push(turn);
         asm.code.push(0x56);
-        asm.place(end);
+    };
+    if is_counted {
+        // [back, from, to, size, i]
+        asm.code
+            .extend([0x60, unless(rng, Odd::Limit, 0, &[0x20, 1])]);
+        asm.place(turn);
+        asm.code.extend([0x81, 0x81, 0x10, 0x15]);
+    } else {
+        // [back, size, from, to]
+        asm.place(turn);
+        if rng.below(3) == 0 {
+            // iszero(gt(size, 31))
+            let limit = unless(rng, Odd::Limit, 0x1f, &[0x1e, 0x20, 0x40]);
+            asm.code.extend([0x60, limit, 0x83, 0x11, 0x15]);
+        } else {
+            let limit = unless(rng, Odd::Limit, 0x20, &[0x1f, 0x21, 0x40]);
+            asm.code.extend([0x60, limit, 0x83, 0x10]);
+        }
+    }
+    asm.push(end);
+    asm.code.push(0x57);
+    let more = |asm: &mut Assembler| {
+        match odd {
+            Some(Odd::Call) => asm.call(poke, &[]),
+            // mstore(to + i + 32, mload(from + i))
+            Some(Odd::Twice) => {
+                asm.code.extend([0x80, 0x84, 0x01, 0x51]);
+                asm.code.extend([0x81, 0x84, 0x01, 0x60, 0x20, 0x01, 0x52]);
+            }
+            _ => asm.code.extend(&other),
+        }
+    };
+    if is_before {
+        more(&mut asm);
+    }
+    match odd {
+        Some(Odd::Skip) if is_before => {
+            asm.only_if(&is_chosen, |asm| next(asm, step));
+            asm.code.extend(word(offset));
+        }
+        Some(Odd::Skip) => {
+            let is_other = [&is_chosen[..], &[0x15]].concat();
+            asm.only_if(&is_other, |asm| asm.code.extend(word(offset)));
+        }
+        Some(Odd::OtherSource) => {
+            asm.only_if(&is_chosen, |asm| {
+                asm.code.extend(word(0x20));
+                next(asm, step);
+            });
+            asm.code.extend(word(offset));
+        }
+        _ => asm.code.extend(word(offset)),
+    }
+    if !is_before {
+        more(&mut asm);
+    }
+    match odd {
+        Some(Odd::Leave) => {
+            asm.code.extend(&is_chosen);
+            asm.push(end);
+            asm.code.push(0x57);
+        }
+        Some(Odd::OtherStep) => asm.only_if(&is_chosen, |asm| next(asm, 0x40)),
+        _ => {}
+    }
+    next(&mut asm, step);
+    asm.place(end);
+    if is_counted {
+        if odd == Some(Odd::Target) {
+            // [.., size, i]: log0(<where the last turn would write>, size)
+            asm.code
+                .extend([&[0x81, 0x81][..], &looked_up(0x80), &[0x90, 0x50]].concat());
+            asm.code.extend([0x61, 0x01, 0x80, 0x01, 0xa0]);
+        }
         asm.code.push(0x50);
         if rng.below(2) == 0 {
             asm.code.extend([0x5f, 0x81, 0x83, 0x01, 0x52]);
         }
     } else {
-        // [back, size, from, to]
-        asm.place(turn);
-        asm.code
-            .extend([0x60, rarely(rng, 12, 0x20, &[0x1f, 0x21, 0x40]), 0x83, 0x10]);
-        asm.push(end);
-        asm.code.push(0x57);
-        asm.code.extend(if is_before { &other[..] } else { &[] });
-        asm.code
-            .extend([0x81, 0x60, offset, 0x01, 0x51, 0x81, 0x52]);
-        asm.code.extend(if is_before { &[] } else { &other[..] });
-        asm.code
-            .extend([0x60, 0x20, 0x01, 0x90, 0x60, step, 0x01, 0x90]);
-        asm.code.extend([0x91, 0x60, 0x20, 0x90, 0x03, 0x91]);
-        asm.push(turn);
-        asm.code.push(0x56);
-        asm.place(end);
-        let (one, base) = (rarely(rng, 12, 1, &[0, 2]), rarely(rng, 12, 1, &[2]));
+        // mask = <base> ** (<all> - size) - <one>
+        let mask = [
+            [1, 0, 0x20],
+            [1, 2, 0x20],
+            [2, 1, 0x20],
+            [1, 1, 0x1f],
+            [1, 1, 0x21],
+        ];
+        // The mask for the old word is a byte longer.
+        let is_longer = odd == Some(Odd::Mask) && rng.below(3) == 0;
+        let [base, one, all] = if odd == Some(Odd::Mask) && !is_longer {
+            rng.pick(&mask)
+        } else {
+            [1, 1, 0x20]
+        };
+        let elsewhere = [[0x20, 0, 0], [0, 0x20, 0], [0, 0, 0x20], [0x20, 0, 0x20]];
+        let [old, new, to] = if odd == Some(Odd::Last) {
+            rng.pick(&elsewhere)
+        } else {
+            [0; 3]
+        };
         asm.code.extend([
-            0x60, one, 0x83, 0x60, 0x20, 0x03, 0x61, base, 0x00, 0x0a, 0x03,
+            0x60, one, 0x83, 0x60, all, 0x03, 0x61, base, 0x00, 0x0a, 0x03,
         ]);
-        asm.code.extend([0x80, 0x19, 0x83, 0x51, 0x16, 0x90]);
-        asm.code.extend([
-            0x82,
-            0x60,
-            rarely(rng, 12, 0, &[0x20]),
-            0x01,
-            0x51,
-            0x16,
-            0x17,
-        ]);
-        asm.code.extend([0x81, 0x52]);
+        // mload(from + new) & ~mask | mload(to + old) & mask
+        asm.code
+            .extend([0x80, 0x19, 0x83, 0x60, new, 0x01, 0x51, 0x16, 0x90]);
+        if is_longer {
+            asm.code.extend([0x60, 0x08, 0x1b, 0x60, 0xff, 0x17]);
+        }
+        asm.code.extend([0x82, 0x60, old, 0x01, 0x51, 0x16, 0x17]);
+        asm.code.extend([0x81, 0x60, to, 0x01, 0x52]);
     }
     asm.code.extend([0x50, 0x50, 0x50, 0x56]);
+
+    asm.place(poke);
+    asm.code
+        .extend([0x60, 7, 0x61, 0x02, rng.pick(&[0, 4, 0x20]), 0x52, 0x56]);
     asm.finish()
 }
 
 #[test]
 fn what_a_loop_copied_is_what_was_there() {
-    let seeds: Vec<u64> = (0..scaled(1_500)).collect();
+    let seeds: Vec<u64> = (0..scaled(3_000)).collect();
     let pool =
         [0, 1, 4, 0x1f, 0x20, 0x21, 0x3f, 0x40, 0x44, 0x60, 0x80].map(|n: u64| U256::from(n));
     let copied = AtomicUsize::new(0);
     let results = in_parallel(&seeds, |&seed| {
         let mut rng = Rng(seed);
-        let code = copy_loop_program(&mut rng);
+        let code = copy_loop_program(&mut rng, seed % 2 == 0);
         let mut tally = Tally::default();
         for mode in MODES {
             let Some(lifted) = tally.lift(&code, [0; 4], mode) else {
@@ -1600,9 +1842,9 @@ fn what_a_loop_copied_is_what_was_there() {
     let total = Tally::sum(results);
     assert_eq!(total.differences, [""; 0]);
     let (_, known, starts) = total.reads[&0x20];
-    assert!(copied.into_inner() > 2_900, "{total:?}");
+    assert!(copied.into_inner() > 5_800, "{total:?}");
     assert!(
-        total.runs > 23_000 && known > 500 && starts > 200,
+        total.runs > 46_000 && known > 600 && starts > 200,
         "{total:?}"
     );
 }

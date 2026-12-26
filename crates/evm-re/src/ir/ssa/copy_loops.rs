@@ -32,8 +32,6 @@ pub(super) struct Copying {
     steps: BTreeMap<ValueId, (ValueId, i64)>,
     /// What each turn copies. `None` until one was seen.
     stored: Option<Stored>,
-    /// Whether the function had written nothing when the loop was entered.
-    is_untouched: bool,
     /// Whether this turn has copied its word.
     is_done: bool,
     /// What was read, if only the last bytes are missing, which are less than a word.
@@ -51,7 +49,7 @@ struct Stored {
 pub(super) struct Copy {
     pub(super) len: ValueId,
     pub(super) data: Rc<Data>,
-    /// Where they were when the function was called, if they are still the same.
+    /// Where they were. If the function wrote there before, its callers notice, see `Lifter::apply`.
     pub(super) source: Option<ValueId>,
 }
 
@@ -115,9 +113,9 @@ impl Values {
         }
     }
 
-    /// The two values and the number of bytes if this is the first `n` bytes of one and then the other one:
+    /// The value and the number of bytes if this is the first `n` bytes of `new` and then something else:
     /// `(new & ~mask) | (old & mask)` with `mask = 256 ** (32 - n) - 1`.
-    fn spliced(&self, id: ValueId) -> Option<(ValueId, ValueId, ValueId)> {
+    fn spliced(&self, id: ValueId) -> Option<(ValueId, ValueId)> {
         let is = |id: ValueId, n: usize| self.as_const(id).and_then(number) == Some(n);
         // Subtracting 1 can be adding -1.
         let count = |mask: ValueId| {
@@ -141,8 +139,8 @@ impl Values {
                 Value::Op { op: 0x19, args } => Some((new, args[0])),
                 _ => None,
             })?;
-            let old = self.either(0x16, old, |old, same| (same == mask).then_some(old))?;
-            Some((new, old, count(mask)?))
+            self.either(0x16, old, |_, same| (same == mask).then_some(()))?;
+            Some((new, count(mask)?))
         })
     }
 
@@ -213,7 +211,6 @@ impl Lifter<'_> {
             header: block,
             steps,
             stored: known.next().and_then(|copying| copying.stored),
-            is_untouched: self.entry.is_some() && entered.memory.is_untouched(),
             is_done: false,
             rest: None,
         }))
@@ -311,19 +308,13 @@ impl Lifter<'_> {
     }
 
     /// Go on where `tested` is zero or not. If that ends the loop, all of it is copied, or all but the last bytes.
-    pub(super) fn leave_loop(
-        &mut self,
-        state: &mut State,
-        tested: ValueId,
-        is_zero: bool,
-        is_first: bool,
-    ) {
+    pub(super) fn leave_loop(&mut self, state: &mut State, tested: ValueId, is_zero: bool) {
         let Some(copying) = state.copying.clone() else {
             return;
         };
-        // Only where the turn starts, memory is as it was on each way there.
-        let is_start = is_first && copying.header == self.here.0 && !copying.is_done;
-        let (Some(stored), true) = (copying.stored, is_start) else {
+        // Any write ends the turn or all that is known about it. So memory is as it was where the turn started, and
+        // what is known about it holds in each one: nothing that was copied has changed.
+        let Some(stored) = copying.stored.filter(|_| !copying.is_done) else {
             return;
         };
         let (
@@ -351,7 +342,7 @@ impl Lifter<'_> {
             let copy = Copy {
                 len: more,
                 data: Rc::new(data),
-                source: copying.is_untouched.then_some(from),
+                source: Some(from),
             };
             self.place(stored.to, copy, &mut state.memory);
             return;
@@ -394,16 +385,15 @@ impl Lifter<'_> {
             return Some(Store::Word(to));
         };
         let stored = copying.stored.filter(|stored| stored.to == to)?;
-        let (new, old, left) = self.values.spliced(value)?;
+        // What it is completed with is behind the copy.
+        let (new, left) = self.values.spliced(value)?;
         let all = self.values.all_left(copying, left)?;
         let new = source(self, new)?;
-        let old = source(self, old)?;
-        let is_same = self.values.address(old) == self.values.address(at)
-            && self.values.first(copying, new) == stored.from;
+        let is_same = self.values.first(copying, new) == stored.from;
         let copy = Copy {
             len: all,
             data: data.clone(),
-            source: stored.from.filter(|_| copying.is_untouched),
+            source: stored.from,
         };
         is_same.then_some(Store::Last(to, copy))
     }
@@ -414,8 +404,7 @@ impl Lifter<'_> {
         copying: &Copying,
         to: ValueId,
         value: ValueId,
-        is_hit: bool,
-    ) -> Option<Rc<Copying>> {
+    ) -> Rc<Copying> {
         let from = match self.values.get(value) {
             Value::Result { block, .. } if *block == self.here.0 => {
                 self.values.loads.get(&value).copied()
@@ -423,21 +412,11 @@ impl Lifter<'_> {
             _ => None,
         };
         let from = from.and_then(|from| self.values.first(copying, from));
-        let stored = Some(Stored {
-            to,
-            from: from.filter(|_| !is_hit),
-        });
-        Some(Rc::new(Copying {
-            stored,
+        Rc::new(Copying {
+            stored: Some(Stored { to, from }),
             is_done: true,
             ..copying.clone()
-        }))
-    }
-
-    /// The address in memory that the loop copies from.
-    pub(super) fn copied_from(&mut self, copying: &Copying, value: ValueId) -> Option<ValueId> {
-        let from = self.values.loads.get(&value).copied()?;
-        self.values.first(copying, from)
+        })
     }
 
     /// From now on, this copy is at `to`. What was there has to be erased.
@@ -447,10 +426,12 @@ impl Lifter<'_> {
         let is_constant = self.values.as_const(copy.len).is_some();
         if let Some(pieces) = copy.data.whole().filter(|_| is_constant) {
             memory.insert_all(self.values.address(to), lowest, pieces);
-        } else if !copy.data.pieces.is_empty()
-            || copy.data.rest != Rest::Unknown
-            || copy.source.is_some()
-        {
+            return;
+        }
+        // If all that is known is where it came from, that is for callers, and another copy may say more.
+        let is_known = !copy.data.pieces.is_empty() || copy.data.rest != Rest::Unknown;
+        let is_for_callers = self.entry.is_some() && !memory.has_copy() && copy.source.is_some();
+        if is_known || is_for_callers {
             memory.keep(self.values.address(to), to, lowest, copy);
         }
     }

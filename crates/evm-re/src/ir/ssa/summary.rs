@@ -221,7 +221,7 @@ impl Lifter<'_> {
             let copy = Copy {
                 len,
                 data: Rc::new(self.data(from, len, memory)),
-                source: is_start.then_some(from),
+                source: Some(from),
             };
             (to, from, copy)
         });

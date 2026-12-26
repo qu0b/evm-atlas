@@ -1286,8 +1286,7 @@ impl Lifter<'_> {
                         }
                         0x56 | 0x57 => {
                             state.stack = stack;
-                            let is_first = effects.is_empty();
-                            let exit = self.jump(block, next, &args, state, is_first)?;
+                            let exit = self.jump(block, next, &args, state)?;
                             return Ok((effects, exit));
                         }
                         _ if is_pure(op) => stack.push(self.values.op(op, args)),
@@ -1403,7 +1402,6 @@ impl Lifter<'_> {
         next: usize,
         args: &[ValueId],
         mut state: State,
-        is_first: bool,
     ) -> Result<DraftExit, LiftError> {
         let (jumps, falls) = ((block, false), (block, true));
         let condition = args.get(1).copied();
@@ -1499,8 +1497,8 @@ impl Lifter<'_> {
             let (tested, is_inverted) = self.values.tested(id);
             then.is_zero.insert(tested, is_inverted);
             otherwise.is_zero.insert(tested, !is_inverted);
-            self.leave_loop(&mut then, tested, is_inverted, is_first);
-            self.leave_loop(&mut otherwise, tested, !is_inverted, is_first);
+            self.leave_loop(&mut then, tested, is_inverted);
+            self.leave_loop(&mut otherwise, tested, !is_inverted);
         }
         // Blocks that are found first run first. Loops go on where they do not jump, and what follows them should
         // only run once all is known about them.

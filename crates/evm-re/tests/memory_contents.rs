@@ -21,6 +21,8 @@ const MSTORE: u8 = 0x52;
 const MSTORE8: u8 = 0x53;
 const SSTORE: u8 = 0x55;
 const JUMPI: u8 = 0x57;
+const AND: u8 = 0x16;
+const OR: u8 = 0x17;
 const PUSH0: u8 = 0x5f;
 const MCOPY: u8 = 0x5e;
 const RETURN: u8 = 0xf3;
@@ -445,6 +447,60 @@ fn a_compiled_loop_passes_on_what_it_copies() {
     assert_eq!(count, 16 * 8);
 }
 
+/// A function that copies 64 bytes from 0xa0 to 0x200 with a loop, where each turn also calls `body`, as its caller
+/// sees it. The words at 0xa0 are the first two arguments.
+fn copied_with_calls(is_before: bool, body: &[u8]) -> String {
+    let mut code = [
+        &put(0xa0, 0)[..],
+        &put(0xc0, 1),
+        &[0x61, 0, 0, 0x61, 0, 0, 0x56, 0x5b],
+        &[0x60, 64, 0x61, 2, 0, 0xa0, 0],
+    ]
+    .concat();
+    let back = code.len() - 8;
+    let write = |code: &mut Vec<u8>, at: usize, to: usize| {
+        code[at..at + 2].copy_from_slice(&(to as u16).to_be_bytes());
+    };
+    write(&mut code, back - 6, back);
+    let copy = code.len();
+    write(&mut code, back - 3, copy);
+    // for (i = 0; i < 64; i += 32) mstore(0x200 + i, mload(0xa0 + i))
+    let word = [0x80, 0x60, 0xa0, ADD, MLOAD, 0x81, 0x61, 2, 0, ADD, MSTORE];
+    code.extend([
+        0x5b, PUSH0, 0x5b, 0x60, 64, 0x81, 0x10, 0x15, 0x61, 0, 0, JUMPI,
+    ]);
+    let end = code.len() - 3;
+    if !is_before {
+        code.extend(word);
+    }
+    code.extend([0x61, 0, 0, 0x61, 0, 0, 0x56, 0x5b]);
+    let called = code.len() - 1;
+    write(&mut code, called - 6, called);
+    if is_before {
+        code.extend(word);
+    }
+    code.extend([0x60, 32, ADD, 0x61, 0, copy as u8 + 2, 0x56]);
+    let to = code.len();
+    write(&mut code, end, to);
+    code.extend([0x5b, 0x50, 0x56]);
+    let to = code.len();
+    write(&mut code, called - 3, to);
+    code.extend([&[0x5b][..], body, &[0x56]].concat());
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let program = lift_with_calls(&code, &insns, &cfg, [0; 4]).expect("lifts");
+    assert_eq!(program.functions.len(), 3);
+    facts(&program.functions[0]).remove(0)
+}
+
+#[test]
+fn what_is_called_in_a_loop_can_write_over_the_copy() {
+    let over = [0x60, 7, 0x61, 2, 0, MSTORE];
+    for is_before in [false, true] {
+        assert_eq!(copied_with_calls(is_before, &over), "log unknown");
+    }
+}
+
 /// The first bytes of the hash of a signature.
 fn id(signature: &str) -> Vec<u8> {
     hex::decode(&keccak256_hex(signature.as_bytes())[2..10]).expect("hex")
@@ -462,6 +518,43 @@ fn writes_that_overlap_leave_the_bytes_around_them() {
     // Only a part of what is there is read, from two words.
     let part = told(&[&put(0, 0), &put(32, 1), &hash(16, 32)]);
     assert_eq!(part, ["0x = keccak(a0[16..32],a1[0..16])"]);
+}
+
+/// `mstore(0, first | (argument 1 & mask))`, as solc puts a selector in front of a word.
+#[test]
+fn a_word_of_two_values_has_two_whole_parts() {
+    let word = |bytes: &dyn Fn(usize) -> u8| -> Vec<u8> {
+        std::iter::once(0x7f).chain((0..32).map(bytes)).collect()
+    };
+    let selector = word(&|i| if i < 4 { 0x12 } else { 0 });
+    let front = |mask: &[u8]| [&argument(0)[..], mask, &[AND]].concat();
+    let [first, last] =
+        [true, false].map(|is_first| word(&move |i| if (i < 4) == is_first { 0xff } else { 0 }));
+    let joined = |first: &[u8], last: &[u8]| {
+        let store = [first, &argument(1), last, &[AND, OR, PUSH0, MSTORE]].concat();
+        told(&[&store, &hash(0, 32)]).remove(0)
+    };
+    let known = "a1[4..32])";
+    assert_eq!(joined(&selector, &last), "0x = keccak(12121212,a1[4..32])");
+    assert_eq!(
+        joined(&front(&first), &last),
+        "0x = keccak(a0[0..4],a1[4..32])"
+    );
+    // A byte of the other part is there as well, or one is missing.
+    let long = word(&|i| if i < 4 || i == 20 { 0x12 } else { 0 });
+    let longer = word(&|i| if i < 4 || i == 20 { 0xff } else { 0 });
+    let shorter = word(&|i| if i < 3 { 0xff } else { 0 });
+    let hole = word(&|i| if i < 4 || i == 20 { 0 } else { 0xff });
+    for (first, last) in [
+        (&long, &last),
+        (&front(&longer), &last),
+        (&front(&shorter), &last),
+        (&selector, &hole),
+        (&front(&first), &hole),
+    ] {
+        let found = joined(first, last);
+        assert!(!found.contains(known), "{found}");
+    }
 }
 
 #[test]

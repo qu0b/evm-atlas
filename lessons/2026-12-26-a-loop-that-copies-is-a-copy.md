@@ -9,7 +9,8 @@ else was written. Check that once nothing changes any more, and never try the lo
 then read once, where the loop ends.
 
 - **Values from within the loop** must not be part of the first addresses: they are other values in each turn.
-- **The source must survive the write.** If what is known there is erased by the loop's own store, both overlap.
+- **The source must survive the writes.** Each store of a turn erases all that it can reach, so what is still known where
+  the loop ends was not hit. That needs no check of its own.
 - **Follow the way into a loop first.** With the exit first, everything behind the loop ran again for each thing that
   was found out about it.
 - **A function that only copies knows nothing about its source.** It tells its caller where the bytes were. The length

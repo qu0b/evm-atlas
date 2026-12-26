@@ -279,6 +279,11 @@ impl Memory {
         Some((region.start, region.source?, region.len))
     }
 
+    /// Whether something is known about the last copy.
+    pub(super) fn has_copy(&self) -> bool {
+        self.region.is_some()
+    }
+
     /// Whether nothing was written yet.
     pub(super) fn is_untouched(&self) -> bool {
         self.written == Written::NOTHING && self.behind.is_empty()
@@ -297,13 +302,6 @@ impl Memory {
             self.insert((base, start + done as i64), lowest, piece);
             done += usize::from(piece.len);
         }
-    }
-
-    /// What is known behind this value, and about the last copy.
-    fn seen_from(&self, base: Option<ValueId>) -> (Vec<(Address, Entry)>, Option<Region>) {
-        let entries = self.entries.range((base, i64::MIN)..=(base, i64::MAX));
-        let entries = entries.map(|(&at, &entry)| (at, entry)).collect();
-        (entries, self.region.clone())
     }
 
     /// How many of the bytes between constant addresses were never written, from the first one on.
@@ -792,18 +790,11 @@ impl Lifter<'_> {
         if first.is_some() {
             target.own = (own, len);
         }
-        let source = match &step {
-            Some((copying, Store::Word(_))) => self.copied_from(copying, args[1]),
-            _ => None,
-        };
-        let source = source.map(|from| self.values.address(from).0);
-        let source = source.map(|base| (base, memory.seen_from(base)));
         memory.erase(target);
         memory.region = before.clone().or(memory.region.take());
         match step {
             Some((copying_here, Store::Word(to))) => {
-                let is_hit = source.is_some_and(|(base, seen)| memory.seen_from(base) != seen);
-                *copying = self.next_word(&copying_here, to, args[1], is_hit);
+                *copying = Some(self.next_word(&copying_here, to, args[1]));
             }
             Some((_, Store::Last(to, copy))) => {
                 self.place(to, copy, memory);
