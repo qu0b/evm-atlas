@@ -885,10 +885,13 @@ impl AbsState {
                 // The address of a slot behind a key is no better known than that of the key. The word
                 // stored last may be the pointer to free memory as well, which lies in front of it.
                 let is_behind = |at| offset.as_u64().is_some_and(|start| start <= at);
-                if !self.last_store_at.is_none_or(is_behind) {
+                // Nothing has to be known about the start if the word ends the range: after a loop that copies a
+                // key of more than two words, the pointer to free memory is no longer known.
+                let ends_there = end == Some(0x20);
+                if !ends_there && !self.last_store_at.is_none_or(is_behind) {
                     return None;
                 }
-                let may_be_zero = length.is_some() || end == Some(0x20);
+                let may_be_zero = length.is_some() || ends_there;
                 nested(last_store).or_else(|| {
                     // `layout at` and diamonds place variables at any number. Then the word has to end the
                     // hashed range, and it is not the end of a text of whole words.
@@ -896,7 +899,6 @@ impl AbsState {
                         let printable = |b: &u8| matches!(b, 0x20..0x7f);
                         w.as_word32().is_none_or(|w| w.iter().all(printable))
                     };
-                    let ends_there = end == Some(0x20);
                     let slot = last_store.map(AbsVal::element_base);
                     let slot = slot.filter(|w| is_slot(w) || (ends_there && !is_text(w)));
                     root(slot, Layout::KeyThenSlot, false)
@@ -1198,7 +1200,8 @@ pub struct ResolvedLogTopic {
 pub struct CfaResult {
     /// Dynamic `JUMP`/`JUMPI` edges resolved by `RC-CFA`: `from_block_pc -> {target_pc, ...}`.
     pub resolved_dynamic_edges: BTreeMap<usize, BTreeSet<usize>>,
-    /// Block PCs where EVERY reaching path from PC 0 has enforced `CALLVALUE == 0`.
+    /// Block PCs where EVERY reaching path from PC 0 has enforced `CALLVALUE == 0`, as far as the targets of
+    /// its jumps are known. Paths that were not explored count, too.
     pub callvalue_guarded_blocks: BTreeSet<usize>,
     /// Exact `LOG1..LOG4` `topic0` values recovered from `stack[top - 2]` across basic blocks.
     pub resolved_log_topics: Vec<ResolvedLogTopic>,
@@ -1220,6 +1223,227 @@ mod tests {
 
     fn entries(map: &SlotMap<u32>) -> Vec<(u16, u32)> {
         map.iter().collect()
+    }
+
+    #[test]
+    fn a_joined_value_claims_only_what_holds_for_both() {
+        let number = AbsVal::from_u64;
+        let immutable = |n| AbsVal::DeployConst(number(n).as_word32().unwrap());
+        let region = |slot, layout, shows_order| {
+            let root = number(slot).as_word32().unwrap();
+            AbsVal::Region(Region {
+                root,
+                layout,
+                shows_order,
+            })
+        };
+        let (map, list) = (Layout::KeyThenSlot, Layout::Array);
+        let checked = |limit| AbsVal::Top.at_most(limit);
+        // With ranges, and without.
+        for (a, b, ranged, plain) in [
+            (number(5), number(5), number(5), number(5)),
+            (number(5), immutable(5), immutable(5), immutable(5)),
+            (
+                number(5),
+                number(9),
+                AbsVal::between(5, 9, 5, Origin::Varying),
+                AbsVal::Varying,
+            ),
+            (checked(3), checked(8), checked(8), AbsVal::Top),
+            (
+                checked(3),
+                number(8),
+                AbsVal::between(0, 8, 0, Origin::Varying),
+                AbsVal::Varying,
+            ),
+            (
+                region(1, map, true),
+                region(1, map, false),
+                region(1, map, false),
+                region(1, map, false),
+            ),
+            (
+                region(1, map, true),
+                region(2, map, true),
+                AbsVal::Top,
+                AbsVal::Top,
+            ),
+            (
+                region(1, map, true),
+                region(1, list, true),
+                AbsVal::Top,
+                AbsVal::Top,
+            ),
+            (
+                region(1, map, true),
+                number(1),
+                AbsVal::Varying,
+                AbsVal::Varying,
+            ),
+            (AbsVal::Top, number(1), AbsVal::Varying, AbsVal::Varying),
+            (
+                AbsVal::Top,
+                AbsVal::Varying,
+                AbsVal::Varying,
+                AbsVal::Varying,
+            ),
+            (AbsVal::Top, AbsVal::CallValue, AbsVal::Top, AbsVal::Top),
+        ] {
+            for (a, b) in [(a, b), (b, a)] {
+                assert_eq!(a.join(b, true), ranged, "{a:?} {b:?}");
+                assert_eq!(a.join(b, false), plain, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_range_is_never_upside_down_and_only_an_index_leads_to_an_array() {
+        let index = |low, high| AbsVal::between(low, high, 3, Origin::Checked);
+        // `x < 5` where `x` is at least 5 cannot hold, so that branch learns nothing.
+        for (limit, end) in [(4, 9), (5, 5), (6, 6), (9, 9), (12, 9)] {
+            let narrowed = index(5, 9).at_most(limit);
+            assert_eq!(narrowed.range(), Some((5, end)), "{limit}");
+        }
+        // A table of jumps has a limited length, wherever it is in the code.
+        let table = |low, high| index(low, high).jump_table();
+        assert_eq!(table(0x100, 0x110), Some(0x100..=0x110));
+        assert_eq!(table(9000, 9000 + MAX_JUMP_TABLE), Some(9000..=13096));
+        assert_eq!(table(9000, 9001 + MAX_JUMP_TABLE), None);
+        // The variable of a loop may start anywhere, so it shows neither a table nor an array.
+        let slot = AbsVal::from_u64(3);
+        let varying = AbsVal::between(5, 9, 3, Origin::Varying);
+        assert_eq!(
+            (index(5, 9).element_base(), varying.element_base()),
+            (slot, varying)
+        );
+        assert_eq!(varying.jump_table(), None);
+        let hash = AbsVal::Const([0x77; 32]);
+        assert!(AbsVal::fold_element(hash, index(5, 9)).is_some());
+        assert_eq!(AbsVal::fold_element(hash, varying), None);
+    }
+
+    /// Everything that a state can know, and the same with one thing changed or forgotten.
+    fn states(values: &mut Values) -> (AbsState, Vec<AbsState>) {
+        let nowhere = 0..0;
+        let mut known = AbsState::at_start();
+        known.stack = [1, 2].map(|n| values.id(AbsVal::from_u64(n))).into();
+        for (at, n) in [(0x20, 0x30), (0x60, 0x31), (0x100, 7)] {
+            let word = values.id(AbsVal::from_u64(n));
+            known.store_word(AbsVal::from_u64(at), word, values, &nowhere);
+        }
+        known.enter_function(0x50);
+        let word = values.id(AbsVal::from_u64(8));
+        let changes: [&dyn Fn(&mut AbsState); 11] = [
+            &|s| s.stack[0] = word,
+            &|s| s.stack[1] = ValueId::TOP,
+            &|s| s.stack = s.stack[1..].into(),
+            &|s| (s.const_mem, s.mem_returns) = (SlotMap::new(), SlotMap::new()),
+            &|s| {
+                s.const_mem.replace(0x20, 0x40, Some((0x20, word)), 9);
+                s.mem_returns.replace(0x20, 0x40, None, 9);
+            },
+            &|s| s.last_store = Some(word),
+            &|s| s.last_store = None,
+            &|s| s.last_store_at = Some(0x120),
+            &|s| s.last_store_at = None,
+            &|s| s.function = NonZeroU32::new(0x51),
+            &|s| s.nothing_returned = false,
+        ];
+        let changed = changes.map(|change| {
+            let mut state = known.clone();
+            change(&mut state);
+            state
+        });
+        (known, changed.into())
+    }
+
+    #[test]
+    fn a_joined_state_knows_only_what_both_know() {
+        // 0x30 and 0x31 are return addresses.
+        let mut values = Values::new([3 << 48].into(), BTreeSet::new());
+        let (known, others) = states(&mut values);
+        assert_eq!(known.mem_returns.iter().count(), 2);
+        let mut same = known.clone();
+        assert!(!same.join_from(&known, true, &mut values));
+        for (i, other) in others.iter().enumerate() {
+            for (mine, theirs) in [(&known, other), (other, &known)] {
+                let mut joined = mine.clone();
+                let lost = joined.join_from(theirs, false, &mut values);
+                // Another round changes nothing, whichever of the two arrives.
+                for state in [mine, theirs] {
+                    let mut again = joined.clone();
+                    assert!(!again.join_from(state, false, &mut values), "{i}");
+                }
+                let agree = |known: bool, equal: bool, kept: bool| {
+                    assert_eq!(kept, known && equal, "{i}");
+                };
+                agree(
+                    mine.last_store.is_some(),
+                    mine.last_store == theirs.last_store,
+                    joined.last_store.is_some(),
+                );
+                agree(
+                    mine.last_store_at.is_some(),
+                    mine.last_store_at == theirs.last_store_at,
+                    joined.last_store_at.is_some(),
+                );
+                agree(
+                    mine.function.is_some(),
+                    mine.function == theirs.function,
+                    joined.function.is_some(),
+                );
+                agree(
+                    mine.nothing_returned,
+                    theirs.nothing_returned,
+                    joined.nothing_returned,
+                );
+                for (at, word) in mine.const_mem.iter() {
+                    let equal = theirs.const_mem.get(at.into()) == Some(word);
+                    let kept = joined.const_mem.get(at.into()) == Some(word);
+                    assert_eq!(kept, equal, "{i}: {at:#x}");
+                }
+                for (at, _) in joined.mem_returns.iter() {
+                    let word = joined.const_mem.get(at.into()).expect("still known");
+                    assert!(!word.is_unknown(), "{i}: {at:#x}");
+                }
+                // What is lost is all that has to be explored again.
+                let knows_less = !std::ptr::eq(mine, &known);
+                let forgot = [1, 2, 3, 6, 8, 10].contains(&i);
+                assert_eq!(lost, !(knows_less && forgot), "{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_is_entered_with_the_constants_of_all_contexts() {
+        let word = |n: u64| AbsVal::from_u64(n).as_word32().unwrap();
+        let number = AbsVal::from_u64;
+        // Equal, equal but for this deployment, different, and unknown in one.
+        let immutable = AbsVal::DeployConst(word(2));
+        let contexts = [
+            [number(1), immutable, number(3), number(4)],
+            [number(1), number(2), number(5), AbsVal::Top],
+        ];
+        for order in [[0, 1], [1, 0]] {
+            let return_pcs = super::super::values::return_pcs(&BTreeSet::new());
+            let mut frontier = Frontier::new(100, 3, return_pcs, BTreeSet::new());
+            for i in order {
+                let mut state = AbsState::at_start();
+                state.callvalue_guarded = i == 1;
+                // One stack is deeper, and they are aligned at the top.
+                state.stack = vec![ValueId::ZERO; i];
+                for (at, value) in (0..).step_by(0x20).zip(contexts[i]) {
+                    let id = frontier.values.id(value);
+                    state.stack.push(id);
+                    state.store_word(number(at), id, &frontier.values, &(0..0));
+                }
+                frontier.push(0, 1, state);
+            }
+            let entry = &frontier.entry_constants()[&1];
+            assert_eq!(entry.stack, [Some(word(1)), Some(word(2)), None, None]);
+            let memory = [(0, word(1)), (0x20, word(2))];
+            assert_eq!(entry.memory, BTreeMap::from(memory));
+        }
     }
 
     #[test]

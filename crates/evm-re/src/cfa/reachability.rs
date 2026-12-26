@@ -259,6 +259,33 @@ fn close_over_written_targets(
     }
 }
 
+/// The blocks that `next` and the states left in `frontier` can still lead to without a test of `CALLVALUE`,
+/// when there is no budget to follow them.
+fn unguarded_blocks(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    next: (usize, AbsState),
+    frontier: &mut Frontier,
+) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    let mut next = Some(next);
+    while let Some((pc, state)) = next {
+        if !state.callvalue_guarded {
+            found.insert(pc);
+            // The code that wrote these addresses was explored already.
+            let words = state.const_mem.iter().map(|(_, word)| word);
+            let kept = state.stack.iter().copied().chain(words);
+            let kept = kept.filter_map(|v| frontier.values.get(v).as_usize());
+            found.extend(kept.filter(|pc| cfg.valid_jumpdests.contains(pc)));
+        }
+        next = frontier.pop();
+    }
+    let mut blocks = BTreeSet::new();
+    let found = found.into_iter().collect();
+    close_over_written_targets(insns, cfg, &mut blocks, found, usize::MAX);
+    blocks
+}
+
 /// Run bounded Return-Continuation CFA (`RC-CFA`) over the bytecode CFG.
 pub fn run_rc_cfa(
     insns: &[Instruction],
@@ -278,6 +305,10 @@ pub(crate) struct ContractFacts {
     pub(crate) data_words: BTreeSet<Word>,
     /// Like those of [`run_rc_cfa`], which has a lower limit on states and misses events of large contracts.
     pub(crate) log_topics: Vec<ResolvedLogTopic>,
+    /// Where call data behind the selector is read, as far as the place is a constant.
+    pub(crate) calldata_offsets: BTreeSet<u64>,
+    /// Where jumps to computed addresses lead, by the block that ends with one.
+    pub(crate) jump_targets: BTreeMap<usize, BTreeSet<usize>>,
 }
 
 pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> ContractFacts {
@@ -332,11 +363,16 @@ fn facts_in_order(
             }
         }
     }
+    // Those of the exploration, and then those of code that it did not reach.
+    let mut log_topics = result.resolved_log_topics;
+    log_topics.append(&mut facts.log_topics);
     let known = ContractFacts {
         entry_constants,
         storage: facts.storage,
         data_words: facts.data_words,
-        log_topics: result.resolved_log_topics,
+        log_topics,
+        calldata_offsets: facts.calldata_offsets,
+        jump_targets: result.resolved_dynamic_edges,
     };
     (known, facts.hash_order)
 }
@@ -386,6 +422,7 @@ fn explore(
     // Track per-block guard intersection: `Some(true)` means every path seen so far is guarded,
     // `Some(false)` means at least one unguarded path reached this block.
     let mut block_guard_status: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut unguarded_later = BTreeSet::new();
 
     // Seed PC 0 (captures global pre-dispatch CALLVALUE guards & full dispatcher -> body flow).
     frontier.push(0, 0, AbsState::at_start());
@@ -400,6 +437,10 @@ fn explore(
         while let Some((block_pc, mut state)) = frontier.pop() {
             if effort.total() >= max_states {
                 result.hit_state_cap = true;
+                if seeded_from_zero {
+                    let next = (block_pc, state);
+                    unguarded_later = unguarded_blocks(insns, cfg, next, &mut frontier);
+                }
                 break;
             }
             let Some(blk) = cfg.blocks.get(&block_pc) else {
@@ -567,7 +608,7 @@ fn explore(
     }
 
     for (pc, guarded) in block_guard_status {
-        if guarded {
+        if guarded && !unguarded_later.contains(&pc) {
             result.callvalue_guarded_blocks.insert(pc);
         }
     }

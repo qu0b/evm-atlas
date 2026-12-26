@@ -19,7 +19,7 @@
 //! `0x80`, and advancing a pointer by an unknown length does not wrap around.
 
 use crate::cfa::{
-    EntryConstants, EntryState, Word, fold_binary, fold_unary, private_memory, returns_data,
+    ContractFacts, EntryState, Word, fold_binary, fold_unary, private_memory, returns_data,
 };
 use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
@@ -116,7 +116,7 @@ struct Path {
 pub(super) fn recover_revert_selectors(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
-    entry: &EntryConstants,
+    facts: &ContractFacts,
 ) -> Vec<String> {
     let mut tracer = Tracer {
         insns,
@@ -128,10 +128,12 @@ pub(super) fn recover_revert_selectors(
         budget: MAX_TRACE_INSNS,
         selectors: BTreeSet::new(),
         entry_memory: &BTreeMap::new(),
+        jump_targets: &facts.jump_targets,
+        only_mention: only_mentions(insns, cfg),
     };
     let unknown = EntryState::default();
     for &pc in cfg.blocks.keys() {
-        tracer.trace(pc, entry.get(&pc).unwrap_or(&unknown));
+        tracer.trace(pc, facts.entry_constants.get(&pc).unwrap_or(&unknown));
     }
     let hex_selector = |s: &[u8; 4]| format!("0x{}", hex::encode(s));
     tracer.selectors.iter().map(hex_selector).collect()
@@ -150,6 +152,38 @@ struct Tracer<'a> {
     selectors: BTreeSet<[u8; 4]>,
     /// Memory at the start of the current trace, for example variables that via-IR moved there.
     entry_memory: &'a BTreeMap<u64, Word>,
+    /// Where jumps to computed addresses lead over all paths, by block.
+    jump_targets: &'a BTreeMap<usize, BTreeSet<usize>>,
+    /// The block with the only `PUSH` of the address of a block, if nothing falls through to that block.
+    /// `None` if there are several.
+    only_mention: BTreeMap<usize, Option<usize>>,
+}
+
+fn only_mentions(insns: &[Instruction], cfg: &ControlFlowGraph) -> BTreeMap<usize, Option<usize>> {
+    let mut only: BTreeMap<usize, Option<usize>> = BTreeMap::new();
+    for (&at, blk) in &cfg.blocks {
+        for insn in &insns[blk.insn_start..blk.insn_end] {
+            let pushed = insn.imm_as_word32().map(Val::Const);
+            let pushed = pushed.and_then(|v| usize::try_from(as_u64(&v)?).ok());
+            if let Some(to) = pushed.filter(|pc| cfg.valid_jumpdests.contains(pc)) {
+                only.entry(to)
+                    .and_modify(|from| *from = None)
+                    .or_insert(Some(at));
+            }
+        }
+    }
+    // Whoever falls through to a block does not mention it.
+    for blk in cfg.blocks.values() {
+        for edge in blk.edges.iter().filter(|e| {
+            matches!(
+                e.kind,
+                EdgeKind::Fallthrough | EdgeKind::ConditionalJumpFalse
+            )
+        }) {
+            only.insert(edge.target_pc, None);
+        }
+    }
+    only
 }
 
 impl<'a> Tracer<'a> {
@@ -171,6 +205,8 @@ impl<'a> Tracer<'a> {
                 nothing_returned: entry.nothing_returned,
             },
         )];
+        // Blocks that only run after the first one did.
+        let mut behind_start = BTreeSet::from([start]);
         for _ in 0..MAX_TRACE_BLOCKS {
             let Some((pc, mut path)) = work.pop() else {
                 return;
@@ -186,7 +222,13 @@ impl<'a> Tracer<'a> {
             *visits.entry(pc).or_default() += 1;
             let branch = body.iter().fold(None, |_, insn| self.step(&mut path, insn));
             if self.carries_selector(&path) {
-                let mut next = self.successors(blk, branch, path);
+                let mut next = self.successors(blk, branch, path, behind_start.contains(&pc));
+                for &(to, _) in &next {
+                    let from = self.only_mention.get(&to).copied().flatten();
+                    if from.is_some_and(|from| behind_start.contains(&from)) {
+                        behind_start.insert(to);
+                    }
+                }
                 // Least visited first, so that copy loops are left after one round and an encoder
                 // shared by several arguments of one error can be entered again.
                 next.sort_by_key(|(pc, _)| Reverse(visits.get(pc).copied()));
@@ -195,12 +237,14 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    /// `branch` is the `(target, condition)` consumed by the block's final jump.
+    /// `branch` is the `(target, condition)` consumed by the block's final jump. `is_behind_start` tells
+    /// whether `blk` only runs after the block where the trace begins.
     fn successors(
         &self,
         blk: &BasicBlock,
         branch: Option<(Val, Val)>,
         path: Path,
+        is_behind_start: bool,
     ) -> Vec<(usize, Path)> {
         let Some((target, condition)) = branch else {
             // Only a fallthrough block has edges here.
@@ -234,9 +278,17 @@ impl<'a> Tracer<'a> {
             next.extend(fallthrough.map(|e| (e.target_pc, decided(path.clone(), false))));
         }
         if may_be(true) {
-            let target = as_u64(&target).and_then(|pc| usize::try_from(pc).ok());
-            let target = target.filter(|pc| self.cfg.valid_jumpdests.contains(pc));
-            next.extend(target.map(|pc| (pc, decided(path, true))));
+            if let Val::Const(_) = target {
+                let target = as_u64(&target).and_then(|pc| usize::try_from(pc).ok());
+                let target = target.filter(|pc| self.cfg.valid_jumpdests.contains(pc));
+                next.extend(target.map(|pc| (pc, decided(path, true))));
+            } else if is_behind_start && let Some(targets) = self.jump_targets.get(&blk.start_pc) {
+                // Several callers share the code, so the return address is unknown, but every target has run the
+                // start of the trace. That is not so elsewhere: the end of a function may be shared with
+                // functions that never ran this start.
+                let path = decided(path, true);
+                next.extend(targets.iter().map(|&pc| (pc, path.clone())));
+            }
         }
         next
     }

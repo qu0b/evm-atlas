@@ -56,6 +56,14 @@ fn an_event_behind_the_first_limit_is_found() {
 }
 
 #[test]
+fn an_event_that_no_exploration_reaches_is_found() {
+    // More states than the higher limit. What is not reached by then is entered with an unknown state.
+    let topic = format!("0x{}", "5a".repeat(32));
+    assert_eq!(events(&program(1000, 100, true)).0, [topic]);
+    assert!(events(&program(1000, 100, false)).0.is_empty());
+}
+
+#[test]
 fn a_topic_that_nobody_knows_is_not_guessed() {
     assert!(events(&program(300, 100, false)).0.is_empty());
 }
