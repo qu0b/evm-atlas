@@ -237,6 +237,43 @@ def test_the_catalog_links_code_to_its_truth_and_sources(tmp_path, monkeypatch, 
     conn.close()
 
 
+def test_a_stopped_run_keeps_what_it_has_finished(tmp_path, monkeypatch, requests):
+    monkeypatch.setattr(recompiled, "find_rust_cli", lambda: "engine")
+    monkeypatch.setattr(recompiled, "_BATCH", 1)
+    stored = []
+
+    def ingest(records, truth, *_, **__):
+        assert [record["address"] for record in records] == list(truth)
+        stored.extend(json.loads(entry["sources_json"])["sourcesOf"] for entry in truth.values())
+
+    monkeypatch.setattr(recompiled, "ingest_verified_contracts", ingest)
+    db, some = origin(tmp_path), compilers("0.8.28")
+    requests.answers = [answer("5b"), answer("5b5b")]
+    asked = []
+
+    def fetch(address):
+        asked.append(address)
+        if len(asked) == stops_at:
+            raise KeyboardInterrupt
+        return given()
+
+    stops_at = 2
+    with pytest.raises(KeyboardInterrupt):
+        recompile_catalog(db, tmp_path / "a.db", some, 9, seed=1, fetch=fetch, jobs=1)
+    assert len(asked) == 2 and stored == asked[:1]
+    # Without a stop, every contract is stored once, whether the last batch is full or not.
+    for size in (1, 2, 3):
+        monkeypatch.setattr(recompiled, "_BATCH", size)
+        stored.clear()
+        asked.clear()
+        requests.clear()
+        stops_at = 0
+        report = recompile_catalog(
+            db, tmp_path / f"{size}.db", some, 9, seed=1, fetch=fetch, jobs=1
+        )
+        assert stored == asked and report["recompiled"] == len(asked) == 2
+
+
 def test_the_seed_decides(tmp_path, monkeypatch, requests):
     monkeypatch.setattr(recompiled, "find_rust_cli", lambda: "engine")
     monkeypatch.setattr(recompiled, "ingest_verified_contracts", lambda *a, **k: None)

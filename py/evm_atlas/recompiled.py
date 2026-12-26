@@ -40,6 +40,7 @@ from .sourcify import fetch_sourcify_contract, find_rust_cli, ingest_verified_co
 from .split import is_blind, keccak_hex, mark_split
 
 _ATTEMPTS = 4  # per contract, with other settings each time
+_BATCH = 50  # contracts that are lost if a run is stopped
 _WITH_LAYOUT: Version = (0, 5, 13)
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 # What the sources need to compile at all. The rest is drawn.
@@ -143,6 +144,34 @@ def recompile(
     return outcome
 
 
+def _ingest(done: Sequence[Recompiled], db_path: Path, cli_bin: Path) -> None:
+    records, ground_truth = [], {}
+    for item in done:
+        # Not a real address: the catalog links code to its ground truth by address.
+        address = keccak_hex(item.code)[:42]
+        records.append({"address": address, "bytecode": "0x" + item.code.hex()})
+        source_map = item.output["evm"]["deployedBytecode"].get("sourceMap")
+        ground_truth[address] = {
+            "source_provider": "recompiled",
+            "contract_name": item.name,
+            "compiler": item.compiler.name,
+            "compiler_version": item.compiler.full_version,
+            "abi_json": json.dumps(item.output["abi"]),
+            "sources_json": json.dumps(
+                {
+                    "files": {},
+                    "sourcesOf": item.address,
+                    "storageLayout": item.output.get("storageLayout"),
+                    "compilerSettings": item.settings,
+                    "ownInstructions": count_instructions(source_map),
+                }
+            ),
+            "match_type": "exact_match",
+        }
+    if records:
+        ingest_verified_contracts(records, ground_truth, db_path, cli_bin, source="recompiled")
+
+
 def recompile_catalog(
     origin: Path,
     db_path: Path,
@@ -156,7 +185,8 @@ def recompile_catalog(
 ) -> dict[str, Any]:
     """Fill the dev catalog `db_path` from `count` random contracts of the dev catalog `origin`.
 
-    `fetch` takes an address and returns what Sourcify has for it.
+    `fetch` takes an address and returns what Sourcify has for it. A run that is stopped leaves what it
+    has finished, a batch at a time.
     """
     conn = sqlite3.connect(f"{origin.resolve().as_uri()}?mode=ro", uri=True)
     try:
@@ -198,36 +228,21 @@ def recompile_catalog(
             rng = random.Random(f"{seed}:{address}")
             return recompile(address, given, compilers, rng, rare=rare)
 
-        outcomes = list(pool.map(run, chosen))
-
-    done = [outcome for outcome in outcomes if isinstance(outcome, Recompiled)]
-    records, ground_truth = [], {}
-    for item in done:
-        # Not a real address: the catalog links code to its ground truth by address.
-        address = keccak_hex(item.code)[:42]
-        records.append({"address": address, "bytecode": "0x" + item.code.hex()})
-        source_map = item.output["evm"]["deployedBytecode"].get("sourceMap")
-        ground_truth[address] = {
-            "source_provider": "recompiled",
-            "contract_name": item.name,
-            "compiler": item.compiler.name,
-            "compiler_version": item.compiler.full_version,
-            "abi_json": json.dumps(item.output["abi"]),
-            "sources_json": json.dumps(
-                {
-                    "files": {},
-                    "sourcesOf": item.address,
-                    "storageLayout": item.output.get("storageLayout"),
-                    "compilerSettings": item.settings,
-                    "ownInstructions": count_instructions(source_map),
-                }
-            ),
-            "match_type": "exact_match",
-        }
-    if records:
-        ingest_verified_contracts(records, ground_truth, db_path, cli_bin, source="recompiled")
+        outcomes: Counter[str] = Counter()
+        recompiled = 0
+        done: list[Recompiled] = []
+        for outcome in pool.map(run, chosen):
+            if isinstance(outcome, str):
+                outcomes[outcome] += 1
+                continue
+            recompiled += 1
+            done.append(outcome)
+            if len(done) == _BATCH:
+                _ingest(done, db_path, cli_bin)
+                done.clear()
+        _ingest(done, db_path, cli_bin)
     return {
         "chosen": len(chosen),
-        "recompiled": len(records),
-        "not_recompiled": dict(sorted(Counter(o for o in outcomes if isinstance(o, str)).items())),
+        "recompiled": recompiled,
+        "not_recompiled": dict(sorted(outcomes.items())),
     }
