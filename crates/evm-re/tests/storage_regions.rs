@@ -987,6 +987,59 @@ fn unrelated_literals_are_kept_as_they_are() {
     }
 }
 
+#[test]
+fn an_address_that_is_only_jumped_to_is_no_key() {
+    let program = |other: u8| {
+        let jump = [PUSH1, other, POP, PUSH1, 7, JUMP, 0xfe, JUMPDEST];
+        concat(&[&jump, &read_literal(9, keccak(&[word(7), word(3)]))])
+    };
+    let raw = format!("0x{} r", hex::encode(keccak(&[word(7), word(3)])));
+    let kept = sorted(vec!["0x9 r".into(), raw, "map 0x3 r".into()]);
+    assert_eq!(storage(&program(8)), kept);
+    // The same number is pushed for something else as well.
+    assert_eq!(storage(&program(7)), ["0x9 r", "map 0x3 r"]);
+}
+
+#[test]
+fn jumps_do_not_use_up_the_hashes_for_keys() {
+    // 64 mappings times 300 addresses would be more hashes than there may be. The slots are too large to
+    // be looked for among the numbers that a compiler gives.
+    let mut code = Vec::new();
+    for i in 1..=300 {
+        let [high, low] = u16::to_be_bytes(i * 5 - 1);
+        code.extend([0x61, high, low, JUMP, JUMPDEST]);
+    }
+    for slot in 0..64 {
+        code.extend(hash_pair(&[CALLER], &[PUSH2, 0x10, slot]));
+        code.extend([SLOAD, POP]);
+    }
+    // The last key of the last mapping.
+    let key = [0xee; 32];
+    code.extend(push32(key));
+    code.push(POP);
+    let mut last = word(63);
+    last[30] = 0x10;
+    code.extend(push32(keccak(&[key, last])));
+    code.extend(READ);
+    let mappings = (0..64).map(|slot| format!("map 0x10{slot:02x} r"));
+    assert_eq!(storage(&code), mappings.collect::<Vec<_>>());
+}
+
+#[test]
+fn slots_that_cannot_be_hashes_are_kept() {
+    let mut far = word(4);
+    far[23] = 1; // 2^64 + 4
+    let below_zero = [[0xff; 28].as_slice(), &[1, 2, 3, 4]].concat();
+    let text =
+        hex::decode(&keccak256_hex(b"eip1967.proxy.implementation")[2..]).expect("hex digest");
+    let of_proxy = minus(text.try_into().expect("32 bytes"), 1);
+    for slot in [far, below_zero.try_into().expect("32 bytes"), of_proxy] {
+        let raw = format!("0x{} r", hex::encode(slot));
+        let expected = sorted(vec!["0x9 r".into(), raw, "map 0x3 r".into()]);
+        assert_eq!(sorted(storage(&read_literal(9, slot))), expected);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Which code counts
 // ---------------------------------------------------------------------------------------------

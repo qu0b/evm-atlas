@@ -884,6 +884,9 @@ fn join_stack(
     stack.drain(..extra);
     let mut changed = extra > 0;
     for (mine, theirs) in stack.iter_mut().rev().zip(other.iter().rev()) {
+        if mine == theirs {
+            continue; // As for most values.
+        }
         let joined = values.join(*mine, *theirs, ranges);
         changed |= joined != *mine && !mine.is_unknown();
         *mine = joined;
@@ -1020,18 +1023,24 @@ impl Frontier {
             Precision::Coarse => (MAX_COARSE_CALL_STRING, false),
         };
         // Repeats count: nested calls of one helper must not share a context. The limit bounds recursion.
-        let stack = state.stack.iter().rev().enumerate();
-        let returns = stack.filter_map(|(depth, &v)| {
+        let mut left = limit;
+        for (depth, &v) in state.stack.iter().rev().enumerate() {
+            // Most values are no return address.
+            let Some(pc) = values.return_pc(v) else {
+                continue;
+            };
             let depth = if is_fine {
                 depth as u64
             } else {
-                u64::from(u32::MAX)
+                u32::MAX.into()
             };
-            Some(entry(depth, values.return_pc(v)?))
-        });
-        let start = key.len();
-        key.extend(returns.take(limit));
-        if is_fine && key.len() - start < limit {
+            key.push(entry(depth, pc));
+            left -= 1;
+            if left == 0 {
+                break;
+            }
+        }
+        if is_fine && left > 0 {
             key.push(entry(state.stack.len() as u64, 0));
         }
         key.push(0);

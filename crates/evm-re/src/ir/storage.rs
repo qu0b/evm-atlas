@@ -33,10 +33,12 @@ pub(super) fn summarize_storage(
     insns: &[Instruction],
     facts: &ContractFacts,
 ) -> (Vec<StorageSlotSummary>, Vec<String>) {
-    let literals: BTreeSet<Word> = insns
-        .iter()
-        .filter(|insn| matches!(insn.opcode.byte, 0x5f..=0x7f))
-        .filter_map(Instruction::imm_as_word32)
+    // An address that is pushed only to jump there is no key. Close to half of the literals are.
+    let next = insns.iter().skip(1).map(Some).chain([None]);
+    let is_used = |next: Option<&Instruction>| !next.is_some_and(|next| next.opcode.is_jump());
+    let literals: BTreeSet<Word> = (insns.iter().zip(next))
+        .filter(|(insn, next)| matches!(insn.opcode.byte, 0x5f..=0x7f) && is_used(*next))
+        .filter_map(|(insn, _)| insn.imm_as_word32())
         .chain(facts.data_words.iter().copied())
         .collect();
     let jump_targets = insns.iter().filter(|insn| insn.opcode.byte == 0x5b);
@@ -85,9 +87,26 @@ fn resolve_precomputed(
     literals: &BTreeSet<Word>,
     jump_targets: &BTreeSet<Word>,
 ) -> BTreeSet<StorageAccess> {
-    if accesses.iter().all(|a| is_u64(&a.slot)) {
+    // ERC-1967 takes the hash of a text for each of its slots, so none of them is the hash of a key.
+    let of_proxy = ["implementation", "admin", "beacon", "rollback"].map(|name| {
+        let hash = keccak(&[b"eip1967.proxy.", name.as_bytes()]);
+        fold_binary(0x03, &hash, &number(1)).unwrap_or(hash)
+    });
+    let may_be_hash = |a: &StorageAccess| is_like_a_hash(&a.slot) && !of_proxy.contains(&a.slot);
+    if !accesses.iter().any(may_be_hash) {
         return accesses.clone();
     }
+    let plain = accesses.iter().filter(|a| !a.is_mapping).map(|a| a.slot);
+    let plain: BTreeSet<Word> = plain.collect();
+    let hash = |slot: &Word| (keccak(&[slot]), (*slot, false));
+    let mut hashes: BTreeMap<Word, (Word, bool)> = plain.iter().map(hash).collect();
+    // The start of an array can show the variable of every slot. The many hashes of elements add nothing then.
+    let found = |a: &StorageAccess| resolve(a, &hashes).unwrap_or(*a);
+    let resolved: BTreeSet<StorageAccess> = accesses.iter().map(found).collect();
+    if !resolved.iter().any(may_be_hash) {
+        return resolved;
+    }
+
     let zero = [[0; 32]];
     let keys = || zero.iter().chain(literals);
     let mappings = accesses.iter().filter(|a| a.is_mapping).map(|a| a.slot);
@@ -96,17 +115,14 @@ fn resolve_precomputed(
     let elements = mappings
         .iter()
         .flat_map(|slot| keys().map(|key| element(*slot, key)));
-    let mut hashes: BTreeMap<Word, (Word, bool)> = elements.take(MAX_SLOT_HASHES).collect();
-    let plain = accesses.iter().filter(|a| !a.is_mapping).map(|a| a.slot);
-    let plain: BTreeSet<Word> = plain.collect();
-    hashes.extend(plain.iter().map(|slot| (keccak(&[slot]), (*slot, false))));
+    hashes.extend(elements.take(MAX_SLOT_HASHES));
 
     let mut resolved = BTreeSet::new();
     let mut left = Vec::new();
     for access in accesses {
         match resolve(access, &hashes) {
             Some(access) => drop(resolved.insert(access)),
-            None if is_u64(&access.slot) || namespace_of(&access.slot, literals).is_some() => {
+            None if !may_be_hash(access) || namespace_of(&access.slot, literals).is_some() => {
                 resolved.insert(*access);
             }
             None => left.push(access),
@@ -179,6 +195,12 @@ fn number(n: usize) -> Word {
 fn short_slot(slot: &Word) -> Option<u8> {
     let (last, rest) = slot.split_last()?;
     rest.iter().all(|&b| b == 0).then_some(*last)
+}
+
+/// Whether a hash, or a slot shortly before or behind one, can look like this. The first 8 bytes of a hash
+/// are not all zeros or ones by chance, as they are in small numbers and in differences below zero.
+fn is_like_a_hash(slot: &Word) -> bool {
+    ![[0; 8], [0xff; 8]].contains(&std::array::from_fn(|at| slot[at]))
 }
 
 fn is_u64(word: &Word) -> bool {

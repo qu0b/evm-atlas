@@ -162,6 +162,7 @@ impl Values {
     }
 
     /// The value as a `JUMPDEST` that can act as a return address.
+    #[inline]
     pub(super) fn return_pc(&self, id: ValueId) -> Option<u32> {
         let pc = match id.as_inline() {
             Some(n) => n,
