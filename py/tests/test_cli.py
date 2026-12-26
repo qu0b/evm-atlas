@@ -923,6 +923,7 @@ def test_llm_diagnose_never_prints_api_key(monkeypatch, capsys, mode):
     ("command", "flag"),
     [
         (["sample-active", "--db", "x", "--split", "dev"], "--exclude-db"),
+        (["sample-created", "--db", "x", "--split", "dev"], "--exclude-db"),
         (["sample-catalog", "--db", "x", "--split", "dev"], "--exclude-db"),
         (["check-split", "--db", "x"], "--against"),
     ],

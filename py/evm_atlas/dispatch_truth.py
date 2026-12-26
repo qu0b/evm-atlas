@@ -6,6 +6,9 @@ false function looks the same. The code itself decides: a contract knows a selec
 takes a jump, or falls through one, that calls with unknown selectors never do. The same shows which
 declared functions no analysis can find, because the optimizer dropped the comparison.
 
+Functions that neither the ABI nor the engine names are looked for among the constants of the code,
+where a dispatcher has them, unless it is a table.
+
 The reverse is no proof: some code compares a selector only in the middle of its own transaction. So an
 unconfirmed function can exist, and the precision is a lower bound.
 
@@ -191,8 +194,43 @@ def surroundings(
     return [address for address in people if address != account][:_MAX_PEOPLE], empty
 
 
+def possible_selectors(code: bytes) -> set[str]:
+    """Return the constants in the code that a dispatcher could compare a selector with.
+
+    They are pushed as a number, or left-aligned like the calldata. Small numbers and those that only
+    have high bits, as masks do, are everywhere, and hardly any function has such a selector.
+    """
+    found = set()
+    for _, immediate in instructions(strip_cbor_metadata(code)):
+        aligned = len(immediate) > 4 and not any(immediate[4:])
+        if len(immediate) in (3, 4) or aligned:
+            value = int.from_bytes(immediate[:4], "big")
+            if value >> 16 and value & 0xFFFF and value & (value + 1):
+                found.add(f"0x{value:08x}")
+    return found
+
+
+def overlooked(
+    rpc: ArchiveRpcClient, account: str, code: bytes, known: set[str], block: int
+) -> set[str] | None:
+    """Return the selectors among the constants of the code that it tells from unknown ones.
+
+    Only a stranger calls them, once. Most constants are no selector of the contract, and trying each
+    in all circumstances would take longer than everything else.
+    """
+    unnamed = possible_selectors(code) - known
+    return answered(rpc, account, code, unnamed, known, block, retry=False)
+
+
 def answered(
-    rpc: ArchiveRpcClient, account: str, code: bytes, asked: set[str], known: set[str], block: int
+    rpc: ArchiveRpcClient,
+    account: str,
+    code: bytes,
+    asked: set[str],
+    known: set[str],
+    block: int,
+    *,
+    retry: bool = True,
 ) -> set[str] | None:
     """Return those of the `asked` selectors that the code tells from unknown ones.
 
@@ -221,7 +259,7 @@ def answered(
             left -= {selector for selector in left if taken[selector] - usual}
         elif is_first:
             return None
-        if is_first and left:
+        if is_first and left and retry:
             people, empty = surroundings(rpc, account, code, block)
             attempts = [Attempt(filled=empty)] * bool(empty) + [Attempt(together=1)]
             attempts += [Attempt(sender=address) for address in people]
@@ -242,7 +280,8 @@ def declared_selectors(abi: Any) -> dict[str, str]:
 
 def _summarize(counts: Counter[str]) -> dict[str, Any]:
     right = counts["in_abi"] + counts["confirmed"]
-    judged, to_find = right + counts["unconfirmed"], right + counts["missed"]
+    judged = right + counts["unconfirmed"]
+    to_find = right + counts["missed"] + counts["overlooked"]
     return {
         **{name: counts[name] for name in _COUNTS},
         "precision": round(right / judged, 4) if judged else None,
@@ -259,6 +298,8 @@ _COUNTS = (
     "not_judged",
     "missed",  # in the ABI, and the code knows them
     "not_in_code",  # in the ABI, but the code does not tell them from unknown ones
+    "overlooked",  # neither in the ABI nor found, but the code has the constant and knows it
+    "constants_not_judged",  # contracts whose constants the node did not try
 )
 
 
@@ -303,14 +344,18 @@ def evaluate_dispatch(
         counts = Counter(contracts=1, found=len(found), in_abi=len(found & set(declared)))
         wrong: dict[str, list[str]] = {}
         if exist is None:
-            counts["not_judged"] = len(asked)
+            counts["not_judged"], counts["constants_not_judged"] = len(asked), 1
         else:
             false, missed = found - set(declared) - exist, (set(declared) - found) & exist
             counts["confirmed"] = len(exist & found)
             counts["unconfirmed"] = len(false)
             counts["missed"] = len(missed)
             counts["not_in_code"] = len(set(declared) - found - exist)
+            more = overlooked(rpc, address.lower(), code, found | set(declared), at)
+            counts["constants_not_judged"] = int(more is None)
+            counts["overlooked"] = len(more or ())
             wrong = {
+                "overlooked": sorted(more or ()),
                 "unconfirmed": sorted(false),
                 "missed": [f"{selector} ({declared[selector]})" for selector in sorted(missed)],
             }

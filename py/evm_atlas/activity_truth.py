@@ -38,6 +38,7 @@ from .slot_trace import TRACER, can_declare, fold_precomputed, used_variables
 from .sourcify import find_rust_cli, ingest_verified_contracts
 from .split import (
     SPLITS,
+    Fingerprints,
     blind_strata,
     catalog_fingerprints,
     decompress_code,
@@ -224,6 +225,18 @@ def split_of(code: bytes) -> str:
     return SPLITS[int(opcode_skeleton(code), 16) % len(SPLITS)]
 
 
+def known_code(
+    db_path: Path, split: str, exclude_dbs: list[Path], golden_dir: Path
+) -> Fingerprints:
+    """Mark a catalog as `split`, and return what it must not get: its own code and other catalogs'."""
+    prints = golden_fingerprints(golden_dir)
+    for path in exclude_dbs:
+        prints.update(catalog_fingerprints(path))
+    mark_split(db_path, split)
+    prints.update(catalog_fingerprints(db_path))
+    return prints
+
+
 def sample_active(
     db_path: Path,
     split: str,
@@ -243,12 +256,7 @@ def sample_active(
     tests: a holdout's seed reveals it.
     """
     cli_bin = find_rust_cli()
-    prints = golden_fingerprints(golden_dir)
-    for path in exclude_dbs:
-        prints.update(catalog_fingerprints(path))
-    mark_split(db_path, split)
-    prints.update(catalog_fingerprints(db_path))
-
+    prints = known_code(db_path, split, exclude_dbs, golden_dir)
     rng = random.Random(seed) if seed is not None else random.SystemRandom()
     chosen = rng.sample(range(1, rpc.block_number()), blocks)
     seen: dict[bytes, tuple[str, int, Activity]] = {}

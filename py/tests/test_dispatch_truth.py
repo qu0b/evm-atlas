@@ -18,6 +18,8 @@ from evm_atlas.dispatch_truth import (
     declared_selectors,
     evaluate_dispatch,
     neighbours,
+    overlooked,
+    possible_selectors,
     surroundings,
 )
 from evm_atlas.rpc import RpcError
@@ -258,6 +260,40 @@ def test_a_node_that_cannot_trace_judges_nothing():
     assert answered(Node(refuses=[ADMIN]), A, code, {X}, {X}, 30_000_000) == set()
 
 
+@pytest.mark.parametrize(
+    ("constant", "selectors"),
+    [
+        ("6311223344", {"0x11223344"}),
+        ("62223344", {"0x00223344"}),  # solc drops the leading zeros
+        ("7f11223344" + "00" * 28, {"0x11223344"}),
+        ("6411223344" + "00", {"0x11223344"}),
+        ("7f11223344" + "00" * 27 + "01", set()),
+        ("61" + "3344", set()),
+        ("630000ffff", set()),
+        ("63ffff0000", set()),
+        ("63ffffffff", set()),
+        ("62ffffff", set()),
+        ("65631122334455", set()),  # inside of another constant
+        ("63112233", {"0x00112233"}),  # cut off at the end
+    ],
+)
+def test_constants_that_a_dispatcher_could_compare(constant, selectors):
+    assert possible_selectors(bytes.fromhex(constant)) == selectors
+
+
+def test_a_constant_is_overlooked_only_if_the_code_compares_calldata_with_it():
+    node = Node()
+    only_pushed = bytes.fromhex("635566778850005b00")
+    assert overlooked(node, A, only_pushed, set(), 30_000_000) == set()
+    assert overlooked(node, A, dispatcher(X, Y), {X}, 30_000_000) == {Y}
+    assert overlooked(node, A, dispatcher(X, Y), {X, Y}, 30_000_000) == set()
+    calls = len(node.senders)
+    code = dispatcher(X, before=ONLY_FOR_THE_ADMIN)
+    assert overlooked(node, A, code, set(), 30_000_000) == set()
+    assert len(node.senders) == calls + 1  # no other circumstances are tried
+    assert overlooked(Node(refuses=[_STRANGER]), A, code, set(), 30_000_000) is None
+
+
 def test_the_called_code_cannot_start_the_caller():
     calls = []
     run(caller(A), A, bytes.fromhex("11223344"), _STRANGER, {}, lambda *call: calls.append(call))
@@ -345,6 +381,9 @@ def test_contracts_without_an_abi_are_judged_up_to_a_limit(tmp_path):
     # Nobody knows which functions such a contract has, so nothing counts as missed.
     assert (report["contracts"], report["confirmed"], report["unconfirmed"]) == (2, 2, 1)
     assert (report["missed"], report["precision"]) == (0, 0.6667)
+    # The constants of the code still show that both have another function.
+    assert (report["overlooked"], report["recall"]) == (2, 0.5)
+    assert [f["overlooked"] for f in report["failures"] if "overlooked" in f] == [[Y], [Y]]
 
 
 def test_functions_that_no_node_judged_do_not_count(tmp_path):
@@ -352,6 +391,7 @@ def test_functions_that_no_node_judged_do_not_count(tmp_path):
     db = judged_catalog(tmp_path / "c.db", "dev", (A, dispatcher(G, X), [G, X], abi))
     report = evaluate_dispatch(db, Node(refuses=[_STRANGER]))
     assert (report["not_judged"], report["precision"], report["recall"]) == (2, 1.0, 1.0)
+    assert (report["overlooked"], report["constants_not_judged"]) == (0, 1)
     assert report["failures"] == []
 
 

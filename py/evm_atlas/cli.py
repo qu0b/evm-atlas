@@ -18,6 +18,8 @@ from .call_truth import evaluate_calls, trace_calls
 from .code_truth import OPERATIONS
 from .compile_rate import measure_compile_rate
 from .cost import COMMANDS, DEFAULT_TIMEOUT_SECONDS, measure_costs
+from .created import DEFAULT_BLOCKS as CREATED_BLOCKS
+from .created import sample_created
 from .dispatch_truth import evaluate_dispatch
 from .eval_loop import evaluate_store, fresh_catalog
 from .flow_truth import evaluate_flow, find_scorer, trace_flow
@@ -162,6 +164,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_active.add_argument("--golden", type=Path, default=GOLDEN_DIR)
     p_active.add_argument("--blocks", type=int, default=DEFAULT_BLOCKS)
     p_active.add_argument("--rpc", default=None, help="Needs debug_traceBlockByNumber")
+
+    p_created = sub.add_parser(
+        "sample-created",
+        help="Add the code that random blocks created, verified or not, to a catalog",
+    )
+    p_created.add_argument("--db", type=Path, required=True)
+    p_created.add_argument("--split", choices=SPLITS, required=True)
+    p_created.add_argument("--exclude-db", type=Path, nargs="+", action="extend", required=True)
+    p_created.add_argument("--golden", type=Path, default=GOLDEN_DIR)
+    p_created.add_argument("--blocks", type=int, default=CREATED_BLOCKS)
+    p_created.add_argument("--rpc", default=None, help="Needs trace_block")
 
     p_activity = sub.add_parser(
         "activity-eval", help="Score analyses against activity stored by sample-active"
@@ -677,9 +690,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2))
         return 0 if result["complete"] else 1
 
-    if args.cmd == "sample-active":
+    if args.cmd in ("sample-active", "sample-created"):
+        sample = sample_active if args.cmd == "sample-active" else sample_created
         with ArchiveRpcClient(url=args.rpc) as rpc:
-            result = sample_active(
+            result = sample(
                 args.db,
                 args.split,
                 args.exclude_db,
