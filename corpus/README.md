@@ -158,7 +158,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   traced blocks, and repeats each on the state in front of its block, with the same sender and value: once with
   the original code and once with the compiled skeleton in its place. This is the only score of what
   functions do: all others can be perfect for a skeleton with empty functions.
-  - `same`: success, returned data, logs, and all changes of the state are equal. Gas is not compared.
+  - `same`: success, returned data, logs, all changes of the state, and the calls to other contracts that could
+    change something are equal: target, value, and data. Gas is not compared.
   - Only the function under test comes from the skeleton. If the code asks another contract and that one calls
     back, all other functions are the original ones, under their own selectors. So a verdict never depends on
     whether other functions have bodies or known names.
@@ -170,6 +171,9 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     too many calls at once a node refuses some, and a score of the rest looks as good as a full one. A
     function can be `same` although some of its calls were refused. Calls `before Byzantium` are not run, because
     the code that puts the skeleton in place needs `RETURNDATACOPY`.
+  - That code can change what a call does, for example if the contract gets ether with 2300 gas. So before a
+    difference counts, the original code runs behind it as well. If it does not do there what it does at its own
+    place, the call is refused as `changed by the code in front`.
   - `empty`: the function was called, and the skeleton has no body for it.
   - `precision` is `same` over `same` and `wrong`. **It has to be 1.0**, because an empty body is the honest
     answer if the code was not understood. `coverage` is `same` over all functions that were called.
@@ -195,10 +199,22 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     A zero that is packed with other values is replaced where the code took it from. Code that several checks
     share, such as `isAdmin(a)` and `isAdmin(b)`, counts as a new place up to 4 times in a call.
     `conditional` counts the verdicts of these functions. Only made-up calls are steered, not traced ones.
+    A caller that the code compares with a constant or an immutable, as in `msg.sender == VESTER`, is steered
+    too: the calls are made by that account. So is the ether that is sent to a `payable` function.
+  - A function that calls other contracts mostly ends there: they refuse a stranger, or the address is a made-up
+    argument without code. So the first call to each address and selector puts a stand-in there, for both
+    codes. In turn it returns ones, returns numbers that all differ, and refuses. After that, its answers are
+    steered like storage, and there are up to 6 more rounds. The caller accepts or refuses ether, and the
+    contract gets some to send. An argument that names address zero or the contract itself names somebody else
+    then. `answers` in `failures` lists all this as address, selector, and words.
+  - Stand-ins never return a valid `string` or array, so a body behind one of these is not reached. They also never
+    call back, so nobody notices a slot that is read behind a call instead of in front of it.
+  - `calling` counts the functions that are `same` or `wrong` and were seen calling others in a way that could
+    change something.
   - `writing` counts functions whose body can emit an event or change a state. They are steered as well, and
     most of them refuse a stranger. If all calls are refused, both codes give the same reason, and the function
     is `same` although nothing that it writes was compared. Here that is `unseen`. So read `writing` for
-    bodies that write: `same` means that some call showed an event or a changed slot. Dev reports list the
+    bodies that write: `same` means that some call showed an event, a changed slot, or a call to another contract. Dev reports list the
     others in `unseen_writes`. Functions that write and those that only read take turns in what is run.
   - `malformed` says what happens to arguments that no ABI encoder writes. Only functions that are the `same`
     for good calls are asked, with made-up calls. In `dirty` data one bit outside of an `address`, `bool`, or
