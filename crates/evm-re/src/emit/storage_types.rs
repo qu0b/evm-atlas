@@ -1078,6 +1078,8 @@ impl Terms {
     /// Assumed of a term with too many parts to tell.
     fn keeps_part_of(&self, term: Term, location: Location) -> bool {
         let (mut work, mut seen) = (vec![term], HashSet::from([term]));
+        // Code that writes to one of several slots has loaded the word from the same one.
+        let is_one_of = matches!(self.bases[location.0], Base::OneOf(_));
         while let Some(term) = work.pop() {
             if seen.len() > MAX_PARTS {
                 return true;
@@ -1085,6 +1087,7 @@ impl Terms {
             for run in runs(&self.words[term as usize]) {
                 match self.sources[run.source as usize].source {
                     Source::Load(at) if at == location => return true,
+                    Source::Shared(_) if is_one_of => return true,
                     Source::Operation(0x16..=0x19, a, b) => {
                         work.extend([a, b].into_iter().filter(|&term| seen.insert(term)));
                     }

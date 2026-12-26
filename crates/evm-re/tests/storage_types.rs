@@ -292,6 +292,32 @@ fn a_write_of_the_whole_word_outweighs_a_mask() {
     assert_eq!(storage(&cleared), "address internal slot_0;");
 }
 
+/// Functions share the code that writes one part of a slot and keeps the rest. Neither the slot nor what was loaded
+/// from it is known there, but both belong together.
+#[test]
+fn shared_code_that_keeps_a_part_of_a_slot_does_not_write_all_of_it() {
+    const SLOTS: usize = 8;
+    let low = format!("7e{}", "ff".repeat(31));
+    let mut code = String::new();
+    for slot in 0..SLOTS {
+        code += &format!("5f35 60{slot:02x} 14 @f{slot} 57 ");
+    }
+    code += "00 ";
+    for slot in 0..SLOTS {
+        // Both variables are used as numbers, then: word, slot, a value of the calldata.
+        let (load, at) = (format!("60{slot:02x} 54"), 4 + 32 * slot);
+        code += &format!("f{slot}: {load} {low} 16 6001 01 50 {load} 60f8 1c 6001 01 50 ");
+        code += &format!("{load} 60{slot:02x} 61{at:04x} 35 @write 56 ");
+    }
+    // sstore(slot, value | (word & (255 << 248)))
+    code += &format!("write: 91 7fff{} 16 90 91 17 90 55 00", "00".repeat(31));
+    let declared = storage(&code);
+    for slot in 0..SLOTS {
+        let both = format!("uint248 internal slot_{slot}; uint8 internal slot_{slot}_byte_31;");
+        assert!(declared.contains(&both), "{slot}: {declared}");
+    }
+}
+
 /// solc only tests a divisor for zero. That looks like a flag, but nobody divides by one.
 #[test]
 fn a_divisor_is_a_number() {
