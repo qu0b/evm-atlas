@@ -17,8 +17,10 @@ next byte is allowed. `e7 80` is one instruction, `e7 5b` is two, and the second
 
 - Step through code with `decode_first`. `decode_opcode(byte).immediate_len` alone would hide that `JUMPDEST`.
 - `immediate` is no longer a pushed constant. Use `imm_as_*`, which answer only for `PUSH`.
-- A walker that matches `0x80..=0x8f` and `0x90..=0x9f` stays correct, because its arm for all other opcodes makes up to
-  236 values unknown. To know them, ask `dup_depth()` and `swapped_depths()`.
+- `DUPN` leaves 18 to 236 values, and `EXCHANGE` 3 to 30. A walker that matches only `0x80..=0x8f` and `0x90..=0x9f`
+  stays correct if its arm for other opcodes pushes `outputs` unknown values, each with a name of its own. If it
+  pushes one result when `outputs > 0`, every value below is off from there on. Ask `dup_depth()` and
+  `swapped_depths()` instead of matching bytes.
 
 **Checked against geth** (branch for glamsterdam-devnet-8): all 256 operands of each of the three, and none at the end of
 the code, have the effect that the listing states. The interpreter in `tests/common/evm.rs` follows the text of the
