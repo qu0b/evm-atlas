@@ -17,6 +17,7 @@
 //! by running the call: it is a function if the call can succeed in a way that a call with an
 //! unmatched selector cannot.
 
+use super::Effects;
 use super::word::Word;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
@@ -30,10 +31,6 @@ use std::rc::Rc;
 const MAX_INSTRUCTIONS: usize = 50_000;
 /// Total basic-block visits per contract.
 const MAX_BLOCK_VISITS: usize = 4_096;
-/// Memory bytes of different states that the walk keeps to recognize a state it has seen. Past this,
-/// it goes on without remembering more, so a large contract loses time and not functions. Of 3,572
-/// deployed and generated contracts, none needs more than 368,000, and 99% need less than 2,300.
-const MAX_REMEMBERED_BYTES: usize = 1 << 19;
 /// Largest selector-derived table index that is enumerated.
 const MAX_FANOUT: u128 = 1_024;
 /// Operand stack entries kept per path; deeper entries read as unknown.
@@ -61,12 +58,18 @@ const MAX_EXACT_BACKWARD_JUMPS: u32 = 64;
 const MAX_LATE_INSTRUCTIONS: usize = 10_000;
 /// Instructions evaluated per contract to run calls with a fixed selector.
 const MAX_CALL_INSTRUCTIONS: usize = 50_000;
-/// Instructions evaluated per function to follow all of its paths.
-const MAX_BODY_INSTRUCTIONS: usize = 20_000;
+/// Work to follow all paths of a function: instructions evaluated, and the size of the state for each
+/// block entered. Every function is tried with the first limit before any is tried again with the next,
+/// so large functions cannot use up what the others need. Of 42,000 functions of verified contracts,
+/// 1.4% need more than the first limit, and seven more than the last.
+pub(super) const BODY_WORK_LIMITS: [usize; 3] = [20_000, 100_000, 400_000];
 /// Limits on the same two walks for all functions of a contract together. Entering a block costs extra
-/// for its state. Of 5,441 deployed contracts, none needs more than 29,000 and 981,000.
+/// for its state. Of 5,441 deployed contracts, none needs more than 29,000 for value checks.
 const MAX_CONTRACT_VALUE_CHECK_WORK: usize = 200_000;
-const MAX_CONTRACT_BODY_WORK: usize = 2_000_000;
+const MAX_CONTRACT_BODY_WORK: usize = 4_000_000;
+/// The limit for functions with an unknown jump, which are only searched for a jump into storage. It is
+/// separate, so that they take nothing from functions whose paths can all be followed.
+const MAX_CONTRACT_JUMP_SEARCH_WORK: usize = 400_000;
 
 const SELECTOR_SHIFT: Word = Word::new(224);
 /// `selector << 224`, the value of `msg.sig`.
@@ -88,6 +91,8 @@ pub(super) struct Entry {
     /// The selector was tested by source code or behind a state change, so `pc` may be in the
     /// middle of a function and return to code that is not reachable from `pc` alone.
     pub(super) in_source: bool,
+    /// What a call of the function can do with chain state on its way to `pc`.
+    pub(super) before: Effects,
 }
 
 #[derive(Debug, Default)]
@@ -214,6 +219,8 @@ enum Value {
     Condition(Rc<Condition>),
     /// The calldata size of a call with a selector: at least four.
     CallSize,
+    /// Computed from a word in storage. Only told apart from `Unknown` inside functions.
+    Stored,
     Unknown,
 }
 
@@ -744,6 +751,10 @@ struct Machine {
     value_rejected: bool,
     /// Selector already proven on this path, while its table record is still being read.
     matched: Option<[u8; 4]>,
+    /// What the path has done with chain state.
+    effects: Effects,
+    /// A call or creation may have left return data. Until the first one there is none (EIP-211).
+    may_have_return_data: bool,
 }
 
 impl Machine {
@@ -754,6 +765,8 @@ impl Machine {
             memory: Memory::new(),
             value_rejected: false,
             matched: None,
+            effects: Effects::default(),
+            may_have_return_data: false,
         }
     }
 
@@ -761,6 +774,7 @@ impl Machine {
     fn anywhere() -> Self {
         Self {
             memory: Memory::unknown(),
+            may_have_return_data: true,
             ..Self::at_call_start()
         }
     }
@@ -770,7 +784,22 @@ impl Machine {
         Self {
             value_rejected: self.value_rejected,
             matched: self.matched,
+            effects: self.effects,
+            may_have_return_data: self.may_have_return_data,
             ..Self::anywhere()
+        }
+    }
+
+    /// Note what the first of `insns`, which is about to run, does with chain state.
+    fn note_effects(&mut self, insns: &[Instruction], block: &crate::cfg::BasicBlock, at: usize) {
+        let insn = &insns[at];
+        let stateless = is_gas_argument(&insns[at..block.insn_end])
+            || calls_builtin(self, insn)
+            // solc makes each call of a library read `ADDRESS`, also those of `pure` functions.
+            || block.start_pc == 0 && is_library_check(&insns[block.insn_start..block.insn_end], at);
+        if !stateless {
+            self.effects.writes |= insn.opcode.is_state_modifying;
+            self.effects.reads |= insn.opcode.is_state_reading;
         }
     }
 
@@ -896,6 +925,7 @@ struct Walker<'a> {
 pub(super) struct Limits {
     value_checks: usize,
     bodies: usize,
+    jump_search: usize,
 }
 
 impl Default for Limits {
@@ -903,6 +933,7 @@ impl Default for Limits {
         Self {
             value_checks: MAX_CONTRACT_VALUE_CHECK_WORK,
             bodies: MAX_CONTRACT_BODY_WORK,
+            jump_search: MAX_CONTRACT_JUMP_SEARCH_WORK,
         }
     }
 }
@@ -1018,18 +1049,19 @@ pub(super) fn state_access(block: &[Instruction], builtin_calls: &BTreeSet<usize
     let mut machine = Machine::anywhere();
     let (mut writes, mut reads) = (false, false);
     for (i, insn) in block.iter().enumerate() {
-        // `GAS` right before a call is its gas argument, so the call decides.
-        let is_gas_argument = insn.opcode.byte == 0x5a
-            && block
-                .get(i + 1)
-                .is_some_and(|next| matches!(next.opcode.byte, 0xf1 | 0xf2 | 0xf4 | 0xfa));
-        let stateless =
-            is_gas_argument || builtin_calls.contains(&insn.pc) || calls_builtin(&machine, insn);
+        let stateless = is_gas_argument(&block[i..])
+            || builtin_calls.contains(&insn.pc)
+            || calls_builtin(&machine, insn);
         writes |= insn.opcode.is_state_modifying && !stateless;
         reads |= insn.opcode.is_state_reading && !stateless;
         execute_in_body(&mut machine, insn);
     }
     (writes, reads)
+}
+
+/// Whether the first of `insns` is the `GAS` argument of a call. The call then decides what it means.
+fn is_gas_argument(insns: &[Instruction]) -> bool {
+    matches!(insns, [gas, call, ..] if gas.opcode.byte == 0x5a && call.opcode.is_call())
 }
 
 /// Whether `insn`, about to run on `machine`, calls a builtin precompile without sending value.
@@ -1044,6 +1076,11 @@ fn calls_builtin(machine: &Machine, insn: &Instruction) -> bool {
 /// their minimal width, so a `PUSH32` with a leading zero byte is one.
 pub(super) fn is_patched_immutable(insn: &Instruction) -> bool {
     insn.opcode.byte == 0x7f && insn.immediate.len() == 32 && insn.immediate[0] == 0
+}
+
+/// From `ADD` to `SAR`.
+const fn computes(opcode: u8) -> bool {
+    matches!(opcode, 0x01..=0x1d)
 }
 
 /// Execute one instruction of a function. Only the operand stack is followed: whatever is read from
@@ -1063,9 +1100,17 @@ fn execute_in_body(machine: &mut Machine, insn: &Instruction) -> Step {
         }
         return Step::Next;
     }
+    // What is computed from a stored word depends on storage.
+    let is_stored = matches!(insn.opcode.byte, 0x54 | 0x5c)
+        || computes(insn.opcode.byte)
+            && (0..insn.opcode.inputs.into()).any(|n| machine.peek(n) == Some(&Value::Stored));
     let step = execute(&[], machine, insn);
     if matches!(step, Step::Fork(..)) {
         machine.push(Value::Unknown);
+    }
+    if is_stored && machine.peek(0) == Some(&Value::Unknown) {
+        machine.pop();
+        machine.push(Value::Stored);
     }
     step
 }
@@ -1084,8 +1129,42 @@ pub(super) struct Body {
 /// A block, and the return addresses on the stack when it is entered: `(depth, address)`.
 type CallSite = (usize, Vec<(usize, usize)>);
 
-/// Follow every path through the function at `entry_pc`. `None` if a jump target is not known, or if
-/// there are too many states, so a result leaves nothing out.
+/// Why some paths of a function were not followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unfollowed {
+    UnknownJump,
+    /// A jump to an address from storage, as in a call of a solc function pointer. Another function
+    /// or the constructor wrote it, so nothing here shows where it goes.
+    StoredJump,
+    OutOfWork,
+}
+
+/// The jumps of a function whose target is not known on every path.
+#[derive(Default)]
+struct UnknownJumps {
+    any: bool,
+    /// The target was computed from a stored word on some path.
+    stored: BTreeSet<usize>,
+    /// The target was known on some path.
+    known_elsewhere: BTreeSet<usize>,
+    /// The target of some jump was computed from a stored word directly in front of it.
+    calls_stored: bool,
+}
+
+impl UnknownJumps {
+    /// Whether some jump goes to an address from storage.
+    ///
+    /// A return can look like one: both ways through a legacy `try` meet with stacks of different
+    /// heights, and a variable is then taken for the return address. On other paths the same
+    /// instruction has a known target. So may a call, of `flag ? local : stored`, but solc takes the
+    /// address out of the pointer directly in front of the jump. A return finds it on the stack.
+    fn lead_into_storage(&self) -> bool {
+        self.calls_stored || !self.stored.is_subset(&self.known_elsewhere)
+    }
+}
+
+/// Follow every path through the function at `entry_pc`, with at most `max_work`. A result leaves
+/// nothing out.
 ///
 /// Immutables count as unknown, so that branches which this deployment never takes are included.
 /// States that will return to the same places are merged, and an entry on which they differ becomes
@@ -1094,20 +1173,29 @@ pub(super) fn follow_all_paths(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     entry_pc: usize,
+    max_work: usize,
     limits: &mut Limits,
-) -> Option<Body> {
+) -> Result<Body, Unfollowed> {
+    // Every constant on the stack is looked up at every block.
+    let mut is_jumpdest = vec![false; insns.last().map_or(0, |insn| insn.pc + 1)];
+    for pc in &cfg.valid_jumpdests {
+        is_jumpdest[*pc] = true;
+    }
+    let is_jumpdest = |pc: usize| is_jumpdest.get(pc) == Some(&true);
     let mut body = Body::default();
     let mut other_calls = BTreeSet::new();
     let mut states: HashMap<CallSite, Vec<Value>> = HashMap::new();
     let mut work = vec![(entry_pc, Machine::anywhere())];
-    let mut budget = MAX_BODY_INSTRUCTIONS;
+    let mut budget = max_work;
+    let mut unknown = UnknownJumps::default();
+    let mut is_cut_off = false;
     while let Some((pc, mut machine)) = work.pop() {
         let Some(block) = cfg.blocks.get(&pc) else {
             continue; // Running off the end of the code is an implicit `STOP`.
         };
         let addresses = (machine.stack.iter().rev().enumerate())
             .filter_map(|(depth, value)| Some((depth, value.as_usize()?)))
-            .filter(|(_, address)| cfg.valid_jumpdests.contains(address))
+            .filter(|(_, address)| is_jumpdest(*address))
             .collect();
         match states.entry((pc, addresses)) {
             hash_map::Entry::Vacant(entry) => drop(entry.insert(machine.stack.clone())),
@@ -1122,10 +1210,21 @@ pub(super) fn follow_all_paths(
         body.blocks.insert(pc);
         let insns = &insns[block.insn_start..block.insn_end];
         let cost = insns.len() + machine.stack.len();
-        budget = budget.checked_sub(cost)?;
-        spend(&mut limits.bodies, cost)?;
+        if unknown.any {
+            if unknown.calls_stored || spend(&mut limits.jump_search, cost).is_none() {
+                break;
+            }
+            if spend(&mut budget, cost).is_none() {
+                // With more work, a jump into storage may still turn up.
+                is_cut_off = true;
+                break;
+            }
+        } else {
+            spend(&mut budget, cost).ok_or(Unfollowed::OutOfWork)?;
+            spend(&mut limits.bodies, cost).ok_or(Unfollowed::OutOfWork)?;
+        }
         let mut next = vec![block.end_pc];
-        for insn in insns {
+        for (at, insn) in insns.iter().enumerate() {
             if matches!(insn.opcode.byte, 0xf1 | 0xfa) {
                 // A later round knows no more than this one, so one that cannot tell is enough.
                 if calls_builtin(&machine, insn) {
@@ -1149,24 +1248,52 @@ pub(super) fn follow_all_paths(
                 next.clear();
             }
             if taken != Some(false) {
-                // A known target that is no `JUMPDEST` halts.
-                let target = target.as_word()?.as_usize();
-                next.extend(target.filter(|pc| cfg.valid_jumpdests.contains(pc)));
+                match target {
+                    // A known target that is no `JUMPDEST` halts.
+                    Value::Const { .. } => {
+                        if let Some(pc) = target.as_usize().filter(|pc| is_jumpdest(*pc)) {
+                            unknown.known_elsewhere.insert(insn.pc);
+                            next.push(pc);
+                        }
+                    }
+                    Value::Stored => {
+                        unknown.any = true;
+                        unknown.stored.insert(insn.pc);
+                        unknown.calls_stored |= at > 0 && computes(insns[at - 1].opcode.byte);
+                    }
+                    _ => unknown.any = true,
+                }
             }
         }
-        work.extend(next.into_iter().map(|pc| (pc, machine.clone())));
+        if let Some(last) = next.pop() {
+            work.extend(next.into_iter().map(|pc| (pc, machine.clone())));
+            work.push((last, machine));
+        }
+    }
+    if unknown.lead_into_storage() {
+        return Err(Unfollowed::StoredJump);
+    }
+    if is_cut_off {
+        return Err(Unfollowed::OutOfWork);
+    }
+    if unknown.any {
+        return Err(Unfollowed::UnknownJump);
     }
     body.builtin_calls.retain(|pc| !other_calls.contains(pc));
-    Some(body)
+    Ok(body)
 }
 
-/// Keep what both stacks hold, counted from the top.
+/// Keep what both stacks hold, counted from the top. A word that is stored on one path may be stored.
 fn merge_stacks(stack: &mut Vec<Value>, other: &[Value]) {
     let len = stack.len().min(other.len());
     stack.drain(..stack.len() - len);
     for (value, other) in stack.iter_mut().zip(&other[other.len() - len..]) {
         if value != other {
-            *value = Value::Unknown;
+            *value = if [&*value, other].contains(&&Value::Stored) {
+                Value::Stored
+            } else {
+                Value::Unknown
+            };
         }
     }
 }
@@ -1211,22 +1338,26 @@ fn operands<const N: usize>(
     found
 }
 
-/// Whether the runtime is a solc library: before dispatching, it compares `ADDRESS` with its own
-/// address, which deployment patched into the code, to tell delegated calls from direct ones.
+/// Whether the runtime is a solc library.
 pub(super) fn is_solidity_library(insns: &[Instruction], cfg: &ControlFlowGraph) -> bool {
-    let Some(entry) = cfg.blocks.get(&0) else {
-        return false;
+    cfg.blocks.get(&0).is_some_and(|entry| {
+        let insns = &insns[entry.insn_start..entry.insn_end];
+        (0..insns.len()).any(|at| is_library_check(insns, at))
+    })
+}
+
+/// Whether the instruction `at` this place in the first block is the `ADDRESS` with which a solc library
+/// starts: before dispatching, it compares the result with its own address, which deployment patched into
+/// the code, to tell delegated calls from direct ones.
+fn is_library_check(first_block: &[Instruction], at: usize) -> bool {
+    let is = |at: usize, bytes: &[u8]| {
+        let insn = first_block.get(at);
+        insn.is_some_and(|insn| bytes.contains(&insn.opcode.byte))
     };
-    let is_address = |i: &Instruction| i.opcode.byte == 0x30;
-    let is_patched = |i: &Instruction| matches!(i.opcode.byte, 0x73 | 0x7f);
-    insns[entry.insn_start..entry.insn_end]
-        .windows(3)
-        .any(|w| match w {
-            [a, b, eq] if eq.opcode.byte == 0x14 => {
-                is_address(a) && is_patched(b) || is_patched(a) && is_address(b)
-            }
-            _ => false,
-        })
+    let patched = [0x73, 0x7f];
+    is(at, &[0x30])
+        && (is(at + 1, &patched) && is(at + 2, &[0x14])
+            || at > 0 && is(at - 1, &patched) && is(at + 1, &[0x14]))
 }
 
 /// Evaluate the dispatcher of a runtime from PC 0.
@@ -1301,34 +1432,20 @@ impl Behavior {
 }
 
 /// How often each block was entered in each state.
+///
+/// Only a hash of each state is kept, since a state can hold a kilobyte of memory and a walk can
+/// enter thousands. If two of them ever had the same hash, one path would not be followed.
 #[derive(Default)]
-struct Visits {
-    seen: HashMap<(usize, Machine), u8>,
-    /// The memories in `seen`, which states share until one of them writes. They stay allocated as
-    /// long as `seen` holds them, so an address names one memory.
-    memories: HashSet<*const Contents>,
-    remembered_bytes: usize,
-}
+struct Visits(HashMap<u64, u8>);
 
 impl Visits {
-    /// Count this visit and return the number so far. A state that is not remembered is always new.
+    /// Count this visit and return the number so far.
     fn count(&mut self, pc: usize, machine: &Machine) -> u8 {
-        let key = (pc, machine.clone());
-        if let Some(seen) = self.seen.get_mut(&key) {
-            *seen = seen.saturating_add(1);
-            return *seen;
-        }
-        let memory = Rc::as_ptr(&machine.memory.contents);
-        if !self.memories.contains(&memory) {
-            let bytes = machine.memory.contents.bytes.len();
-            if self.remembered_bytes + bytes > MAX_REMEMBERED_BYTES {
-                return 1;
-            }
-            self.remembered_bytes += bytes;
-            self.memories.insert(memory);
-        }
-        self.seen.insert(key, 1);
-        1
+        let mut hasher = DefaultHasher::new();
+        (pc, machine).hash(&mut hasher);
+        let seen = self.0.entry(hasher.finish()).or_default();
+        *seen = seen.saturating_add(1);
+        *seen
     }
 }
 
@@ -1393,15 +1510,19 @@ impl Walker<'_> {
                 if *spent > limit {
                     return;
                 }
-                step = execute(self.code, &mut path.machine, &self.insns[path.insn]);
+                let insn = &self.insns[path.insn];
+                path.machine.note_effects(self.insns, block, path.insn);
+                step = execute(self.code, &mut path.machine, insn);
                 path.insn += 1;
                 if let Some(Value::Condition(condition)) = path.machine.peek(0) {
                     self.candidates.extend(condition.predicate.selector());
                 }
             }
             if let Step::Fork(_, _, bound) = &step {
-                // Each fork is a path to store and resume, so it spends the same budget.
-                *spent = spent.saturating_add(*bound as usize);
+                // Each fork is a path to store and resume, so it spends the same budget. It has a stack
+                // of its own, but shares the memory.
+                let size = 1 + path.machine.stack.len() / 16;
+                *spent = spent.saturating_add(*bound as usize * size);
             }
             self.follow(path, step, block.end_pc);
         }
@@ -1485,11 +1606,14 @@ impl Walker<'_> {
                     value_rejected: path.machine.value_rejected,
                     from_table: false,
                     in_source: true,
+                    before: path.machine.effects,
                 });
             }
             let mut next = vec![(block.end_pc, path.machine.value_rejected)];
-            for insn in &self.insns[block.insn_start..block.insn_end] {
+            for at in block.insn_start..block.insn_end {
+                let insn = &self.insns[at];
                 *budget = budget.checked_sub(1)?;
+                path.machine.note_effects(self.insns, block, at);
                 let step = execute(self.code, &mut path.machine, insn);
                 path.machine.assume(call, insn);
                 let (target, condition) = match step {
@@ -1635,6 +1759,7 @@ impl Walker<'_> {
                     value_rejected: machine.value_rejected,
                     from_table: true,
                     in_source: history.late,
+                    before: machine.effects,
                 };
                 self.record(selector, entry);
                 return;
@@ -1726,6 +1851,7 @@ impl Walker<'_> {
                         value_rejected: machine.value_rejected,
                         from_table: false,
                         in_source: history.late,
+                        before: machine.effects,
                     };
                     self.record(selector, entry);
                 }
@@ -1757,11 +1883,13 @@ impl Walker<'_> {
             .entries
             .entry(selector)
             .and_modify(|entry| {
+                let before = entry.before.or(found.before);
                 if found.from_table && !entry.from_table {
                     *entry = found;
                 } else if entry.from_table == found.from_table {
                     entry.value_rejected &= found.value_rejected;
                 }
+                entry.before = before;
             })
             .or_insert(found);
     }
@@ -1795,6 +1923,12 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
             m.push(word.map_or(Value::Unknown, Value::constant));
         }
         0x34 => m.push(Value::call_value()),
+        // Solar and code written by hand use it as a zero that costs less than `PUSH1 0`.
+        0x3d => m.push(if m.may_have_return_data {
+            Value::Unknown
+        } else {
+            Value::ZERO
+        }),
         0x35 => {
             let offset = m.pop();
             m.push(if offset.as_word() == Some(Word::ZERO) {
@@ -1854,6 +1988,7 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
             for _ in 0..insn.opcode.outputs {
                 m.push(Value::Unknown);
             }
+            m.may_have_return_data |= matches!(op, 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa);
             // Storage writes, logs, creates, and calls (which also write their output).
             if matches!(op, 0x55 | 0x5d | 0xa0..=0xa4 | 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa) {
                 m.memory.clobber();
@@ -1906,31 +2041,15 @@ mod tests {
     }
 
     #[test]
-    fn states_share_the_memory_they_did_not_change() {
+    fn a_visit_is_known_by_its_block_and_state() {
         let mut visits = Visits::default();
-        let machine = state(256, 1);
-        for pc in 0..100 {
-            assert_eq!(visits.count(pc, &machine), 1);
-            assert_eq!(visits.count(pc, &machine.clone()), 2);
+        for pc in 0..2 {
+            for byte in 1..3 {
+                assert_eq!(visits.count(pc, &state(256, byte)), 1);
+                assert_eq!(visits.count(pc, &state(256, byte)), 2);
+            }
+            assert_eq!(visits.count(pc, &state(128, 1)), 1);
+            assert_eq!(visits.count(pc, &Machine::at_call_start()), 1);
         }
-        assert_eq!(visits.remembered_bytes, 256);
-        assert_eq!(visits.count(0, &state(256, 2)), 1);
-        assert_eq!(visits.remembered_bytes, 512);
-    }
-
-    #[test]
-    fn remembered_memory_is_bounded() {
-        let mut visits = Visits::default();
-        let room = MAX_REMEMBERED_BYTES / MAX_MEMORY_BYTES;
-        for pc in 0..room + 10 {
-            assert_eq!(visits.count(pc, &state(MAX_MEMORY_BYTES, 1)), 1);
-        }
-        assert_eq!(visits.remembered_bytes, MAX_REMEMBERED_BYTES);
-        assert_eq!(visits.seen.len(), room);
-        // Known states are still recognized, and so are states that need no more memory.
-        assert_eq!(visits.count(0, &state(MAX_MEMORY_BYTES, 1)), 2);
-        let empty = Machine::at_call_start();
-        assert_eq!(visits.count(0, &empty), 1);
-        assert_eq!(visits.count(0, &empty), 2);
     }
 }

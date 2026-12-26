@@ -275,6 +275,24 @@ fn comparisons_with_anything_but_the_selector_are_not_functions() {
     assert_eq!(zero.into_keys().collect::<Vec<_>>(), ["0x00000000"]);
 }
 
+/// `x - 0` is `x`, but `0 - x` is not.
+#[test]
+fn only_a_zero_that_is_subtracted_leaves_the_selector() {
+    let selector: &[u8] = &[0x5f, 0x35, 0x60, 0xe0, 0x1c];
+    let push_eq: &[u8] = &[0x63, 0xaa, 0xbb, 0xcc, 0xdd, 0x14];
+    // Stack before `SUB`, from the top: selector, 0.
+    let unchanged = guarded_body(&[&[0x5f], selector, &[0x03]].concat(), push_eq);
+    let found: Vec<_> = recovered(&unchanged).into_keys().collect();
+    assert_eq!(found, ["0xaabbccdd"]);
+    // From the top: 0, selector.
+    let negated = guarded_body(&[selector, &[0x5f, 0x03]].concat(), push_eq);
+    assert!(recovered(&negated).is_empty());
+    // `0 - x` is zero for the same selector as `x`.
+    let zero = guarded_body(&[selector, &[0x5f, 0x03]].concat(), &[0x15]);
+    let found: Vec<_> = recovered(&zero).into_keys().collect();
+    assert_eq!(found, ["0x00000000"]);
+}
+
 /// `PUSH4 sel; calldataload(0) >> 224; EQ`: the shift amount sits between the selector and `EQ`.
 #[test]
 fn the_shift_amount_is_not_the_selector() {
@@ -418,6 +436,10 @@ fn only_a_branch_on_the_call_value_itself_is_a_nonpayable_guard() {
         // if (msg.sender == msg.value) throw, and an unrelated check after reading msg.value
         &[0x33, 0x34, 0x14, 0x60, 0x0e, 0x57],
         &[0x34, 0x33, 0x60, 0x0e, 0x57],
+        // if (msg.value != 0 && caller) throw: passing it does not mean that there is no value
+        &[0x34, 0x33, 0x16, 0x60, 0x0e, 0x57],
+        // require(msg.value == 0 || caller): neither does this
+        &[0x34, 0x15, 0x33, 0x17, 0x15, 0x60, 0x0e, 0x57],
     ] {
         assert!(!rejects_value(payable), "{payable:02x?}");
     }
@@ -499,8 +521,8 @@ fn measuring_a_revert_string_is_not_a_fallback() {
     assert!(dispatch(&code([0x5f, 0x5f, 0xf3])).has_fallback_or_receive);
 }
 
-/// solc's via-IR pipeline moves variables to memory, so a dispatcher can carry a lot of it. What the walk
-/// may remember is limited, but that must not cost functions, whether or not each block writes.
+/// solc's via-IR pipeline moves variables to memory, so a dispatcher can carry a lot of it. That
+/// must not cost functions, whether or not each block writes.
 #[test]
 fn a_dispatcher_with_much_memory_keeps_its_functions() {
     const FUNCTIONS: u32 = 800;
@@ -533,4 +555,44 @@ fn a_dispatcher_with_much_memory_keeps_its_functions() {
         code.extend([0x5f, 0x5f, 0xfd, 0x5b, 0x00]);
         assert_eq!(recovered(&code).len(), FUNCTIONS as usize, "{writes}");
     }
+}
+
+/// Paths that meet in the same state are followed once, however many states came before. If they
+/// were not, the twelve branches here would use up the walk before it gets to the last function.
+#[test]
+fn paths_that_meet_are_followed_once_after_any_number_of_states() {
+    let mut code = Vec::new();
+    for word in 0..32u16 {
+        // PUSH0, NOT, PUSH2 32 * word, MSTORE
+        code.extend([0x5f, 0x19, 0x61]);
+        code.extend((32 * word).to_be_bytes());
+        code.push(0x52);
+    }
+    let skip_if = |code: &mut Vec<u8>, condition: &[u8]| {
+        // condition, PUSH2 end, JUMPI, end: JUMPDEST
+        code.extend(condition);
+        let end = code.len() as u16 + 4;
+        code.push(0x61);
+        code.extend(end.to_be_bytes());
+        code.extend([0x57, 0x5b]);
+    };
+    for i in 0..600u16 {
+        // PUSH2 i, PUSH0, MSTORE; then PUSH0, which never jumps
+        code.push(0x61);
+        code.extend(i.to_be_bytes());
+        code.extend([0x5f, 0x52]);
+        skip_if(&mut code, &[0x5f]);
+    }
+    for _ in 0..12 {
+        skip_if(&mut code, &[0x33]);
+    }
+    // PUSH0, CALLDATALOAD, PUSH1 0xe0, SHR, PUSH4 selector, EQ, PUSH2 body, JUMPI
+    code.extend([0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x63]);
+    code.extend(0x1234_5678u32.to_be_bytes());
+    code.extend([0x14, 0x61]);
+    let body = code.len() as u16 + 2 + 1 + 3;
+    code.extend(body.to_be_bytes());
+    // PUSH0, PUSH0, REVERT, JUMPDEST, STOP
+    code.extend([0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00]);
+    assert_eq!(recovered(&code).len(), 1);
 }

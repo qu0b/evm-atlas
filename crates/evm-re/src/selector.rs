@@ -8,7 +8,7 @@ mod dispatcher;
 mod events;
 pub(crate) mod word;
 
-use dispatcher::{Dispatcher, Entry};
+use dispatcher::{Body, Dispatcher, Entry, Unfollowed};
 
 /// CFA states explored per function whose paths could not all be followed. These functions share the
 /// budget of the contract evenly, so the work stays bounded however many there are.
@@ -137,31 +137,41 @@ fn describe_functions(
         .collect();
 
     let mut limits = dispatcher::Limits::default();
-    let bodies: Vec<(bool, Option<Explored>)> = (dispatcher.entries.values())
+    let guards: Vec<bool> = (dispatcher.entries.values())
         .map(|entry| {
-            let has_nonpayable_guard = entry.value_rejected
+            entry.value_rejected
                 || !entry.from_table
                     && (cfa.callvalue_guarded_blocks.contains(&entry.pc)
-                        || dispatcher::rejects_value(code, insns, cfg, entry.pc, &mut limits));
-            let body = dispatcher::follow_all_paths(insns, cfg, entry.pc, &mut limits);
-            let explored = body.map(|body| Explored {
-                effects: (body.blocks.iter().filter_map(|pc| cfg.blocks.get(pc)))
-                    .map(|blk| {
-                        let mut calls = body.builtin_calls.range(blk.start_pc..blk.end_pc);
-                        match calls.next() {
-                            Some(_) => effects_of(blk, &body.builtin_calls),
-                            None => effects[&blk.start_pc],
-                        }
-                    })
-                    .fold(Effects::default(), Effects::or),
-                blocks: body.blocks.len(),
-                has_unresolved_jumps: false,
-            });
-            (has_nonpayable_guard, explored)
+                        || dispatcher::rejects_value(code, insns, cfg, entry.pc, &mut limits))
         })
         .collect();
 
-    let unfinished = bodies.iter().filter(|(_, body)| body.is_none()).count();
+    let explored = |body: Body| Explored {
+        effects: (body.blocks.iter().filter_map(|pc| cfg.blocks.get(pc)))
+            .map(|blk| {
+                let mut calls = body.builtin_calls.range(blk.start_pc..blk.end_pc);
+                match calls.next() {
+                    Some(_) => effects_of(blk, &body.builtin_calls),
+                    None => effects[&blk.start_pc],
+                }
+            })
+            .fold(Effects::default(), Effects::or),
+        blocks: body.blocks.len(),
+        has_unresolved_jumps: false,
+    };
+    let mut bodies: Vec<Result<Explored, Unfollowed>> = (0..dispatcher.entries.len())
+        .map(|_| Err(Unfollowed::OutOfWork))
+        .collect();
+    for max_work in dispatcher::BODY_WORK_LIMITS {
+        for (entry, body) in dispatcher.entries.values().zip(&mut bodies) {
+            if matches!(body, Err(Unfollowed::OutOfWork)) {
+                *body = dispatcher::follow_all_paths(insns, cfg, entry.pc, max_work, &mut limits)
+                    .map(explored);
+            }
+        }
+    }
+
+    let unfinished = bodies.iter().filter(|body| body.is_err()).count();
     let behind = if unfinished > 0 {
         effects_behind(insns, cfg, &effects)
     } else {
@@ -169,15 +179,20 @@ fn describe_functions(
     };
     let max_states = (MAX_CONTRACT_STATES / unfinished.max(1)).min(MAX_FUNCTION_STATES);
 
-    (dispatcher.entries.iter().zip(bodies))
-        .map(|((selector, entry), (has_nonpayable_guard, body))| {
-            let body = body.unwrap_or_else(|| explore(insns, cfg, entry, max_states, &behind));
+    (dispatcher.entries.iter().zip(guards).zip(bodies))
+        .map(|(((selector, entry), has_nonpayable_guard), body)| {
+            let body = body.unwrap_or_else(|unfollowed| {
+                let mut body = explore(insns, cfg, entry, max_states, &behind);
+                body.effects.writes |= unfollowed == Unfollowed::StoredJump;
+                body
+            });
+            let effects = body.effects.or(entry.before);
             // A library cannot declare `payable`, so solc emits no call-value check for it.
             let mutability = if !has_nonpayable_guard && !library {
                 Mutability::Payable
-            } else if body.effects.writes {
+            } else if effects.writes {
                 Mutability::Nonpayable
-            } else if body.effects.reads {
+            } else if effects.reads {
                 Mutability::View
             } else {
                 Mutability::Pure
@@ -195,7 +210,7 @@ fn describe_functions(
 }
 
 /// What some code does with chain state. Reading an immutable counts, because it requires `view`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 struct Effects {
     writes: bool,
     reads: bool,
@@ -248,7 +263,7 @@ fn explore(
 ///
 /// A computed jump can only land where some code pointed it. Compilers write a return address in the
 /// caller, as a literal as wide as code addresses are, in the low bytes of a solc function pointer,
-/// or as `n + PC` in Vyper before 0.3. A pointer that was read from storage is not found.
+/// or as `n + PC` in Vyper before 0.3. The caller has to handle a pointer that was read from storage.
 fn effects_behind(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
