@@ -20,7 +20,7 @@ fn evaluate(ctx: &Context<'_>) -> Evaluation {
     if has_admin {
         ev.slots_to_probe.push(format!("0x{EIP1967_ADMIN_SLOT}"));
     }
-    if ctx.has_delegatecall() && has_impl {
+    if ctx.forwards_to_slot(EIP1967_IMPL_SLOT) {
         ev.kind = Some(ProxyKind::Eip1967TransparentOrUups);
     }
     ev
@@ -29,16 +29,13 @@ fn evaluate(ctx: &Context<'_>) -> Evaluation {
 #[cfg(test)]
 mod tests {
     use crate::disasm::disassemble;
+    use crate::proxy::idioms::forwarder;
+    use crate::proxy::slots::EIP1967_IMPL_SLOT;
     use crate::proxy::detect_proxy;
 
     #[test]
     fn matches_impl_slot_with_delegatecall() {
-        let raw = hex::decode(concat!(
-            "7f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc",
-            "54",
-            "6000f4"
-        ))
-        .unwrap();
+        let raw = forwarder(&format!("7f{EIP1967_IMPL_SLOT}54"));
         let info = detect_proxy(&raw, &disassemble(&raw));
         assert_eq!(info.kind, crate::proxy::ProxyKind::Eip1967TransparentOrUups);
         assert!(info

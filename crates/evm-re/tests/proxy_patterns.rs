@@ -62,6 +62,19 @@ fn delegatecall_args() -> Vec<u8> {
     raw
 }
 
+/// `CALLDATACOPY(0, 0, CALLDATASIZE)`, without which `delegatecall_args` passes on zeroed memory.
+fn copy_calldata() -> [u8; 4] {
+    [0x36, 0x5f, 0x5f, 0x37]
+}
+
+/// Forward the call to the address on top of the stack.
+fn forward_to_top() -> Vec<u8> {
+    let mut raw = copy_calldata().to_vec();
+    raw.extend(delegatecall_args());
+    raw.extend([0x84, 0x5a, 0xf4, 0x00]); // DUP5 (target), GAS, DELEGATECALL, STOP
+    raw
+}
+
 /// `Mask160(SLOAD(slot))` target expression.
 fn masked_sload_target(slot_hex: &str) -> Vec<u8> {
     let mut raw = Vec::new();
@@ -74,7 +87,8 @@ fn masked_sload_target(slot_hex: &str) -> Vec<u8> {
 
 /// DELEGATECALL target sequence: `Mask160(SLOAD(slot))` used as the implementation.
 fn storage_backed_delegatecall(slot_hex: &str) -> Vec<u8> {
-    let mut raw = delegatecall_args();
+    let mut raw = copy_calldata().to_vec();
+    raw.extend(delegatecall_args());
     raw.extend(masked_sload_target(slot_hex));
     raw.push(0x5a); // GAS
     raw.push(0xf4); // DELEGATECALL
@@ -208,9 +222,7 @@ fn eip1967_implementation_and_admin_slots() {
     let mut raw = Vec::new();
     raw.extend(push32(&slot_word(EIP1967_ADMIN_SLOT)));
     raw.push(0x50);
-    raw.extend(push32(&slot_word(EIP1967_IMPL_SLOT)));
-    raw.push(0x50);
-    raw.push(0xf4);
+    raw.extend(storage_backed_delegatecall(EIP1967_IMPL_SLOT));
     let info = analyze(&raw);
     assert_eq!(info.kind, ProxyKind::Eip1967TransparentOrUups);
     assert!(info.has_delegatecall);
@@ -295,7 +307,7 @@ fn large_custom_storage_backed_proxy_detected_symbolically() {
     let info = analyze(&raw);
     assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
     assert!(info.has_delegatecall);
-    assert!(info.slots_to_probe.is_empty());
+    assert_eq!(info.slots_to_probe, vec![format!("0x{custom_slot}")]);
 }
 
 #[test]
@@ -327,9 +339,16 @@ fn large_custom_packed_slot_extractions_are_detected() {
     and_target.extend(push32(&packed_mask));
     and_target.push(0x16); // AND
 
-    for target in [shift_target, div_target, and_target] {
+    // DIV takes the address from the high bits, where a probe of the slot would misread it.
+    let probe = vec![format!("0x{custom_slot}")];
+    for (target, slots) in [
+        (shift_target, probe.clone()),
+        (div_target, Vec::new()),
+        (and_target, probe),
+    ] {
         let mut raw = Vec::new();
         pad_past(&mut raw, 2500);
+        raw.extend(copy_calldata());
         raw.extend(delegatecall_args());
         raw.extend(target);
         raw.push(0x5a); // GAS
@@ -338,7 +357,7 @@ fn large_custom_packed_slot_extractions_are_detected() {
         assert!(raw.len() > 2048);
         let info = analyze(&raw);
         assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
-        assert!(info.slots_to_probe.is_empty());
+        assert_eq!(info.slots_to_probe, slots);
     }
 }
 
@@ -347,17 +366,19 @@ fn symbolic_swap_reorders_storage_target_before_delegatecall() {
     let custom_slot = "44".repeat(32);
     let mut raw = Vec::new();
     pad_past(&mut raw, 2500);
+    raw.extend(copy_calldata());
     raw.extend(masked_sload_target(&custom_slot)); // [target]
-    raw.extend(push1(0x00)); // retSize
     raw.extend(push1(0x00)); // retOffset
     raw.push(0x36); // argsSize
     raw.extend(push1(0x00)); // argsOffset
+    raw.extend(push1(0x00)); // retSize, swapped to the bottom
     raw.push(0x93); // SWAP4 -> target on top
     raw.push(0x5a); // GAS
     raw.push(0xf4); // DELEGATECALL
     raw.push(0x00);
     let info = analyze(&raw);
     assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
+    assert_eq!(info.slots_to_probe, vec![format!("0x{custom_slot}")]);
 }
 
 #[test]
@@ -384,6 +405,7 @@ fn symbolic_clz_and_modular_op_arities_preserve_delegatecall_target() {
     // CLZ is unary; mis-popping it as binary drops the target below it.
     let mut clz = Vec::new();
     pad_past(&mut clz, 2500);
+    clz.extend(copy_calldata());
     clz.extend(delegatecall_args());
     clz.extend(masked_sload_target(&custom_slot));
     clz.push(0x5f); // PUSH0
@@ -400,6 +422,7 @@ fn symbolic_clz_and_modular_op_arities_preserve_delegatecall_target() {
     for op in [0x08u8, 0x09u8] {
         let mut raw = Vec::new();
         pad_past(&mut raw, 2500);
+        raw.extend(copy_calldata());
         raw.extend(delegatecall_args());
         raw.extend(masked_sload_target(&custom_slot));
         raw.push(0x5f);
@@ -440,17 +463,13 @@ fn diamond_proxy_with_loupe_selector() {
     let info = analyze(&raw);
     assert_eq!(info.kind, ProxyKind::Eip2535Diamond);
     assert!(info.has_delegatecall);
-    assert!(info.slots_to_probe.is_empty());
+    assert_eq!(info.slots_to_probe, vec![format!("0x{}", "99".repeat(32))]);
 }
 
 #[test]
 fn diamond_proxy_with_selector_table_lookup_over_2048_bytes() {
     let mut raw = Vec::new();
     pad_past(&mut raw, 2049);
-    raw.extend(push1(0x00)); // retSize
-    raw.extend(push1(0x00)); // retOffset
-    raw.push(0x36); // argsSize
-    raw.extend(push1(0x00)); // argsOffset
     raw.extend(push1(0x00));
     raw.push(0x35); // CALLDATALOAD(0)
     raw.extend(push1(0xe0));
@@ -460,9 +479,7 @@ fn diamond_proxy_with_selector_table_lookup_over_2048_bytes() {
     raw.push(0x54); // SLOAD
     raw.extend(push20(&MASK160));
     raw.push(0x16); // AND
-    raw.push(0x5a); // GAS
-    raw.push(0xf4); // DELEGATECALL
-    raw.push(0x00);
+    raw.extend(forward_to_top());
     let info = analyze(&raw);
     assert!(raw.len() > 2048);
     assert_eq!(info.kind, ProxyKind::Eip2535Diamond);
@@ -475,10 +492,6 @@ fn diamond_proxy_with_solidity_mapping_selector_table() {
     // SLOAD(keccak256(0, 0x40)) & Mask160 -> DELEGATECALL.
     let mut raw = Vec::new();
     pad_past(&mut raw, 2049);
-    raw.extend(push1(0x00)); // retSize
-    raw.extend(push1(0x00)); // retOffset
-    raw.push(0x36); // argsSize
-    raw.extend(push1(0x00)); // argsOffset
     raw.extend(push1(0x00));
     raw.push(0x35); // CALLDATALOAD(0)
     raw.extend(push1(0xe0));
@@ -494,9 +507,7 @@ fn diamond_proxy_with_solidity_mapping_selector_table() {
     raw.push(0x54); // SLOAD
     raw.extend(push20(&MASK160));
     raw.push(0x16); // AND
-    raw.push(0x5a); // GAS
-    raw.push(0xf4); // DELEGATECALL
-    raw.push(0x00);
+    raw.extend(forward_to_top());
     let info = analyze(&raw);
     assert!(raw.len() > 2048);
     assert_eq!(info.kind, ProxyKind::Eip2535Diamond);
@@ -525,7 +536,10 @@ fn generic_delegatecall_forwarder_using_copy_window() {
     let info = analyze(&raw);
     assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
     assert!(info.has_delegatecall);
-    assert!(info.static_target.is_none());
+    assert_eq!(
+        info.static_target.as_deref(),
+        Some("0x2222222222222222222222222222222222222222")
+    );
 }
 
 #[test]
@@ -536,6 +550,7 @@ fn large_forwarder_detected_without_length_heuristic() {
     raw.extend(push1(0x00));
     raw.extend(push1(0x00));
     raw.push(0x37); // CALLDATACOPY
+    raw.extend(delegatecall_args());
     raw.extend(push20(&[0x33; 20]));
     raw.push(0x5a);
     raw.push(0xf4); // DELEGATECALL
@@ -563,7 +578,7 @@ fn all_known_slots_probed_in_canonical_order() {
         raw.extend(push32(&slot_word(slot)));
         raw.push(0x50);
     }
-    raw.push(0xf4);
+    raw.extend(storage_backed_delegatecall(EIP1967_IMPL_SLOT));
     let info = analyze(&raw);
     assert_eq!(info.kind, ProxyKind::Eip1967TransparentOrUups);
     assert_eq!(
