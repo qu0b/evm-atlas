@@ -218,8 +218,10 @@ struct Evidence {
     is_member: bool,
     /// If it is not, the code halts as solc does for a number that is no member of an enum.
     is_enum: bool,
-    /// If it is not, the code reverts without data, as a decoder does, or it is not known what happens.
+    /// If it is not, the code reverts without data, as a decoder does.
     is_rejected: bool,
+    /// It is not known what the code does if it is not.
+    is_open: bool,
     /// Used as an amount, which an enum is not.
     is_number: bool,
     /// Compared with a power of two, which is how Vyper checked values before 0.3.4.
@@ -266,6 +268,7 @@ impl Evidence {
         out.is_member |= other.is_member;
         out.is_enum |= other.is_enum;
         out.is_rejected |= other.is_rejected;
+        out.is_open |= other.is_open;
         out.is_number |= other.is_number;
         out.used |= other.used;
         out.is_offset |= other.is_offset;
@@ -303,13 +306,15 @@ impl Evidence {
             (Some(checked), _) if compiler.checks => Some(checked),
             // An offset to data that is never read.
             _ if self.is_bounded && compiler.is_solc => None,
-            // The ABI has no enums, but `uint8`. The source can also convert a `uint256` to an enum.
+            // An enum, which the ABI calls `uint8`. The source can also convert a `uint256` to one, which no
+            // decoder rejects.
             _ if self.is_enum && compiler.is_solc && (self.is_rejected || !compiler.checks) => {
                 (self.is_rejected || !self.is_number).then_some(Cleanup::Uint(8))
             }
             // A cleanup without a check is a conversion in the source.
             _ if compiler.checks => {
-                let is_number = self.is_number || compiler.is_solc && !self.is_rejected;
+                let is_number =
+                    self.is_number || compiler.is_solc && !self.is_rejected && !self.is_open;
                 (!self.is_member || is_number).then_some(Cleanup::Uint(256))
             }
             _ if self.used => Some(Cleanup::Uint(256)),
@@ -344,6 +349,8 @@ struct Calldata {
     /// The contract used up its steps before this function had its share. With a full share, a function
     /// gets past its decoder.
     is_cut_off: bool,
+    /// The function used up its steps, so what was not read may be read.
+    is_unfinished: bool,
     words: Vec<Loaded>,
     /// Size of the parameters that the code asks for.
     size: Option<i64>,
@@ -436,7 +443,7 @@ impl Calldata {
             Value::Raw(word) => self.evidence(word).used = true,
             Value::Cleaned(word, Cleanup::Bool) => self.evidence(word).clean(Cleanup::Bool),
             // Not a condition, so it is not known what depends on it.
-            Value::Member(word, _) => self.evidence(word).is_rejected = true,
+            Value::Member(word, _) => self.evidence(word).is_open = true,
             _ => {}
         }
     }
@@ -1029,7 +1036,10 @@ impl Calldata {
         let is_unread = |at: usize| words.get(at).is_some_and(Vec::is_empty);
         let has_all_bits = |at: usize| {
             let is_alone = !is_unread(at + 1) && (at == 0 || !is_unread(at - 1));
-            is_unread(at) && compiler.checks && (is_alone || !compiler.is_solc)
+            is_unread(at)
+                && !self.is_unfinished
+                && compiler.checks
+                && (is_alone || !compiler.is_solc)
         };
         (words.iter().enumerate())
             .map(|(at, words)| match has_all_bits(at) {
@@ -1190,6 +1200,41 @@ impl Machine {
     }
 }
 
+/// The paths that are left to follow. Those that lead to code that has not run go first. The exits of one loop would
+/// otherwise use up the visits of the next loop, all at its start, and nothing behind it would run.
+#[derive(Default)]
+struct Pending {
+    fresh: VecDeque<(Visit, Machine)>,
+    others: VecDeque<Machine>,
+}
+
+/// A block and the return addresses that it was reached with.
+type Visit = (usize, u64);
+
+impl Pending {
+    fn len(&self) -> usize {
+        self.fresh.len() + self.others.len()
+    }
+
+    fn push(&mut self, visit: Visit, machine: Machine, visits: &HashMap<Visit, usize>) {
+        if visits.contains_key(&visit) {
+            self.others.push_back(machine);
+        } else {
+            self.fresh.push_back((visit, machine));
+        }
+    }
+
+    fn pop(&mut self, visits: &HashMap<Visit, usize>) -> Option<Machine> {
+        while let Some((visit, machine)) = self.fresh.pop_front() {
+            if !visits.contains_key(&visit) {
+                return Some(machine);
+            }
+            self.others.push_back(machine);
+        }
+        self.others.pop_front()
+    }
+}
+
 struct Runner<'a> {
     code: &'a [u8],
     targets: Vec<bool>,
@@ -1218,8 +1263,9 @@ impl<'a> Runner<'a> {
         let mut head = [0; 32];
         head[..4].copy_from_slice(&selector);
         let mut calldata = Calldata::default();
-        let mut visits: HashMap<(usize, u64), usize> = HashMap::new();
-        let mut pending = VecDeque::from([Machine {
+        let mut visits: HashMap<Visit, usize> = HashMap::new();
+        let mut pending = Pending::default();
+        pending.others.push_back(Machine {
             pc: 0,
             stack: Vec::new(),
             memory: BTreeMap::new(),
@@ -1227,12 +1273,12 @@ impl<'a> Runner<'a> {
             region: 0,
             is_written: false,
             decided_by: None,
-        }]);
+        });
         let mut is_complete = true;
         let mut steps = MAX_FUNCTION_STEPS.min(self.steps);
         self.steps -= steps;
         let is_full = steps == MAX_FUNCTION_STEPS;
-        while let Some(mut machine) = pending.pop_front() {
+        while let Some(mut machine) = pending.pop(&visits) {
             while steps > 0 && machine.stack.len() <= MAX_STACK {
                 steps -= 1;
                 if self.targets.get(machine.pc) == Some(&true) {
@@ -1243,7 +1289,7 @@ impl<'a> Runner<'a> {
                     if *count > MAX_VISITS {
                         // What this path would have shown.
                         if let Some((word, _)) = machine.decided_by {
-                            calldata.evidence(word).is_rejected = true;
+                            calldata.evidence(word).is_open = true;
                         }
                         break;
                     }
@@ -1261,18 +1307,19 @@ impl<'a> Runner<'a> {
                     steps = steps.saturating_sub(size / ITEMS_PER_STEP);
                     let mut other = machine.clone();
                     other.pc = pc;
-                    pending.push_back(other);
+                    pending.push((pc, other.context(&self.targets)), other, &visits);
                 }
             }
         }
         if steps == 0 || !is_complete {
             for word in &mut calldata.words {
-                word.evidence.is_rejected = true;
+                word.evidence.is_open = true;
             }
         }
         self.steps += steps;
         calldata.use_stored_elements();
         calldata.is_cut_off = steps == 0 && !is_full;
+        calldata.is_unfinished = steps == 0;
         calldata
     }
 
