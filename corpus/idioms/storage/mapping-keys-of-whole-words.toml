@@ -1,0 +1,48 @@
+# A `bytes` key made of whole words, such as `abi.encode(a, b)`, looks like a hash that is computed by hand.
+id = "mapping-keys-of-whole-words"
+license = "MIT"
+compilers = ["solc legacy", "solc via-ir"]
+
+mechanism = """
+A `string` or `bytes` key is hashed as it is, with the slot behind it. If its length is 64, 96, 128, ...
+bytes, only whole words are hashed:
+
+    byPair[abi.encode(a, b)] = x      keccak256(a . b . slot)
+
+A key of 32 bytes gives the same two words as a `uint256` key, and every other length ends with a word at an
+unaligned address. So a rule for value keys and one for unaligned keys leave out exactly these lengths.
+"""
+
+rule = """
+The hash input ends with a word stored at `p`, and the hashed region ends at `p + 32`. If that word is a
+constant and the hash is used as a storage address, it is the slot of a mapping, whatever the length.
+"""
+
+counterexamples = [
+  "`sstore(keccak256(abi.encode(a, b, uint256(3))), x)` hashes the same bytes, and nothing in the code tells whether 3 is a declared slot. A rule that leaves out three and more words avoids this at the price of the real mappings.",
+  "With a constant in another place, `keccak256(abi.encode(uint256(3), a, b))`, the last word is a key.",
+  "`keccak256(abi.encode(typeHash, a, 3))` in a permit is not used as a storage address.",
+]
+
+# The slots are those in solc's storage layout. 0.5.17 to 0.8.34 behave alike, with and without optimizer.
+# No mapping that is missed on 2,602 verified dev contracts has such a key: general, but rare.
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+mappings = [1, 2]
+values = [0]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0 <0.9.0;
+contract Pairs {
+    uint256 total;
+    mapping(bytes => uint256) byPair;
+    mapping(string => uint256) named;
+    function setPair(uint256 a, uint256 b, uint256 x) external { byPair[abi.encode(a, b)] = x; total += x; }
+    function setNamed(uint256 x) external {
+        named["a name with exactly sixty-four bytes, which are two whole words."] = x;
+    }
+}
+"""
+runtime_legacy = "0x608060405234801561000f575f5ffd5b5060043610610034575f3560e01c806364290ee714610038578063c73156e31461004d575b5f5ffd5b61004b610046366004610131565b610060565b005b61004b61005b366004610148565b6100cc565b8060026040516100b9907f61206e616d6520776974682065786163746c792073697874792d666f7572206281527f797465732c207768696368206172652074776f2077686f6c6520776f7264732e602082015260400190565b9081526040519081900360200190205550565b80600184846040516020016100eb929190918252602082015260400190565b60408051601f198184030181529082905261010591610171565b908152602001604051809103902081905550805f5f8282546101279190610187565b9091555050505050565b5f60208284031215610141575f5ffd5b5035919050565b5f5f5f6060848603121561015a575f5ffd5b505081359360208301359350604090920135919050565b5f82518060208501845e5f920191825250919050565b808201808211156101a657634e487b7160e01b5f52601160045260245ffd5b9291505056"
+runtime_via_ir = "0x6080806040526004361015610012575f80fd5b5f3560e01c90816364290ee7146100d4575063c73156e314610032575f80fd5b346100d05760603660031901126100d05760443560405160208101906004358252602435604082015260408152606081019080821067ffffffffffffffff8311176100bc57606084938360405282518091855e820191600182840152603f19920301019020555f549081018091116100a8575f55005b634e487b7160e01b5f52601160045260245ffd5b634e487b7160e01b5f52604160045260245ffd5b5f80fd5b346100d05760203660031901126100d0577f61206e616d6520776974682065786163746c792073697874792d666f7572206281527f797465732c207768696368206172652074776f2077686f6c6520776f7264732e602082015260026040909101526004357f59e93a78bd4471cfc5c8d0885c7997212cbba82c8d8691388761c27c3b75c85f5500"

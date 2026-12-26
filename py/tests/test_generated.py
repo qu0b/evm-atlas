@@ -205,6 +205,33 @@ def test_solc_moves_variables_only_with_these_settings(settings, expected):
     assert generated._moves_variables(settings) is expected
 
 
+def test_only_rare_contracts_that_solc_can_compile_are_crowded(tmp_path, monkeypatch):
+    output = {"errors": [{"severity": "error", "message": "stop here"}]}
+    compiler = load_compiler(write_solc(tmp_path / "solc", output))
+    drawn = []
+
+    class Recorder(generated._Generator):
+        def __init__(self, *args, **options):
+            if "depth" not in options:
+                drawn.append(options["crowded"])
+            super().__init__(*args, **options)
+
+    monkeypatch.setattr(generated, "_Generator", Recorder)
+    for name in ("random_settings", "rare_settings"):
+        settings = {"optimizer": {"enabled": True}, "viaIR": True}
+        monkeypatch.setattr(generated, name, lambda *_, settings=settings: settings)
+    for rare in (False, True):
+        drawn.clear()
+        for seed in range(12):
+            generated.generate_contract(compiler, random.Random(seed), rare=rare)
+        assert set(drawn) == ({False, True} if rare else {False})
+    settings.pop("viaIR")
+    drawn.clear()
+    for seed in range(12):
+        generated.generate_contract(compiler, random.Random(seed), rare=True)
+    assert set(drawn) == {False}
+
+
 def test_packed_errors_need_the_option():
     for seed in range(30):
         assert not generator(seed).packed
@@ -395,6 +422,16 @@ def test_deploys_each_child_with_the_arguments_of_its_constructor():
                 assert re.search(rf"new {child.name}(\{{salt: .*\}})?\(", body)
                 pending.append((child, depth + 1))
     assert depths == {0, 1, 2}
+
+
+def test_hashes_that_look_like_erc7201_count_as_such():
+    text = next(t for t in map(str, range(9999)) if generated._keccak_int(t.encode()) & 0xFF == 0)
+    contract = crowded_generator(1, crowded=False)
+    contract.layout_base = None
+    contract.namespaces = [generated._Namespace("N", name, False, []) for name in (text, "other")]
+    probe = {"storage": [{"type": "t"}] * 2, "types": {"t": {"members": []}}}
+    truth = contract.storage_truth({"storage": [], "types": {}}, probe)
+    assert truth["namespaces"] == [hex(contract.namespaces[0].slot)]
 
 
 def test_erc7201_slot():

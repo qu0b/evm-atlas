@@ -23,29 +23,30 @@ the contract seems to have a few errors, and to only read mappings that it also 
 rule = """
 solc moves variables to memory only if it knows that inline assembly keeps to memory that it allocated
 (`memoryguard`), and it reaches them by literal addresses. So a write to an address that was computed leaves
-the memory from 0x80 to the start of the heap alone. The heap begins at the constant that the first block of
-the contract stores at 0x40.
+the memory from 0x80 to the start of the heap alone. In a contract with functions, the heap begins at the
+constant that is stored at 0x40 right before the dispatcher asks if the call data has 4 bytes.
 """
 
 counterexamples = [
+  "Without functions there is no such question, and the first constant at 0x40 can lie behind an array that the fallback function allocates. An index reaches that array.",
   "If the heap begins at 0x80, as in most contracts, there is no such memory.",
   "Memory below 0x80 is scratch space, which computed addresses may reach.",
   "A literal address reaches the variable, and so does a copy of unknown length that begins in front of it.",
   "Vyper uses 0x40 like any other address. Before 0.3 it stores a limit there first, which is no address.",
 ]
 
-# Assembled by hand. solc needs a function with many more variables, and 900 random small programs did
-# not show it. 26 of 2,369 verified dev contracts have such variables, and in 4 of them this hid findings.
+# Assembled by hand, to be short. `generate-catalog --rare-settings` makes solc write it: a function needs 12
+# to 24 variables that are alive at the same time, and all inline assembly must be marked `memory-safe`.
+# 26 of 2,369 verified dev contracts have such variables, and in 4 of them this hid findings.
 [reproduction]
 errors = ["0xaabbccdd"]
-runtime = "0x6101606040526000610140523660006004353736601857005b7faabbccdd00000000000000000000000000000000000000000000000000000000610140515236600452602461014051fd"
+runtime = "0x61016060405260043610156011575f5ffd5b600061014052366000600435377faabbccdd00000000000000000000000000000000000000000000000000000000610140515236600452602461014051fd"
 source = """
 mstore(0x40, 0x160)
+if lt(calldatasize(), 4) { revert(0, 0) }
 mstore(0x140, 0)
 calldatacopy(calldataload(4), 0, calldatasize())
-if calldatasize() {
-    mstore(mload(0x140), shl(224, 0xaabbccdd))
-    mstore(4, calldatasize())
-    revert(mload(0x140), 0x24)
-}
+mstore(mload(0x140), shl(224, 0xaabbccdd))
+mstore(4, calldatasize())
+revert(mload(0x140), 0x24)
 """

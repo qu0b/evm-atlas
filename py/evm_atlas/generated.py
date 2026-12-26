@@ -9,7 +9,8 @@ For Solidity the layout also covers structs that assembly places (ERC-7201 and d
 and says which variables some function writes.
 Some contracts use inline assembly the way gas-saving libraries do: errors, events, and mapping slots
 are built in scratch memory, and calls leave their selector there. With rare settings, some keep two error
-selectors in one constant.
+selectors in one constant, and some have functions with so many variables that solc keeps a part of them in
+memory.
 Functions take and return values of many types, including enums, structs, and arrays, and variables
 have many types too. Unlike the rest, types are not always recoverable: the optimizer drops a cleanup
 that a narrower value makes redundant, and `delete` does not show what an array contains.
@@ -945,7 +946,8 @@ class _Generator:
                 {**member, "slot": str(namespace.slot + int(member["slot"]))}
                 for member in types[struct["type"]]["members"]
             ]
-        erc7201 = [n.slot for n in self.namespaces if n.is_erc7201]
+        # The low byte of an ERC-7201 slot is 0. So is that of 1 in 256 other hashes, which look the same.
+        erc7201 = [n.slot for n in self.namespaces if n.slot & 0xFF == 0]
         if entries and self.layout_base == erc7201_slot(self.layout_namespace):
             erc7201.append(self.layout_base)
         return {
