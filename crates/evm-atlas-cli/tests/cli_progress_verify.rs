@@ -812,7 +812,11 @@ fn promote_confirms_references_only_with_a_database() {
 
 /// Serve one request: an HTTP header, then `body` again and again until the client hangs up or has
 /// `limit` bytes. Returns the URL and how many bytes were sent.
-fn serve_once(body: Vec<u8>, limit: usize) -> (String, std::thread::JoinHandle<usize>) {
+fn serve_once(
+    status: &'static str,
+    body: Vec<u8>,
+    limit: usize,
+) -> (String, std::thread::JoinHandle<usize>) {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/progress.json", listener.local_addr().unwrap());
@@ -821,7 +825,7 @@ fn serve_once(body: Vec<u8>, limit: usize) -> (String, std::thread::JoinHandle<u
         let mut request = BufReader::new(stream.try_clone().unwrap()).lines();
         while !request.next().unwrap().unwrap().is_empty() {}
         stream
-            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n").as_bytes())
             .unwrap();
         let mut sent = 0;
         while sent < limit && stream.write_all(&body).is_ok() {
@@ -867,7 +871,7 @@ fn progress_show_reads_a_report_from_a_url_but_not_an_endless_one() {
             .unwrap()
     };
     let len = body.len();
-    let (url, server) = serve_once(body, len);
+    let (url, server) = serve_once("200 OK", body, len);
     let shown = show(&url);
     assert!(shown.status.success(), "{shown:?}");
     assert_eq!(shown.stdout, rollup.stdout);
@@ -877,7 +881,7 @@ fn progress_show_reads_a_report_from_a_url_but_not_an_endless_one() {
 
     // Spaces are valid at the start of a JSON text, so only the size can stop this one.
     let limit = 256 << 20;
-    let (url, server) = serve_once(vec![b' '; 1 << 20], limit);
+    let (url, server) = serve_once("200 OK", vec![b' '; 1 << 20], limit);
     let refused = show(&url);
     assert!(!refused.status.success());
     let message = String::from_utf8(refused.stderr).unwrap();
@@ -885,9 +889,14 @@ fn progress_show_reads_a_report_from_a_url_but_not_an_endless_one() {
     assert!(server.join().unwrap() < limit);
 
     // A URL that signs a private object works until it expires, so no message may repeat it.
-    let (url, server) = serve_once(b"no report".to_vec(), 1);
+    let (text, text_server) = serve_once("200 OK", b"no report".to_vec(), 1);
+    let (expired, expired_server) = serve_once("403 Forbidden", b"expired".to_vec(), 1);
     let closed = "http://127.0.0.1:1/progress.json".to_string();
-    for (url, cause) in [(url, "invalid ProgressReport"), (closed, "failed to fetch")] {
+    for (url, cause) in [
+        (text, "invalid ProgressReport"),
+        (expired, "403 Forbidden"),
+        (closed, "failed to fetch"),
+    ] {
         let failed = show(&format!("{url}?signature=SECRET"));
         assert!(!failed.status.success());
         let message = String::from_utf8(failed.stderr).unwrap();
@@ -895,7 +904,8 @@ fn progress_show_reads_a_report_from_a_url_but_not_an_endless_one() {
         assert!(message.contains(&url), "{message}");
         assert!(!message.contains("SECRET"), "{message}");
     }
-    server.join().unwrap();
+    text_server.join().unwrap();
+    expired_server.join().unwrap();
     let _ = fs::remove_dir_all(&root);
 }
 
