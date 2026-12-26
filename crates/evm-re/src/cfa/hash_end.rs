@@ -109,6 +109,11 @@ pub(super) fn hash_ends(insns: &[Instruction]) -> BTreeMap<usize, Hashed> {
     let mut ends = BTreeMap::new();
     // Code can only be entered at a `JUMPDEST`.
     for block in insns.chunk_by(|_, next| next.opcode.byte != JUMPDEST) {
+        // Few blocks hash anything, and nothing behind the last hash of one matters.
+        let Some(last) = (block.iter()).rposition(|insn| insn.opcode.byte == KECCAK256) else {
+            continue;
+        };
+        let block = &block[..=last];
         let mut names = Names::new(block.len());
         let mut sums: Vec<Sum> = Vec::with_capacity(block.len());
         let mut last_store: Option<Sum> = None;

@@ -5,7 +5,7 @@ use super::domain::{
 };
 use super::step::{Exit, Facts, Program, private_memory, step_insn};
 use super::word::Word;
-use crate::cfg::{ControlFlowGraph, EdgeKind};
+use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
@@ -159,9 +159,7 @@ fn explore_function(
                         frontier.push(block_pc, target_pc, state.fork());
                     }
                 } else {
-                    for e in &blk.edges {
-                        frontier.push(block_pc, e.target_pc, state.fork());
-                    }
+                    frontier.follow(block_pc, &blk.edges, state);
                 }
             }
             0x57 => {
@@ -206,9 +204,7 @@ fn explore_function(
             }
             0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
             _ => {
-                for e in &blk.edges {
-                    frontier.push(block_pc, e.target_pc, state.fork());
-                }
+                frontier.follow(block_pc, &blk.edges, state);
             }
         }
     }
@@ -475,6 +471,32 @@ struct Exploration {
     unresolved_jump: bool,
 }
 
+/// What [`explore`] asks about an address of the code. It does so for every state, so there is a table.
+#[derive(Clone, Copy, Default)]
+struct Place<'a> {
+    /// The block that starts here.
+    block: Option<&'a BasicBlock>,
+    is_jumpdest: bool,
+    is_explored: bool,
+    /// Whether every path from PC 0 that got here so far had checked the call value, if there was one.
+    is_guarded: Option<bool>,
+}
+
+impl<'a> Place<'a> {
+    fn all(cfg: &'a ControlFlowGraph) -> Vec<Self> {
+        let last_block = cfg.blocks.last_key_value().map(|(pc, _)| *pc);
+        let last = last_block.max(cfg.valid_jumpdests.last().copied());
+        let mut places = vec![Self::default(); last.map_or(0, |last| last + 1)];
+        for (&pc, block) in &cfg.blocks {
+            places[pc].block = Some(block);
+        }
+        for &pc in &cfg.valid_jumpdests {
+            places[pc].is_jumpdest = true;
+        }
+        places
+    }
+}
+
 fn explore(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
@@ -504,13 +526,8 @@ fn explore(
     }
     let mut effort = Effort::default();
     let mut explored = BTreeSet::new();
-    // The same by PC, because most states enter a block that is known.
-    let mut is_explored = vec![false; cfg.blocks.last_key_value().map_or(0, |(pc, _)| pc + 1)];
+    let mut places = Place::all(cfg);
     let mut unresolved_jump = false;
-
-    // Track per-block guard intersection: `Some(true)` means every path seen so far is guarded,
-    // `Some(false)` means at least one unguarded path reached this block.
-    let mut block_guard_status: BTreeMap<usize, bool> = BTreeMap::new();
     let mut unguarded_later = BTreeSet::new();
 
     // Seed PC 0 (captures global pre-dispatch CALLVALUE guards & full dispatcher -> body flow).
@@ -532,24 +549,23 @@ fn explore(
                 }
                 break;
             }
-            let Some(blk) = cfg.blocks.get(&block_pc) else {
+            let Some(place) = places.get_mut(block_pc) else {
+                continue;
+            };
+            let Some(blk) = place.block else {
                 continue;
             };
 
             let b_insns = &insns[blk.insn_start..blk.insn_end];
             effort.add_block(b_insns.len());
-            let is_new = !std::mem::replace(&mut is_explored[block_pc], true);
-            if is_new {
+            if !std::mem::replace(&mut place.is_explored, true) {
                 explored.insert(block_pc);
             }
-
-            // Another guarded path changes nothing.
-            if seeded_from_zero && (is_new || !state.callvalue_guarded) {
-                block_guard_status
-                    .entry(block_pc)
-                    .and_modify(|g| *g = *g && state.callvalue_guarded)
-                    .or_insert(state.callvalue_guarded);
+            if seeded_from_zero {
+                let so_far = place.is_guarded.unwrap_or(true);
+                place.is_guarded = Some(so_far && state.callvalue_guarded);
             }
+            let is_jumpdest = |pc: &usize| places.get(*pc).is_some_and(|to| to.is_jumpdest);
 
             let mut exit = Exit::default();
 
@@ -572,7 +588,7 @@ fn explore(
                         .target
                         .as_ref()
                         .and_then(AbsVal::as_usize)
-                        .filter(|pc| cfg.valid_jumpdests.contains(pc))
+                        .filter(is_jumpdest)
                     {
                         if blk.has_dynamic_jump {
                             result
@@ -589,9 +605,7 @@ fn explore(
                             frontier.push(block_pc, target_pc, state.fork());
                         }
                     } else {
-                        for e in &blk.edges {
-                            frontier.push(block_pc, e.target_pc, state.fork());
-                        }
+                        frontier.follow(block_pc, &blk.edges, state);
                     }
                 }
                 0x57 => {
@@ -600,7 +614,7 @@ fn explore(
                         .target
                         .as_ref()
                         .and_then(AbsVal::as_usize)
-                        .filter(|pc| cfg.valid_jumpdests.contains(pc))
+                        .filter(is_jumpdest)
                         .or_else(|| {
                             blk.edges
                                 .iter()
@@ -672,9 +686,7 @@ fn explore(
                 }
                 0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
                 _ => {
-                    for e in &blk.edges {
-                        frontier.push(block_pc, e.target_pc, state.fork());
-                    }
+                    frontier.follow(block_pc, &blk.edges, state);
                 }
             }
         }
@@ -685,7 +697,8 @@ fn explore(
         }
         let mut pushed_any = false;
         while let Some(root) = pending_extra.pop_front() {
-            if !block_guard_status.contains_key(&root) && cfg.blocks.contains_key(&root) {
+            let is_open = |place: &Place| place.block.is_some() && place.is_guarded.is_none();
+            if places.get(root).is_some_and(is_open) {
                 frontier.push(root, root, AbsState::new());
                 pushed_any = true;
                 break;
@@ -696,11 +709,9 @@ fn explore(
         }
     }
 
-    for (pc, guarded) in block_guard_status {
-        if guarded && !unguarded_later.contains(&pc) {
-            result.callvalue_guarded_blocks.insert(pc);
-        }
-    }
+    let guarded = (cfg.blocks.keys()).filter(|&&pc| places[pc].is_guarded == Some(true));
+    let guarded = guarded.filter(|pc| !unguarded_later.contains(pc));
+    result.callvalue_guarded_blocks = guarded.copied().collect();
 
     result.states_explored = effort.states;
     result.resolved_log_topics = std::mem::take(&mut facts.log_topics);

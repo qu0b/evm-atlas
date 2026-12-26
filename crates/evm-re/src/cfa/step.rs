@@ -3,6 +3,7 @@ use super::domain::{
     AbsState, AbsVal, HashOrder, HashedRange, Layout, MAX_STACK, OrderEvidence, Position, Region,
     ResolvedLogTopic, StorageAccess, is_likely_bitmask,
 };
+use super::hash::Seeded;
 use super::hash_end::{Hashed, hash_ends};
 use super::values::{ValueId, Values, return_pcs};
 use super::word::{Word, fold_binary, fold_unary, is_namespace};
@@ -38,7 +39,7 @@ pub(super) struct Program<'a> {
     words_before_zero: OnceCell<HashSet<Word>>,
     hash_ends: OnceCell<BTreeMap<usize, Hashed>>,
     /// By the index of the first instruction of a block.
-    tests: RefCell<HashMap<usize, Rc<BlockTest>>>,
+    tests: RefCell<HashMap<usize, Rc<BlockTest>, Seeded>>,
     hash_order: HashOrder,
     return_pcs: OnceCell<Rc<[u64]>>,
     /// Memory that is assumed to be reached by literal addresses only.
@@ -52,7 +53,7 @@ impl<'a> Program<'a> {
             code: OnceCell::new(),
             words_before_zero: OnceCell::new(),
             hash_ends: OnceCell::new(),
-            tests: RefCell::new(HashMap::new()),
+            tests: RefCell::default(),
             hash_order,
             return_pcs: OnceCell::new(),
             private_memory: 0..0,
