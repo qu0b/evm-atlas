@@ -459,6 +459,43 @@ fn persists_proxy_implementation_updates_idempotently() {
     assert_eq!(stats.total_addresses, 1);
 }
 
+/// Clones share one codehash, so a list of contracts must not depend on how many there are.
+#[test]
+fn a_selector_lists_contracts_in_order_with_their_first_address() {
+    let mut store = AtlasStore::open_in_memory().unwrap();
+    let address = |n: u32| format!("0x{n:040x}");
+    let mut expected = Vec::new();
+    for n in 0..6u32 {
+        let code = build_dispatcher(&[SELECTOR_TOTAL_SUPPLY, [0xaa, 0xbb, 0xcc, n as u8]], None);
+        // The first one is on no address, and later addresses of the others sort before the first.
+        let addresses = [100 + n, 50 + n, 200 + n, n];
+        let known = if n == 0 { &[][..] } else { &addresses[..] };
+        for (block, &at) in known.iter().enumerate() {
+            let block = Some(block as u64);
+            store
+                .upsert_bytecode(&code, Some(&address(at)), block, "test", None)
+                .unwrap();
+        }
+        let codehash = store
+            .upsert_bytecode(&code, None, None, "test", None)
+            .unwrap()
+            .codehash;
+        expected.push((
+            codehash,
+            known.first().map(|&at| address(at)).unwrap_or_default(),
+        ));
+    }
+    expected.sort();
+    for limit in 0..8 {
+        let found = store.find_by_selector("0x18160ddd", limit).unwrap();
+        assert_eq!(found, expected[..limit.min(6)], "limit {limit}");
+    }
+    assert_eq!(
+        store.find_by_selector("0x18160ddd", usize::MAX).unwrap(),
+        expected
+    );
+}
+
 #[test]
 fn indexes_shared_and_unique_selectors_with_limits() {
     let mut store = AtlasStore::open_in_memory().unwrap();

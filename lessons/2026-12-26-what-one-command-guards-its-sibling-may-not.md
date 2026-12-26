@@ -5,7 +5,7 @@
   before: a mutant can only change a rule that exists.
 - Scope: `progress show --db`, `progress rollup`, `dataset promote`; then `verify-submission` next to
   `promote`, and `ingest-jsonl` next to `fetch` and to the reader of segments
-- Yield, six faults:
+- Yield, ten faults:
   - `stats` reads all its numbers from one snapshot of the catalog, `progress show --db` did not. It
     reads one table after the other, so next to an `ingest-jsonl` it reported states that the catalog
     never had: 6 contracts and 4 addresses, where every address had been added with a contract of its
@@ -26,6 +26,17 @@
   - Segments name the line of an invalid row, `ingest-jsonl` called every one "line 1". It also
     refused every row of a BigQuery export with a block number, because BigQuery writes integers as
     text there, although the architecture document names these exports as a source.
+  - A record of `promote` names the compiler that ran. One of `verify-submission --record-out`
+    without a compiler named the version that the bundle states, so a record of sources that do not
+    even compile looked the same as a real one. It has no version now.
+  - Exports compress a file that ends in `.zst`, and all readers expect that. `--record-out` appended
+    plain text to it, exit code 0, and nothing could read the file. It refuses the name now.
+  - Exports write whole files. `--record-out` appends, and behind a last line without an end it
+    made one invalid line of two valid records.
+  - `verify-submission` refuses `--bytecode` together with `--address`. `emit` and `disasm` ignored
+    the address, so the output looked as if it was about the contract there. They refuse it now.
+- Still open, a decision for the owner: such a record without a compiler counts in `progress rollup`,
+  as the document and a test on `main` say. `promote` does not count it.
 - A report that cannot be read is written again. Unlike a manifest, it says nothing that the segments
   do not say.
 - The first idea for a test of the snapshot, one contract at one address for each write, cannot fail
