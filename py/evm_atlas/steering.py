@@ -8,12 +8,20 @@ Only the original code is asked. What the skeleton compares would hide the condi
 
 from __future__ import annotations
 
-from collections.abc import Container, Iterable, Iterator, Sequence
+from collections import Counter
+from collections.abc import Callable, Container, Iterable, Iterator, Sequence
+from contextlib import suppress
+from itertools import product
 from typing import Any
 
-from .call_truth import Shape, in_range
+from .arguments import FILLING, LONGEST, Arguments, Path
+from .call_truth import Shape
 
 _ORDER, _EQUALITY = ("LT", "GT", "SLT", "SGT"), ("EQ", "SUB", "XOR")
+_WORD = 1 << 256
+_MAX_TEXT = LONGEST["bytes"]
+STORED, ASKED = 1, 2
+"""What the code did in front of a comparison: it read storage, and it asked another account."""
 _MAX_TIMES = 4  # that a place is told apart in one call, so that a loop does not go on forever
 MAX_CHANGES = 24  # of one state, so that a loop over a list does not ask for thousands
 
@@ -31,13 +39,24 @@ def comparison_tracer(account: str) -> str:
 
     Next to the comparisons are the accounts that this code `asked`, as `[address, selector]`. The
     selector is empty if it only looked whether there is code or ether, and `0x` if the call had none.
+
+    The slots of `texts` are those whose lowest bit was tested as soon as they were read: there solc
+    says whether the text is in the slot itself, or how long it is and where it begins.
     """
     names = ",".join(f"{name}:1" for name in (*_ORDER, *_EQUALITY, "ISZERO", "SLOAD", "JUMPI"))
     return f"""{{
-  found: [], asked: [], seen: {{}}, slots: [], times: {{}}, isAnswer: false, account: '{account.lower()}',
+  found: [], asked: [], texts: [], seen: {{}}, slots: [], times: {{}}, behind: 0, isAnswer: false,
+  account: '{account.lower()}', read: null, word: '', difference: null, gap: '',
   names: {{{names},DIV:1,SHR:1}}, asks: {{SELFBALANCE:0,BALANCE:0,EXTCODESIZE:0,CALL:3,STATICCALL:2}},
+  isHere: function(log) {{ return toHex(log.contract.getAddress()) == this.account; }},
+  add: function(item) {{
+    var key = item.join();
+    if (!this.seen[key]) {{ this.seen[key] = 1; this.found.push(item); }}
+  }},
   ask: function(log, name) {{
-    if (this.asked.length > 40 || toHex(log.contract.getAddress()) != this.account) return;
+    if (!this.isHere(log)) return;
+    this.behind |= {ASKED};
+    if (this.asked.length > 40) return;
     var at = this.asks[name], selector = '';
     var word = name == 'SELFBALANCE' ? this.account.slice(2) : log.stack.peek(at ? 1 : 0).toString(16);
     if (at) {{
@@ -48,19 +67,34 @@ def comparison_tracer(account: str) -> str:
     var item = ['0x' + word.slice(-40), selector], key = item.join();
     if (!this.seen[key]) {{ this.seen[key] = 1; this.asked.push(item); }}
   }},
+  test: function(log) {{
+    var sides = [log.stack.peek(0).toString(16), log.stack.peek(1).toString(16)];
+    if (sides[0] != '1') sides.reverse();
+    if (sides[0] != '1' || sides[1] != this.word || this.texts.indexOf(this.read) >= 0) return;
+    this.texts.push(this.read);
+  }},
   step: function(log, db) {{
     var name = log.op.toString(), pc = log.getPC();
-    if (pc == 0) this.times = {{}};
+    if (pc == 0 && this.isHere(log)) {{ this.times = {{}}; this.behind = 0; }}
+    if (this.word === null) this.word = log.stack.peek(0).toString(16);
+    if (this.gap === null) this.gap = log.stack.peek(0).toString(16);
+    if (name == 'AND' && this.read !== null) this.test(log);
     if (this.asks[name] !== undefined) this.ask(log, name);
     if (!this.names[name]) {{
       if (!/^(PUSH|DUP|SWAP|JUMP|(POP|AND|OR)$)/.test(name)) this.isAnswer = false;
       return;
     }}
-    if (this.found.length > 400 || toHex(log.contract.getAddress()) != this.account) return;
+    if (this.found.length > 400 || !this.isHere(log)) return;
     var wasAnswer = this.isAnswer;
-    this.isAnswer = !(name == 'SLOAD' || name == 'SHR' || name == 'DIV' || name == 'JUMPI');
+    this.isAnswer = !/^(SLOAD|SHR|DIV|JUMPI|SUB)$/.test(name);
     var left = log.stack.peek(name == 'JUMPI' ? 1 : 0).toString(16);
-    if (name == 'SLOAD') {{ if (this.slots.length < 8) this.slots.push([left, 0]); return; }}
+    if (name == 'SLOAD') {{
+      if (this.slots.length < 8) this.slots.push([left, 0]);
+      this.behind |= {STORED};
+      this.read = left;
+      this.word = null;  // on the stack at the next step
+      return;
+    }}
     var last = this.slots[this.slots.length - 1];
     if (name == 'SHR') {{
       var bits = parseInt(left, 16);
@@ -74,17 +108,24 @@ def comparison_tracer(account: str) -> str:
       return;
     }}
     var read = this.slots.map(function(slot) {{ return slot.slice(); }});
+    if (isPlain && this.difference && this.gap == left) {{
+      this.add(this.difference);
+      wasAnswer = true;
+    }}
+    if (isPlain) this.difference = null;
     if (name == 'JUMPI') {{
       this.slots = [];
       if (wasAnswer) return;
       name = 'ISZERO';
     }}
     var time = this.times[pc] = Math.min((this.times[pc] || 0) + 1, {_MAX_TIMES});
-    var item = [pc, name, left, right, time].concat(read), key = item.join();
-    if (!this.seen[key]) {{ this.seen[key] = 1; this.found.push(item); }}
+    var item = [pc, name, left, right, time, this.behind].concat(read);
+    if (name == 'SUB') {{ this.difference = item; this.gap = null; }} else this.add(item);
   }},
   fault: function(log, db) {{}},
-  result: function(ctx, db) {{ return {{compared: this.found, asked: this.asked}}; }}
+  result: function(ctx, db) {{
+    return {{compared: this.found, asked: this.asked, texts: this.texts}};
+  }}
 }}"""
 
 
@@ -139,68 +180,176 @@ def with_value(word: int, value: int, new: int, start: int | None) -> Iterator[i
             yield word & ~(mask << 8 * at) | new << 8 * at
 
 
+def stored_length(word: int) -> int | None:
+    """Return the length of the text whose slot holds this word, if solc could have written it."""
+    if word % 2:
+        return word // 2 if 31 < word // 2 <= _MAX_TEXT else None
+    return word % 256 // 2 if word % 256 < 64 else None
+
+
+def stored_text(length: int) -> int:
+    """Return the word in the slot of a text of this length. What a long one says is not there."""
+    if length > 31:
+        return 2 * length + 1
+    return int.from_bytes(FILLING[:length].ljust(31, b"\0"), "big") << 8 | 2 * length
+
+
 def other_storage(
-    comparisons: Iterable[Sequence[Any]], storage: dict[str, str]
+    comparisons: Iterable[Sequence[Any]], storage: dict[str, str], texts: Container[str] = ()
 ) -> list[tuple[int, str, str]]:
     """Return `(rank, slot, word)` changes, each of which gives a comparison another answer.
 
     The rank counts the better changes for the same place in the code: those of slots that were read
     just before it come first. That is what tells empty slots apart. Places where nothing was read
     compare the length of the arguments and the like, so they start one rank behind.
+
+    The slots of `texts` get a text of the length that the code compares with. Reading any text
+    compares it with 31 or 32, so what the function itself asks for is likely another length.
     """
+
+    def changes(slot: str, value: int, new: int, start: int | None) -> Iterator[tuple[int, int]]:
+        word = int(storage[slot], 16)
+        if slot not in texts:
+            for changed in with_value(word, value, new, start):
+                yield changed, 0
+        elif stored_length(word) == value and new <= _MAX_TEXT:
+            yield stored_text(new), int(new < 34)
+
     found: dict[tuple[str, str], int] = {}
-    places: dict[tuple[int, int], dict[tuple[str, str], None]] = {}
+    tried: dict[tuple[int, int], dict[tuple[str, str], int]] = {}
     behind: dict[tuple[int, int], int] = {}
-    for pc, name, left, right, time, *read in comparisons:
+    for pc, name, left, right, time, after, *read in comparisons:
+        if not after & STORED:
+            continue
         recent = {f"0x{slot.zfill(64)}": start for slot, start in read}
         behind[pc, time] = min(behind.get((pc, time), 1), int(not read))
-        places.setdefault((pc, time), {}).update(
-            dict.fromkeys(
-                (slot, f"0x{changed:064x}")
-                for slot in sorted(storage, key=lambda slot: (slot not in recent, slot))
-                for value, new in other_values(name, int(left, 16), int(right, 16))
-                for changed in with_value(int(storage[slot], 16), value, new, recent.get(slot))
-            )
-        )
-    for place, changes in places.items():
-        for rank, change in enumerate(changes, behind[place]):
+        best = tried.setdefault((pc, time), {})
+        for slot in sorted(storage, key=lambda slot: (slot not in recent, slot)):
+            for value, new in other_values(name, int(left, 16), int(right, 16)):
+                for changed, later in changes(slot, value, new, recent.get(slot)):
+                    best.setdefault((slot, f"0x{changed:064x}"), later)
+    for place, best in tried.items():
+        for number, (change, later) in enumerate(best.items(), behind[place]):
             if change not in found and len(found) == MAX_CHANGES:
                 break
-            found[change] = min(rank, found.get(change, rank))
+            found[change] = min(number + later, found.get(change, number + later))
     return [(rank, *change) for change, rank in found.items()]
 
 
-def other_arguments(
-    comparisons: Iterable[Sequence[Any]], members: Sequence[Shape], datas: Iterable[bytes]
-) -> list[bytes]:
-    """Return calldata with one argument changed, each of which gives a comparison another answer.
+def _itself(value: int, wanted: int, length: int) -> Iterator[int]:
+    """Yield the length that leads to `wanted` if the `value` is the `length`."""
+    if value == length:
+        yield wanted
 
-    Only arguments of one word are changed, and only to a value that their type can have.
+
+def _multiplied(value: int, wanted: int, length: int) -> Iterator[int]:
+    """Yield lengths that lead to `wanted` if the `value` is a multiple, such as the size of a list.
+
+    Products can wrap around 2**256, so that `length * (3 << 250) == 60 << 250` asks for the length
+    modulo 64.
     """
-    wanted = [
-        pair
-        for _, name, left, right, *_ in comparisons
-        for pair in other_values(name, int(left, 16), int(right, 16))
-    ]
-    heads, at = [], 4
-    for kind, size, detail in members:
-        if kind == "word":
-            heads.append((at, detail))
-        at += 32 if size is None else size
-    found: dict[bytes, None] = {}
+    if value == length:
+        return
+    if length and value and value % length == 0:
+        yield wanted // (value // length)
+        yield wanted // (value // length) + 1
+    if length % 2:
+        factor = value * pow(length, -1, _WORD) % _WORD
+        low = factor & -factor
+        if low > 1 and wanted % low == 0:
+            yield wanted // low * pow(factor // low, -1, _WORD // low) % (_WORD // low)
+
+
+def _added(value: int, wanted: int, length: int) -> Iterator[int]:
+    """Yield the length that leads to `wanted` if the `value` is a sum, such as that of two lengths."""
+    if value > length and wanted > value - length:
+        yield wanted - (value - length)
+
+
+def _joined(
+    comparisons: Iterable[Sequence[Any]], found: Sequence[tuple[Path, str, int]]
+) -> dict[Path, int]:
+    """Return the changes that make values equal wherever the code compares them, all at once.
+
+    `and(eq(a.length, b.length), eq(b.length, c.length))` has no branch between the comparisons, so
+    changing one length at a time never shows what happens if both are true.
+    """
+    groups: dict[Path, list[Path]] = {}
+    wanted: dict[Path, int] = {}  # by the first of a group
+    values = {path: value for path, _, value in reversed(found)}
+    where = {value: path for path, value in values.items()}
+    for _, name, left, right, *_ in comparisons:
+        sides = [int(left, 16), int(right, 16)]
+        paths = [where[side] for side in sides if side in where]
+        if name not in ("EQ", "XOR") or sides[0] == sides[1] or not paths:
+            continue
+        one, *other = [groups.setdefault(path, [path]) for path in paths]
+        if not other:
+            wanted.setdefault(one[0], sides[sides[0] == values[paths[0]]])
+        elif one is not other[0]:
+            if other[0][0] in wanted:
+                wanted.setdefault(one[0], wanted[other[0][0]])
+            one += other[0]
+            groups.update(dict.fromkeys(other[0], one))
+    return {
+        path: wanted.get(group[0], max(values[member] for member in group))
+        for path, group in groups.items()
+    }
+
+
+def _written(
+    arguments: Arguments, value: int, new: int, lengths: Callable[[int, int, int], Iterator[int]]
+) -> Iterator[bytes | None]:
+    """Yield the calldata with `new` in each place that can be where the `value` came from.
+
+    First in all such places at once, because the code can have compared them with each other before.
+    """
+    size = len(arguments.data)
+    if value in (size, size - 4):
+        yield arguments.written({}, size + new - value)
+    changes: list[tuple[Path, int]] = []
+    for path, kind, word in arguments.places:
+        if kind in LONGEST:
+            changes += [(path, length) for length in lengths(value, new, word)]
+            continue
+        # Code compares a `bytes4` as it is in calldata, or moved to the right.
+        shift = 256 - 8 * int(kind[5:]) if kind.startswith("bytes") else 0
+        changes += [(path, new << by) for by in {0, shift} if word == value << by]
+    for wanted in dict.fromkeys(changed for _, changed in changes):
+        yield arguments.written({path: changed for path, changed in changes if changed == wanted})
+    for change in changes:
+        yield arguments.written(dict([change]))
+
+
+def other_arguments(
+    comparisons: Iterable[Sequence[Any]], members: Sequence[Shape], datas: Sequence[bytes]
+) -> list[bytes]:
+    """Return calldata with other arguments, which give comparisons another answer.
+
+    Words change, or the lengths of texts and lists, or what follows the arguments. The first result
+    is the first calldata with all that `_joined` finds, and then the best changes for each comparison.
+    Any number can be a sum, so what is based on that comes last. Data that no ABI encoder writes
+    stays as it is.
+    """
+    comparisons = list(comparisons)
+    found: dict[bytes | None, int] = {}
+    made: list[Arguments] = []
     for data in datas:
-        for at, name in heads:
-            word = int.from_bytes(data[at : at + 32], "big")
-            shift = 256 - 8 * int(name[5:]) if name.startswith("bytes") else 0
-            for value, new in wanted:
-                # Code compares a `bytes4` as it is in calldata, or moved to the right.
-                for by in {0, shift}:
-                    changed = new << by
-                    if word == value << by and changed < 1 << 256 and in_range(changed, name):
-                        found[data[:at] + changed.to_bytes(32, "big") + data[at + 32 :]] = None
-                        if len(found) == MAX_CHANGES:
-                            return list(found)
-    return list(found)
+        with suppress(ValueError):
+            made.append(Arguments(members, data))
+    for arguments in made[:1]:
+        if len(together := _joined(comparisons, arguments.places)) > 1:
+            found[arguments.written(together)] = -1
+    better: Counter[tuple[int, int, int]] = Counter()
+    for lengths, (at, arguments) in product((_itself, _multiplied, _added), enumerate(made)):
+        for pc, name, left, right, time, *_ in comparisons:
+            for value, new in other_values(name, int(left, 16), int(right, 16)):
+                for changed in _written(arguments, value, new, lengths):
+                    if changed not in (None, arguments.data) and changed not in found:
+                        found[changed] = better[at, pc, time]
+                        better[at, pc, time] += 1
+    kept = [data for data in found if data is not None and data not in datas]
+    return sorted(kept, key=lambda data: found[data])[:MAX_CHANGES]
 
 
 def other_amounts(comparisons: Iterable[Sequence[Any]], sent: int, most: int) -> list[int]:

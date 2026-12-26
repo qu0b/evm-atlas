@@ -61,6 +61,7 @@ from .steering import (
     other_arguments,
     other_callers,
     other_storage,
+    stored_text,
 )
 
 _WORKERS = 12
@@ -86,6 +87,7 @@ _SOMEBODY = "0x" + "c0" * 20
 _SKELETON, _ORIGINAL = "0x" + "5c" * 20, "0x" + "0d" * 20
 # Clean for a `bool`, a number, or an address anywhere in the slot, and never zero.
 _FILLING = "0x" + "01" * 32
+_TEXT = f"0x{stored_text(31):064x}"
 # Enough for any value that a caller sends, whatever it owned in front of the block.
 _BALANCE = hex(1 << 120)
 # What a contract owns while stand-ins answer it, so that it can send any amount that is not absurd.
@@ -423,9 +425,9 @@ def trace_together(
     first = calls[0]
     if _too_old(first.block, codes):
         return Refusal("before Byzantium")
-    answers: dict[str, dict[str, Any]] = {}
-    for address, selector, words in first.answers:
-        answers.setdefault(address, {})[selector] = words
+    answers: dict[str, dict[str, bytes | None]] = {}
+    for answer in first.answers:
+        answers.setdefault(answer.address, {})[answer.selector] = answer.data
     # The sender makes the calls, so it can only accept ether or not.
     refuses = None in answers.pop(first.sender, {}).values()
     answers.pop(first.account, None)  # which looked at its own ether
@@ -535,6 +537,7 @@ def replay_steered(
     waiting = [(0, 0, 0, list(calls))]
     seen, known, known_asked = {tuple(calls)}, set(), set()
     named: set[str] = set()  # by arguments, although nothing can stand there
+    texts: set[str] = set()  # slots
     pairs: Pairs = []
     limit = _MAX_STATES
     for tried in range(_MAX_STATES + _MAX_ASKING + 1):
@@ -562,33 +565,31 @@ def replay_steered(
             limit = _MAX_STATES + _MAX_ASKING
         first, stored = group[0], dict(group[0].stored)
         compared = [item for item in found["compared"] if (item[0], item[4]) not in known]
-        # What is compared with the ether of the contract turns elsewhere once it has some.
-        if (first.account, PRESENT) not in asked:
+        # What the code compares turns elsewhere once somebody answers, or it has some ether.
+        if not asked:
             known.update((item[0], item[4]) for item in compared)
         storage = accounts.get(first.account, {}).get("storage", {})
         answered = new_answers(asked, first.answers, first.sender, first.account)
-        given = first.answers
         if answered:
             # Whatever else changes now, what is behind these calls should be reached as well.
             group = [call._replace(answers=answered[0]) for call in group]
             first = group[0]
         # Nothing can stand at zero, or in place of the contract itself.
         nobody = [
-            (0, "EQ", address[2:], _SOMEBODY[2:])
+            (0, "EQ", address[2:], _SOMEBODY[2:], 1, 0)
             for address, _ in found["asked"]
             if (address == first.account or int(address, 16) == 0) and address not in named
         ]
-        named.update(f"0x{address}" for _, _, address, _ in nobody)
+        named.update(f"0x{address}" for _, _, address, *_ in nobody)
         datas = other_arguments([*nobody, *compared], members, [call.data for call in group])
         changes = [
             (at, [first._replace(data=data) for data in datas[at : at + MAX_TOGETHER]])
             for at in range(0, len(datas), MAX_TOGETHER)
         ]
-        added = first.answers[len(given) :]
-        steered = [(rank, (*said, *added)) for rank, said in other_answers(compared, given)]
+        # Those that a stand-in gave without being told are among them by now.
         changes += [
             (rank, [call._replace(answers=said) for call in group])
-            for rank, said in chain(enumerate(answered), steered)
+            for rank, said in chain(enumerate(answered), other_answers(compared, first.answers))
         ]
         sent = max(call.value for call in group)
         if is_payable and sent:
@@ -601,12 +602,17 @@ def replay_steered(
             for sender in other_callers(compared, first.sender, storage)
             if is_contract(sender) and sender != first.account
         ]
-        empty = {slot: _FILLING for slot, word in storage.items() if int(word, 16) == 0}
+        texts.update(f"0x{slot.zfill(64)}" for slot in found["texts"])
+        empty = {
+            slot: _TEXT if slot in texts else _FILLING
+            for slot, word in storage.items()
+            if int(word, 16) == 0
+        }
         if empty and any(int(address, 16) == 0 for address, _ in found["asked"]):
             # Whom it calls is in a slot that nobody has set.
             filled = tuple(sorted({**empty, **stored}.items()))
             changes.append((0, [call._replace(stored=filled) for call in group]))
-        for rank, slot, word in other_storage(compared, storage):
+        for rank, slot, word in other_storage(compared, storage, texts):
             # A condition is easy to miss if what is returned then is empty.
             for around in (empty, {}):
                 changed = tuple(sorted({**around, **stored, slot: word}.items()))
@@ -1068,8 +1074,8 @@ def evaluate_behavior(
                 seen = [call for call in seen if not call.value]
                 pairs = replay_together(rpc, seen, code, other)
         members = [shape(param) for param in declared_types(known[codehash][1])[selector][0][1]]
-        if body.has_condition or body.writes:
-            pairs += replay_steered(rpc, seen, members, code, other, is_payable=is_payable)
+        # Always: a body that lost its condition looks as if there was nothing to steer.
+        pairs += replay_steered(rpc, seen, members, code, other, is_payable=is_payable)
         if judge(pair for _, pair in pairs) != "same":
             return pairs, {}, []
         malformed = replay_malformed(rpc, pairs, members, code, other)

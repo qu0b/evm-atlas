@@ -21,6 +21,7 @@ from test_behavior_truth import function, tree
 from test_flow_truth import A
 
 from evm_atlas import behavior_truth
+from evm_atlas.arguments import decode, encode
 from evm_atlas.behavior_truth import (
     _FILLING,
     Execution,
@@ -33,13 +34,17 @@ from evm_atlas.call_truth import shape
 from evm_atlas.compile_rate import Compiled
 from evm_atlas.rpc import RpcError
 from evm_atlas.steering import (
+    ASKED,
     MAX_CHANGES,
+    STORED,
     comparison_tracer,
     has_condition,
     other_amounts,
     other_arguments,
     other_callers,
     other_storage,
+    stored_length,
+    stored_text,
 )
 
 SLOT, SECOND = "0x" + "4".zfill(64), "0x" + "5".zfill(64)
@@ -51,7 +56,7 @@ def word(value):
 
 def changed(name, left, right, storage, *read):
     first = int(not read)
-    found = other_storage([(7, name, f"{left:x}", f"{right:x}", 1, *read)], storage)
+    found = other_storage([(7, name, f"{left:x}", f"{right:x}", 1, STORED, *read)], storage)
     assert [rank for rank, *_ in found] == list(range(first, first + len(found)))
     assert {slot for _, slot, _ in found} <= {SLOT}
     words = {int(value, 16) for *_, value in found}
@@ -92,7 +97,8 @@ def test_an_equality_gets_the_other_side_and_values_that_fit_each_type():
     ],
 )
 def test_a_change_to_the_other_answer_is_the_best(name, left, right, best):
-    found = other_storage([(7, name, f"{left:x}", f"{right:x}", 1, ["4", 0])], {SLOT: word(left)})
+    compared = (7, name, f"{left:x}", f"{right:x}", 1, STORED, ["4", 0])
+    found = other_storage([compared], {SLOT: word(left)})
     assert found[0] == (0, SLOT, word(best))
 
 
@@ -131,10 +137,11 @@ def test_a_zero_is_replaced_where_the_code_took_it_from():
 def test_slots_that_were_read_just_before_come_first():
     storage = {SLOT: ZERO, SECOND: ZERO}
     comparisons = [
-        (1, "ISZERO", "0", "0", 1, ["5", 0]),
-        (2, "EQ", "0", "9", 1, ["4", 0], ["7", 0]),
-        (3, "ISZERO", "0", "0", 1),
-        (2, "EQ", "0", "8", 1),
+        (1, "ISZERO", "0", "0", 1, STORED, ["5", 0]),
+        (2, "EQ", "0", "9", 1, STORED, ["4", 0], ["7", 0]),
+        (3, "ISZERO", "0", "0", 1, STORED),
+        (2, "EQ", "0", "8", 1, STORED | ASKED),
+        (9, "EQ", "0", "7", 1, ASKED),  # nothing was read yet, so it is not about storage
     ]
     assert other_storage(comparisons, storage) == [
         (0, SECOND, word(1)),
@@ -147,30 +154,44 @@ def test_slots_that_were_read_just_before_come_first():
 
 
 def test_each_time_at_a_place_has_a_best_change():
-    same_code = [(6, "ISZERO", "0", "0", time, [slot, 0]) for time, slot in ((1, "4"), (2, "5"))]
+    places = ((1, "4"), (2, "5"))
+    same_code = [(6, "ISZERO", "0", "0", time, STORED, [slot, 0]) for time, slot in places]
     found = other_storage(same_code, {SLOT: ZERO, SECOND: ZERO})
     assert found == [(0, SLOT, word(1)), (0, SECOND, word(1))]
 
 
 def test_changes_are_limited():
     storage = {word(at): ZERO for at in range(99)}
-    assert len(other_storage([(7, "EQ", "0", "7", 1)], storage)) == MAX_CHANGES
+    assert len(other_storage([(7, "EQ", "0", "7", 1, STORED)], storage)) == MAX_CHANGES
+
+
+def lengths_of(names, comparisons, *made):
+    """The values, with lengths for texts, of the calldata that `other_arguments` finds."""
+    members = [shape({"type": name}) for name in names]
+    datas = [b"\x01\x02\x03\x04" + encode(members, values) for values in made]
+    seen = [(at, name, f"{a:x}", f"{b:x}", 1, 0) for at, (name, a, b) in enumerate(comparisons)]
+    found = []
+    for data in other_arguments(seen, members, datas):
+        assert data[:4] == datas[0][:4]
+        values, end = decode(members, data, 4)
+        assert end == len(data)
+        found.append(tuple(len(v) if isinstance(v, bytes | list) else v for v in values))
+    return found
 
 
 def test_arguments_only_get_values_of_their_type():
     names = ["address", "uint8", "bytes4", "string", "uint256[2]", "bool"]
     members = [shape({"type": name}) for name in names]
-    head = [0x11, 0x22, 0x01FFC9A7 << 224, 0xE0, 0x33, 0x44, 1]
-    data = b"\x01\x02\x03\x04" + b"".join(value.to_bytes(32, "big") for value in head)
+    values = [0x11, 0x22, 0x01FFC9A7 << 224, b"a" * 300, [0x33, 0x44], 1]
+    data = b"\x01\x02\x03\x04" + encode(members, values)
 
     def found(name, left, right):
         results = []
-        for other in other_arguments([(7, name, f"{left:x}", f"{right:x}", 1)], members, [data]):
-            assert other[:4] == data[:4] and len(other) == len(data)
-            words = [int.from_bytes(other[at : at + 32], "big") for at in range(4, len(data), 32)]
+        for other in other_arguments([(7, name, f"{left:x}", f"{right:x}", 1, 0)], members, [data]):
+            changed, _ = decode(members, other, 4)
             ((place, value),) = [
                 (at, new)
-                for at, (new, old) in enumerate(zip(words, head, strict=True))
+                for at, (new, old) in enumerate(zip(changed, values, strict=True))
                 if new != old
             ]
             results.append((place, value))
@@ -182,9 +203,77 @@ def test_arguments_only_get_values_of_their_type():
     assert found("EQ", 0x01FFC9A7, 0x80AC58CD) == [(2, 0x80AC58CD << 224)]
     assert found("EQ", 0x01FFC9A7 << 224, 0x80AC58CD << 224) == [(2, 0x80AC58CD << 224)]
     assert found("LT", 1, 5) == []  # neither is a `bool`
-    assert found("ISZERO", 1, 0) == [(6, 0)]
-    # An offset and the members of an array are left alone.
-    assert found("EQ", 0xE0, 5) == found("EQ", 0x33, 5) == []
+    assert found("ISZERO", 1, 0) == [(5, 0)]
+    assert found("EQ", 0x33, 5) == [(4, [5, 0x44])]  # also within an array
+    assert found("EQ", 0xE0, 5) == []  # an offset, which is no value
+
+
+def test_the_lengths_of_texts_and_lists_are_steered():
+    names = ["bytes", "uint256[]", "uint256"]
+    text = [b"a" * 7, [100, 101, 102], 99]
+    assert lengths_of(names, [("EQ", 7, 65)], text)[0] == (65, 3, 99)
+    assert lengths_of(names, [("GT", 3, 50)], text) == [(7, 51, 99), (7, 50, 99), (7, 49, 99)]
+    # The code multiplied it: 32 bytes for each item, or modulo 64 as the product wraps.
+    assert (7, 5, 99) in lengths_of(names, [("EQ", 3 * 32, 5 * 32)], text)
+    longer = [b"a" * 25, *text[1:]]  # 75 is 11 modulo 64
+    assert (20, 3, 99) in lengths_of(names, [("EQ", 11 << 250, 60 << 250)], longer)
+    # Or it added two of them. That can be a coincidence, so what is certain comes first.
+    assert lengths_of(names, [("GT", 23, 200)], text)[:2] == [(185, 3, 99), (7, 181, 99)]
+    summed = lengths_of(names, [("EQ", 7, 65), ("EQ", 99, 9)], text)
+    assert summed.index((7, 3, 9)) < summed.index((7, 61, 99))
+    # Nobody sends so much.
+    assert lengths_of(names, [("EQ", 7, 2**64)], text) == []
+
+
+def test_equal_values_change_together_and_alone():
+    names = ["bytes", "bytes", "uint8", "bool"]
+    alike = [b"aa", b"bb", 2, 0]
+    assert lengths_of(names, [("EQ", 2, 9)], alike) == [
+        (9, 9, 9, 0),
+        (9, 2, 2, 0),
+        (2, 9, 2, 0),
+        (2, 2, 9, 0),
+    ]
+    # Those that cannot have the value stay as they are.
+    assert lengths_of(names, [("EQ", 2, 300)], alike)[0] == (300, 300, 2, 0)
+
+
+def test_equalities_without_a_branch_between_them_become_true_together():
+    names = ["bytes"] * 3
+    values = [b"a" * 5, b"b" * 7, b"c" * 11]
+    together = lengths_of(names, [("EQ", 5, 7), ("EQ", 7, 11)], values)[0]
+    assert together == (11, 11, 11)
+    assert lengths_of(names, [("EQ", 5, 65), ("EQ", 20, 7)], values)[0] == (65, 20, 11)
+    # One of them says which length it has to be.
+    assert lengths_of(names, [("EQ", 5, 7), ("EQ", 7, 11), ("EQ", 9, 11)], values)[0] == (9, 9, 9)
+    assert lengths_of(names, [("EQ", 9, 5), ("EQ", 5, 7)], values)[0] == (9, 9, 11)
+    # A difference or an order can be anything.
+    assert lengths_of(names, [("SUB", 5, 7), ("LT", 7, 11)], values)[0] != together
+
+
+def test_the_size_of_the_calldata_is_steered():
+    members = [shape({"type": "uint256"})]
+    data = bytes(4) + (77).to_bytes(32, "big")
+
+    def sizes(*comparison):
+        found = other_arguments(
+            [(1, *(f"{v:x}" for v in comparison[:0]), *comparison)], members, [data]
+        )
+        assert all(other[:36] == data for other in found), "the argument stays"
+        return [len(other) for other in found]
+
+    assert sizes("EQ", "24", "65", 1, 0) == [101]
+    assert sizes("GT", "24", "1388", 1, 0) == [5001, 5000, 4999]
+    assert sizes("EQ", "20", "61", 1, 0) == [101]  # without the selector
+    # Decoders ask whether the arguments are there, and compilers differ in what they say if not.
+    assert sizes("LT", "24", "4", 1, 0) == []
+    assert sizes("SLT", "20", "20", 1, 0) == []
+
+
+def test_data_that_no_encoder_writes_is_left_alone():
+    members = [shape({"type": "bytes"})]
+    data = bytes(4) + (64).to_bytes(32, "big") + bytes(32) + (1).to_bytes(32, "big") + bytes(32)
+    assert other_arguments([(1, "EQ", "1", "2", 1, 0)], members, [data]) == []
 
 
 def test_the_amount_of_ether_is_steered():
@@ -233,8 +322,9 @@ def test_conditions_are_found_in_the_syntax_tree():
 def run_tracer(steps, account="0x" + "ab" * 20, what="compared", runs_at=None):
     """What the tracer returns for `(pc, opcode, stack..)`, with the top of the stack first.
 
-    The memory has the bytes 0, 1, 2 and so on.
+    The memory has the bytes 0, 1, 2 and so on. `runs_at` is an address, or an expression for it.
     """
+    where = runs_at if runs_at and "step" in runs_at else repr(runs_at or account)
     script = f"""
       function toHex(data) {{
         if (typeof data == 'string') return data;
@@ -245,8 +335,8 @@ def run_tracer(steps, account="0x" + "ab" * 20, what="compared", runs_at=None):
         tracer.step({{
           op: {{ toString: function() {{ return step[1]; }} }},
           getPC: function() {{ return step[0]; }},
-          contract: {{ getAddress: function() {{ return {runs_at or account!r}; }} }},
-          stack: {{ peek: function(at) {{ return BigInt(step[2 + at]); }} }},
+          contract: {{ getAddress: function() {{ return {where}; }} }},
+          stack: {{ peek: function(at) {{ return BigInt(step[2 + at] || 0); }} }},
           memory: {{ slice: function(from, to) {{
             var bytes = []; for (var at = from; at < to; at++) bytes.push(at % 256); return bytes;
           }} }},
@@ -281,13 +371,13 @@ def test_the_tracer_says_where_values_come_from():
             (15, "LT", "0x7", "0x8"),
         ]
     ) == [
-        [2, "EQ", "11", "11", 1],  # the read behind it is not its own
-        [5, "EQ", "99", "5e", 1, ["4", 1]],
+        [2, "EQ", "11", "11", 1, 0],  # the read behind it is not its own
+        [5, "EQ", "99", "5e", 1, STORED, ["4", 1]],
         # The first one stays as it was when the code went on.
-        [8, "ISZERO", "0", "0", 1, ["4", 1], ["5", 20]],
-        [9, "ISZERO", "1", "0", 1, ["4", 1], ["5", 1]],  # it branches on the moved value
-        [10, "ISZERO", "1", "0", 1],
-        [15, "LT", "7", "8", 1, ["6", 0]],
+        [8, "ISZERO", "0", "0", 1, STORED, ["4", 1], ["5", 20]],
+        [9, "ISZERO", "1", "0", 1, STORED, ["4", 1], ["5", 1]],  # it branches on the moved value
+        [10, "ISZERO", "1", "0", 1, STORED],
+        [15, "LT", "7", "8", 1, STORED, ["6", 0]],
     ]
 
 
@@ -296,11 +386,11 @@ def test_a_branch_on_a_value_is_a_comparison_with_zero():
     def branch(*steps, value="0x0"):
         return run_tracer([(1, "SLOAD", "0x4"), *steps, (9, "JUMPI", "0x20", value)])
 
-    plain = [9, "ISZERO", "0", "0", 1, ["4", 0]]
+    plain = [9, "ISZERO", "0", "0", 1, STORED, ["4", 0]]
     assert branch() == branch((2, "PUSH1"), (3, "AND"), (4, "PUSH2")) == [plain]
-    assert branch(value="0x99") == [[9, "ISZERO", "99", "0", 1, ["4", 0]]]
+    assert branch(value="0x99") == [[9, "ISZERO", "99", "0", 1, STORED, ["4", 0]]]
     # The answer of a comparison has been listed, also if it is combined with another one.
-    compared = [3, "LT", "1", "2", 1, ["4", 0]]
+    compared = [3, "LT", "1", "2", 1, STORED, ["4", 0]]
     assert branch((3, "LT", "0x1", "0x2"), (4, "PUSH2")) == [compared]
     assert branch((3, "LT", "0x1", "0x2"), (4, "SWAP1"), (5, "OR"), (6, "PUSH2")) == [compared]
     assert branch((3, "LT", "0x1", "0x2"), (4, "ORIGIN"), (5, "PUSH2")) == [compared, plain]
@@ -308,9 +398,64 @@ def test_a_branch_on_a_value_is_a_comparison_with_zero():
     loaded = [(3, "LT", "0x1", "0x2"), (4, "MLOAD"), (5, "PUSH2")]
     assert branch(*loaded) == [compared, plain]
     moved = [(3, "LT", "0x1", "0x2"), (4, "SHR", "0x8", "0x100"), (5, "PUSH2")]
-    assert branch(*moved) == [compared, [9, "ISZERO", "0", "0", 1, ["4", 1]]]
+    assert branch(*moved) == [compared, [9, "ISZERO", "0", "0", 1, STORED, ["4", 1]]]
     again = [(3, "LT", "0x1", "0x2"), (4, "JUMPI", "0x5", "0x1"), (5, "JUMPDEST")]
-    assert branch(*again) == [compared, [9, "ISZERO", "0", "0", 1]]
+    assert branch(*again) == [compared, [9, "ISZERO", "0", "0", 1, STORED]]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_a_difference_is_a_comparison_only_if_its_result_is_tested():
+    differs = [(1, "SUB", "0x9", "0x5"), (2, "PUSH2", "0x4")]
+    compared = [1, "SUB", "9", "5", 1, 0]
+    assert run_tracer([*differs, (3, "JUMPI", "0x20", "0x4")]) == [compared]
+    assert run_tracer([*differs, (3, "ISZERO", "0x4")]) == [compared, [3, "ISZERO", "4", "0", 1, 0]]
+    # The mask of an address, which is computed, and the size of the arguments.
+    mask = [(1, "SUB", hex(1 << 160), "0x1"), (2, "AND", hex((1 << 160) - 1), "0x7")]
+    assert run_tracer([*mask, (3, "ISZERO", "0x7")]) == [[3, "ISZERO", "7", "0", 1, 0]]
+    assert run_tracer([*mask, (3, "JUMPI", "0x20", "0x7")]) == [[3, "ISZERO", "7", "0", 1, 0]]
+    assert run_tracer([*differs, (3, "ADD", "0x4", "0x4"), (4, "MSTORE", "0x8", "0x40")]) == []
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_the_tracer_says_what_a_comparison_can_depend_on():
+    here, other = "0x" + "ab" * 20, "0x" + "cd" * 20
+    steps = [
+        (0, "PUSH1"),
+        (1, "EQ", "0x1", "0x2"),
+        (2, "SLOAD", "0x4"),
+        (3, "EQ", "0x1", "0x2"),
+        (4, "EXTCODESIZE", "0x9999"),
+        (5, "EQ", "0x1", "0x2"),
+        (0, "PUSH1"),  # the next call
+        (6, "EQ", "0x1", "0x2"),
+        (7, "SELFBALANCE"),
+        (8, "EQ", "0x1", "0x2"),
+    ]
+    found = {pc: after for pc, _, _, _, _, after, *_ in run_tracer(steps)}
+    assert found == {1: 0, 3: STORED, 5: STORED | ASKED, 6: 0, 8: ASKED}
+    # Somebody else begins at zero as well.
+    where = f"(step[0] == 0 && step[2] == '0x77' ? '{other}' : '{here}')"
+    called = [
+        (0, "PUSH1"),
+        (4, "EXTCODESIZE", "0x9999"),
+        (0, "PUSH1", "0x77"),
+        (5, "LT", "0x1", "0x2"),
+    ]
+    assert run_tracer(called, runs_at=where) == [[5, "LT", "1", "2", 1, ASKED]]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_the_tracer_lists_the_slots_of_texts():
+    def texts(*steps, **where):
+        return run_tracer([(0, "SLOAD", "0x4"), *steps], what="texts", **where)
+
+    # The lowest bit of the word says whether the text is somewhere else.
+    legacy = [(1, "PUSH1", "0x15"), (2, "DUP2", "0x1", "0x15"), (3, "AND", "0x15", "0x1")]
+    assert texts(*legacy) == texts((1, "DUP1", "0x15"), (2, "AND", "0x1", "0x15")) == ["4"]
+    assert texts(*legacy, *legacy) == ["4"], "once"
+    assert texts((1, "PUSH1", "0x15"), (2, "AND", "0xff", "0x15")) == []  # a byte of it
+    assert texts((1, "PUSH1", "0x15"), (2, "AND", "0x1", "0x16")) == []  # something else
+    assert texts(*legacy, runs_at="0x" + "cd" * 20) == []
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")
@@ -319,7 +464,8 @@ def test_the_tracer_counts_how_often_a_call_was_at_a_place():
         return [(5, "SLOAD", slot), (6, "ISZERO", "0x0"), (7, "JUMPI", "0x9", "0x1")]
 
     twice = [(0, "PUSH1"), *helper("0x4"), *helper("0x5")]
-    first, second = [6, "ISZERO", "0", "0", 1, ["4", 0]], [6, "ISZERO", "0", "0", 2, ["5", 0]]
+    first = [6, "ISZERO", "0", "0", 1, STORED, ["4", 0]]
+    second = [6, "ISZERO", "0", "0", 2, STORED, ["5", 0]]
     assert run_tracer(twice) == [first, second]
     # The next call begins again, and finds nothing new.
     assert run_tracer([*twice, *twice]) == [first, second]
@@ -377,11 +523,19 @@ class Chain:
         if options["tracer"].startswith("{"):
             assert overrides[A]["code"] == "0x01", "the skeleton must not choose its own tests"
             compared = [
-                [pc, name, f"{a:x}", f"{b:x}", time, *([slot[2:].lstrip("0"), 0] for slot in read)]
+                [
+                    pc,
+                    name,
+                    f"{a:x}",
+                    f"{b:x}",
+                    time,
+                    STORED,
+                    *([s[2:].lstrip("0"), 0] for s in read),
+                ]
                 for _, seen in results
                 for time, (pc, name, a, b, *read) in with_times(seen)
             ]
-            return {"compared": compared, "asked": []}
+            return {"compared": compared, "asked": [], "texts": []}
         return together(*((word(value), {}) for value, _ in results))
 
 
@@ -481,6 +635,60 @@ def test_other_empty_slots_are_tried_empty_and_filled():
     assert states[:2] == [{SLOT: word(NOW + 1), SECOND: _FILLING}, {SLOT: word(NOW + 1)}]
 
 
+def text_node(length_of):
+    """A node whose original code returns 1 if the text in the slot has the wanted length."""
+
+    def original(first, second, _):
+        found = stored_length(first)
+        seen = [(1, "LT", found or 0, 32, SLOT), (2, "EQ", found or 0, length_of, SLOT)]
+        return int(found == length_of), seen
+
+    class Texts(Chain):
+        def run(self, message, block, options):
+            result = super().run(message, block, options)
+            return {**result, "texts": ["4"]} if "compared" in result else result
+
+    return Texts(original, helper_wrong)
+
+
+@pytest.mark.parametrize("length", [5, 31, 32, 40, 100])
+def test_the_length_of_a_stored_text_is_steered(length):
+    calls = [Execution(9, A, OWNER, 0, bytes(36))]
+    pairs = replay_steered(text_node(length), calls, [], ONE_CODE, OTHER_CODE)
+    assert judge(pair for _, pair in pairs) == "wrong"
+    (shown,) = {dict(call.stored)[SLOT] for call, pair in pairs if pair[0] != pair[1]}
+    assert stored_length(int(shown, 16)) == length
+
+
+def test_an_empty_slot_of_a_text_is_filled_with_a_text():
+    def original(first, second, _):
+        return 0, [(1, "EQ", second, 9, SECOND)]
+
+    node = text_node(5)
+    node.codes = dict.fromkeys(node.codes, original)
+    calls = [Execution(9, A, OWNER, 0, bytes(36))]
+    stored = [dict(call.stored) for call, _ in replay_steered(node, calls, [], b"\x01", b"\x02")]
+    assert {SLOT: word(stored_text(31)), SECOND: word(9)} in stored
+
+
+def test_the_slot_of_a_text_always_says_a_length_that_solc_writes():
+    for length in (0, 1, 30, 31, 32, 33, 1000):
+        assert stored_length(stored_text(length)) == length
+    for word_ in (64, 62 << 1, 2 * 31 + 1, 2 * 5 + 1, 2**200 + 1):
+        assert stored_length(word_) is None, "reading it would panic"
+    storage = {SLOT: word(stored_text(7)), SECOND: word(7)}
+    compared = [(1, "GT", "7", "64", 1, STORED, ["4", 0])]
+    found = other_storage(compared, storage, {SLOT})
+    assert [(rank, slot[-1], int(w, 16)) for rank, slot, w in found if slot == SLOT] == [
+        (0, "4", stored_text(101)),
+        (1, "4", stored_text(100)),
+        (2, "4", stored_text(99)),
+    ]
+    # Reading any text compares its length with 32, so that does not come first.
+    ((rank, *_), *_) = other_storage([(1, "LT", "7", "20", 1, STORED, ["4", 0])], storage, {SLOT})
+    assert rank == 1
+
+
 LOGGED = {"typeDescriptions": {"typeIdentifier": "t_function_event_nonpayable$__$returns$__$"}}
 WRITES = {"nodeType": "FunctionCall", "expression": LOGGED}
 BRANCH = {"nodeType": "IfStatement"}
@@ -523,6 +731,20 @@ def test_functions_with_conditions_or_writes_come_first_and_are_steered(
         "not_replayed": 0,
     }
     assert report["writing"] == {"same": 0, "wrong": writing, "unseen": 0, "not_replayed": 0}
+
+
+def test_a_body_without_a_condition_is_steered_too(tmp_path, monkeypatch):
+    # It may have lost the condition of the original code.
+    db = verified_catalog(tmp_path / "v.db", [(b"\x01", [ENTRIES["owner"]], "0.4.11")])
+    skeleton = Compiled(None, runtime=b"\xaa", ast=tree(function("owner", SELECTORS["owner"], 1)))
+    monkeypatch.setattr(behavior_truth, "emit", lambda *_: "source")
+    monkeypatch.setattr(behavior_truth, "compile_skeleton", lambda *_: skeleton)
+    found = Outcome(True, "0x", [], {})
+    pair = [found, found._replace(succeeded=False)]
+    monkeypatch.setattr(behavior_truth, "replay_steered", lambda _, c, *__, **___: [(c[0], pair)])
+    node = Node({"0x01": {}, "0xaa": {}})
+    report = behavior_truth.evaluate_behavior(db, tmp_path / "evm-atlas", node)
+    assert (report["wrong"], report["same"], report["conditional"]["wrong"]) == (1, 0, 0)
 
 
 def test_a_node_that_cannot_trace_leaves_the_other_calls():

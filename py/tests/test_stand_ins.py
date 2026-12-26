@@ -38,7 +38,7 @@ from evm_atlas.stand_ins import (
     other_answers,
     stand_in,
 )
-from evm_atlas.steering import MAX_CHANGES
+from evm_atlas.steering import ASKED, MAX_CHANGES, STORED
 
 ASK, SEND = "0x70a08231", "0xa9059cbb"
 TOKEN, OTHER = "0x" + "70" * 20, "0x" + "71" * 20
@@ -50,7 +50,7 @@ def run_stand_in(code: bytes, data: bytes) -> tuple[bool, bytes]:
     for op, immediate in instructions(code):
         places[pc] = op, immediate
         pc += 1 + len(immediate)
-    stack, memory, pc = [], bytearray(1 << 12), 0
+    stack, memory, pc = [], bytearray(1 << 13), 0
     binary = {
         0x04: lambda a, b: a // b,
         0x0A: lambda a, b: pow(a, b, 1 << 256),
@@ -92,13 +92,14 @@ def encoded(words):
 
 def test_a_stand_in_answers_by_selector_and_accepts_the_rest():
     big = ((1 << 256) - 1, *range(7))
-    code = stand_in({ASK: big, SEND: None, "0x00000000": (5,), PRESENT: ACCEPT})
+    five = encoded((5,))
+    code = stand_in({ASK: encoded(big), SEND: None, "0x00000000": five, PRESENT: b""})
     ask, send = bytes.fromhex(ASK[2:]), bytes.fromhex(SEND[2:])
     for rest in (b"", b"\xff" * 64):
         assert run_stand_in(code, ask + rest) == (True, encoded(big))
         done, reason = run_stand_in(code, send + rest)
         assert not done and len(reason) == 32 and any(reason[:4])
-        assert run_stand_in(code, bytes(4) + rest) == (True, encoded((5,)))
+        assert run_stand_in(code, bytes(4) + rest) == (True, five)
         assert run_stand_in(code, b"\x01" * 4 + rest) == (True, encoded(ACCEPT))
     # Three zeros are not the selector `0x00000000`.
     for short in (b"", bytes(3), ask[:3]):
@@ -106,7 +107,17 @@ def test_a_stand_in_answers_by_selector_and_accepts_the_rest():
         assert run_stand_in(stand_in({PLAIN: None}), short)[0] is False
     assert run_stand_in(stand_in({PLAIN: None}), ask) == (True, encoded(ACCEPT))
     assert run_stand_in(stand_in({}), ask) == (True, encoded(ACCEPT))
-    assert stand_in({PRESENT: None, ASK: big}) == b""
+    assert stand_in({PRESENT: None, ASK: encoded(big)}) == b""
+
+
+@pytest.mark.parametrize("size", [0, 1, 31, 32, 33, 256, 257, 5000])
+def test_a_stand_in_returns_as_much_as_it_should(size):
+    answer = Answer(TOKEN, ASK, (0, 2**256 - 1, 0, 7), size)
+    want = encoded(answer.words)[:size].ljust(size, b"\0")
+    assert answer.data == want and answer._replace(words=None).data is None
+    code = stand_in({ASK: want})
+    assert run_stand_in(code, bytes.fromhex(ASK[2:])) == (True, want)
+    assert len(code) < 800, "zeros behind the words need no code"
 
 
 def test_numbers_tell_answers_apart_and_fit_most_types():
@@ -120,7 +131,7 @@ def test_what_is_asked_for_the_first_time_is_accepted_then_numbered_then_refused
     asked = [(TOKEN, ASK), (TOKEN, PRESENT), (TOKEN, SEND), (EOA, PLAIN)]
     found = new_answers(asked, first, EOA, A)
     assert all(answers[:1] == first for answers in found), "what was chosen before stays"
-    assert [[words for *_, words in answers[1:]] for answers in found] == [
+    assert [[answer.words for answer in answers[1:]] for answers in found] == [
         [ACCEPT, ACCEPT, ACCEPT],
         [ACCEPT, numbers(TOKEN, SEND), ACCEPT],
         [None, ACCEPT, ACCEPT],  # it has no code
@@ -138,7 +149,7 @@ def test_what_is_asked_for_the_first_time_is_accepted_then_numbered_then_refused
 def test_calls_of_one_kind_are_refused_together():
     asked = [(TOKEN, SEND), (OTHER, SEND), (TOKEN, PLAIN), (EOA, PLAIN), (A, PRESENT)]
     refusals = new_answers(asked, (), EOA, A)[2:]
-    assert [[words is None for *_, words in answers] for answers in refusals] == [
+    assert [[answer.words is None for answer in answers] for answers in refusals] == [
         [True, True, False, False, False],
         [False, False, True, False, False],  # the caller may be the second one who gets ether
         [False, False, False, True, False],
@@ -149,7 +160,7 @@ def test_calls_of_one_kind_are_refused_together():
 
 def test_answers_change_like_storage():
     answers = (Answer(TOKEN, ASK, (7, 8)), Answer(TOKEN, SEND, None), Answer(OTHER, ASK, (7, 5)))
-    found = other_answers([(1, "LT", "7", "9", 1)], answers)
+    found = other_answers([(1, "LT", "7", "9", 1, ASKED)], answers)
     changed = [
         (rank, at, said[at].words)
         for rank, said in found
@@ -160,16 +171,44 @@ def test_answers_change_like_storage():
     # 9 and 10 give the other answer, and 8 only shows where it turns.
     assert [(at, words) for _, at, words in changed] == [
         (0, (9, 8)),
-        (0, (10, 8)),
-        (0, (8, 8)),
         (2, (9, 5)),
+        (0, (10, 8)),
         (2, (10, 5)),
+        (0, (8, 8)),
         (2, (8, 5)),
     ]
     assert [rank for rank, *_ in changed] == list(range(6))
-    assert other_answers([(1, "LT", "3", "4", 1)], answers) == []
-    many = [(pc, "EQ", f"{pc + 100:x}", "7", 1) for pc in range(99)]
+    assert other_answers([(1, "LT", "3", "4", 1, ASKED)], answers) == []
+    # Nobody had been asked yet, so it is about something else.
+    assert other_answers([(1, "LT", "7", "9", 1, STORED)], answers) == []
+    many = [(pc, "EQ", f"{pc + 100:x}", "7", 1, ASKED) for pc in range(99)]
     assert len(other_answers(many, answers)) == MAX_CHANGES
+
+
+def test_all_who_say_the_same_change_together_first():
+    # Each of several calls to a function names its own token.
+    answers = (Answer(TOKEN, ASK, (7,)), Answer(OTHER, ASK, (7,)), Answer(OTHER, SEND, (7,)))
+    found = other_answers([(1, "EQ", "7", "9", 1, ASKED)], answers)
+    assert [(rank, [answer.words[0] for answer in said]) for rank, said in found] == [
+        (0, [9, 9, 7]),
+        (1, [7, 7, 9]),
+        (2, [9, 7, 7]),
+        (3, [7, 9, 7]),
+    ]
+
+
+def test_how_much_is_returned_is_steered():
+    answers = (Answer(TOKEN, ASK, (5,)), Answer(OTHER, PRESENT, (5,)), Answer(OTHER, SEND, None))
+
+    def sizes(name, left, right):
+        found = other_answers([(1, name, f"{left:x}", f"{right:x}", 1, ASKED)], answers)
+        assert all(said[1:] == answers[1:] and said[0].words == (5,) for _, said in found)
+        return [said[0].size for _, said in found]
+
+    whole = 32 * len(ACCEPT)
+    assert sizes("EQ", whole, 101) == [101]
+    assert sizes("LT", 32, whole) == [32, 31, 33], "33 gives the same answer as before"
+    assert sizes("GT", whole, 2**64) == [], "nobody returns so much"
 
 
 def test_nobody_can_replace_a_precompile():
@@ -373,12 +412,14 @@ class Market:
             value, seen = self.codes[overrides[A]["code"]](
                 ask, int(slot, 16), int(data[4:].hex(), 16)
             )
-            compared += [[pc, name, f"{a:x}", f"{b:x}", 1] for pc, name, a, b in seen]
+            compared += [
+                [pc, name, f"{a:x}", f"{b:x}", 1, ASKED | STORED] for pc, name, a, b in seen
+            ]
             found.append(BAD if value is None else (word(value), {}))
         if options["tracer"] == "prestateTracer":
             return {A: {"storage": {SLOT: slot}}}
         if options["tracer"].startswith("{"):
-            return {"compared": compared, "asked": asked}
+            return {"compared": compared, "asked": asked, "texts": []}
         if TOKEN in overrides:
             assert overrides[A]["balance"] == behavior_truth._OWN_BALANCE
         return together(*found)
@@ -730,7 +771,8 @@ FRONT = forwarder(SEL, SEND, OTHER, OTHER, NEW)
 
 def test_a_stand_in_calls_back_before_it_answers():
     for data in (bytes.fromhex(ASK[2:]), b""):
-        for answers in ({ASK: (7, 8), PLAIN: (9,)}, {ASK: None, PLAIN: None}, {}):
+        said = {ASK: encoded((7, 8)), PLAIN: encoded((9,))}
+        for answers in (said, {ASK: None, PLAIN: None}, {}):
             seen = []
             codes = {TOKEN: stand_in(answers, A, len(NEW)), A: FRONT}
             alone = execute({TOKEN: stand_in(answers)}, TOKEN, data)
@@ -746,7 +788,8 @@ def test_a_stand_in_calls_back_before_it_answers():
             assert execute(codes, TOKEN, data, static=True, seen=seen) == alone
             assert len(seen) == 1
     assert stand_in({PRESENT: None}, A, 3) == b""
-    assert stand_in({ASK: (7,)}, A, 0) == stand_in({ASK: (7,)})
+    seven = {ASK: encoded((7,))}
+    assert stand_in(seven, A, 0) == stand_in(seven)
 
 
 def test_nobody_calls_back_without_the_gas_for_it():
@@ -815,7 +858,10 @@ class Reentered:
         version, rewritten = found[named]
         self.rewritten.append(rewritten)
         # Everybody who could be called got the same number of slots to rewrite.
-        assert overrides[TOKEN]["code"][2:] == stand_in({SEND: ACCEPT}, A, len(rewritten)).hex()
+        assert (
+            overrides[TOKEN]["code"][2:]
+            == stand_in({SEND: encoded(ACCEPT)}, A, len(rewritten)).hex()
+        )
         assert overrides[TOKEN]["balance"] == behavior_truth._BALANCE  # to send ether back
         start = bytes.fromhex(overrides[OWNER]["code"][2:])
         assert start == driver(A, [(0, bytes.fromhex(SEL[2:]))], False, len(rewritten))
@@ -908,7 +954,7 @@ class Payer:
         if options["tracer"] == "prestateTracer":
             return {A: {"storage": {SLOT: word(3)}}}
         if options["tracer"].startswith("{"):
-            return {"compared": [], "asked": [[TOKEN, SEND]]}
+            return {"compared": [], "asked": [[TOKEN, SEND]], "texts": []}
         front = bytes.fromhex(overrides[A]["code"][2:])
         is_skeleton = (overrides.get(behavior_truth._SKELETON) or {}).get("code") == "0xaa"
         new = bytes.fromhex("01" * 31 + "00")
@@ -988,7 +1034,9 @@ def test_those_who_call_back_do_so_on_different_ways():
         asked.clear()
         found = replay_called_back(Chain(), given, b"\x01", b"\x02")
         assert all(isinstance(pair, Refusal) for _, pair in found)
-        codes = ["0x" + stand_in({SEND: (at,)}).hex() for at in range(len(ways))]
+        codes = [
+            "0x" + stand_in({SEND: Answer("", SEND, (at,)).data}).hex() for at in range(len(ways))
+        ]
         return [codes.index(code) for code in asked]
 
     assert tried(pairs) == [1, 3]  # those with two calls, but not in the same way

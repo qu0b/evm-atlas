@@ -6,7 +6,7 @@ import json
 import sqlite3
 
 import pytest
-from test_behavior_truth import code_at, function, log, result, tree
+from test_behavior_truth import code_at, function, log, result, steering_trace, tree
 from test_flow_truth import catalog
 from test_split import write_exe
 
@@ -20,6 +20,7 @@ from evm_atlas.abi_calls import (
     spoil,
     words_in,
 )
+from evm_atlas.arguments import LONGEST, Arguments
 from evm_atlas.behavior_truth import (
     _FILLING,
     _ORIGIN,
@@ -74,6 +75,22 @@ def test_made_up_data_has_the_types_of_the_abi(inputs):
         assert (
             compare([shape(p) for p in inputs], longer[4:]) == "unread"
         )  # something behind the arguments
+
+
+def test_the_first_call_has_a_length_of_its_own_for_each_text_and_list():
+    inputs = [{"type": "bytes"}, {"type": "uint8"}, {"type": "string[]"}, STRUCT]
+    members = [shape(param) for param in inputs]
+    for seed in map(str, range(20)):
+        calls = make_calls("0x11223344", inputs, [], seed)
+        found = [
+            [length for _, kind, length in Arguments(members, data).places if kind in LONGEST]
+            for _, data in calls
+        ]
+        # The text, the list, and the text in the struct. Items of the list get theirs if it had some.
+        assert (found[0][0], found[0][1], len(calls)) == (5, 7, 6)
+        assert len(set(found[0])) >= 3 and found[0][-1] in (11, 13, 17, 19)
+        assert not any(call == [found[0]] for call in found[1:])
+    assert len(make_calls("0x11223344", [{"type": "uint8"}], [], "")) == 5
 
 
 def test_what_the_contract_returned_is_used_where_it_fits():
@@ -462,6 +479,8 @@ class Node:
     def run(self, method, params):
         message, block, options = params
         assert (method, message["from"], block) == ("debug_traceCall", _ORIGIN, hex(29_999_999))
+        if (traced := steering_trace(options)) is not None:
+            return traced
         overrides = options["stateOverrides"]
         made = run_driver(bytes.fromhex(overrides[message["to"]]["code"][2:]), 1, 1)
         assert {account for account, _, _ in made} == {int(A, 16)}
@@ -543,6 +562,8 @@ class PickyNode(Node):
     """Its original code clears unused bits, its skeleton refuses some of them."""
 
     def run(self, method, params):
+        if (traced := steering_trace(params[2])) is not None:
+            return traced
         overrides = params[2]["stateOverrides"]
         made = run_driver(bytes.fromhex(overrides[params[0]["to"]]["code"][2:]), 1, 1)
         self.requests += [data for *_, data in made]
@@ -615,6 +636,8 @@ class Ether(Node):
         self.accepts = accepts
 
     def run(self, method, params):
+        if (traced := steering_trace(params[2])) is not None:
+            return traced
         overrides = params[2]["stateOverrides"]
         code = code_at(overrides, A)
         made = run_driver(bytes.fromhex(overrides[params[0]["to"]]["code"][2:]), 1, 1)

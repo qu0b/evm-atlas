@@ -355,6 +355,15 @@ def code_at(overrides, account):
     return overrides.get(behavior_truth._SKELETON, overrides[account])["code"]
 
 
+def steering_trace(options):
+    """What the tracers of `replay_steered` find if the code compares nothing, or None for others."""
+    if options["tracer"] == "prestateTracer":
+        return {}
+    if options["tracer"].startswith("{"):
+        return {"compared": [], "asked": [], "texts": []}
+    return None
+
+
 class Node:
     """Runs `code -> selector -> result`, and refuses calls to selectors that it does not know.
 
@@ -633,6 +642,7 @@ def test_calls_to_unverified_contracts_come_from_the_skeleton(tmp_path, monkeypa
     monkeypatch.setattr(behavior_truth, "emit", emitted)
     monkeypatch.setattr(behavior_truth, "compile_skeleton", compile_one)
     monkeypatch.setattr(behavior_truth, "replay_together", replay_together)
+    monkeypatch.setattr(behavior_truth, "replay_steered", lambda *_, **__: [])
     monkeypatch.setattr(behavior_truth, "replay_malformed", lambda *_: {})
     monkeypatch.setattr(behavior_truth, "replay_called_back", lambda *_: [])
     report = evaluate_behavior(db, tmp_path, None, block=20_000_000, no_sigs=True)

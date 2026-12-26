@@ -11,6 +11,7 @@ import random
 from collections.abc import Iterator, Sequence
 from typing import Any
 
+from .arguments import LONGEST, Value, encode, places, with_changes
 from .call_truth import Shape, shape
 from .split import strip_trailing_zero_bits
 
@@ -20,6 +21,8 @@ TOTAL_GAS = 16_000_000
 MAX_TOGETHER = 6
 _WORD = 1 << 256
 _SMALL = (0, 1, 2, 3, 10, 18, 100, 10**18)
+# Odd, so that a product shows the other factor, and rare in code.
+_LENGTHS = (5, 7, 11, 13, 17, 19)
 # ERC-165 identifiers, which hardly any function other than `supportsInterface` compares with.
 _INTERFACES = (0x01FFC9A7, 0x80AC58CD, 0xD9B67A26, 0x5B5E139F, 0x7965DB0B, 0xFFFFFFFF)
 
@@ -43,32 +46,16 @@ def _word(rng: random.Random, name: str, known: Sequence[int]) -> int:
     return rng.choice(fitting if fitting and rng.random() < 0.6 else values)
 
 
-def _encode(rng: random.Random, item: Shape, known: Sequence[int]) -> bytes:
+def _value(rng: random.Random, item: Shape, known: Sequence[int]) -> Value:
     kind, _, detail = item
     if kind == "word":
-        return _word(rng, detail, known).to_bytes(32, "big")
+        return _word(rng, detail, known)
     if kind == "bytes":
-        text = rng.randbytes(rng.choice([0, 1, 4, 31, 32, 40]))
-        return len(text).to_bytes(32, "big") + text + bytes(-len(text) % 32)
+        return rng.randbytes(rng.choice([0, 1, 4, 31, 32, 40]))
     if kind == "tuple":
-        return _sequence(rng, detail, known)
-    if kind == "array":
-        return _sequence(rng, [detail[0]] * detail[1], known)
-    count = rng.randrange(4)
-    return count.to_bytes(32, "big") + _sequence(rng, [detail] * count, known)
-
-
-def _sequence(rng: random.Random, members: Sequence[Shape], known: Sequence[int]) -> bytes:
-    offset = sum(32 if member[1] is None else member[1] for member in members)
-    head, tail = b"", b""
-    for member in members:
-        encoded = _encode(rng, member, known)
-        if member[1] is None:
-            head += (offset + len(tail)).to_bytes(32, "big")
-            tail += encoded
-        else:
-            head += encoded
-    return head + tail
+        return [_value(rng, member, known) for member in detail]
+    count, item = (detail[1], detail[0]) if kind == "array" else (rng.randrange(4), detail)
+    return [_value(rng, item, known) for _ in range(count)]
 
 
 def make_calls(
@@ -77,14 +64,21 @@ def make_calls(
     """Return `(value, data)` of some calls to a function, always the same ones for a seed.
 
     `known` are words that mean something to the contract. The last two calls carry data behind the
-    arguments, which the code has to ignore, and some ether, which it may have to refuse.
+    arguments, which the code has to ignore, and some ether, which it may have to refuse. If there are
+    texts or lists, the first call has one of another length for each, so that a comparison shows whose
+    length it is.
     """
     rng = random.Random(seed + selector)
     members = [shape(param) for param in inputs]
-    count = 5 if inputs else 3
-    datas = [bytes.fromhex(selector[2:]) + _sequence(rng, members, known) for _ in range(count)]
+    made = [[_value(rng, member, known) for member in members] for _ in range(5 if inputs else 3)]
+    datas = [encode(members, values) for values in made]
     datas[-2] += rng.randbytes(rng.choice([20, 32, 68]))
-    return [(int(at == count - 1), data) for at, data in enumerate(datas)]
+    lengths = [path for path, kind, _ in places(members, made[0]) if kind in LONGEST]
+    if lengths:
+        telling = dict(zip(lengths, _LENGTHS, strict=False))
+        datas.insert(0, encode(members, with_changes(members, made[0], telling)))
+    function = bytes.fromhex(selector[2:])
+    return [(int(at == len(datas) - 1), function + data) for at, data in enumerate(datas)]
 
 
 def _unused_bits(name: str) -> range:
