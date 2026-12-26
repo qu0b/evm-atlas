@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from .code_truth import count_instructions
+from .generated_sizes import OLDEST_SIZED, SizeGenerator
 from .generated_vyper import OLDEST_VYPER, generate_vyper
 from .sourcify import find_rust_cli, ingest_verified_contracts
 from .split import keccak_hex, mark_split
@@ -1155,7 +1156,7 @@ def deploy(contract: dict[str, Any]) -> bytes:
 
 
 def generate_contract(
-    compiler: Compiler, rng: random.Random, *, rare: bool = False
+    compiler: Compiler, rng: random.Random, *, rare: bool = False, sizes: bool = False
 ) -> Generated | str:
     """Generate and compile one contract; return why the compiler rejected it otherwise."""
     if compiler.name == "vyper":
@@ -1165,14 +1166,18 @@ def generate_contract(
     # Without an EVM version, solc targets the newest fork it knows.
     can_tstore = compiler.version >= (0, 8, 28) and settings.get("evmVersion") in (None, "cancun")
     create2 = compiler.version >= (0, 6, 2) and settings.get("evmVersion") != "byzantium"
-    generator = _Generator(
-        rng,
-        compiler.version,
-        transient=can_tstore,
-        create2=create2,
-        structured=_picks_newer_coder(rng, compiler.version, settings),
-        rare=rare,
-        crowded=rare and _moves_variables(settings) and rng.random() < 0.5,
+    generator: SizeGenerator | _Generator = (
+        SizeGenerator(rng)
+        if sizes
+        else _Generator(
+            rng,
+            compiler.version,
+            transient=can_tstore,
+            create2=create2,
+            structured=_picks_newer_coder(rng, compiler.version, settings),
+            rare=rare,
+            crowded=rare and _moves_variables(settings) and rng.random() < 0.5,
+        )
     )
     source = generator.source()
     outputs = ["abi", "evm.deployedBytecode"]
@@ -1212,13 +1217,21 @@ def generate_contract(
 
 
 def generate_contracts(
-    compilers: list[Compiler], count: int, *, seed: int, jobs: int = 4, rare: bool = False
+    compilers: list[Compiler],
+    count: int,
+    *,
+    seed: int,
+    jobs: int = 4,
+    rare: bool = False,
+    sizes: bool = False,
 ) -> tuple[list[Generated], dict[str, int]]:
     """Generate `count` contracts, spread evenly over `compilers`, and count the rejected programs.
 
     The same arguments give the same contracts. A program its compiler rejects is replaced, but a
     compiler that rejects `_MAX_REJECTED` in a row is an error, not a reason to try forever.
     """
+    if sizes and any(c.name == "vyper" or c.version < OLDEST_SIZED for c in compilers):
+        raise ValueError("conditions on sizes need solc 0.7.0 or newer")
     rejected: Counter[str] = Counter()
     gave_up: list[ValueError] = []
 
@@ -1228,7 +1241,7 @@ def generate_contracts(
         for _ in range(_MAX_REJECTED):
             if gave_up:
                 raise gave_up[0]
-            outcome = generate_contract(compiler, rng, rare=rare)
+            outcome = generate_contract(compiler, rng, rare=rare, sizes=sizes)
             if not isinstance(outcome, str):
                 return outcome
             rejected[outcome] += 1
@@ -1252,11 +1265,14 @@ def generate_catalog(
     seed: int,
     jobs: int = 4,
     rare: bool = False,
+    sizes: bool = False,
 ) -> dict[str, Any]:
     """Add `count` contracts of `generate_contracts` to a dev catalog."""
     cli_bin = find_rust_cli()
     mark_split(db_path, "dev")
-    contracts, rejected = generate_contracts(compilers, count, seed=seed, jobs=jobs, rare=rare)
+    contracts, rejected = generate_contracts(
+        compilers, count, seed=seed, jobs=jobs, rare=rare, sizes=sizes
+    )
     rows, ground_truth = [], {}
     for index, contract in enumerate(contracts):
         # Not a real address: the catalog links code to its ground truth by address.

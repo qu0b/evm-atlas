@@ -1,0 +1,131 @@
+"""Offline tests for generated functions that do something else at certain sizes."""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+import sqlite3
+
+import pytest
+from test_generated import _installed_solc, write_solc
+
+from evm_atlas import cli, generated
+from evm_atlas.eval_loop import abi_names
+from evm_atlas.generated_sizes import SizeGenerator
+from evm_atlas.split import BlindCatalogError, mark_split
+
+FUNCTION = re.compile(r"function (odd|plain)_(([a-z]+)\d+_\w+)\((.*)\) external(.*) \{ (.*) \}")
+
+
+def pairs(seed):
+    """The two forms of each function in a contract, as `name -> form -> (kind, head, body)`."""
+    found = {}
+    for form, name, kind, parameters, modifiers, body in FUNCTION.findall(
+        SizeGenerator(random.Random(seed)).source()
+    ):
+        found.setdefault(name, {})[form] = kind, parameters, modifiers, body
+    return found
+
+
+def test_each_function_stands_next_to_one_without_its_condition():
+    kinds, effects = set(), set()
+    for seed in range(60):
+        made = pairs(seed)
+        assert made == pairs(seed) and len(made) == 6
+        for forms in made.values():
+            kind, parameters, _, odd = forms["odd"]
+            assert forms["plain"][:2] == (kind, parameters)
+            plain = forms["plain"][3].strip()
+            effect = odd.removesuffix(plain.split("; ", 1)[-1] if kind == "answer" else plain)
+            assert effect != odd, "both end in the same way"
+            assert re.search(r"length|_both", effect) and not re.search(r"77|owner|size", plain)
+            kinds.add(kind)
+            effects.add(re.search(r"require\((?!done)|owner|77", effect)[0])
+    assert len(effects) == 3
+    assert kinds == {
+        *("exact", "order", "modulo", "product", "calldata", "stored", "answer"),
+        *("joined", "counted", "alike", "sum", "then", "chain"),
+    }
+
+
+def test_a_contract_only_has_what_it_uses():
+    for seed in range(60):
+        source = SizeGenerator(random.Random(seed)).source()
+        for declared, used in (
+            ("address internal owner;", "owner ="),
+            ("uint256 internal counter;", "counter +="),
+        ):
+            assert (declared in source) == (used in source)
+        assert ("setText" in source) == ("string internal text;" in source) == ("(text)" in source)
+        assert ("function _both" in source) == (source.count("_both(") > 1)
+
+
+def test_the_layout_says_that_every_variable_is_written():
+    generator = SizeGenerator(random.Random(1))
+    assert generator.storage_truth(None, None) is None
+    truth = generator.storage_truth({"storage": [{"label": "owner"}], "types": None}, None)
+    assert truth["storage"] == [{"label": "owner", "written": True}]
+    assert (truth["types"], truth["exact"]) == ({}, True)
+
+
+@pytest.mark.skipif(_installed_solc() is None, reason="needs solc")
+def test_solc_accepts_every_program_and_no_stricter_mutability():
+    compiler = _installed_solc()
+    contracts, rejected = generated.generate_contracts([compiler], 6, seed=1, sizes=True)
+    assert rejected == {}
+    for made in contracts:
+        assert made.storage_layout["exact"]
+        names = {item["name"].split("_")[0] for item in made.abi}
+        assert {"odd", "plain"} <= names <= {"odd", "plain", "setText"}
+
+
+@pytest.mark.parametrize("version", ["0.6.12+commit.27d51765", "vyper"])
+def test_only_compilers_that_know_the_syntax_are_accepted(tmp_path, version):
+    compiler = generated.Compiler("path", "0.4.3" if version == "vyper" else version)
+    if version == "vyper":
+        compiler = generated.Compiler("path", "0.4.3", "vyper")
+    with pytest.raises(ValueError, match=r"need solc 0\.7\.0"):
+        generated.generate_contracts([compiler], 1, seed=1, sizes=True)
+
+
+def test_the_command_passes_the_option_on(tmp_path, monkeypatch, capsys):
+    seen = []
+
+    def generate(compiler, rng, *, rare, sizes):
+        seen.append((rare, sizes))
+        return generated.Generated(compiler, {}, "source", b"\x01", [], None)
+
+    monkeypatch.setattr(generated, "generate_contract", generate)
+    monkeypatch.setattr(generated, "ingest_verified_contracts", lambda *_, **__: None)
+    monkeypatch.setattr(generated, "find_rust_cli", lambda: None)
+    argv = ["generate-catalog", "--db", str(tmp_path / "g.db"), "--count", "1", "--seed", "1"]
+    assert cli.main([*argv, "--sizes", "--solc", write_solc(tmp_path / "solc", {})]) == 0
+    assert seen == [(False, True)]
+    capsys.readouterr()
+
+
+def test_the_names_of_a_catalog_can_be_imported(tmp_path, capsys):
+    db = tmp_path / "names.db"
+    mark_split(db, "dev")
+    struct = {"type": "tuple[]", "components": [{"type": "uint"}, {"type": "address"}]}
+    abi = [
+        {"type": "function", "name": "take", "inputs": [struct, {"type": "bytes"}]},
+        {"type": "event", "name": "Taken", "inputs": [{"type": "uint8", "indexed": True}]},
+        {"type": "error", "name": "Refused", "inputs": []},
+        {"type": "constructor", "inputs": [{"type": "address"}]},
+        {"type": "fallback"},
+    ]
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE verified_ground_truth (codehash, abi_json)")
+    rows = [("0x1", json.dumps(abi)), ("0x2", json.dumps(abi[:1])), ("0x3", None)]
+    conn.executemany("INSERT INTO verified_ground_truth VALUES (?, ?)", rows)
+    conn.commit()
+    conn.close()
+    names = ["Refused()", "Taken(uint8)", "take((uint256,address)[],bytes)"]
+    assert abi_names(db) == names
+    assert cli.main(["abi-names", "--db", str(db)]) == 0
+    assert capsys.readouterr().out.splitlines() == names
+    mark_split(tmp_path / "blind.db", "holdout")
+    with pytest.raises(BlindCatalogError):
+        abi_names(tmp_path / "blind.db")

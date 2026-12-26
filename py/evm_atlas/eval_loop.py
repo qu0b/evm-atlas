@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,6 +37,7 @@ from .split import (
     decompress_code,
     is_blind,
     push_constants,
+    require_not_blind,
     strip_trailing_zero_bits,
 )
 from .storage_truth import score_storage, summarize_storage
@@ -105,6 +106,20 @@ def abi_signature(item: dict[str, Any]) -> str:
         inputs = []
     args = ",".join(canonical_abi_type(p) for p in inputs)
     return f"{name}({args})"
+
+
+def abi_names(db_path: Path) -> list[str]:
+    """Return the signatures of all functions, events, and errors in the ABIs of a dev catalog."""
+    require_not_blind(db_path, "abi-names")
+    names = set()
+    with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
+        for (abi,) in conn.execute("SELECT abi_json FROM verified_ground_truth"):
+            names |= {
+                abi_signature(item)
+                for item in json.loads(abi or "[]")
+                if item.get("type") in ("function", "event", "error")
+            }
+    return sorted(names)
 
 
 def _safe_text(value: Any, default: str) -> str:

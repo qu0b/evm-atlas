@@ -223,7 +223,7 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   - Skeletons are compiled for the EVM of the block. Otherwise all of them fail at `PUSH0` in old blocks.
   - `same` covers the arguments and the state of real calls only. Random calls, as in differential fuzzing,
     reach other states, but only calls that seem well-formed: use both.
-  - On a catalog from `sample-catalog` there are no traced calls, so it makes up 3 to 5 calls per function from
+  - On a catalog from `sample-catalog` there are no traced calls, so it makes up 3 to 6 calls per function from
     the verified ABI, on the state of one recent block (`--block` repeats an earlier run). This covers old
     contracts and Vyper, which real traffic hardly touches. Owners and tokens that the contract names in its
     own getters are callers and arguments. One call has data behind its arguments, and one sends ether.
@@ -236,10 +236,19 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   - Calls that only return zeros are repeated with something in the empty slots that the original code read,
     the same for both codes. Without this, nearly every mapping getter looks right, whatever it reads.
     `stored` in `failures` lists the slots that differ from the chain.
-  - A condition like `block.timestamp >= slot_4` hardly ever changes its answer with such calls. So functions
-    whose body has a condition get up to 8 more rounds: the operands that the **original** code compares are
+  - A condition like `block.timestamp >= slot_4` hardly ever changes its answer with such calls. So each
+    function gets up to 8 more rounds: the operands that the **original** code compares are
     traced, and the value on one side is written into the argument or slot where the other side came from, also
-    one more and one less. Comparisons that nothing reached before are steered in turn.
+    one more and one less. Comparisons that nothing reached before are steered in turn. This does not depend on
+    the body: one that lost its condition looks as if there was nothing to steer.
+  - The same is done for sizes, where a body is easily right for the few that somebody tried: the lengths of texts
+    and lists in the arguments, also if the code compares a multiple or a sum of them, the size of all calldata, the
+    length of a text in storage (as solc stores it), and how much a call returned. The first call gives each text and
+    list a length of its own, so that a comparison shows whose it is. Values that are equal change together and
+    alone, and all equalities that the code asked for become true at once, because
+    `and(eq(a.length, b.length), eq(b.length, c.length))` has no branch in between. Lengths go up to 32 KB, and
+    256 items for a list. Only the slots that were read and the calls that were made before a comparison are
+    changed for it.
     A branch on a plain value, such as `require(isOpen)`, counts as a comparison with zero.
     A zero that is packed with other values is replaced where the code took it from. Code that several checks
     share, such as `isAdmin(a)` and `isAdmin(b)`, counts as a new place up to 4 times in a call.
@@ -251,7 +260,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     codes. In turn it returns ones, returns numbers that all differ, refuses, and has no code. After that, its
     answers are steered like storage. There are up to 6 more rounds. The caller accepts or refuses ether, and the
     contract gets some to send. An argument that names address zero or the contract itself names somebody else
-    then. `answers` in `failures` lists all this as address, selector, and words.
+    then. `answers` in `failures` lists all this as address, selector, words, and the
+    number of bytes that are returned.
   - Stand-ins never return a valid `string` or array, so a body behind one of these is not reached.
   - Nobody notices a slot that is read or written behind a call instead of in front of it, unless somebody looks
     at the storage and changes it during the call. So functions that are the `same` run again in up to 2 states, and
@@ -413,7 +423,12 @@ uv run evm-atlas-py generate-catalog --db "$GENERATED" --seed 1 --solc /path/to/
 uv run evm-atlas-py generate-catalog --db "$GENERATED_VYPER" --seed 1 --vyper /path/to/vyper-0.2.8 /path/to/vyper-0.4.3
 uv run evm-atlas-py eval --fresh --db "$GENERATED"
 uv run evm-atlas-py behavior-eval --fresh --no-sigs --db "$GENERATED"   # needs the node, and an engine that writes bodies
+uv run evm-atlas-py abi-names --db "$GENERATED" > names.txt             # one signature per line, for a signature database
 ```
+
+The names of generated functions are in no signature database. An engine that takes the types of parameters from
+there writes hardly any body without them, so import `abi-names` first and leave out `--no-sigs`. It works on every
+dev catalog with ABIs, and refuses blind ones.
 
 `--solc` also takes [Solar](https://github.com/paradigmxyz/solar), another compiler for Solidity with its own code
 generator. Its contracts get the stratum `solar 0.8`.
@@ -452,6 +467,10 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
   one to three words. Some contracts read slots at `keccak256(abi.encode(text))` of a string in storage, which
   no variable has, and some have no mapping, which would tell an engine how to read other hashes. Without the
   option, a seed gives the same contracts as before.
+- `--sizes` writes another kind of contract, for `behavior-eval`: small functions that do something else at a certain
+  size, such as `odd_exact0(bytes a)`, each next to the same one without the condition, `plain_exact0`. If only the
+  plain one has a body, the engine knew what it could not tell. If both have the same body, that is wrong, and
+  `behavior-eval` has to say so. The name says which kind of condition it is. Needs solc 0.7 or newer.
 - After fixing what one seed shows, measure with a new seed.
 - The scores do not say how often a construct occurs on mainnet. Check that on dev before ranking
   causes, and use the holdout, not generated code, to judge whether a change generalizes.

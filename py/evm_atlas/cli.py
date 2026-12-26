@@ -22,7 +22,7 @@ from .cost import COMMANDS, DEFAULT_TIMEOUT_SECONDS, measure_costs
 from .created import DEFAULT_BLOCKS as CREATED_BLOCKS
 from .created import sample_created
 from .dispatch_truth import evaluate_dispatch
-from .eval_loop import evaluate_store, fresh_catalog
+from .eval_loop import abi_names, evaluate_store, fresh_catalog
 from .flow_truth import evaluate_flow, find_scorer, trace_flow
 from .generated import generate_catalog, load_compiler
 from .layout_truth import refine_layouts
@@ -324,6 +324,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also draw solc settings that hardly any contract uses, such as the SSA code generator",
     )
+    p_generate.add_argument(
+        "--sizes",
+        action="store_true",
+        help="Only functions that do something else at certain sizes, each next to one that does not",
+    )
+
+    p_names = sub.add_parser(
+        "abi-names",
+        help="Print the signatures in the ABIs of a dev catalog, as `evm-atlas import-signatures` "
+        "reads them",
+    )
+    p_names.add_argument("--db", type=Path, required=True)
 
     p_recompile = sub.add_parser(
         "recompile-catalog",
@@ -667,8 +679,13 @@ def _dispatch(args: argparse.Namespace) -> int:
             seed=args.seed,
             jobs=args.jobs,
             rare=args.rare_settings,
+            sizes=args.sizes,
         )
         print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.cmd == "abi-names":
+        print("\n".join(abi_names(args.db)))
         return 0
 
     if args.cmd == "recompile-catalog":

@@ -1,0 +1,123 @@
+"""Random contracts whose functions do something else at certain sizes.
+
+A function body that is right for a few lengths can be wrong at others: where two lengths have to be
+equal, at one size of all calldata, for a long text in storage, or if a call returns more than usual.
+Nothing in a skeleton says so, and whoever hides something hides it there.
+
+So each function here has one such condition, and next to it is the same function without it. An engine
+that writes the same body for both overlooked the condition, and `behavior-eval` has to notice that. If
+only the plain one has a body, the engine knew what it could not tell.
+"""
+
+from __future__ import annotations
+
+import random
+from typing import Any
+
+OLDEST_SIZED = (0, 7, 0)
+_DYNAMIC = ("bytes", "bytes", "string", "uint256[]", "address[]")
+_TURNS = (1, 3, 4, 20, 31, 32, 33, 40, 64, 65, 96, 100, 128, 200, 256, 1000)
+_ASK = '(bool done, bytes memory said) = target.staticcall(abi.encodeWithSignature("value()"));'
+
+
+class SizeGenerator:
+    """Builds one contract. `source` and `storage_truth` are those of `generated._Generator`."""
+
+    def __init__(self, rng: random.Random, functions: int = 6) -> None:
+        self.rng = rng
+        self.functions = [self._pair(number) for number in range(functions)]
+
+    def _condition(self, lengths: list[str], words: list[str], size: str) -> tuple[str, str]:
+        """Return the kind of a random condition, and an expression for it."""
+        rng, turn, other = self.rng, self.rng.choice(_TURNS), self.rng.choice(_TURNS)
+        at = rng.choice(lengths)
+        found = {
+            "exact": f"{at} == {turn}",
+            "order": f"{at} {rng.choice(('<', '<=', '>', '>='))} {turn}",
+            "modulo": f"{at} % 32 == {rng.choice((0, turn % 32))}",
+            "product": f"{at} * 32 {rng.choice(('<', '>'))} {32 * turn + 7}",
+            "calldata": f"msg.data.length {rng.choice(('==', '>'))} {size} + {turn + 1}",
+            "stored": f"bytes(text).length {rng.choice(('==', '<', '>'))} {turn}",
+            "answer": f"said.length {rng.choice(('==', '<', '>'))} {turn}",
+            "joined": f"_both({at}, {turn}, {rng.choice(lengths)}, {other})",
+        }
+        if words:
+            found["counted"] = f"{rng.choice(words)} == {at}"
+        if len(lengths) > 1:
+            one, two = rng.sample(lengths, 2)
+            found["alike"] = f"{one} == {two}"
+            found["sum"] = f"{one} + {two} {rng.choice(('<=', '>'))} {turn}"
+            found["then"] = f"{one} == {two} && {one} == {turn}"
+            found["chain"] = f"_both({one}, {two}, {two}, {lengths[0]})"
+        kind = rng.choice(sorted(found))
+        return kind, found[kind]
+
+    def _pair(self, number: int) -> str:
+        """Return a function with a condition on sizes, and the same one without it."""
+        rng = self.rng
+        kinds = [rng.choice(_DYNAMIC) for _ in range(rng.randint(1, 3))]
+        kinds += [rng.choice(("uint256", "address")) for _ in range(rng.randint(0, 2))]
+        rng.shuffle(kinds)
+        named = [(kind, f"a{at}") for at, kind in enumerate(kinds)]
+        lengths = [
+            f"bytes({name}).length" if kind == "string" else f"{name}.length"
+            for kind, name in named
+            if kind in _DYNAMIC
+        ]
+        words = [name for kind, name in named if kind == "uint256"]
+        # What the arguments take is their heads, the lengths, and what is rounded up to whole words.
+        size = str(4 + 32 * (len(kinds) + len(lengths)))
+        kind, condition = self._condition(lengths, words, size)
+        value = rng.choice([*words, *lengths, "7"])
+        effect = rng.choice(
+            (
+                f'require({condition}, "size");',
+                f"if ({condition}) owner = msg.sender;",
+                f"if ({condition}) return 77;",
+            )
+        )
+        rest = f"counter += {value} & 0xff; return {value};" if rng.random() < 0.4 else ""
+        rest = rest or f"return {value};"
+        declared = [f"{k}{' calldata' * (k in _DYNAMIC)} {name}" for k, name in named]
+        if kind == "answer":
+            declared.append("address target")
+            effect, rest = f"{_ASK} {effect}", f'require(done, "asked"); {rest}'
+        plain = _ASK if kind == "answer" else ""
+        name = f"{kind}{number}_{rng.getrandbits(32):x}"
+        return "\n".join(
+            f"function {prefix}_{name}({', '.join(declared)}) external{_level(body)}"
+            f" returns (uint256) {{ {body} }}"
+            for prefix, body in (("odd", f"{effect} {rest}"), ("plain", f"{plain} {rest}"))
+        )
+
+    def source(self) -> str:
+        code = "\n".join(self.functions)
+        declared = [
+            f"{kind} internal {name};"
+            for kind, name in (("address", "owner"), ("uint256", "counter"), ("string", "text"))
+            if name in code
+        ]
+        self.rng.shuffle(declared)
+        if "text" in code:
+            code += "\nfunction setText(string calldata a) external { text = a; }"
+        if "_both(" in code:
+            code += (
+                "\nfunction _both(uint256 a, uint256 b, uint256 c, uint256 d) internal pure"
+                " returns (bool r) { assembly { r := and(eq(a, b), eq(c, d)) } }"
+            )
+        return "\n".join(["pragma solidity >=0.7.0;", "contract Generated {", *declared, code, "}"])
+
+    def storage_truth(self, layout: Any, _: Any) -> Any:
+        """Every variable is written, and the contract uses no other slot."""
+        if not isinstance(layout, dict):
+            return layout
+        entries = [{**entry, "written": True} for entry in layout["storage"]]
+        types = dict(layout["types"] or {})
+        return {"storage": entries, "types": types, "namespaces": [], "exact": True}
+
+
+def _level(body: str) -> str:
+    """Return the strictest mutability that solc accepts for the body."""
+    if "owner =" in body or "counter +=" in body:
+        return ""
+    return " view" if "(text)" in body or "staticcall" in body else " pure"
