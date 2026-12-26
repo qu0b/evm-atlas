@@ -219,21 +219,12 @@ fn a_pointer_from_another_block_can_be_the_start() {
     let difference = [DUP3, DUP2, SUB, DUP5, ADD];
     assert_eq!(program(&[], &difference), ["map 0x7 r"]);
     assert_eq!(program(&[JUMPDEST], &difference), ["map 0x7 r"]);
-    // The number is part of both addresses: keccak256(end, n)
-    let head = [
-        PUSH1,
-        0,
-        CALLDATALOAD,
-        CALLDATASIZE,
-        JUMPDEST,
-        DUP1,
-        DUP3,
-        ADD,
-    ];
-    // [start, n, end]
-    let hash = [PUSH1, 7, DUP2, MSTORE, SWAP1, DUP2, KECCAK256];
-    let shared = concat(&[&head, &hash, &[SLOAD, STOP]]);
-    assert!(storage(&shared).is_empty());
+    // The number is part of all three, so it is no key in front of the slot:
+    // mstore(y + n, 7); sload(keccak256(x + n, n)) with [x, y, n] from an earlier block
+    let head = [PUSH1, 0, CALLDATALOAD, CALLDATASIZE, DUP1, JUMPDEST];
+    let store = [DUP1, DUP3, ADD, PUSH1, 7, SWAP1, MSTORE];
+    let hash = [DUP1, DUP1, DUP5, ADD, KECCAK256, SLOAD, STOP];
+    assert!(storage(&concat(&[&head, &store, &hash])).is_empty());
     // Memory changed in between, or the length is that of something else.
     let copy = [CALLDATASIZE, PUSH1, 0, PUSH1, 0x80, CALLDATACOPY];
     assert!(program(&copy, &difference).is_empty());
