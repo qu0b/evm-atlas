@@ -682,6 +682,38 @@ fn offline_store_round_trip() {
 }
 
 #[test]
+fn ingest_jsonl_counts_and_stores_every_batch() {
+    // More rows than are written at once, with one contract for each two addresses.
+    const ROWS: usize = 2 * 1024 + 3;
+    let dir = TempDir::new("batches");
+    let mut lines = vec![String::new(), "  ".to_string()];
+    for n in 0..ROWS {
+        let code = format!("60{:02x}60{:02x}00", (n / 2) >> 8, (n / 2) & 0xff);
+        lines.push(format!(
+            r#"{{"address":"0x{n:040x}","bytecode":"0x{code}"}}"#
+        ));
+    }
+    lines.insert(1000, r#"{"address":null,"bytecode":"0x"}"#.to_string());
+    lines.push(r#"{"bytecode":""}"#.to_string());
+    std::fs::write(dir.path().join("rows.jsonl"), lines.join("\n")).unwrap();
+
+    // The second time, everything is there already.
+    for _ in 0..2 {
+        let args = ["ingest-jsonl", "rows.jsonl", "--db", "atlas.db"];
+        let ingest = run_in(dir.path(), &args, None);
+        assert_success(&ingest, "ingest-jsonl");
+        assert_eq!(
+            stdout_str(&ingest),
+            format!(
+                "Ingested {ROWS} rows (2 empty skipped). Store now has {} unique bytecodes \
+                 across {ROWS} addresses.\n",
+                ROWS.div_ceil(2)
+            )
+        );
+    }
+}
+
+#[test]
 fn query_selector_handles_empty_db_and_malformed_input() {
     let dir = TempDir::new("query-empty");
     let db = dir.path().join("nested").join("atlas.db");

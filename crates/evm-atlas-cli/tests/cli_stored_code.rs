@@ -109,6 +109,41 @@ fn emit_and_disasm_do_not_use_the_stored_analysis() {
 }
 
 #[test]
+fn reanalyze_replaces_an_analysis_that_is_wrong_or_cannot_be_read() {
+    for readable in [true, false] {
+        let catalog = Catalog::new(if readable { "wrong" } else { "unreadable" });
+        if !readable {
+            catalog.make_analysis_unreadable();
+        }
+        let listed = |selector: &str| {
+            let query = stdout(&mut evm_atlas(&["query-selector", selector], &catalog.db()));
+            query.lines().count()
+        };
+        assert_eq!((listed("0x11223344"), listed("0xaabbccdd")), (1, 0));
+
+        let report = stdout(&mut evm_atlas(&["reanalyze"], &catalog.db()));
+        assert!(
+            report.contains("1 bytecodes -> 1 selector rows"),
+            "{report}"
+        );
+        assert_eq!((listed("0x11223344"), listed("0xaabbccdd")), (0, 1));
+        let store = AtlasStore::open_existing(&catalog.db()).unwrap();
+        let stored = store.get_by_address(ADDRESS).unwrap().unwrap();
+        let fresh = analyze_bytecode(&catalog.code).0;
+        assert_eq!(
+            serde_json::to_value(&stored.analysis).unwrap(),
+            serde_json::to_value(&fresh).unwrap()
+        );
+        let at = store.code_at(ADDRESS).unwrap();
+        assert_eq!(
+            at,
+            Some((fresh.codehash, Some(1))),
+            "the address is the same"
+        );
+    }
+}
+
+#[test]
 fn a_submission_is_verified_without_a_readable_analysis() {
     let catalog = Catalog::new("verify");
     catalog.make_analysis_unreadable();

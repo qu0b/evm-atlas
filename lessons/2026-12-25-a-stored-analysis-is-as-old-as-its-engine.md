@@ -8,5 +8,9 @@
 - Worth retrying: no. Commands that need the code of a contract use `bytecode_by_address` and `bytecode_by_codehash`.
 - `disasm`, `verify-submission --db`, and `dataset promote` need only the bytecode, but failed if the analysis next to it did not parse.
 - `query-selector` and `stats` still answer from the stored index. Run `reanalyze` after changing the engine.
+- `reanalyze` itself read the stored analysis next to the bytecode until 2026-12-26, so it stopped at the first
+  row that the new engine could not parse: the one case that needs it. No test noticed that, or that it could
+  leave out every write, because the only test ran it on a catalog that was already right. A test of a repair
+  needs something broken.
 - A test that writes and reads a catalog with one binary cannot notice any of this. Store the analysis of another contract, or one that does not parse.
 - Evidence: `crates/evm-atlas-cli/tests/cli_stored_code.rs`.

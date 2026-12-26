@@ -19,6 +19,11 @@ impl TempDir {
         Self(path)
     }
 
+    /// Input for `ingest-jsonl`.
+    fn rows(&self) -> PathBuf {
+        self.0.join("rows.jsonl")
+    }
+
     /// A catalog with `count` contracts that have `SELECTOR`.
     fn catalog(&self, count: u8) -> PathBuf {
         let db = self.0.join("atlas.db");
@@ -30,6 +35,8 @@ impl TempDir {
                 .upsert_bytecode(&code, Some(&format!("0x{n:040x}")), Some(1), "test", None)
                 .unwrap();
         }
+        let row = format!(r#"{{"address":"0x{:040x}","bytecode":"{CODE}"}}"#, 1);
+        std::fs::write(self.rows(), row).unwrap();
         db
     }
 }
@@ -40,8 +47,8 @@ impl Drop for TempDir {
     }
 }
 
-fn commands(db: &Path) -> Vec<Vec<&str>> {
-    let db = db.to_str().unwrap();
+fn commands<'a>(db: &'a Path, rows: &'a Path) -> Vec<Vec<&'a str>> {
+    let [db, rows] = [db, rows].map(|path| path.to_str().unwrap());
     vec![
         vec!["analyze", CODE],
         vec!["disasm", CODE],
@@ -50,6 +57,8 @@ fn commands(db: &Path) -> Vec<Vec<&str>> {
         vec!["stats", "--db", db],
         vec!["stats", "--summary", "--db", db],
         vec!["progress", "show", "--db", db],
+        vec!["reanalyze", "--db", db],
+        vec!["ingest-jsonl", rows, "--db", db],
     ]
 }
 
@@ -65,7 +74,7 @@ fn run(args: &[&str], stdout: impl Into<Stdio>) -> Output {
 #[test]
 fn a_closed_pipe_is_no_error() {
     let dir = TempDir::new("pipe");
-    for args in commands(&dir.catalog(2)) {
+    for args in commands(&dir.catalog(2), &dir.rows()) {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let output = run(&args, writer);
@@ -79,7 +88,7 @@ fn a_closed_pipe_is_no_error() {
 #[cfg(target_os = "linux")]
 fn a_full_disk_is_an_error_but_no_panic() {
     let dir = TempDir::new("full");
-    for args in commands(&dir.catalog(2)) {
+    for args in commands(&dir.catalog(2), &dir.rows()) {
         let full = std::fs::File::options().write(true).open("/dev/full");
         let output = run(&args, full.unwrap());
         let stderr = String::from_utf8_lossy(&output.stderr);
