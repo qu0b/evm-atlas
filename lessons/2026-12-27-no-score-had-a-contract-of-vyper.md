@@ -20,11 +20,11 @@
   - From 0.2.15 on variables lie in a row behind the locks. Until 0.3.0 each function with a lock has one of its own, and until 0.2.16 a text has a slot
     that it does not need.
 - **The check that made this trustworthy is the intermediate code.** `vyper -f ir` writes the name of the variable next to each slot
-  (`5 <self.b+2>`). In 124 contracts, 1,738 of 1,738 names are where the rules put them, and 119 of 119 locks. For later releases the rules give
-  the printed layout in 401 contracts.
+  (`5 <self.b+2>`). In 127 contracts, 1,793 of 1,793 names are where the rules put them, and 122 of 122 locks. For later releases the rules give
+  the printed layout in 411 of 412 contracts. The other one keeps slot 0 free for a lock that it neither has nor prints.
 - Surprises, each found because two numbers differed:
   - Vyper up to 0.3.7 divides sizes as floating point numbers. Behind `Point[10**29]` the next variable is 3 * 10**13 slots too early, on chain as well.
-  - **Sourcify stores slots as floating point numbers.** From 2**53 on they are rounded, and ten variables of one contract had the same slot. Such
+  - **Sourcify stores slots as floating point numbers.** From 2**53 on they are rounded, and nine variables of one contract had the same slot. Such
     layouts are printed again by the compiler.
   - 0.3.10 lists `transient` variables, and locks in transient storage, as if they were in storage.
   - `flag: bool` is a variable, and `flag Roles:` declares a type. My parser took the first for the second and lost a slot. The score showed it as

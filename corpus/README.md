@@ -90,8 +90,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   - **It makes the layouts of Vyper contracts.** From 0.2.16 on, Vyper prints slots and names of types. What a struct
     contains is taken from the sources. Older releases print nothing, and their rules are applied to the sources: up to
     0.2.12 each variable has one slot, and an array, a struct, or a text lies behind its hash; later they lie in a row.
-    The intermediate code of these compilers names the variable next to each slot, and in 124 contracts all 1,738 names and all
-    119 locks are where the rules put them. Sourcify rounds slots from 2**53 on, so those are printed again.
+    The intermediate code of these compilers names the variable next to each slot, and in 127 contracts all 1,793 names and all
+    122 locks are where the rules put them. Sourcify rounds slots from 2**53 on, so those are printed again.
   - It adds the structs that assembly places at a constant slot, as diamonds and ERC-7201 do. solc prints their layouts
     for a small contract that declares them. Then each member counts, and an undeclared slot up to 255 behind the start
     of such a struct is wrong. This is the only score of real contracts that notices a wrong or a missed member.
