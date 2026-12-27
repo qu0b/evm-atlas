@@ -318,6 +318,8 @@ pub(crate) struct ContractFacts {
     pub(crate) storage: BTreeSet<StorageAccess>,
     /// Addresses of the `SSTORE`s that may write to a slot which is not known, without any assumption.
     pub(crate) unknown_writes: BTreeSet<usize>,
+    /// Addresses of the `LOG`s that some way reaches without a constant as their first topic, and of each `LOG0`.
+    pub(crate) unlisted_logs: BTreeSet<usize>,
     /// Whether somebody can store a number that is no length where the length of a list is expected.
     has_broken_length: bool,
     /// Literals that are not in a `PUSH`.
@@ -455,6 +457,7 @@ fn facts_in_order(
         }],
         storage: facts.storage,
         unknown_writes: facts.unknown_writes,
+        unlisted_logs: facts.unlisted_logs,
         data_words: facts.data_words,
         log_topics,
         calldata_offsets: facts.calldata_offsets,

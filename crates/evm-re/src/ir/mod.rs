@@ -28,6 +28,14 @@ pub struct SymbolicSummary {
     pub external_call_count: usize,
     pub staticcall_count: usize,
     pub delegatecall_count: usize,
+    /// Count of `CALLCODE` instructions. They run the code of another contract on the storage of this one, as
+    /// `DELEGATECALL` does. solc called libraries with it before there was `DELEGATECALL`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub callcode_count: usize,
+    /// Count of the `LOG`s whose event is not in the list of events: their first topic is not a constant, as in some
+    /// anonymous events, or they have none. Behind a jump that nobody could follow, there may be more.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unlisted_logs: usize,
     pub create_count: usize,
     pub selfdestruct_count: usize,
     /// 4-byte revert/custom-error selectors found feeding `REVERT`.
@@ -68,6 +76,8 @@ pub(crate) fn symbolic_and_topics(
         external_call_count: count(0xf1),
         staticcall_count: count(0xfa),
         delegatecall_count: count(0xf4),
+        callcode_count: count(0xf2),
+        unlisted_logs: facts.unlisted_logs.len(),
         create_count: count(0xf0) + count(0xf5),
         selfdestruct_count: count(0xff),
         revert_selectors: recover_revert_selectors(insns, cfg, &facts),

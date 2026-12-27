@@ -19,6 +19,8 @@ use std::rc::Rc;
 pub(super) struct Facts {
     seen_topics: BTreeSet<(Word, u8)>,
     pub(super) log_topics: Vec<ResolvedLogTopic>,
+    /// Addresses of the `LOG`s that were reached with a first topic that is not known, or that have none.
+    pub(super) unlisted_logs: BTreeSet<usize>,
     pub(super) storage: BTreeSet<StorageAccess>,
     /// Addresses of the `SSTORE`s that were reached with a slot that is not known.
     pub(super) unknown_writes: BTreeSet<usize>,
@@ -573,24 +575,27 @@ pub(super) fn step_insn(
                 facts.hash_order.observe(slot);
             }
         }
-        0xa1..=0xa4 => {
+        0xa0..=0xa4 => {
             let arity = b - 0xa0;
             state.pop();
             state.pop();
-            let topic0 = values.word(state.pop());
-            for _ in 1..arity {
-                state.pop();
-            }
-            if let Some(facts) = facts
-                && let Some(w) = topic0
-                && !is_likely_bitmask(&w)
-                && facts.seen_topics.insert((w, arity))
-            {
-                facts.log_topics.push(ResolvedLogTopic {
-                    topic0: format!("0x{}", hex::encode(w)),
-                    log_arity: arity,
-                    pc: insn.pc,
-                });
+            let mut topics = [ValueId::TOP; 4];
+            topics[..arity.into()].fill_with(|| state.pop());
+            let topic0 = values.word(topics[0]);
+            let topic0 = topic0.filter(|w| !is_likely_bitmask(w));
+            if let Some(facts) = facts {
+                if topic0.is_none() {
+                    facts.unlisted_logs.insert(insn.pc);
+                }
+                if let Some(w) = topic0
+                    && facts.seen_topics.insert((w, arity))
+                {
+                    facts.log_topics.push(ResolvedLogTopic {
+                        topic0: format!("0x{}", hex::encode(w)),
+                        log_arity: arity,
+                        pc: insn.pc,
+                    });
+                }
             }
         }
         0x56 => exit.target = Some(values.get(state.pop())),
