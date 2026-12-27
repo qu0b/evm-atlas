@@ -2,7 +2,7 @@ use super::sanitize_line_comment;
 use super::storage_types::{Field, StorageType, StorageTypes};
 use crate::ContractAnalysis;
 use crate::ir::StorageAccessKind;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 fn access_label(access: &StorageAccessKind) -> &'static str {
@@ -73,17 +73,23 @@ fn slot_digits(slot: &str) -> Option<String> {
 struct Names<'a> {
     taken: &'a BTreeSet<String>,
     used: BTreeSet<String>,
+    /// How often each base was tried. A slot can hold a thousand structs, and all of them have the same one.
+    tried: BTreeMap<String, usize>,
 }
 
 impl Names<'_> {
     fn unique(&mut self, base: String) -> String {
-        let mut name = base.clone();
-        let mut counter = 2usize;
-        while self.taken.contains(&name) || !self.used.insert(name.clone()) {
-            name = format!("{base}_{counter}");
-            counter += 1;
+        let tried = self.tried.entry(base.clone()).or_default();
+        loop {
+            *tried += 1;
+            let name = match *tried {
+                1 => base.clone(),
+                number => format!("{base}_{number}"),
+            };
+            if !self.taken.contains(&name) && self.used.insert(name.clone()) {
+                return name;
+            }
         }
-        name
     }
 }
 
@@ -236,6 +242,7 @@ pub(crate) fn write_storage(
     let mut names = Names {
         taken,
         used: BTreeSet::new(),
+        tried: BTreeMap::new(),
     };
     let mut structs = String::new();
     let mut lines = String::new();
@@ -331,4 +338,22 @@ pub(crate) fn write_storage(
     out.push_str(&structs);
     out.push_str(&lines);
     let _ = writeln!(out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first name that is free, also if another base or declaration already has a number in its name.
+    #[test]
+    fn numbered_names_are_the_first_that_are_free() {
+        let taken = BTreeSet::from(["a_2".to_string(), "b".to_string()]);
+        let mut names = Names {
+            taken: &taken,
+            used: BTreeSet::new(),
+            tried: BTreeMap::new(),
+        };
+        let found = ["a", "a", "b", "a_3", "a", "b"].map(|base| names.unique(base.to_string()));
+        assert_eq!(found, ["a", "a_3", "b_2", "a_3_2", "a_4", "b_3"]);
+    }
 }

@@ -24,12 +24,17 @@ use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
 use crate::selector::word::Word;
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tiny_keccak::{Hasher, Keccak};
 
 /// Instructions evaluated per contract. Entering a block costs extra for its state.
 const MAX_WORK: usize = 200_000;
+/// Records looked at and variables found per contract while types are put together from what the walk has
+/// recorded. One type can be that of many slots, and is built and printed for each of them. 99.9 % of 3,532
+/// deployed contracts need at most 1,407, and the largest 5,842.
+const MAX_TYPE_WORK: usize = 1 << 15;
 /// Words that one call returned which are told apart.
 const MAX_RETURNED_WORDS: usize = 8;
 /// Memory words tracked per path.
@@ -577,6 +582,8 @@ struct Terms {
     located: HashMap<Term, Option<Location>>,
     /// Words and what they are after a cleanup that is not a mask.
     cleaned: HashSet<(Term, Term)>,
+    /// What is left of [`MAX_TYPE_WORK`].
+    type_work: Cell<usize>,
 }
 
 impl Terms {
@@ -620,6 +627,7 @@ impl Terms {
             fixed: BTreeMap::new(),
             located: HashMap::new(),
             cleaned: HashSet::new(),
+            type_work: Cell::new(MAX_TYPE_WORK),
         }
     }
 
@@ -1731,13 +1739,28 @@ impl Terms {
         }
     }
 
+    /// Pay for `steps` of putting types together. When nothing is left, nothing more is found.
+    fn spend(&self, steps: usize) {
+        let left = self.type_work.get();
+        self.type_work.set(left.saturating_sub(steps));
+    }
+
+    /// What was recorded behind `base`, by place.
+    fn recorded(&self, base: usize) -> impl Iterator<Item = (u64, &Evidence)> {
+        let found = self.evidence.range((base, 0)..(base + 1, 0));
+        found.map(|(&(_, place), evidence)| {
+            self.spend(1);
+            (place, evidence)
+        })
+    }
+
     /// Everything that was recorded about the word at `at` behind one of `bases`, which stand for the
     /// same place. Accesses to an element of an array count for all of them, also where the index is
     /// a literal.
     fn evidence_at(&self, bases: &[usize], at: u64) -> Evidence {
         let mut found = Evidence::default();
         for &base in bases {
-            for (&(_, place), evidence) in self.evidence.range((base, 0)..(base + 1, 0)) {
+            for (place, evidence) in self.recorded(base) {
                 if self.stride(base).map_or(place, |stride| place % stride) == at {
                     found.merge(evidence);
                 }
@@ -1755,10 +1778,13 @@ impl Terms {
 
     /// The variables in an element that starts at `bases`. Empty if nothing is known.
     fn members(&self, bases: &[usize], depth: usize) -> Vec<Field> {
+        if depth == 0 || self.type_work.get() == 0 {
+            return Vec::new();
+        }
         let mut words = BTreeSet::new();
         for &base in bases {
             let stride = self.stride(base);
-            let places = (self.evidence.range((base, 0)..(base + 1, 0))).map(|((_, at), _)| *at);
+            let places = self.recorded(base).map(|(at, _)| at);
             words.extend(places.map(|at| stride.map_or(at, |stride| at % stride)));
             words.extend(self.parents.get(&base).into_iter().flatten());
             let arrays = self.fixed.range((base, 0)..(base + 1, 0));
@@ -1767,7 +1793,7 @@ impl Terms {
                 words.retain(|&at| at < stride);
             }
         }
-        if depth == 0 || words.last().is_some_and(|&last| last >= MAX_STRUCT_WORDS) {
+        if words.last().is_some_and(|&last| last >= MAX_STRUCT_WORDS) {
             return Vec::new();
         }
         let variables = |word| {
@@ -1786,6 +1812,7 @@ impl Terms {
                 fields.push(field);
             }
         }
+        self.spend(fields.len());
         fields
     }
 
@@ -1954,8 +1981,8 @@ impl Terms {
             }]
         };
         let is_known = |&base: &usize| {
-            let mut places = self.evidence.range((base, 0)..(base + 1, 0));
-            places.any(|((_, place), _)| self.stride(base).map_or(*place, |n| place % n) == at)
+            let mut places = self.recorded(base);
+            places.any(|(place, _)| self.stride(base).map_or(place, |n| place % n) == at)
         };
         let found = if bases.iter().any(is_known) {
             self.evidence_at(bases, at).variables(self.is_solar)
@@ -2707,10 +2734,16 @@ fn storage_types_within(
         }
     }
     for (slot, bases) in slots {
-        if let Some(ty) = terms.mapping_type(&bases, 0, MAX_TYPE_DEPTH) {
+        let mapping = terms.mapping_type(&bases, 0, MAX_TYPE_DEPTH);
+        let values = terms.values(&terms.agreeing(&bases), 0, MAX_TYPE_DEPTH);
+        terms.spend(1 + values.len());
+        // What was found for this slot may be a part of its type. It and the slots behind it stay words.
+        if terms.type_work.get() == 0 {
+            break;
+        }
+        if let Some(ty) = mapping {
             types.mappings.insert(slot, ty);
         }
-        let values = terms.values(&terms.agreeing(&bases), 0, MAX_TYPE_DEPTH);
         if !values.is_empty() {
             types.values.insert(slot, values);
         }
@@ -3031,5 +3064,72 @@ mod tests {
         );
         assert!(sets.contains(&terms.unknown()));
         assert_eq!(terms.join(numbers[1], numbers[0]), first);
+    }
+
+    /// `mapping(address => S)` in each of `slots` slots, where `S` has `outer` mappings to structs with `inner`
+    /// mappings to structs of two words. All of them share the code that reads the innermost word.
+    fn mappings_that_share_code(slots: usize, outer: u8, inner: u8) -> Vec<u8> {
+        const START: usize = 5;
+        const SLOT_LEN: usize = 18;
+        let push2 = |number: usize| [0x61, (number >> 8) as u8, number as u8];
+        let mut body = vec![0x33, 0x5f, 0x52]; // mstore(0, caller)
+        let end = START + body.len() + slots * SLOT_LEN;
+        for _ in 0..slots {
+            // JUMPDEST; mstore(32, its address); sload(keccak256(0, 64)); if callvalue: go to the end
+            let slot = push2(START + body.len());
+            body.extend([&[0x5b][..], &slot, &[0x60, 0x20, 0x52]].concat());
+            body.extend([0x60, 0x40, 0x5f, 0x20, 0x54, 0x50]);
+            body.extend([&[0x34][..], &push2(end), &[0x57]].concat());
+        }
+        body.extend([0x5b, 0x60, 0x40, 0x5f, 0x20]);
+        let value = |word| {
+            [
+                0x80, 0x60, word, 1, 0x60, 0x20, 0x52, 0x60, 0x40, 0x5f, 0x20,
+            ]
+        };
+        for outer in 0..outer {
+            body.extend(value(outer));
+            for inner in 0..inner {
+                body.extend(value(inner));
+                body.extend([0x60, 1, 0x01, 0x54, 0x50]);
+            }
+            body.push(0x50);
+        }
+        contract(&body)
+    }
+
+    /// Slots that share code have the same type, and it is built and printed for each of them. So there is a
+    /// limit, and a slot behind it has no type rather than a part of one.
+    #[test]
+    fn a_type_is_complete_or_missing() {
+        let types = |slots, outer, inner| {
+            let code = mappings_that_share_code(slots, outer, inner);
+            storage_types(&code, &analyze_bytecode(&code).0).mappings
+        };
+        let few = types(2, 40, 20);
+        assert_eq!(few.len(), 2);
+        let ty = few.values().next().expect("a type");
+        assert!(ty.fields() > 2 * 40 * 20, "{}", ty.fields());
+        let many = types(64, 40, 20);
+        assert!((1..64).contains(&many.len()), "{}", many.len());
+        assert!(many.values().all(|other| other == ty));
+        assert!(many.len() * ty.fields() < MAX_TYPE_WORK);
+        // Small types of many slots are no reason to stop.
+        assert_eq!(types(64, 2, 2).len(), 64);
+    }
+
+    impl StorageType {
+        /// The number of members of all structs in it.
+        fn fields(&self) -> usize {
+            match self {
+                Self::Value(..) | Self::Text => 0,
+                Self::Mapping(_, inner) | Self::Array(inner) | Self::Fixed(inner, _) => {
+                    inner.fields()
+                }
+                Self::Struct(fields) => {
+                    fields.len() + fields.iter().map(|field| field.ty.fields()).sum::<usize>()
+                }
+            }
+        }
     }
 }
