@@ -11,9 +11,10 @@ mod storage;
 pub use expr::SymExpr;
 pub use storage::{StorageAccessKind, StorageSlotSummary};
 
+use crate::cfa::entry_constants;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
-use errors::RevertSelectorTracker;
+use errors::recover_revert_selectors;
 use expr::{bound_or_unknown, fold_binop};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,7 +115,6 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
     let mut create_count = 0usize;
     let mut selfdestruct_count = 0usize;
     let mut storage = StorageTracker::new();
-    let mut revert_errors = RevertSelectorTracker::new();
 
     for blk in cfg.blocks.values() {
         let mut stack: Vec<SymExpr> = Vec::with_capacity(32);
@@ -274,12 +274,6 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
                     let _slot = pop(&mut stack, &mut next_input);
                     let _val = pop(&mut stack, &mut next_input);
                 }
-                // REVERT(offset, size)
-                0xfd => {
-                    let off = pop(&mut stack, &mut next_input);
-                    let size = pop(&mut stack, &mut next_input);
-                    revert_errors.record_revert(&mem, &off, &size);
-                }
                 // Calls / Creates / Selfdestruct
                 0xf1 => {
                     external_call_count += 1;
@@ -318,7 +312,7 @@ pub fn analyze_symbolic(insns: &[Instruction], cfg: &ControlFlowGraph) -> Symbol
         delegatecall_count,
         create_count,
         selfdestruct_count,
-        revert_selectors: revert_errors.finish(),
+        revert_selectors: recover_revert_selectors(insns, cfg, &entry_constants(insns, cfg)),
         erc7201_slots,
     }
 }

@@ -35,6 +35,7 @@ struct Claims {
     /// that most explorations are cut short.
     functions: Vec<(FunctionEntry, Reach, Reach)>,
     events: BTreeSet<String>,
+    errors: BTreeSet<String>,
 }
 
 impl Claims {
@@ -53,6 +54,7 @@ impl Claims {
         Self {
             functions: functions.collect(),
             events: events.collect(),
+            errors: analysis.symbolic.revert_selectors.into_iter().collect(),
             cfa: run_rc_cfa(&insns, &cfg, &[]),
             from_start: reach(0, 24_000),
             insns,
@@ -60,12 +62,12 @@ impl Claims {
         }
     }
 
+    /// Whatever the dispatcher may compare with, whether the analysis recognized it or not.
     fn selectors(&self) -> Vec<[u8; 4]> {
-        let selector = |(f, ..): &(FunctionEntry, _, _)| {
-            let bytes = hex::decode(&f.selector[2..]).ok()?;
-            bytes.try_into().ok()
-        };
-        self.functions.iter().filter_map(selector).collect()
+        let literals = self.insns.iter();
+        let literals = literals.filter(|insn| matches!(insn.immediate.len(), 3 | 4));
+        let selectors: BTreeSet<_> = literals.filter_map(Instruction::imm_as_selector4).collect();
+        selectors.into_iter().collect()
     }
 
     /// Edge values, and the constants the contract itself compares with.
@@ -192,6 +194,18 @@ fn violations(claims: &Claims, input: &Input, run: &Run) -> Vec<String> {
             out.push(format!("event: {topic} at {pc:#x}"));
         }
     }
+
+    if let Halt::Revert(data) = &run.halt
+        && let Some(selector) = data.first_chunk::<4>().filter(|s| **s != [0; 4])
+    {
+        // Revert data may also be passed on from a call, or be built from the input.
+        let drawn = input.pool.iter().any(|w| w.to_be().starts_with(selector));
+        let passed_on = drawn || input.calldata.windows(4).any(|w| w == selector);
+        let selector = format!("0x{}", hex::encode(selector));
+        if !passed_on && !claims.errors.contains(&selector) {
+            out.push(format!("error: {selector}"));
+        }
+    }
     out
 }
 
@@ -225,7 +239,10 @@ fn check(code: &[u8], runs: usize) -> (BTreeSet<String>, f64) {
 
 /// `(label, runtime)` for every contract of the checked-in compiler matrix.
 fn compiled() -> Vec<(String, Vec<u8>)> {
-    let matrices = [include_str!("fixtures/const_prop/matrix.txt")];
+    let matrices = [
+        include_str!("fixtures/const_prop/matrix.txt"),
+        include_str!("fixtures/revert_errors/matrix.txt"),
+    ];
     let rows = matrices.iter().flat_map(|m| m.lines());
     parse(rows.filter(|row| !row.starts_with('#')))
 }
@@ -241,7 +258,7 @@ fn parse<'a>(rows: impl Iterator<Item = &'a str>) -> Vec<(String, Vec<u8>)> {
 #[test]
 fn compiled_contracts_do_what_the_analysis_says() {
     for (label, code) in compiled() {
-        let (found, coverage) = check(&code, 400);
+        let (found, coverage) = check(&code, 4000);
         assert!(found.is_empty(), "{label}: {found:?}");
         assert!(coverage > 0.6, "{label}: only {coverage:.2} executed");
     }
@@ -278,37 +295,44 @@ fn generated_programs_stay_within_the_reachable_set() {
 
 #[test]
 fn false_claims_are_detected() {
-    let (_, code) = compiled().swap_remove(0);
-    let kinds = |claims: &Claims| -> BTreeSet<String> {
+    let kinds = |code: &[u8], claims: &Claims| -> BTreeSet<String> {
         let mut rng = Rng(7);
         let (selectors, pool) = (claims.selectors(), claims.pool());
         let found = (0..300).flat_map(|_| {
             let input = Input::random(&mut rng, &selectors, &pool);
-            violations(claims, &input, &execute(&code, &input, CONTRACT_STEPS))
+            violations(claims, &input, &execute(code, &input, CONTRACT_STEPS))
         });
         let kind = |v: String| v.split([':', ' ']).next().map(String::from);
         found.filter_map(kind).collect()
     };
-    let mut claims = Claims::new(&code);
-    assert!(kinds(&claims).is_empty());
-    let entry = claims.functions[0].0.entry_pc;
-    claims.from_start.0.remove(&entry);
-    claims.functions[0].1.0.remove(&entry);
-    claims.cfa.resolved_dynamic_edges.clear();
-    claims.cfa.callvalue_guarded_blocks.insert(0);
-    claims.events.clear();
-    for (function, ..) in &mut claims.functions {
-        function.mutability = Mutability::Pure;
+    let mut detected = BTreeSet::new();
+    for label in ["FlowProbe 0.8.28 legacy", "ErrorProbe 0.8.28 legacy"] {
+        let mut contracts = compiled().into_iter();
+        let (_, code) = contracts.find(|(l, _)| l == label).expect("matrix row");
+        let mut claims = Claims::new(&code);
+        assert!(kinds(&code, &claims).is_empty());
+        let entry = claims.functions[0].0.entry_pc;
+        claims.from_start.0.remove(&entry);
+        claims.functions[0].1.0.remove(&entry);
+        claims.cfa.resolved_dynamic_edges.clear();
+        claims.cfa.callvalue_guarded_blocks.insert(0);
+        claims.events.clear();
+        claims.errors.clear();
+        for (function, ..) in &mut claims.functions {
+            function.mutability = Mutability::Pure;
+        }
+        detected.extend(kinds(&code, &claims));
     }
     let expected = [
-        "reachability",
-        "edge",
-        "callvalue",
-        "function",
         "Pure",
+        "callvalue",
+        "edge",
+        "error",
         "event",
+        "function",
+        "reachability",
     ];
-    assert_eq!(kinds(&claims), expected.map(String::from).into());
+    assert_eq!(detected, expected.map(String::from).into());
 }
 
 #[test]

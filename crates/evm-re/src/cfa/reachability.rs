@@ -1,4 +1,4 @@
-use super::domain::{AbsState, AbsVal, CfaResult, Frontier, is_likely_bitmask};
+use super::domain::{AbsState, AbsVal, CfaResult, EntryConstants, Frontier, is_likely_bitmask};
 use super::step::{Program, step_insn};
 use crate::cfg::{ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
@@ -180,16 +180,26 @@ pub fn run_rc_cfa(
     cfg: &ControlFlowGraph,
     extra_roots: &[usize],
 ) -> CfaResult {
+    explore(insns, cfg, extra_roots).0
+}
+
+/// Stack and memory words that hold the same constant whenever a block is entered from PC 0. Empty when the
+/// exploration was cut short, because a missed path could disagree.
+pub(crate) fn entry_constants(insns: &[Instruction], cfg: &ControlFlowGraph) -> EntryConstants {
+    let (result, frontier) = explore(insns, cfg, &[]);
+    if result.hit_state_cap {
+        return EntryConstants::new();
+    }
+    frontier.entry_constants()
+}
+
+fn explore<'a>(
+    insns: &[Instruction],
+    cfg: &'a ControlFlowGraph,
+    extra_roots: &[usize],
+) -> (CfaResult, Frontier<'a>) {
     let mut result = CfaResult::default();
     let program = Program::new(insns, &cfg.valid_jumpdests);
-    if !cfg.blocks.contains_key(&0) {
-        return result;
-    }
-
-    // Track per-block guard intersection: `Some(true)` means every path seen so far is guarded,
-    // `Some(false)` means at least one unguarded path reached this block.
-    let mut block_guard_status: BTreeMap<usize, bool> = BTreeMap::new();
-    let mut seen_log_topics: BTreeSet<(String, u8)> = BTreeSet::new();
     // solc merges the `LOG` of several events into one block, which they enter with different topics.
     // There are only as many contexts as literals in the code, so loops cannot add any.
     let topics = insns
@@ -199,6 +209,14 @@ pub fn run_rc_cfa(
         .filter(|word| !is_likely_bitmask(word))
         .collect();
     let mut frontier = Frontier::new(PRECISE_VISITS_PER_KEY, &cfg.valid_jumpdests, topics);
+    if !cfg.blocks.contains_key(&0) {
+        return (result, frontier);
+    }
+
+    // Track per-block guard intersection: `Some(true)` means every path seen so far is guarded,
+    // `Some(false)` means at least one unguarded path reached this block.
+    let mut block_guard_status: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut seen_log_topics: BTreeSet<(String, u8)> = BTreeSet::new();
 
     // Seed PC 0 (captures global pre-dispatch CALLVALUE guards & full dispatcher -> body flow).
     frontier.push(0usize, AbsState::new());
@@ -356,5 +374,5 @@ pub fn run_rc_cfa(
         }
     }
 
-    result
+    (result, frontier)
 }
