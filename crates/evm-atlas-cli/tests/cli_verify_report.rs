@@ -53,7 +53,7 @@ impl Bench {
     fn verify(&self, target: &[u8], compiled: Option<&[u8]>, json: bool) -> (bool, String) {
         let bundle = json!({
             "schema_version": 1, "codehash": keccak256_hex(target), "submitter": "alice",
-            "license": "MIT", "language": "solidity", "compiler": "solc",
+            "license": "MIT", "language": "solidity", "compiler": "vyper, audited",
             "compiler_version": "0.8.28", "contract_name": "C",
             "sources": {"C.sol": "// SPDX-License-Identifier: MIT\ncontract C {}"},
             "compiled_runtime_hex": compiled.map(hex::encode).unwrap_or_default(),
@@ -127,6 +127,9 @@ fn a_report_lists_what_was_not_compared() {
     // Of all this, only the record is published.
     let record: Value = serde_json::from_slice(&fs::read(bench.record()).unwrap()).unwrap();
     assert_eq!(record["not_checked"], unknown);
+    // The version is that of the compiler that ran, so the name must be, too.
+    assert_eq!(record["compiler"], "solc");
+    assert_eq!(record["compiler_version"], "0.8.28+commit.7893614a");
     let digests = BTreeMap::from([("33", format!("0x{}", "bb".repeat(32)))]);
     assert_eq!(report["source_digests"], json!(digests));
     fs::remove_dir_all(&bench.dir).unwrap();
@@ -139,6 +142,14 @@ fn without_a_compiler_the_sources_are_not_checked() {
     let (accepted, lines) = bench.left_out(&target, Some(&target));
     let sources = "not_checked: the sources, because no compiler ran";
     assert_eq!((accepted, lines), (true, vec![sources.to_owned()]));
+    // The record of such a report names no compiler either.
+    assert!(bench.verify(&target, Some(&target), true).0);
+    let record: Value = serde_json::from_slice(&fs::read(bench.record()).unwrap()).unwrap();
+    assert_eq!(record["not_checked"], json!(["sources"]));
+    assert_eq!(
+        (record.get("compiler"), record.get("compiler_version")),
+        (None, None)
+    );
 
     // A rejected submission has no tier that could say too much.
     let mut other = target.clone();

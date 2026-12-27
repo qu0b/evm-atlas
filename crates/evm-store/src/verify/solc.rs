@@ -6,8 +6,7 @@
 
 use super::compiler::{
     COMPILER_LIMITS, CompiledRuntime, Limits, MAX_NAME_LEN, check_errors, is_release,
-    resolve_compiler, run_and_read, run_standard_json, solar_version, validate_source_path,
-    wanted_contract,
+    resolve_compiler, run_and_read, run_standard_json, validate_source_path, wanted_contract,
 };
 use super::solc_before_json::is_before;
 use super::{ImmutableRange, SubmissionBundle, matches_bytecode, solc_before_json, used_settings};
@@ -144,11 +143,8 @@ pub fn compile_submission_with_solc(
     target_runtime: &[u8],
 ) -> Result<CompiledRuntime> {
     let started = Instant::now();
-    // A directory can have both for the same release.
-    let name = match solar_version(&submission.compiler_version) {
-        Some(_) => "solar",
-        None => "solc",
-    };
+    // A directory can have solc and Solar for the same release.
+    let name = submission.compiler_name();
     let solc = resolve_compiler(solc, name, &submission.compiler_version)?;
     let compiled = compile(submission, &solc, COMPILER_LIMITS)?;
     let candidates = digest_candidates(&compiled, target_runtime.len());

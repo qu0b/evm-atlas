@@ -1,4 +1,4 @@
-use crate::util::load_bytecode_arg;
+use crate::util::{load_bytecode_arg, print_err};
 use anyhow::{Context, Result, bail};
 use evm_re::analyze_bytecode;
 use evm_store::AtlasStore;
@@ -51,10 +51,10 @@ pub fn run(args: Args) -> Result<()> {
     };
     let (analysis, insns, cfg) = analyze_bytecode(&bytes);
     if let Some(meta) = &analysis.metadata {
-        eprintln!(
+        print_err(format_args!(
             "; stripped {} bytes of metadata (compiler={:?}, version={:?})",
             meta.tail_len, meta.compiler, meta.compiler_version
-        );
+        ));
     }
 
     let limit = args.limit.unwrap_or(usize::MAX);
