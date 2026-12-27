@@ -22,13 +22,21 @@ fn body<'a>(insns: &'a [Instruction], block: &BasicBlock) -> &'a [Instruction] {
 /// Code that is never mentioned counts as long as it lies before that data. An internal function
 /// pointer set by the constructor can lead there. solc also leaves functions there that only the
 /// constructor calls, so their events are logged once, at deployment.
+pub(crate) fn data_start_pc(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    entry_pcs: &[usize],
+) -> usize {
+    let mentioned = mentioned_blocks(insns, cfg, entry_pcs);
+    data_start(insns, cfg, &mentioned).unwrap_or(usize::MAX)
+}
+
 pub(super) fn runnable_blocks(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     entry_pcs: &[usize],
 ) -> BTreeSet<usize> {
-    let mentioned = mentioned_blocks(insns, cfg, entry_pcs);
-    let data_start = data_start(insns, cfg, &mentioned).unwrap_or(usize::MAX);
+    let data_start = data_start_pc(insns, cfg, entry_pcs);
     cfg.blocks.range(..data_start).map(|(pc, _)| *pc).collect()
 }
 

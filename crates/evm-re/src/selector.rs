@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod dispatcher;
 mod events;
+pub(crate) use events::data_start_pc;
 mod word;
 
 use dispatcher::{Body, Dispatcher, Entry, Jumpdests, Unfollowed};

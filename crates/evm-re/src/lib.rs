@@ -14,7 +14,7 @@ use disasm::{Instruction, disassemble};
 use ir::{SymbolicSummary, symbolic_and_topics};
 use metadata::{ContractMetadata, strip_metadata};
 use proxy::{ProxyInfo, detect_proxy};
-use selector::{DispatchAnalysis, EventTopic, analyze_dispatch_and_events};
+use selector::{DispatchAnalysis, EventTopic, analyze_dispatch_and_events, data_start_pc};
 use serde::{Deserialize, Serialize};
 use tiny_keccak::{Hasher, Keccak};
 
@@ -76,18 +76,23 @@ pub fn analyze_bytecode(
     let mut dispatch = analyze_dispatch_and_events(&insns, &cfg);
     let (symbolic, topics) = symbolic_and_topics(&insns, &cfg);
     // The exploration for `dispatch` has a lower limit, which large contracts reach.
-    for (_, topic) in topics {
-        let ResolvedLogTopic {
-            topic0,
-            log_arity,
-            pc,
-        } = topic;
-        if dispatch.events.iter().all(|known| known.topic0 != topic0) {
-            dispatch.events.push(EventTopic {
+    // Respect the same appended-data/creation-code boundary as `selector::events`.
+    if !topics.is_empty() {
+        let entry_pcs: Vec<usize> = dispatch.functions.iter().map(|f| f.entry_pc).collect();
+        let data_start = data_start_pc(&insns, &cfg, &entry_pcs);
+        for (_, topic) in topics {
+            let ResolvedLogTopic {
                 topic0,
                 log_arity,
                 pc,
-            });
+            } = topic;
+            if pc < data_start && dispatch.events.iter().all(|known| known.topic0 != topic0) {
+                dispatch.events.push(EventTopic {
+                    topic0,
+                    log_arity,
+                    pc,
+                });
+            }
         }
     }
 
