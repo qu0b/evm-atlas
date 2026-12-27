@@ -37,23 +37,23 @@ def download(network, chunk):
 
 
 def read_contracts(parquet):
-    """`(block, address, code)` of every contract in a file, always in the same order."""
+    """`(chain id, block, address, code)` of every contract in a file, always in the same order."""
     import duckdb
 
     with tempfile.NamedTemporaryFile(suffix=".parquet") as file:
         file.write(parquet)
         file.flush()
         # Without code, the creation failed, or it left an account that has none.
-        query = """SELECT block_number, contract_address::VARCHAR, code::VARCHAR
+        query = """SELECT meta_network_id, block_number, contract_address::VARCHAR, code::VARCHAR
                    FROM read_parquet(?) WHERE n_code_bytes > 0
                    ORDER BY block_number, transaction_hash, create_index"""
         return duckdb.execute(query, [file.name]).fetchall()
 
 
-def index_rows(contracts, first, last, chain_id, network, chunk):
+def index_rows(contracts, first, last, network, chunk):
     """`(row, code)` of every contract that was created in the blocks `first` to `last`."""
     hashes = {}
-    for block, address, code in contracts:
+    for chain_id, block, address, code in contracts:
         if not chunk <= block < chunk + CHUNK:
             raise ValueError(f"the file for block {chunk} has a contract of block {block}")
         if not first <= block <= last:
@@ -100,7 +100,6 @@ def main():
     parser.add_argument("out", help="segment to write, .ndjson or .ndjson.zst")
     parser.add_argument("--codes", help="also write every bytecode once, for `ingest-jsonl`")
     parser.add_argument("--network", default="mainnet")
-    parser.add_argument("--chain-id", type=int, default=1)
     args = parser.parse_args()
     if not 0 <= args.first <= args.last:
         parser.error("the first block must not be after the last one")
@@ -115,9 +114,7 @@ def main():
         files = pool.map(lambda chunk: download(args.network, chunk), chunks, buffersize=16)
         for chunk, parquet in zip(chunks, files, strict=True):
             contracts = read_contracts(parquet)
-            for row, code in index_rows(
-                contracts, args.first, args.last, args.chain_id, args.network, chunk
-            ):
+            for row, code in index_rows(contracts, args.first, args.last, args.network, chunk):
                 out.write(json.dumps(row, separators=(",", ":")) + "\n")
                 count += 1
                 if row["codehash"] not in codes:

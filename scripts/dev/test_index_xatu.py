@@ -25,7 +25,7 @@ EMPTY = "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
 STOP = "0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a"
 
 
-def parquet(rows):
+def parquet(rows, network_id=1):
     """A file with the columns of Xatu: `(block, index, address, init code, code)`."""
     import duckdb
 
@@ -36,13 +36,14 @@ def parquet(rows):
     connection.execute(
         """CREATE TABLE t (block_number UINTEGER, transaction_hash BLOB, create_index UINTEGER,
            contract_address BLOB, init_code BLOB, code BLOB, init_code_hash BLOB, code_hash BLOB,
-           n_code_bytes UINTEGER)"""
+           n_code_bytes UINTEGER, meta_network_id INTEGER)"""
     )
     for block, index, address, init, code in rows:
         # The two hashes are the wrong way round, as in the public files.
         values = [block, b"0x00", index, address.encode(), init.encode(), code and code.encode()]
         values += [digest(code).encode(), digest(init).encode(), len(code or "0x") // 2 - 1]
-        connection.execute("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
+        values += [network_id]
+        connection.execute("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", values)
     with tempfile.TemporaryDirectory() as directory:
         file = Path(directory) / "t.parquet"
         connection.execute(f"COPY t TO '{file}' (FORMAT parquet)")
@@ -59,13 +60,13 @@ class IndexXatu(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.dir = Path(directory.name)
 
-    def run_script(self, files, *args):
+    def run_script(self, files, *args, network_id=1):
         """Run it with `files` instead of the public ones, and return what it prints."""
 
         def download(_network, chunk):
             if chunk not in files:
                 raise urllib.error.URLError("not found")
-            return parquet(files[chunk])
+            return parquet(files[chunk], network_id)
 
         shown = io.StringIO()
         argv = ["index_xatu.py", *map(str, args)]
@@ -98,6 +99,13 @@ class IndexXatu(unittest.TestCase):
                 }
             ],
         )
+
+    def test_the_chain_is_the_one_of_the_file(self):
+        files = {7000: [(7001, 0, address(1), "0x6000", "0x00")]}
+        out = self.dir / "a.ndjson"
+        self.run_script(files, 7000, 7999, out, "--network", "holesky", network_id=17000)
+        [row] = self.rows("a.ndjson")
+        self.assertEqual((row["chain_id"], row["bytecode_ref"]["network"]), (17000, "holesky"))
 
     def test_only_contracts_with_code_in_the_range(self):
         files = {
