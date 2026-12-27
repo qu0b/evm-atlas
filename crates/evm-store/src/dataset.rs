@@ -168,8 +168,8 @@ fn path_in_bucket(segment: &Path, segments_dir: &Path) -> Option<String> {
 
 /// List the segments that are in `segments/` next to the directory of `manifest_path` by their path
 /// in the bucket, however the caller named them. A published manifest shows nothing of the machine
-/// that wrote it, and `promote` finds the files again. Creates the directory, because only one that
-/// exists has a place next to it.
+/// that wrote it, and `promote` finds the files again. So a segment whose place cannot be determined
+/// is an error. Creates the directory, because only one that exists has a place next to it.
 pub fn use_bucket_paths(manifest: &mut SegmentManifest, manifest_path: &Path) -> Result<()> {
     let index_dir = parent_dir(manifest_path);
     let index_dir = fs::create_dir_all(index_dir)
@@ -180,8 +180,10 @@ pub fn use_bucket_paths(manifest: &mut SegmentManifest, manifest_path: &Path) ->
     };
     let segments_dir = bucket.join("segments");
     for entry in &mut manifest.segments {
-        let segment = Path::new(&entry.path).canonicalize().ok();
-        if let Some(path) = segment.and_then(|path| path_in_bucket(&path, &segments_dir)) {
+        let segment = Path::new(&entry.path)
+            .canonicalize()
+            .with_context(|| format!("cannot tell where {} is", entry.path))?;
+        if let Some(path) = path_in_bucket(&segment, &segments_dir) {
             entry.path = path;
         }
     }
@@ -581,6 +583,28 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The manifest is public. It may not show a path of this machine because one call failed.
+    #[test]
+    fn a_segment_whose_place_is_not_known_is_not_listed_by_its_local_path() {
+        let root = temp_dir("bucket_paths");
+        let segment = root.join("segments/indexed/a.ndjson");
+        fs::create_dir_all(parent_dir(&segment)).unwrap();
+        fs::write(&segment, "").unwrap();
+        let mut manifest = SegmentManifest {
+            schema_version: 1,
+            segments: vec![verify_segment(&segment, SegmentKind::Indexed).unwrap()],
+        };
+        let index = root.join("index/manifest.json");
+        let known = manifest.clone();
+        use_bucket_paths(&mut manifest, &index).unwrap();
+        assert_eq!(manifest.segments[0].path, "segments/indexed/a.ndjson");
+
+        fs::remove_file(&segment).unwrap();
+        let err = use_bucket_paths(&mut known.clone(), &index).unwrap_err();
+        assert!(err.to_string().contains("cannot tell where"), "{err}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
