@@ -199,7 +199,7 @@ fn parse_vyper_array_metadata(
 /// integers (e.g. Vyper's `[0, 3, 10]`), or skip any other well-formed CBOR value.
 fn read_version_value(cur: &mut CborCursor<'_>, depth: usize) -> Option<Option<String>> {
     match cur.peek_major()? {
-        3 => Some(Some(cur.read_text_string()?)),
+        3 => Some(Some(cur.read_version_text()?)),
         2 => {
             let b = cur.read_byte_string()?;
             if b.len() == 3 {
@@ -461,7 +461,23 @@ impl<'a> CborCursor<'a> {
         if major != 3 {
             return None;
         }
-        let len = usize::try_from(len).ok()?;
+        self.read_utf8(usize::try_from(len).ok()?)
+    }
+
+    /// Read a text whose length may have a byte of its own although it is below 24.
+    ///
+    /// solx writes every version like that, also `solx:0.1.8;solc:0.8.34` with its 22 bytes.
+    /// CBOR allows it (RFC 8949, section 4.1), only the preferred form is shorter.
+    fn read_version_text(&mut self) -> Option<String> {
+        if self.data.get(self.pos) != Some(&0x78) {
+            return self.read_text_string();
+        }
+        self.pos += 1;
+        let len = self.read_byte()?;
+        self.read_utf8(len.into())
+    }
+
+    fn read_utf8(&mut self, len: usize) -> Option<String> {
         let end = self.pos.checked_add(len)?;
         let out = std::str::from_utf8(self.data.get(self.pos..end)?)
             .ok()?
