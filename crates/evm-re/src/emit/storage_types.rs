@@ -512,6 +512,8 @@ enum Key {
     Text,
     /// Not cleaned.
     Full,
+    /// A word of the calldata as it is. That is a whole word too, unless [`Terms::has_raw_getters`].
+    Argument,
     Value(u8, bool, bool),
     Bool,
     Literal(Word),
@@ -582,6 +584,8 @@ struct Terms {
     located: HashMap<Term, Option<Location>>,
     /// Words and what they are after a cleanup that is not a mask.
     cleaned: HashSet<(Term, Term)>,
+    /// The getters of public mappings use their arguments as they are, see [`is_before_0_4_7`].
+    has_raw_getters: bool,
     /// What is left of [`MAX_TYPE_WORK`].
     type_work: Cell<usize>,
 }
@@ -627,6 +631,7 @@ impl Terms {
             fixed: BTreeMap::new(),
             located: HashMap::new(),
             cleaned: HashSet::new(),
+            has_raw_getters: false,
             type_work: Cell::new(MAX_TYPE_WORK),
         }
     }
@@ -1011,6 +1016,7 @@ impl Terms {
         match (start, len, source(first)) {
             (0, 32, Source::Unknown | Source::Shared(_) | Source::OneOf(_)) => None,
             (0, 32, Source::Signed(size)) if first.len == 32 => Some(Key::Value(size, true, false)),
+            (0, 32, Source::Input(_)) => Some(Key::Argument),
             (0, 32, _) => Some(Key::Full),
             (0, 1, flag) if flag.is_flag() => Some(Key::Bool),
             // The word of a bitmap: `i / 256`, not a `uint248`. Longer shifts mostly take a field out of
@@ -2002,7 +2008,9 @@ impl Terms {
         }
     }
 
-    /// The narrowest type that covers all keys: solc cleans each of them to the declared one.
+    /// The narrowest type that covers all keys: solc cleans each of them to the declared one, except for those of
+    /// getters in old releases. Nothing but an `address` is taken for more than such a key, since every narrow
+    /// number turns into a `uint256` key by itself.
     fn key_type(&self, bases: &[usize]) -> String {
         let keys: Vec<Key> = (bases.iter())
             .flat_map(|base| self.keys[base].iter().copied())
@@ -2010,6 +2018,7 @@ impl Terms {
         if keys.contains(&Key::Text) {
             return "string".to_string();
         }
+        let has_address = keys.contains(&Key::Value(20, false, false));
         // The largest size of each kind of value.
         let (mut unsigned, mut signed, mut left) = (None, None, None);
         for key in &keys {
@@ -2019,7 +2028,8 @@ impl Terms {
                 Key::Value(size, _, true) => (&mut left, size),
                 Key::Value(size, ..) => (&mut unsigned, size),
                 Key::Literal(_) => continue,
-                Key::Full | Key::Text => return "uint256".to_string(),
+                Key::Argument if self.has_raw_getters && has_address => continue,
+                Key::Argument | Key::Full | Key::Text => return "uint256".to_string(),
             };
             *kind = (*kind).max(Some(size));
         }
@@ -2718,6 +2728,7 @@ fn storage_types_within(
     let targets = cfg.valid_jumpdests.iter().map(|&pc| pc as u64).collect();
     let mut terms = Terms::new(slots, targets, compiler.is_solar);
     terms.filled = Filled::of(&insns);
+    terms.has_raw_getters = !compiler.is_solar && is_before_0_4_7(analysis, &insns);
     program.run(&mut terms, budget);
     terms.join_members();
 
@@ -2750,6 +2761,15 @@ fn storage_types_within(
     }
     drop_contradictions(&mut types, analysis);
     types
+}
+
+/// Whether solc before 0.4.7 can have built this. That release was the first to append metadata, and the first
+/// to clean the arguments of getters. Without metadata, an instruction that the older ones do not know says no.
+fn is_before_0_4_7(analysis: &ContractAnalysis, insns: &[Instruction]) -> bool {
+    // Shifts, `EXTCODEHASH` and the size of returned data, what came with and after `CHAINID`, `PUSH0` and its
+    // neighbors, `CREATE2`, `STATICCALL`, and `REVERT`.
+    let is_newer = |op| matches!(op, 0x1b..=0x1d | 0x3d..=0x3f | 0x46..=0x4a | 0x5c..=0x5f | 0xf5 | 0xfa | 0xfd);
+    analysis.metadata.is_none() && !insns.iter().any(|insn| is_newer(insn.opcode.byte))
 }
 
 /// Declare only the first element of an array if it would cover a variable of another kind, or a part of

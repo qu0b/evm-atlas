@@ -191,6 +191,54 @@ fn compiled_variables_have_their_declared_types() {
     }
 }
 
+/// Up to solc 0.4.6, the getter of a public mapping uses its argument as it is, whatever its type. So that is no
+/// evidence for a number, as it is in every other function and in all later releases.
+#[test]
+fn getters_of_old_releases_do_not_show_the_type_of_a_key() {
+    let rows = parse(include_str!("fixtures/old_getters/matrix.txt"));
+    assert_eq!(rows.len(), 115);
+    let (mut old, mut new) = (0, 0);
+    for (contract, compiler, code) in rows {
+        let release = compiler.split(' ').nth(1).expect("a version");
+        let is_old = matches!(release, "0.1.7" | "0.2.2" | "0.3.6" | "0.4.4" | "0.4.6");
+        let expected = match contract {
+            "Sender" => "mapping(address => uint256)",
+            "Allowance" => "mapping(address => mapping(address => uint256))",
+            // Up to 0.2.2, nothing shows a `bool` either.
+            "Flags" if matches!(release, "0.1.7" | "0.2.2") => "mapping(address => uint8)",
+            "Flags" => "mapping(address => bool)",
+            "Owners" => "mapping(uint256 => address)",
+            "Mixed" => "mapping(uint256 => mapping(address => uint256))",
+            // `mapping(uint => uint) public m`, used as `m[uint(msg.sender)]`. In the old releases this is the code
+            // of `Sender`, except for the selector of the getter.
+            "Converted" if is_old => "mapping(address => uint256)",
+            // Also with a `uint8` as the key, which turns into a number by itself, and with the getter alone.
+            _ => "mapping(uint256 => uint256)",
+        };
+        let expected = [format!("{expected} internal mapping_slot_0;")];
+        let found = declared_for(&code, &expected.each_ref().map(String::as_str));
+        if contract == "OnlyTheGetter" {
+            assert!(!found.concat().contains("address") || !is_old, "{compiler}");
+            continue;
+        }
+        assert_eq!(found, expected, "{contract} ({compiler})");
+        *(if is_old { &mut old } else { &mut new }) += 1;
+        if is_old && contract == "Sender" {
+            // A release that knows any of these cleans the arguments of its getters. (After the code, so nothing
+            // else changes.)
+            for newer in [
+                0x1b, 0x1d, 0x3d, 0x3f, 0x46, 0x4a, 0x5c, 0x5f, 0xf5, 0xfa, 0xfd,
+            ] {
+                let code = [&code[..], &[0x00, newer]].concat();
+                let found = declared_for(&code, &expected.each_ref().map(String::as_str));
+                let number = "mapping(uint256 => uint256) internal mapping_slot_0;";
+                assert_eq!(found, [number], "{newer:#x} ({compiler})");
+            }
+        }
+    }
+    assert!(old > 50 && new > 40, "{old} {new}");
+}
+
 /// Hex and `@name` (pushes the address of a label) and `name:` (a `JUMPDEST`).
 fn asm(source: &str) -> Vec<u8> {
     let mut code = Vec::new();
