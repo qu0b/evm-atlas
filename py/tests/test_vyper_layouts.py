@@ -4,12 +4,13 @@ import json
 import os
 import shutil
 import sqlite3
+import tempfile
 from pathlib import Path
 
 import pytest
 from test_layout_truth import contracts, layouts
 
-from evm_atlas import cli
+from evm_atlas import cli, vyper_layouts
 from evm_atlas.generated import Compiler, load_compiler
 from evm_atlas.layout_truth import refine_layouts
 from evm_atlas.skeleton_storage import score_storage_types, typed_variables
@@ -420,6 +421,18 @@ def test_arguments_of_the_compiler(tmp_path):
     assert Path(path + ".log").read_text() == "-f layout a.vy|a.vy"
 
 
+def test_sources_stay_in_their_folder(tmp_path, monkeypatch):
+    (tmp_path / "temporary").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temporary"))
+    path = write_vyper(tmp_path / "vyper", json.dumps(printed(a=("uint256", 0))))
+    vypers = [Compiler(path, "0.3.10", "vyper")]
+    given = payload("a: uint256", "0.3.10")
+    assert variables(refine_vyper_layout(given, None, vypers)[0]) == {"a": 0}
+    given["stdJsonInput"]["sources"]["../outside.vy"] = {"content": "b: uint256"}
+    assert refine_vyper_layout(given, None, vypers) == "refused"
+    assert not list(tmp_path.rglob("outside.vy"))
+
+
 def test_reasons_for_no_layout(tmp_path):
     refused = Compiler(write_vyper(tmp_path / "a", status=1), "0.3.10", "vyper")
     silent = Compiler(write_vyper(tmp_path / "b", ""), "0.3.9", "vyper")
@@ -427,10 +440,6 @@ def test_reasons_for_no_layout(tmp_path):
     vypers = [refused, silent, missing]
     for version in ("0.3.10", "0.3.9", "0.3.7"):
         assert refine_vyper_layout(payload(version=version), None, vypers) == "refused"
-    outside = payload(version="0.3.10")
-    outside["stdJsonInput"]["sources"]["../b.vy"] = {"content": ""}
-    assert refine_vyper_layout(outside, None, vypers) == "refused"
-    assert not (tmp_path / "a.log").exists() or "b.vy" not in (tmp_path / "a.log").read_text()
     nested = "struct A:\n    a: HashMap[bool, B]\nstruct B:\n    b: A\nx: A"
     for source in ("x: Unknown", nested):
         assert refine_vyper_layout(payload(source), None, []) == "layout_refused"
@@ -446,11 +455,22 @@ def test_reasons_for_no_layout(tmp_path):
         assert refine_vyper_layout(given, None, []) == "no_sources"
 
 
-def test_structs_inside_of_each_other_take_no_time():
+def test_a_struct_is_read_once(monkeypatch):
+    """Structs inside of each other would take twice as long with each level."""
+    made, struct = [], vyper_layouts._Types.struct
+
+    def count(self, label, members, spare=0):
+        made.append(label)
+        return struct(self, label, members, spare)
+
+    monkeypatch.setattr(vyper_layouts._Types, "struct", count)
     levels = ["struct S0:\n    a: uint256\n    b: bool"]
-    levels += [f"struct S{n}:\n    a: S{n - 1}\n    b: S{n - 1}" for n in range(1, 60)]
-    layout = derived("\n".join([*levels, "x: S59", "y: uint256"]), (0, 2, 8))
-    assert variables(layout) == {"x": 0, "y": 1}
+    levels += [f"struct S{n}:\n    a: S{n - 1}\n    b: S{n - 1}" for n in range(1, 9)]
+    for release in ((0, 2, 8), (0, 2, 15)):
+        made.clear()
+        layout = derived("\n".join([*levels, "x: S8", "y: uint256"]), release)
+        assert variables(layout) == {"x": 0, "y": 1 if release == (0, 2, 8) else 2**9}
+        assert sorted(made) == [f"struct S{n}" for n in range(9)]
 
 
 @pytest.mark.parametrize("split", ["dev", "holdout"])
