@@ -1022,10 +1022,11 @@ fn an_error_of_the_system_does_not_refuse_a_staged_file() {
     fs::create_dir(staging.0.join("dir")).unwrap();
     let err = open_staged(&staging.0, &staging.0.join("dir")).unwrap_err();
     assert!(err.is::<HostFault>(), "{err:#}");
-    // One entry that cannot be looked at does not hide the others.
+    // One entry that cannot be looked at does not hide the others. Windows says that a path below a
+    // file does not exist.
     let below_a_file = staging.file("row.ndjson", b"{}\n").join("a.ndjson");
     let listed = collect_staged_files(&below_a_file, is_segment_name).unwrap();
-    assert_eq!(listed, [below_a_file]);
+    assert_eq!(listed.is_empty(), cfg!(windows), "{listed:?}");
 
     // The decoder's errors have the same type as those of the system.
     let mut damaged = zstd(&ndjson(3));

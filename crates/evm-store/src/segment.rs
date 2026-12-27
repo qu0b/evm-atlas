@@ -603,9 +603,10 @@ pub(crate) fn promote_segment(
         check_name(staged, &entry.sha256)?;
         Ok((file, entry))
     });
+    let refused = |err| Ok(Err(mark_host_fault(err)));
     let (mut file, entry) = match checked {
         Ok(checked) => checked,
-        Err(err) => return Ok(Err(mark_host_fault(err))),
+        Err(err) => return refused(err),
     };
     file.rewind()?;
     let file = file.take(entry.compressed_bytes);
@@ -622,8 +623,7 @@ pub(crate) fn promote_segment(
     zstd::stream::copy_encode(&mut source, &mut copy, LEVEL)
         .with_context(|| format!("failed to copy {}", staged.display()))?;
     if let Some(err) = source.error {
-        let err = anyhow!(err).context(format!("failed to read {}", staged.display()));
-        return Ok(Err(mark_host_fault(err)));
+        return refused(anyhow!(err).context(format!("failed to read {}", staged.display())));
     }
     let dest_dir = Some(dest_dir);
     match finish_segment(temp, true, staged, kind, dest_dir, confirm) {
