@@ -11,6 +11,10 @@
   - Sourcify has `:Name` where solc did not know the file, for half of the contracts before 0.4.0.
   - A bundle in a language without a compiler counted as "not checked", so every `promote` failed
     until somebody deleted the file.
+- Understanding one more spelling opened a hole. The branch for `0.3.6-3fc68da5/..` returned before the
+  rule about Solar, so a submission that claims `0.3.6+commit.3fc68da.solar.0.3.1` was T0 with solc 0.3.6,
+  and its record named Solar as the compiler. A review found it on 2026-12-27. What holds for every
+  spelling has to come before the branches for single ones.
 - Each of these gave an error that blamed something else, for example the machine. An error about a
   version should show both spellings.
 - There are no official binaries of solc before 0.4.0, but JavaScript builds from 0.1.1 on.
