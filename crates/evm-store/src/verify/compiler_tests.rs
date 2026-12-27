@@ -116,6 +116,11 @@ fn a_release_is_recognized_in_every_spelling() {
             "0.8.38+commit.e7a91fc7.solar.0.3.0",
             "0.8.38+commit.a2b44354.solar.0.3.0-dev",
         ),
+        // solc before 0.4.0 prints another form.
+        (
+            "0.3.6-3fc68da5/Release-Emscripten/clang",
+            "0.3.6+commit.3fc68da.solar.0.3.1",
+        ),
         ("", "0.8.28"),
     ];
     for (printed, wants) in different {
