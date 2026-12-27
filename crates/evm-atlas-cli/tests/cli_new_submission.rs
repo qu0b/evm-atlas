@@ -184,6 +184,32 @@ fn a_file_that_only_changes_the_code_stays() {
     assert_eq!(names(&submission), [TOKEN.0, extra.0]);
 }
 
+/// If the code is another one with and without them, the other files of a project are still not needed.
+#[test]
+fn a_candidate_has_no_other_files_either() {
+    // `totalSupply()` returns a constant. The compiler makes another one, so only the selector fits.
+    let code = |n: u8| format!("5f3560e01c6318160ddd146011575f5ffd5b60{n:02x}5f5260205ff3");
+    let names_token = |n| solc_output(&code(n), &[TOKEN.0]);
+    let dir = TempDir::new("candidate", &names_token(2), &names_token(3));
+    let row = json!({"address": "0x2222222222222222222222222222222222222222", "bytecode": code(1)});
+    dir.write("rows.jsonl", &row.to_string());
+    let done = dir.run(&["ingest-jsonl", "rows.jsonl", "--db", "atlas.db"]);
+    assert!(done.status.success(), "{done:?}");
+    let extra = ("src/extra.sol", "contract Other {}");
+    let build = json!({"solcLongVersion": "0.8.28", "input": input(&[TOKEN, extra])});
+    dir.write("build.json", &build.to_string());
+    let codehash = evm_store::verify::keccak256_hex(&hex::decode(code(1)).unwrap());
+    let (submission, shown) = dir
+        .submit("build.json", &["--codehash", &codehash])
+        .unwrap();
+    assert!(shown.contains("T3"), "{shown}");
+    assert!(
+        shown.contains("not checked: what the functions do"),
+        "{shown}"
+    );
+    assert_eq!(names(&submission), [TOKEN.0]);
+}
+
 #[test]
 fn a_source_file_becomes_a_submission() {
     let output = |file: &str| {
