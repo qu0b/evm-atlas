@@ -31,6 +31,7 @@
 - Rule: list everything that a caller chooses, and vary each: selector, values, unused bits, lengths, places, what lies behind,
   ether, sender, and what others answer. Lengths were on the list for a day before somebody asked about places.
 - Tried and dropped: moving a text by the difference to a number, for sums of two places. It noticed none of them.
-- Still unseen besides the 8: what code does with unused bits only at one value of them.
+- Still unseen besides the 8: what code does with unused bits only at one value of them (since then, see
+  2026-12-27-bits-that-a-type-does-not-have).
 - Evidence: `py/evm_atlas/arguments.py`, `py/evm_atlas/abi_calls.py`, `py/evm_atlas/steering.py`, `py/tests/test_moved.py`,
   `corpus/idioms/abi/place-of-a-text-in-the-calldata.toml`
