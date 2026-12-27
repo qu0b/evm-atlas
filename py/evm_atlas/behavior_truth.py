@@ -1219,6 +1219,8 @@ def evaluate_behavior(
             solc, source, ("ast", "abi", "evm.deployedBytecode.object"), version, strings
         )
 
+    turns = {codehash: Lock() for codehash in calls}  # its functions are judged at the same time
+
     @cache
     def lenient(codehash: str) -> bytes:
         made = compiled(codehash, _OLD_CODER)
@@ -1287,7 +1289,8 @@ def evaluate_behavior(
         elsewhere = replay_moved(rpc, pairs, members, code, other)
 
         def taking_all() -> Skeleton | None:
-            runtime = lenient(codehash)
+            with turns[codehash]:
+                runtime = lenient(codehash)
             return other._replace(runtime=runtime) if runtime else None
 
         unused = replay_unused_bits(rpc, pairs, members, code, taking_all)

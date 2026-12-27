@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import time
 
 import pytest
 from test_abi_calls import EVERYTHING, OWNER, Node, run_driver, together, verified_catalog
@@ -269,6 +270,7 @@ def test_the_report_counts_bodies_that_miss_unused_bits(tmp_path, monkeypatch, s
     def compile_one(_, source, outputs, *__):
         sources.append(source)
         if source.startswith("pragma abicoder v1;\n"):
+            time.sleep(0.05)  # long enough for the other function to ask, too
             if header == "struct":
                 return Compiled("TypeError")
             return Compiled(None, runtime=b"\xbb", ast=tree(*bodies))
@@ -297,7 +299,9 @@ def test_the_report_counts_bodies_that_miss_unused_bits(tmp_path, monkeypatch, s
     expected = {"same": is_asked, "wrong": is_asked, "idle": 0, "not_replayed": 0}
     assert report["unused_bits"] == expected
     assert [stratum["unused_bits"] for stratum in report["by_stratum"].values()] == [expected]
-    assert sources.count("pragma abicoder v1;\nsource") <= 2 * (header != "// needs via-IR")
+    # Once for the syntax tree and once for the code, although two functions ask for it at the same time.
+    times = {"": 2, "// needs via-IR": 0, "struct": 1}
+    assert sources.count("pragma abicoder v1;\nsource") == times[header]
     if split == "dev" and is_asked:
         (failure,) = report["failures"]
         assert failure["selector"] == NAMES["wrong"]
