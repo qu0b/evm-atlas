@@ -226,6 +226,13 @@ def test_a_driver_makes_all_calls_and_does_nothing_if_called_back():
         driver(A, [(0, b"")] * (MAX_TOGETHER + 1))
 
 
+def test_a_driver_makes_calls_that_are_larger_than_a_contract():
+    """Texts are as long as the numbers that the code compares their lengths with."""
+    calls = [(0, bytes([n]) * LONGEST["bytes"]) for n in range(MAX_TOGETHER)]
+    made = run_driver(driver(A, calls), 1, 1)
+    assert [data for *_, data in made] == [data for _, data in calls]
+
+
 def run_forwarder(code: bytes, data: bytes, target) -> tuple[bool, bytes]:
     """Execute the few instructions that a forwarder has, with `target(account, data)` behind it."""
     places, pc = {}, 0

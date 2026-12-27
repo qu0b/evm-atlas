@@ -21,7 +21,7 @@ from test_behavior_truth import function, tree
 from test_flow_truth import A
 
 from evm_atlas import behavior_truth
-from evm_atlas.arguments import decode, encode, is_plain
+from evm_atlas.arguments import Arguments, decode, encode, is_plain
 from evm_atlas.behavior_truth import (
     _FILLING,
     Execution,
@@ -190,6 +190,9 @@ def test_arguments_only_get_values_of_their_type():
     def found(name, left, right):
         results = []
         for other in other_arguments([(7, name, f"{left:x}", f"{right:x}", 1, 0)], members, [data]):
+            if not is_plain(members, other):  # the text stands elsewhere, see `test_moved`
+                assert Arguments(members, other).values == values
+                continue
             changed, _ = decode(members, other, 4)
             ((place, value),) = [
                 (at, new)

@@ -289,7 +289,7 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     others, where the first one is, and in the head, where other arguments are its length and data. Only data that
     every decoder can read is sent. `moved` counts these functions, and `wrong` ones are also in the total.
     The body has to do the same there: it is compiled with a decoder that takes such calls, too.
-    - Not noticed: two exact places at once, and bytes that belong to no value (they always hold the same).
+    - Not noticed: a condition on bytes that belong to no value, which always hold the same here.
       Traced calls stay as they were made.
     A caller that the code compares with a constant or an immutable, as in `msg.sender == VESTER`, is steered
     too: the calls are made by that account. So is the ether that is sent to a `payable` function.

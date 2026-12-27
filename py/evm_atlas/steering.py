@@ -322,20 +322,43 @@ def _written(
         yield arguments.written(dict([change]))
 
 
-def _moved(arguments: Arguments, value: int, new: int) -> Iterator[bytes | None]:
-    """Yield the calldata with a text or list elsewhere, if the `value` says where it stands.
+def _offsets_for(arguments: Arguments, value: int, new: int) -> Iterator[tuple[Path, int]]:
+    """Yield `(path, offset)` of each text and list that the `value` is a place of, for the `new` one.
 
-    That is its offset, the place of its length, or the place of what it holds. Another one that cannot
-    be is as good as any.
+    That is its offset, the place of its length, or the place of what it holds. If it cannot be at the
+    new one, any other is as good.
     """
     for path, (start, offset) in arguments.stands.items():
         for before in (0, start, start + 32):
             if value == before + offset:
-                wanted = new - before if new >= before else offset + 32
-                yield arguments.moved({path: wanted})
-                others = [at for at, stand in arguments.stands.items() if stand == (start, wanted)]
-                if others:  # the code may ask whether both are the same
-                    yield arguments.moved(dict.fromkeys((path, *others), wanted))
+                yield path, new - before if new >= before else offset + 32
+
+
+def _moved(arguments: Arguments, value: int, new: int) -> Iterator[bytes | None]:
+    """Yield the calldata with a text or list elsewhere, if the `value` says where it stands."""
+    for path, wanted in _offsets_for(arguments, value, new):
+        yield arguments.moved({path: wanted})
+        there = (arguments.stands[path][0], wanted)
+        others = [at for at, stand in arguments.stands.items() if stand == there]
+        if others:  # the code may ask whether both are the same
+            yield arguments.moved(dict.fromkeys((path, *others), wanted))
+
+
+def _moved_on(arguments: Arguments, value: int, new: int) -> Iterator[bytes | None]:
+    """Yield the calldata with a text or list as much further as a `value` that is a sum has to grow."""
+    if new > value:
+        for path, (_, offset) in arguments.stands.items():
+            yield arguments.moved({path: offset + new - value})
+
+
+def _all_moved(comparisons: Iterable[Sequence[Any]], arguments: Arguments) -> bytes | None:
+    """Return the calldata with each text and list where an equality asks for it, all at once."""
+    wanted: dict[Path, int] = {}
+    for _, name, left, right, *_ in comparisons:
+        for value, new in ((left, right), (right, left)) if name in ("EQ", "XOR") else ():
+            for path, offset in _offsets_for(arguments, int(value, 16), int(new, 16)):
+                wanted.setdefault(path, offset)
+    return arguments.moved(wanted) if len(wanted) > 1 else None
 
 
 def other_arguments(
@@ -357,14 +380,17 @@ def other_arguments(
     for arguments in made[:1]:
         if len(together := _joined(comparisons, arguments.places)) > 1:
             found[arguments.written(together)] = -1
+        found.setdefault(_all_moved(comparisons, arguments), -1)
     better: Counter[tuple[int, int, int, int]] = Counter()
     itself, *guesses = (partial(_written, lengths=way) for way in (_itself, _multiplied, _added))
-    for way, (at, arguments) in product((itself, _moved, *guesses), enumerate(made)):
+    for way, (at, arguments) in product((itself, _moved, *guesses, _moved_on), enumerate(made)):
+        # Any number that is too small can be a sum with a place in it.
+        first = 4 if way is _moved_on else 0
         for pc, name, left, right, time, *_ in comparisons:
             for value, new in other_values(name, int(left, 16), int(right, 16)):
                 for changed in way(arguments, value, new):
                     if changed not in (None, arguments.data) and changed not in found:
-                        found[changed] = better[at, pc, time, value]
+                        found[changed] = max(better[at, pc, time, value], first)
                         better[at, pc, time, value] += 1
     kept = [data for data in found if data is not None and data not in datas]
     return sorted(kept, key=lambda data: found[data])[:MAX_CHANGES]
