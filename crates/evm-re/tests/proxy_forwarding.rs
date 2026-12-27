@@ -444,6 +444,33 @@ fn a_slot_that_is_read_behind_the_forward_does_not_name_the_proxy() {
     assert_eq!(behind.slots_to_probe, plain.slots_to_probe);
 }
 
+/// The calldata is passed on once, and each further call counts as another way.
+#[test]
+fn a_list_of_targets_is_complete_up_to_a_limit_and_says_so_behind_it() {
+    let calls = |count: usize| {
+        // delegatecall(gas(), 0x100000 + i, 0, calldatasize(), 0, 0)
+        let one = |i: usize| format!("5f5f365f 62{:06x} 5af450", 0x10_0000 + i);
+        let all: String = (0..count).map(one).collect();
+        detect(&ops(&format!("365f5f37 {all} 00")))
+    };
+    for (count, listed, incomplete) in [(64, 64, false), (65, 65, false), (66, 65, true)] {
+        let found = calls(count);
+        assert_eq!(found.targets.len(), listed, "{count}");
+        assert_eq!(found.targets_incomplete, incomplete, "{count}");
+    }
+}
+
+/// 23 bytes are enough to ask another contract on every turn.
+#[test]
+fn a_loop_over_targets_does_not_fill_the_report() {
+    // for (x = 0;; x++) delegatecall(gas(), sload(x), 0, calldatasize(), 0, 0)
+    let code = ops("365f5f37 5f 5b600101 805f5f365f85545af45050 600556");
+    let found = detect(&code);
+    assert!(found.targets_incomplete);
+    let size = serde_json::to_string(&found).unwrap().len();
+    assert!(size < 10_000, "{size} bytes for {} of code", code.len());
+}
+
 /// Most proxies have one target, which is the slot or address that the report names anyway.
 #[test]
 fn ordinary_proxies_have_one_known_target() {

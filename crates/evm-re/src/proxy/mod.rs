@@ -41,7 +41,8 @@ pub struct ProxyInfo {
     /// be a back door for a single caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
-    /// Some way of an unmatched call could not be followed to its end, so `targets` may lack one.
+    /// Some way of an unmatched call could not be followed to its end, or there are too many targets, so `targets`
+    /// may lack one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub targets_incomplete: bool,
 }

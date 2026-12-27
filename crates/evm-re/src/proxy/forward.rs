@@ -29,6 +29,10 @@ const MAX_TERMS: usize = 4;
 /// Words read from one `CODECOPY`.
 const MAX_CODE_WORDS: usize = 4;
 
+/// Targets that are listed for each kind of call. Proxies have one or two, but a loop of a few bytes can compute
+/// another one on every turn.
+const MAX_TARGETS: usize = 64;
+
 /// Longest constant preimage hashed exactly.
 const MAX_HASHED_BYTES: usize = 256;
 
@@ -81,10 +85,27 @@ pub(crate) struct Forwarding {
     pub origins: BTreeSet<Origin>,
     /// Targets of the other `DELEGATECALL`s and `CALLCODE`s on the way. Their code runs on the same storage.
     pub others: BTreeSet<Origin>,
-    /// Some way was not followed to its end: the budget ran out, or a jump target is unknown.
+    /// Some way was not followed to its end, because the budget ran out or a jump target is unknown, or there are
+    /// more targets than [`MAX_TARGETS`].
     pub is_partial: bool,
     /// Fixed storage slots read on the way.
     pub slots_read: BTreeSet<[u8; 32]>,
+}
+
+impl Forwarding {
+    /// `forwards` tells whether it gets the caller's calldata.
+    fn add_target(&mut self, origin: Origin, forwards: bool) {
+        let targets = if forwards {
+            &mut self.origins
+        } else {
+            &mut self.others
+        };
+        if targets.len() < MAX_TARGETS || targets.contains(&origin) {
+            targets.insert(origin);
+        } else {
+            self.is_partial = true;
+        }
+    }
 }
 
 pub(crate) fn walk(code: &[u8], insns: &[Instruction]) -> Forwarding {
@@ -720,12 +741,8 @@ impl<'a> Walker<'a> {
                 && !state.is_aside
                 && state.memory.get(&input) == Some(&head)
                 && self.arena.covers_calldata(input_len);
-            if forwards {
-                self.found.origins.insert(origin);
-                state.is_aside = true;
-            } else {
-                self.found.others.insert(origin);
-            }
+            self.found.add_target(origin, forwards);
+            state.is_aside |= forwards;
         }
 
         let selector = self.outgoing_selector(state, input);
