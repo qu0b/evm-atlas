@@ -2,7 +2,7 @@
 
 /// Big-endian halves, so the derived ordering is the unsigned EVM ordering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct Word {
+pub(crate) struct Word {
     hi: u128,
     lo: u128,
 }
@@ -11,14 +11,14 @@ pub(super) struct Word {
 const LOW: u128 = u64::MAX as u128;
 
 impl Word {
-    pub(super) const ZERO: Self = Self::new(0);
-    pub(super) const ONE: Self = Self::new(1);
+    pub(crate) const ZERO: Self = Self::new(0);
+    pub(crate) const ONE: Self = Self::new(1);
 
-    pub(super) const fn new(lo: u128) -> Self {
+    pub(crate) const fn new(lo: u128) -> Self {
         Self { hi: 0, lo }
     }
 
-    pub(super) fn from_be_bytes(bytes: [u8; 32]) -> Self {
+    pub(crate) fn from_be_bytes(bytes: [u8; 32]) -> Self {
         let (halves, _) = bytes.as_chunks::<16>();
         Self {
             hi: u128::from_be_bytes(halves[0]),
@@ -26,26 +26,26 @@ impl Word {
         }
     }
 
-    pub(super) fn to_be_bytes(self) -> [u8; 32] {
+    pub(crate) fn to_be_bytes(self) -> [u8; 32] {
         let mut out = [0u8; 32];
         out[..16].copy_from_slice(&self.hi.to_be_bytes());
         out[16..].copy_from_slice(&self.lo.to_be_bytes());
         out
     }
 
-    pub(super) fn as_u128(self) -> Option<u128> {
+    pub(crate) fn as_u128(self) -> Option<u128> {
         (self.hi == 0).then_some(self.lo)
     }
 
-    pub(super) fn low_u32(self) -> u32 {
+    pub(crate) fn low_u32(self) -> u32 {
         self.lo as u32
     }
 
-    pub(super) fn as_usize(self) -> Option<usize> {
+    pub(crate) fn as_usize(self) -> Option<usize> {
         self.as_u128().and_then(|v| usize::try_from(v).ok())
     }
 
-    pub(super) fn from_bool(value: bool) -> Self {
+    pub(crate) fn from_bool(value: bool) -> Self {
         Self::new(u128::from(value))
     }
 
@@ -114,7 +114,7 @@ impl Word {
 
     /// A factor that `x` was multiplied by to give `self`, taken back: some `x` with `x * factor == self`, if there
     /// is one.
-    pub(super) fn unmultiply(self, factor: Self) -> Self {
+    pub(crate) fn unmultiply(self, factor: Self) -> Self {
         let twos = Self::new(factor.trailing_zeros().into());
         let odd = factor.shr(twos);
         // An odd number is its own inverse for the lowest three bits. Each round doubles that.
@@ -157,7 +157,7 @@ impl Word {
     /// Returns `None` for other opcodes, for `EXP` of a base that is not a power of two, and for
     /// `DIV`/`MOD` of a number wider than 128 bits by one wider than 64 (except `DIV` by a power of two, the
     /// pre-Constantinople spelling of `SHR`).
-    pub(super) fn apply(op: u8, a: Self, b: Self) -> Option<Self> {
+    pub(crate) fn apply(op: u8, a: Self, b: Self) -> Option<Self> {
         Some(match op {
             0x01 => a.add(b),
             0x02 => a.mul(b),
@@ -198,7 +198,7 @@ impl Word {
     }
 
     /// Evaluate the unary EVM opcode `op`.
-    pub(super) fn apply_unary(op: u8, a: Self) -> Option<Self> {
+    pub(crate) fn apply_unary(op: u8, a: Self) -> Option<Self> {
         match op {
             0x15 => Some(Self::from_bool(a == Self::ZERO)),
             0x19 => Some(a.not()),
