@@ -142,6 +142,23 @@ fn contracts_without_tuples_or_errors_get_no_extra_sections() {
     );
 }
 
+/// The reader cannot see otherwise that a function may do more than its label and its events say.
+#[test]
+fn a_function_with_a_jump_that_nobody_could_follow_says_so() {
+    let mut skeleton = Skeleton::new().function("plain()").function("open()");
+    let followed = skeleton.emit();
+    assert_lacks(&followed, "jumps=unresolved");
+    skeleton.analysis.dispatch.functions[1].has_dynamic_jumps = true;
+    let out = skeleton.emit();
+    assert_has(&out, "\n    // `jumps=unresolved`: ");
+    let marked = |name: &str| {
+        let line = out.lines().find(|line| line.contains(name));
+        line.expect(name).contains(" jumps=unresolved ")
+    };
+    assert!(marked("function open()"));
+    assert!(!marked("function plain()"));
+}
+
 #[test]
 fn synthesized_names_avoid_every_recovered_identifier() {
     let out = Skeleton::new()

@@ -147,6 +147,12 @@ pub(crate) fn write_functions(
     // `bytes32`, `address` can be `uint160`, `string` can be `bytes`, and an enum is a `uint8`."
         );
     }
+    if rows.iter().any(|row| row.func.has_dynamic_jumps) {
+        let _ = writeln!(
+            out,
+            "    // `jumps=unresolved`: nobody could follow a jump, so the function may run more than was found."
+        );
+    }
     for row in rows {
         let func = row.func;
         let params: Vec<String> = row.sig.as_ref().map_or_else(Vec::new, |sig| {
@@ -164,9 +170,14 @@ pub(crate) fn write_functions(
         } else {
             format!(" | alts: {}", row.alts.join(", "))
         };
+        let jumps = if func.has_dynamic_jumps {
+            " jumps=unresolved"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "    function {}({}) external{}{results} {{ /* selector={} mutability={} entry=0x{:x} blocks={}{note}{alts} */ }}",
+            "    function {}({}) external{}{results} {{ /* selector={} mutability={} entry=0x{:x} blocks={}{jumps}{note}{alts} */ }}",
             row.name,
             params.join(","),
             mutability_keyword(func.mutability),
