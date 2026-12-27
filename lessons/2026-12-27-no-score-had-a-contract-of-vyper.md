@@ -29,6 +29,9 @@
   - 0.3.10 lists `transient` variables, and locks in transient storage, as if they were in storage.
   - `flag: bool` is a variable, and `flag Roles:` declares a type. My parser took the first for the second and lost a slot. The score showed it as
     a mapping in the wrong place, in one contract of 581.
+- **Run one program with a known answer through a new build before you score a catalog with it.** A branch that waits for review does declare types of
+  Vyper storage. Built as it is, it scored exactly like the engine without them, because its command line does not hand the code to the skeleton. That
+  nearly became the report that nobody has these types.
 - Retry of: 2026-12-27-the-average-had-no-old-compilers
 - Killed by: -
 - Worth retrying: no
