@@ -222,6 +222,11 @@ fn a_write_behind_any_number_of_call_stacks_is_never_reported_as_view() {
                 "in the last helper",
                 format!("@back @h0 56 back: 00 {}", nested(depth, "6001 5f 55")),
             ),
+            // jump(calldataload(4)), and no literal leads to the write.
+            (
+                "behind a computed jump",
+                format!("@back @h0 56 back: 6004 35 56 {helpers} 5b 6001 5f 55 00"),
+            ),
         ] {
             assert_eq!(label(&body), Nonpayable, "{name}, depth {depth}");
         }
@@ -272,11 +277,17 @@ fn functions_that_need_too_much_work_do_not_starve_the_others() {
 
 #[test]
 fn a_jump_that_cannot_be_followed_is_reported() {
-    // jump(calldataload(0)), also if only one path gets there.
-    assert_eq!(analyze_body("5f35 56"), (View, true));
-    assert_eq!(analyze_body("5f35 @on 57 00 on: 5f35 56"), (View, true));
+    // jump(calldataload(4)), also if only one path gets there.
+    assert_eq!(analyze_body("6004 35 56"), (View, true));
+    assert_eq!(
+        analyze_body("6004 35 @on 57 00 on: 6004 35 56"),
+        (View, true)
+    );
     // A jump to an invalid destination halts, so it is known.
     assert_eq!(analyze_body("6001 56"), (Pure, false));
+    // The first word of the calldata begins with the selector, so it is larger than any address.
+    assert_eq!(analyze_body("5f35 56"), (Pure, false));
+    assert_eq!(analyze_body("5f35 @on 57 00 on: 5f35 56"), (Pure, false));
     // `throw` in solc before 0.4.10.
     assert_eq!(analyze_body("5f35 6001 57 00"), (Pure, false));
 }
@@ -389,9 +400,81 @@ fn many_ordinary_functions_keep_exact_labels() {
     }
 }
 
-/// What lies behind a block counts for the functions that reach it, and for no others.
+const WRITE: &str = "write: 6001 5f 55 00";
+
+/// `staticcall(gas, calldataload(4), 0, 0, 0, 0)`.
+const CALL: &str = "5f5f5f5f 6004 35 5a fa";
+
+/// Legacy solc tests the result of a call twice in a `try`. If the call failed, the returned values are not on the
+/// stack, and a walk that enters the code for a success would take a word below them for the return address.
 #[test]
-fn functions_that_cannot_be_followed_differ_by_the_code_behind_them() {
+fn both_ways_through_a_try_return_to_the_caller() {
+    let decoded = "80 15 @end 57 50 6007 6008 6001 end: @ok 57 56 ok: 50 50 56 ret: 00";
+    assert_eq!(
+        analyze_body(&format!("@ret {CALL} {decoded}")),
+        (View, false)
+    );
+    // An address for `CREATE`, which is zero if it failed.
+    let created = "80 15 @end 57 6001 end: @ok 57 56 ok: 50 56 ret: 00";
+    let creation = analyze_body(&format!("@ret 5f5f5f f0 {created}"));
+    assert_eq!(creation, (Nonpayable, false));
+}
+
+#[test]
+fn a_call_that_failed_did_not_succeed() {
+    for (name, tests) in [
+        ("zero", "80 15 @failed 57 00 failed: @write 57 00"),
+        ("not zero", "80 @fine 57 @write 57 00 fine: 00"),
+        (
+            "zero twice",
+            "80 15 15 @fine 57 15 15 @write 57 00 fine: 00",
+        ),
+        ("succeeded", "80 15 81 @fine 57 50 00 fine: @write 57 50 00"),
+    ] {
+        let body = format!("{CALL} {tests} {WRITE}");
+        assert_eq!(analyze_body(&body), (View, false), "{name}");
+    }
+    // The same tests in the other direction.
+    for (name, tests) in [
+        ("zero", "80 15 @failed 57 00 failed: 15 @write 57 00"),
+        ("not zero", "80 @fine 57 00 fine: @write 57 00"),
+        (
+            "zero twice",
+            "80 15 15 @fine 57 00 fine: 15 15 @write 57 00",
+        ),
+        (
+            "succeeded",
+            "80 15 81 @fine 57 50 00 fine: 15 @write 57 50 00",
+        ),
+    ] {
+        let body = format!("{CALL} {tests} {WRITE}");
+        assert_eq!(label(&body), Nonpayable, "{name}");
+    }
+}
+
+/// What a test shows about one call says nothing about another, also if the same instruction makes both.
+#[test]
+fn a_call_that_failed_says_nothing_about_an_earlier_one() {
+    // failed: the second result is zero, and the first one decides about the write.
+    let test_second = "15 @failed 57 50 00 failed: @write 57 00";
+    let twice = format!("{CALL} {CALL} {test_second} {WRITE}");
+    assert_eq!(label(&twice), Nonpayable);
+    let helper = format!("call: {CALL} 90 56");
+    let shared = format!("@one @call 56 one: @two @call 56 two: {test_second} {helper} {WRITE}");
+    assert_eq!(label(&shared), Nonpayable);
+    // Nothing is known about a word that only may be the result: calldataload(36) ? result : calldataload(4).
+    let either = format!("{CALL} 80 6024 35 @same 57 50 6004 35 same:");
+    let test_result = "90 15 @failed 57 50 00 failed: @write 57 00";
+    assert_eq!(
+        label(&format!("{either} {test_result} {WRITE}")),
+        Nonpayable
+    );
+}
+
+/// A jump that cannot be followed may lead to the writer, whatever address its function wrote down. That counts for
+/// the functions that reach the jump, and for no others.
+#[test]
+fn only_functions_that_cannot_be_followed_get_the_write_that_nothing_leads_to() {
     let unknown = "33 @lost 57";
     let bodies = [
         // The write is in a helper that only a written address leads to, behind a loop.
@@ -406,9 +489,12 @@ fn functions_that_cannot_be_followed_differ_by_the_code_behind_them() {
         let labels = labels(&dispatch_to(&bodies, &format!("lost: {lost} {shared}")));
         labels.into_values().collect::<Vec<_>>()
     };
-    // The code wrote what is in memory. The first word of the calldata begins with the selector, so a jump there
-    // always fails, but an argument can lead to the writer.
-    assert_eq!(labels("5f51 56"), ["nonpayable", "view", "pure"]);
-    assert_eq!(labels("5f35 56"), ["nonpayable", "view", "pure"]);
+    // jump(calldataload(4)), and jump(mload(calldataload(4))).
     assert_eq!(labels("6004 35 56"), ["nonpayable", "nonpayable", "pure"]);
+    assert_eq!(
+        labels("6004 35 51 56"),
+        ["nonpayable", "nonpayable", "pure"]
+    );
+    // The first word of the calldata begins with the selector, so a jump there always fails.
+    assert_eq!(labels("5f35 56"), ["view", "view", "pure"]);
 }
