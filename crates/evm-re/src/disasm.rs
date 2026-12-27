@@ -1,13 +1,74 @@
 use crate::opcode::{OpcodeInfo, decode_opcode};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::fmt;
+use std::ops::Deref;
+
+/// Operand of a `PUSH1`..`PUSH32`, stored inline as the 256-bit word that the instruction pushes.
+///
+/// Dereferences to the operand bytes as declared in the code (`len` of them), so leading zeros
+/// written by the compiler stay visible. Every other opcode has an empty operand.
+///
+/// Not `Copy`, so that callers can borrow it like the `Vec<u8>` it replaced without a Clippy warning.
+#[derive(Clone, Eq)]
+pub struct Immediate {
+    /// Big-endian value. The operand is its last `len` bytes; the ones before are zero.
+    word: [u8; 32],
+    len: u8,
+}
+
+impl Immediate {
+    /// Operand of `opcode`, read from the start of `rest`.
+    /// Per EVM Yellow Paper, a PUSH truncated by the end of the code reads zero bytes there.
+    fn read(opcode: &OpcodeInfo, rest: &[u8]) -> Self {
+        let len = usize::from(opcode.immediate_len);
+        let present = &rest[..len.min(rest.len())];
+        let mut word = [0u8; 32];
+        word[32 - len..][..present.len()].copy_from_slice(present);
+        Self {
+            word,
+            len: opcode.immediate_len,
+        }
+    }
+}
+
+impl Deref for Immediate {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.word[32 - usize::from(self.len)..]
+    }
+}
+
+impl AsRef<[u8]> for Immediate {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl<T: AsRef<[u8]> + ?Sized> PartialEq<T> for Immediate {
+    fn eq(&self, other: &T) -> bool {
+        **self == *other.as_ref()
+    }
+}
+
+impl fmt::Debug for Immediate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl Serialize for Immediate {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (**self).serialize(serializer)
+    }
+}
 
 /// A single decoded EVM instruction with its byte offset and optional PUSH immediate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Instruction {
     pub pc: usize,
     pub opcode: OpcodeInfo,
-    pub immediate: Vec<u8>,
+    pub immediate: Immediate,
 }
 
 impl Instruction {
@@ -18,47 +79,21 @@ impl Instruction {
 
     /// Interpret the immediate as a big-endian `u64` if it fits in 8 bytes (after stripping leading zeros).
     pub fn imm_as_u64(&self) -> Option<u64> {
-        if self.opcode.byte == 0x5f {
-            return Some(0);
-        }
-        if self.immediate.is_empty() {
-            return None;
-        }
-        let first_nz = self
-            .immediate
-            .iter()
-            .position(|&b| b != 0)
-            .unwrap_or(self.immediate.len());
-        let sig = &self.immediate[first_nz..];
-        if sig.len() > 8 {
-            return None;
-        }
-        let mut buf = [0u8; 8];
-        buf[8 - sig.len()..].copy_from_slice(sig);
-        Some(u64::from_be_bytes(buf))
+        let word = self.imm_as_word32()?;
+        let (high, low) = word.split_last_chunk::<8>()?;
+        (*high == [0; 24]).then(|| u64::from_be_bytes(*low))
     }
 
     /// Interpret the immediate as a 4-byte function selector if pushed via PUSH1..PUSH4.
     pub fn imm_as_selector4(&self) -> Option<[u8; 4]> {
-        if self.immediate.is_empty() || self.immediate.len() > 4 {
-            return None;
-        }
-        let mut out = [0u8; 4];
-        out[4 - self.immediate.len()..].copy_from_slice(&self.immediate);
-        Some(out)
+        matches!(self.immediate.len, 1..=4)
+            .then(|| self.immediate.word.last_chunk().copied())
+            .flatten()
     }
 
     /// Interpret the immediate as a 32-byte word (left-padded with zeros).
     pub fn imm_as_word32(&self) -> Option<[u8; 32]> {
-        if self.opcode.byte == 0x5f {
-            return Some([0u8; 32]);
-        }
-        if self.immediate.is_empty() || self.immediate.len() > 32 {
-            return None;
-        }
-        let mut out = [0u8; 32];
-        out[32 - self.immediate.len()..].copy_from_slice(&self.immediate);
-        Some(out)
+        self.opcode.is_push().then_some(self.immediate.word)
     }
 }
 
@@ -79,27 +114,24 @@ impl fmt::Display for Instruction {
 }
 
 /// Linear-sweep disassembler over executable EVM bytecode (pass metadata-stripped bytes).
+///
+/// The returned vector is the only allocation, whatever the code contains.
 pub fn disassemble(code: &[u8]) -> Vec<Instruction> {
-    let mut out = Vec::with_capacity(code.len() / 2);
-    let mut pc = 0usize;
-    while pc < code.len() {
-        let byte = code[pc];
-        let opcode = decode_opcode(byte);
-        let imm_len = opcode.immediate_len as usize;
-        let imm_start = pc + 1;
-        let imm_end = (imm_start + imm_len).min(code.len());
-        let mut immediate = code[imm_start..imm_end].to_vec();
-        // Per EVM Yellow Paper, truncated PUSH at EOF is right-padded with zero bytes.
-        if immediate.len() < imm_len {
-            immediate.resize(imm_len, 0);
-        }
-        out.push(Instruction {
-            pc,
-            opcode,
-            immediate,
-        });
-        pc = imm_start + imm_len;
-    }
+    let starts = || {
+        let mut next = 0usize;
+        std::iter::from_fn(move || {
+            let pc = next;
+            let opcode = decode_opcode(*code.get(pc)?);
+            next += 1 + usize::from(opcode.immediate_len);
+            Some((pc, opcode))
+        })
+    };
+    let mut out = Vec::with_capacity(starts().count());
+    out.extend(starts().map(|(pc, opcode)| Instruction {
+        pc,
+        opcode,
+        immediate: Immediate::read(&opcode, &code[pc + 1..]),
+    }));
     out
 }
 
