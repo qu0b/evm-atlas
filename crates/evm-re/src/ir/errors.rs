@@ -813,7 +813,7 @@ impl<'a> Tracer<'a> {
 
     /// Whether any value that could still become an error selector is alive on this path.
     fn carries_selector(&self, path: &Path) -> bool {
-        let stored = path.log.iter().filter_map(|e| match e.access {
+        let mut stored = path.log.iter().filter_map(|e| match e.access {
             Access::Write(value) => value,
             Access::Read(_) => None,
         });
@@ -837,8 +837,7 @@ impl<'a> Tracer<'a> {
             _ => false,
         };
         let mut stack = path.stack.iter().copied();
-        stack.any(|v| is_alive(v) || is_hash(v) || is_argument(v))
-            || stored.into_iter().any(is_alive)
+        stack.any(|v| is_alive(v) || is_hash(v) || is_argument(v)) || stored.any(is_alive)
     }
 }
 

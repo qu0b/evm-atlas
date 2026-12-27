@@ -18,8 +18,10 @@ const ADD: u8 = 0x01;
 const SUB: u8 = 0x03;
 const LT: u8 = 0x10;
 const AND: u8 = 0x16;
+const OR: u8 = 0x17;
 const NOT: u8 = 0x19;
 const SHL: u8 = 0x1b;
+const KECCAK256: u8 = 0x20;
 const CALLDATALOAD: u8 = 0x35;
 const CALLDATACOPY: u8 = 0x37;
 const MLOAD: u8 = 0x51;
@@ -27,6 +29,7 @@ const MSTORE: u8 = 0x52;
 const MSTORE8: u8 = 0x53;
 const MCOPY: u8 = 0x5e;
 const DUP1: u8 = 0x80;
+const SWAP1: u8 = 0x90;
 const REVERT: u8 = 0xfd;
 
 const RUNS: usize = 24;
@@ -118,6 +121,38 @@ impl Program {
         }
     }
 
+    /// `mstore(address, (mload(address) & mask) | selector)` puts a selector in front of what is there, as solc does.
+    /// `is_error` tells whether the first four bytes are known then. Else the mask may also keep one of them, and the
+    /// constant may go on behind them, as text does.
+    fn splice(
+        &mut self,
+        rng: &mut Rng,
+        is_error: bool,
+        push_address: impl Fn(&mut Self, &mut Rng, usize),
+    ) {
+        let mut mask = [0xff; 32];
+        let cleared = if is_error { &[4, 5][..] } else { &[3, 4, 5] };
+        mask[..rng.pick(cleared)].fill(0);
+        push_address(self, rng, 0);
+        self.ops(&[DUP1, MLOAD, 0x7f]);
+        self.ops(&mask);
+        self.ops(&[AND, 0x7f, 0xaa, 0xbb, 0xcc, rng.below(4) as u8]);
+        let is_text = !is_error && rng.below(4) == 0;
+        self.ops(&[if is_text { 0x20 } else { 0 }; 28]);
+        self.ops(&[OR, SWAP1, MSTORE]);
+    }
+
+    /// `mstore(to, keccak256(from, len) & 0xffffffff00..)`, as in `bytes4(keccak256(bytes(signature)))`.
+    fn hash(&mut self, rng: &mut Rng) {
+        self.ops(&[0x7f, 0xff, 0xff, 0xff, 0xff]);
+        self.ops(&[0; 28]);
+        self.push(rng.pick(&[0, 3, 4, 0x1f, 0x20, 0x21, 0x40]));
+        self.address(rng, 2);
+        self.ops(&[KECCAK256, AND]);
+        self.address(rng, 1);
+        self.ops(&[MSTORE]);
+    }
+
     /// Push `index - 32`, `0 - index`, or `not(index)` for an unknown byte.
     fn signed(&mut self, rng: &mut Rng) {
         self.push(32 * rng.below(4) as i64);
@@ -139,7 +174,11 @@ impl Program {
 
     fn statement(&mut self, rng: &mut Rng) {
         let may_grow = self.stack.len() < 10;
-        match rng.below(24) {
+        match rng.below(28) {
+            24..=26 => self.splice(rng, false, |program, rng, extra| {
+                program.address(rng, extra)
+            }),
+            27 => self.hash(rng),
             0..=6 => {
                 self.value(rng, 0);
                 self.address(rng, 1);
@@ -240,10 +279,17 @@ impl Program {
             Some(at) => program.copy(at, 1),
             None => program.push(literal),
         };
-        self.ops(&[0x7f, 0xaa, 0xbb, 0xcc, rng.below(4) as u8]);
-        self.ops(&[0; 28]);
-        push_start(&mut self);
-        self.ops(&[MSTORE]);
+        if rng.below(4) == 0 {
+            self.splice(rng, true, |program, _, extra| match start {
+                Some(at) => program.copy(at, extra),
+                None => program.push(literal),
+            });
+        } else {
+            self.ops(&[0x7f, 0xaa, 0xbb, 0xcc, rng.below(4) as u8]);
+            self.ops(&[0; 28]);
+            push_start(&mut self);
+            self.ops(&[MSTORE]);
+        }
         if let (Some(start), 0) = (start, rng.below(4)) {
             // Behind the error, unless the index is negative.
             self.value(rng, 0);

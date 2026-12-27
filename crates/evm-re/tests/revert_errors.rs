@@ -961,6 +961,16 @@ fn hostile_programs_stay_within_the_budget() {
     }
     timed("fan-in", &fan_in);
 
+    // The same with hashes of 128 bytes that are known, each of which takes as long as many other instructions.
+    let mut hashes = fan_in[..8_011].to_vec();
+    for at in [0, 0x20, 0x40, 0x60] {
+        hashes.extend([0x60, 0x01, 0x60, at, MSTORE]);
+    }
+    while hashes.len() < 24_560 {
+        hashes.extend([0x60, 0x80, 0x5f, KECCAK256, POP]);
+    }
+    timed("hashes", &hashes);
+
     // A diamond chain with one selector alive: 2^n paths.
     let mut diamonds = build_error();
     while diamonds.len() < 24_560 {
