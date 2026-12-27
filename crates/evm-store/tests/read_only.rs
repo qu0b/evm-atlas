@@ -171,6 +171,17 @@ fn refuses_a_protected_snapshot_with_unmerged_changes() {
     }
 }
 
+/// Without knowing what is in the `-wal` file, nobody can say that the database is complete.
+#[test]
+fn refuses_a_snapshot_if_it_cannot_look_for_unmerged_changes() {
+    let dir = Dir::new();
+    drop(catalog(&dir.db()));
+    let wal = dir.0.join("atlas.db-wal");
+    symlink(&wal, &wal).unwrap();
+    let err = error(&dir.db());
+    assert!(err.contains("cannot tell whether"), "{err}");
+}
+
 #[test]
 fn merges_unmerged_changes_where_that_is_possible() {
     let dir = Dir::new();

@@ -149,6 +149,47 @@ fn a_report_of_another_chain_is_not_replaced() {
     }
 }
 
+/// What cannot be read can be the report of another chain. It is also noticed before any work.
+#[test]
+fn a_report_that_cannot_be_read_is_not_replaced() {
+    let rollup = format!("{ROLLUP} --sourcify segments/sourcify-refs/");
+    for (n, command) in [PROMOTE, &rollup].into_iter().enumerate() {
+        let bucket = Bucket::new(&format!("unreadable-{n}"));
+        bucket.succeeds(&format!("{PROMOTE} --chain-id 10"));
+        let report = bucket.0.join("index/progress.json");
+        // A directory cannot be read as a file, by nobody and on no system.
+        let content = fs::read(&report).unwrap();
+        fs::remove_file(&report).unwrap();
+        fs::create_dir(&report).unwrap();
+        let row = fs::read(bucket.0.join("staging/indexed/a.ndjson")).unwrap();
+        fs::write(
+            bucket.0.join("staging/indexed/b.ndjson"),
+            [&row[..], &row].concat(),
+        )
+        .unwrap();
+        let output = bucket.run(command);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot tell which chain"), "{stderr}");
+        let segments = fs::read_dir(bucket.0.join("segments/indexed")).unwrap();
+        assert_eq!(segments.count(), 1, "noticed too late");
+        fs::remove_dir(&report).unwrap();
+        fs::write(&report, &content).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let allow = |mode| fs::set_permissions(&report, fs::Permissions::from_mode(mode));
+            allow(0o000).unwrap();
+            // Root can read it all the same.
+            if fs::read(&report).is_err() {
+                assert_eq!(bucket.run(command).status.code(), Some(1), "{command}");
+            }
+            allow(0o644).unwrap();
+            assert_eq!(fs::read(&report).unwrap(), content, "{command}");
+        }
+    }
+}
+
 /// The first promotion of another chain can end while this one compiles or waits.
 #[test]
 fn a_report_of_another_chain_is_noticed_after_waiting() {
@@ -393,4 +434,24 @@ fn what_the_commands_print_is_the_same_as_text_and_as_json() {
         report(&bucket.index()[1])["totals"]
     );
     assert!(print(rollup).contains("(1/1)"));
+}
+
+/// Behind the link could be a volume with most of the segments that is not mounted.
+#[test]
+#[cfg(unix)]
+fn a_link_that_leads_nowhere_is_not_left_out_of_a_rollup() {
+    let bucket = Bucket::new("nowhere");
+    bucket.succeeds(PROMOTE);
+    let rollup = "progress rollup --indexed segments/indexed --out new.json";
+    let elsewhere = bucket.0.join("volume");
+    std::os::unix::fs::symlink(&elsewhere, bucket.0.join("segments/indexed/2026")).unwrap();
+    bucket.fails(rollup, "the link segments/indexed/2026 leads nowhere");
+    assert!(!bucket.0.join("new.json").exists());
+
+    fs::create_dir(&elsewhere).unwrap();
+    let row = fs::read_to_string(bucket.0.join("staging/indexed/a.ndjson")).unwrap();
+    fs::write(elsewhere.join("b.ndjson"), row.replace("0x11", "0x12")).unwrap();
+    bucket.succeeds(rollup);
+    let report = fs::read_to_string(bucket.0.join("new.json")).unwrap();
+    assert!(report.contains("\"total_addresses\": 2,"), "{report}");
 }

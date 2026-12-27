@@ -4,6 +4,7 @@ use crate::{AtlasStore, MAINNET};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, ffi};
 use std::fmt::Write;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 impl AtlasStore {
@@ -66,13 +67,20 @@ fn needs_shared_memory(err: &rusqlite::Error) -> bool {
     })
 }
 
-/// Fail if there are changes in a `-wal` file: without them, the database is outdated.
+/// Fail if there are changes in a `-wal` file: without them, the database is outdated. So is it, for
+/// all we know, if we cannot look.
 fn ensure_complete(path: &Path) -> Result<()> {
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
     let wal = PathBuf::from(wal);
+    let changes = match wal.metadata() {
+        Err(err) if err.kind() == ErrorKind::NotFound => 0,
+        metadata => metadata
+            .with_context(|| format!("cannot tell whether {} has changes", wal.display()))?
+            .len(),
+    };
     ensure!(
-        !wal.metadata().is_ok_and(|m| m.len() > 0),
+        changes == 0,
         "{} has changes that are not in the database yet, and its directory is read-only; \
          open the database once where it is writable, or copy both files to such a place",
         wal.display()

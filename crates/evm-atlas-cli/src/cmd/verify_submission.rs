@@ -1,4 +1,4 @@
-use crate::util::{load_bytecode_arg, print, printable};
+use crate::util::{load_bytecode_arg, print, print_err, printable};
 use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
 use evm_store::dataset::read_bundle_json;
@@ -195,9 +195,9 @@ pub fn run(args: Args) -> Result<()> {
     };
 
     if report.accepted && report.recompiled_with.is_none() {
-        eprintln!(
+        print_err(format_args!(
             "warning: compared the submitted compiled_runtime_hex only; pass --solc or --vyper to check that the sources produce it"
-        );
+        ));
     }
 
     if report.accepted
