@@ -316,6 +316,8 @@ pub(crate) struct ContractFacts {
     /// Those that hold for any code, and for a contract with private memory those that rest on it.
     pub(crate) constants: Vec<Constants>,
     pub(crate) storage: BTreeSet<StorageAccess>,
+    /// Addresses of the `SSTORE`s that may write to a slot which is not known, without any assumption.
+    pub(crate) unknown_writes: BTreeSet<usize>,
     /// Literals that are not in a `PUSH`.
     pub(crate) data_words: BTreeSet<Word>,
     /// Like those of [`run_rc_cfa`], which has a lower limit on states and misses events of large contracts.
@@ -428,13 +430,18 @@ fn facts_in_order(
         for pc in callers {
             enter(pc, &mut budget);
         }
+        facts
+            .unknown_writes
+            .extend(writes_from_anywhere(insns, cfg, &program));
     }
+    facts.unknown_writes.extend(facts.writes_beyond_arrays());
     let known = ContractFacts {
         constants: vec![Constants {
             at_entry,
             private_memory,
         }],
         storage: facts.storage,
+        unknown_writes: facts.unknown_writes,
         data_words: facts.data_words,
         log_topics,
         calldata_offsets: facts.calldata_offsets,
@@ -442,6 +449,25 @@ fn facts_in_order(
         jump_targets: result.resolved_dynamic_edges,
     };
     (known, facts.hash_order)
+}
+
+/// The `SSTORE`s whose slot is not known if their block is entered with any state, as it may be after a jump that nobody
+/// could follow. Then it does not matter which slots were seen on the paths that are known.
+fn writes_from_anywhere(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    program: &Program<'_>,
+) -> BTreeSet<usize> {
+    let mut facts = Facts::default();
+    let writes = |blk: &BasicBlock| {
+        let insns = &insns[blk.insn_start..blk.insn_end];
+        insns.iter().any(|insn| insn.opcode.byte == 0x55)
+    };
+    for (&pc, _) in cfg.blocks.iter().filter(|(_, blk)| writes(blk)) {
+        // One state is the block alone.
+        explore_function(insns, cfg, program, pc, 1, 0, Some(&mut facts));
+    }
+    facts.unknown_writes
 }
 
 /// Explored blocks that push the address of a block that was not explored. That is where a call should have

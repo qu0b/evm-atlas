@@ -18,6 +18,10 @@ use storage::summarize_storage;
 pub struct SymbolicSummary {
     /// Recovered static storage slots & mapping base slots.
     pub storage_slots: Vec<StorageSlotSummary>,
+    /// How many `SSTORE`s may write to a slot that is not known, for example because the caller chooses it. If there is
+    /// one, any slot above may be written, also if its access is only `read`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unresolved_storage_writes: usize,
     /// Static calldata byte offsets loaded via `CALLDATALOAD` (excluding 0x0 selector read).
     pub calldata_offsets: Vec<u64>,
     /// Count of `CALL` / `STATICCALL` / `DELEGATECALL` instructions.
@@ -32,6 +36,10 @@ pub struct SymbolicSummary {
     /// ERC-7201 namespaced storage base constants (`PUSH32 <slot>` feeding storage).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub erc7201_slots: Vec<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// Recover storage slots, ERC-7201 namespaces, revert selectors, and calldata argument offsets from
@@ -55,6 +63,7 @@ pub(crate) fn symbolic_and_topics(
 
     let summary = SymbolicSummary {
         storage_slots,
+        unresolved_storage_writes: facts.unknown_writes.len(),
         calldata_offsets: facts.calldata_offsets.iter().copied().collect(),
         external_call_count: count(0xf1),
         staticcall_count: count(0xfa),

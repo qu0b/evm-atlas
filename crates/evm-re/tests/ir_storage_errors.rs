@@ -55,14 +55,17 @@ fn legacy_symbolic_summary_json_remains_compatible() {
     assert_eq!(summary.selfdestruct_count, 5);
     assert!(summary.revert_selectors.is_empty());
     assert!(summary.erc7201_slots.is_empty());
+    assert_eq!(summary.unresolved_storage_writes, 0);
 
     let serialized = serde_json::to_string(&summary).expect("serialize summary");
     assert!(!serialized.contains("revert_selectors"));
     assert!(!serialized.contains("erc7201_slots"));
+    assert!(!serialized.contains("unresolved_storage_writes"));
 
     let mut populated = summary;
     populated.revert_selectors = vec!["0x08c379a0".to_string()];
     populated.erc7201_slots = vec!["0xdeadbeef".to_string()];
+    populated.unresolved_storage_writes = 2;
     let roundtrip: SymbolicSummary =
         serde_json::from_str(&serde_json::to_string(&populated).expect("serialize populated"))
             .expect("roundtrip");

@@ -113,8 +113,10 @@ pub(super) enum Position {
     /// This is the hash itself, and its value if only constants were hashed. The formulas of ERC-7201 and
     /// ERC-1967 go on to compute with it, and then it was no address of an element.
     Start(ValueId),
-    /// Something may have been added.
+    /// Something may have been added that has a bound: the offset of a member, or an index that was checked.
     Anywhere,
+    /// Something without a known bound may have been added, so the address need not be in the variable at all.
+    Unbounded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -198,11 +200,14 @@ impl OrderEvidence {
 pub(crate) struct StorageAccess {
     pub(crate) slot: Word,
     pub(crate) is_mapping: bool,
+    /// Whether it is behind the hash of the slot alone, where the elements of a list are.
+    pub(crate) is_element: bool,
     pub(crate) is_write: bool,
 }
 
 impl StorageAccess {
     pub(super) fn new(address: AbsVal, is_write: bool) -> Option<Self> {
+        let is_element = matches!(address, AbsVal::Region(r) if r.layout == Layout::Array);
         let (slot, is_mapping) = match address {
             AbsVal::Region(r) => {
                 let is_mapping = matches!(r.layout, Layout::KeyThenSlot | Layout::SlotThenKey);
@@ -215,8 +220,27 @@ impl StorageAccess {
         Some(Self {
             slot,
             is_mapping,
+            is_element,
             is_write,
         })
+    }
+}
+
+impl AbsVal {
+    /// Whether an access to this address may be to any slot, whatever variable it seems to belong to.
+    pub(super) fn may_be_any_slot(self) -> bool {
+        match self {
+            AbsVal::Region(r) => r.position == Position::Unbounded,
+            _ => StorageAccess::new(self, false).is_none(),
+        }
+    }
+
+    /// The first and the last slot that this can be, if it is an element of an array in place.
+    pub(super) fn slots_in_place(self) -> Option<(Word, Word)> {
+        match self {
+            AbsVal::Range(r) if r.is_element() => Some((word_from(r.start.0), word_from(r.high.0))),
+            _ => None,
+        }
     }
 }
 
@@ -273,6 +297,7 @@ impl AbsVal {
             let position = match (a.position, b.position) {
                 (a, b) if a == b => a,
                 (Position::Start(_), Position::Start(_)) => Position::Start(ValueId::TOP),
+                (Position::Unbounded, _) | (_, Position::Unbounded) => Position::Unbounded,
                 _ => Position::Anywhere,
             };
             return AbsVal::Region(Region {

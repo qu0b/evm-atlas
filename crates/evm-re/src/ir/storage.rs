@@ -46,14 +46,25 @@ pub(super) fn summarize_storage(
     let accesses = resolve_precomputed(&facts.storage, &literals, &jump_targets);
     let mut merged: BTreeMap<(String, bool), StorageAccessKind> = BTreeMap::new();
     let mut namespaces: BTreeSet<String> = BTreeSet::new();
+    // Nothing is stored at the slot of a mapping, and code for a list reads its length there. So if the slot itself is
+    // never accessed, what is behind its hash is an element of the mapping: the one whose key is an empty string. Up to
+    // 0.7.6, solc hashes a `string` in storage on a path of its own if it is empty.
+    let slots = |of: fn(&StorageAccess) -> bool| -> BTreeSet<Word> {
+        accesses.iter().filter(|a| of(a)).map(|a| a.slot).collect()
+    };
+    let mappings = slots(|a| a.is_mapping);
+    let in_place = slots(|a| !a.is_mapping && !a.is_element);
     let mut record = |slot: &Word, access: &StorageAccess| {
+        let is_of_mapping =
+            access.is_element && mappings.contains(slot) && !in_place.contains(slot);
+        let is_mapping = access.is_mapping || is_of_mapping;
         let kind = if access.is_write {
             StorageAccessKind::Write
         } else {
             StorageAccessKind::Read
         };
         merged
-            .entry((format_slot(slot), access.is_mapping))
+            .entry((format_slot(slot), is_mapping))
             .and_modify(|seen| {
                 if *seen != kind {
                     *seen = StorageAccessKind::ReadWrite;
@@ -173,6 +184,7 @@ fn resolve(access: &StorageAccess, hashes: &BTreeMap<Word, (Word, bool)>) -> Opt
         // The slot may be an element of another mapping.
         access.slot = slot;
         access.is_mapping = is_mapping;
+        access.is_element = !is_mapping;
         found = Some(access);
     }
     found

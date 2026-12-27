@@ -36,6 +36,7 @@ fn base_analysis() -> ContractAnalysis {
         },
         symbolic: SymbolicSummary {
             storage_slots: Vec::new(),
+            unresolved_storage_writes: 0,
             calldata_offsets: Vec::new(),
             external_call_count: 0,
             staticcall_count: 0,

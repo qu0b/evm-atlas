@@ -10,7 +10,7 @@ use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ops::{Range, RangeInclusive};
+use std::ops::{Bound, Range, RangeInclusive};
 use std::rc::Rc;
 
 /// What a whole-contract exploration observes along the way.
@@ -19,6 +19,10 @@ pub(super) struct Facts {
     seen_topics: BTreeSet<(Word, u8)>,
     pub(super) log_topics: Vec<ResolvedLogTopic>,
     pub(super) storage: BTreeSet<StorageAccess>,
+    /// Addresses of the `SSTORE`s that were reached with a slot that is not known.
+    pub(super) unknown_writes: BTreeSet<usize>,
+    /// The first and the last slot of each array in place, as far as its index has a bound, and the `SSTORE`s to it.
+    pub(super) in_place: BTreeMap<(Word, Word), BTreeSet<usize>>,
     /// Words loaded from the code: literals that solc keeps behind it.
     pub(super) data_words: BTreeSet<Word>,
     pub(super) hash_order: OrderEvidence,
@@ -26,6 +30,22 @@ pub(super) struct Facts {
     pub(super) calldata_offsets: BTreeSet<u64>,
     /// Constants that are stored where solc keeps the pointer to free memory.
     pub(super) free_pointers: BTreeSet<u64>,
+}
+
+impl Facts {
+    /// The `SSTORE`s to an array in place whose index can be larger than the array, because it reaches another variable.
+    /// Several arrays that overlap are the members of the structs in one.
+    pub(super) fn writes_beyond_arrays(&self) -> BTreeSet<usize> {
+        let starts: BTreeSet<Word> = self.in_place.keys().map(|(start, _)| *start).collect();
+        let variables = self.storage.iter().filter(|a| !a.is_mapping);
+        let variables: BTreeSet<Word> = variables.map(|a| a.slot).collect();
+        let is_beyond = |(start, last): &(Word, Word)| {
+            let mut reached = variables.range((Bound::Excluded(*start), Bound::Included(*last)));
+            start < last && reached.any(|slot| !starts.contains(slot))
+        };
+        let beyond = self.in_place.iter().filter(|(slots, _)| is_beyond(slots));
+        beyond.flat_map(|(_, writes)| writes).copied().collect()
+    }
 }
 
 /// Bytes of call data that are recorded in `Facts`. Heads of arguments are shorter.
@@ -376,7 +396,15 @@ pub(super) fn step_insn(
                 state.pop();
             }
             if let Some(facts) = facts {
-                facts.storage.extend(StorageAccess::new(slot, b == 0x55));
+                let is_write = b == 0x55;
+                if is_write && slot.may_be_any_slot() {
+                    facts.unknown_writes.insert(insn.pc);
+                }
+                if let Some(slots) = slot.slots_in_place() {
+                    let writes = facts.in_place.entry(slots).or_default();
+                    writes.extend(is_write.then_some(insn.pc));
+                }
+                facts.storage.extend(StorageAccess::new(slot, is_write));
                 facts.hash_order.observe(slot);
             }
         }
@@ -452,15 +480,17 @@ fn is_negative(value: AbsVal) -> bool {
     value.as_word32().is_some_and(|word| word[..8] == [0xff; 8])
 }
 
-/// What a formula computes from the hash of constants, such as the slot of a struct with a namespace. A sum is the
-/// address of an element or a member, and so stays one.
+/// What a formula computes from the hash of constants, such as the slot of a struct with a namespace. The sum with a
+/// small number is the address of an element or a member, and so stays one. Nobody needs the sum of two hashes.
 fn fold_hashes(op: u8, operands: [ValueId; 2], values: &Values) -> Option<AbsVal> {
-    let is_hash = |&v: &ValueId| matches!(values.get(v), AbsVal::Region(_));
-    if !operands.iter().any(is_hash) {
+    let is_hash = |v: ValueId| matches!(values.get(v), AbsVal::Region(_));
+    let are_hashes = operands.map(is_hash);
+    if are_hashes == [false; 2] {
         return None;
     }
     let [a, c] = operands.map(|v| values.number(v));
-    if op == 0x01 && !is_negative(a) && !is_negative(c) {
+    let is_offset = |v: AbsVal| v.as_u64().is_some();
+    if op == 0x01 && (are_hashes == [true; 2] || is_offset(a) || is_offset(c)) {
         return None;
     }
     a.as_word32().and(c.as_word32()).map(|_| fold(op, a, c))
@@ -498,7 +528,11 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
             if is_negative(*other) && matches!(r.position, Position::Start(_)) {
                 return AbsVal::Top;
             }
-            let position = Position::Anywhere;
+            let has_bound = other.as_word32().is_some() || matches!(other, AbsVal::Range(_));
+            let position = match r.position {
+                Position::Start(_) | Position::Anywhere if has_bound => Position::Anywhere,
+                _ => Position::Unbounded,
+            };
             AbsVal::Region(Region { position, ..*r })
         }
         (AbsVal::Const(x), AbsVal::Const(y)) => {
