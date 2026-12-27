@@ -6,7 +6,7 @@ use super::domain::{
 use super::hash::Seeded;
 use super::hash_end::{Hashed, hash_ends};
 use super::values::{ValueId, Values, return_pcs};
-use super::word::{Word, fold_binary, fold_unary, is_namespace};
+use super::word::{Word, fold_binary, fold_unary, is_namespace, keccak};
 use crate::disasm::Instruction;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -38,19 +38,33 @@ impl Facts {
     /// The members of the structs in an array are arrays that overlap. Their elements are as far apart as the structs
     /// are, so no element of one is an element of another.
     pub(super) fn writes_beyond_arrays(&self) -> BTreeSet<usize> {
+        let accessed = || {
+            let variables = self.storage.iter().filter(|a| !a.is_mapping);
+            variables.map(|a| a.slot)
+        };
         // How far apart the elements of a variable are, and 0 for one that is accessed at its slot.
         let mut strides: BTreeMap<Word, BTreeSet<u128>> = BTreeMap::new();
-        for access in self.storage.iter().filter(|a| !a.is_mapping) {
-            strides.entry(access.slot).or_default().insert(0);
+        for slot in accessed() {
+            strides.entry(slot).or_default().insert(0);
         }
         for array in self.in_place.keys() {
             strides.entry(array.first).or_default().insert(array.stride);
         }
+        // The optimizer turns the hash behind which a list has its elements into a literal. Then `list[at]` looks like an
+        // array in place, and `list[0]` like a variable in it. The report shows both as that list.
+        let starts: OnceCell<BTreeSet<Word>> = OnceCell::new();
+        let list_of = |slot: &Word| {
+            let starts = starts.get_or_init(|| accessed().map(|slot| keccak(&[&slot])).collect());
+            let start = starts.range::<Word, _>(..=slot).next_back()?;
+            let distance = fold_binary(0x03, slot, start).map(AbsVal::Const)?;
+            distance.as_u64().map(|_| *start)
+        };
         let mut left = MAX_COMPARED_ARRAYS;
         let mut is_beyond = |array: &InPlace| {
             if array.first >= array.last {
                 return false;
             }
+            let list = list_of(&array.first);
             let behind = strides.range((Bound::Excluded(array.first), Bound::Included(array.last)));
             let mut others =
                 behind.flat_map(|(slot, of)| of.iter().map(move |stride| (slot, stride)));
@@ -59,8 +73,9 @@ impl Facts {
                 let distance = fold_binary(0x03, slot, &array.first);
                 let distance = distance.and_then(|word| AbsVal::Const(word).range());
                 let step = gcd(array.stride, stride);
-                left == 0
-                    || distance.is_none_or(|(n, _)| n.checked_rem(step).is_none_or(|n| n == 0))
+                let meets = |(n, _): (u128, u128)| n.is_multiple_of(step);
+                let is_same_list = || list.is_some() && list_of(slot) == list;
+                left == 0 || distance.is_none_or(meets) && !is_same_list()
             })
         };
         let written = self

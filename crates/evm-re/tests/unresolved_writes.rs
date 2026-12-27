@@ -222,6 +222,30 @@ fn an_index_in_place_may_reach_another_variable() {
     }
 }
 
+/// The optimizer writes `keccak256(8)` as a literal, behind which a list at slot 8 has its elements. `list[k]` and `list[1]`
+/// are the same variable then, but not if there is no list, and not what is farther away than any element.
+#[test]
+fn an_index_into_a_list_stays_in_the_list() {
+    let hash = "f3f7a9fe364faab93b216da50a3214154f22a0a2b415b2";
+    let [first, second, far] = [
+        "3a84c8169e8b636ee3",
+        "3a84c8169e8b636ee4",
+        "3b84c8169e8b636ee3",
+    ];
+    let length = "6008 54 50";
+    let bits = |n: usize| format!("{:02x} {} 16", 0x5f + n, "ff".repeat(n));
+    for (length, other, mask, writes) in [
+        (length, second, bits(1), 0),
+        ("", second, bits(1), 1),
+        (length, far, bits(1), 0),
+        (length, far, bits(12), 1),
+    ] {
+        let write = format!("6007 600435 {mask} 7f{hash}{first} 01 55");
+        let code = format!("{READ_NINE} {length} 7f{hash}{other} 54 50 {write} 00");
+        assert_eq!(summary(&code).0, writes, "{length} {other} {mask}");
+    }
+}
+
 /// Whoever writes the contract can choose a key and then the distance from its element to `owner`. That is as long as a
 /// hash, and members and elements of real variables are not that far away.
 #[test]

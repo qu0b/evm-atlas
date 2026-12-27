@@ -510,7 +510,7 @@ impl AbsVal {
         Some(if is_linear {
             // A step of 1 is always right.
             let divided = |n: Bounds, by: u128| {
-                let is_whole = n.start % by == 0 && n.stride % by == 0;
+                let is_whole = n.start.is_multiple_of(by) && n.stride.is_multiple_of(by);
                 if is_whole { n.stride / by } else { 1 }
             };
             let stride = match op {
@@ -1654,7 +1654,8 @@ mod tests {
                 };
                 assert!(start <= low, "{claim:?}");
                 for n in &results {
-                    let is_known = (low..=high).contains(n) && (n - start) % stride.max(1) == 0;
+                    let is_known =
+                        (low..=high).contains(n) && (n - start).is_multiple_of(stride.max(1));
                     assert!(is_known, "{n} is not in {claim:?}");
                 }
                 steps += usize::from(stride > 1);
@@ -1686,7 +1687,7 @@ mod tests {
                     .expect("near")
                     .1;
                 assert!(
-                    behind <= reach && behind % slots.stride == 0,
+                    behind <= reach && behind.is_multiple_of(slots.stride),
                     "{slots:?} {n}"
                 );
             }

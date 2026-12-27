@@ -27,5 +27,6 @@ slot, in a third of the dev set (1,802 writes in 347 of 1,495 contracts), 22 % a
 the slot from an earlier block. That loops over strings lose the slot when several variables share them was a wrong guess:
 nothing is counted in 32 legacy builds of such programs.
 
-**Not covered:** an index that is too large within a struct at a hashed slot (ERC-7201), and arrays in place that overlap,
-which are taken for the members of structs in one array.
+**Not covered then:** an index that is too large within a struct at a hashed slot (ERC-7201), and arrays in place that
+overlap, which were taken for the members of structs in one array. Both are counted since
+`2026-12-27-a-distance-needs-a-limit`.
