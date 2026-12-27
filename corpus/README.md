@@ -289,8 +289,17 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     others, where the first one is, and in the head, where other arguments are its length and data. Only data that
     every decoder can read is sent. `moved` counts these functions, and `wrong` ones are also in the total.
     The body has to do the same there: it is compiled with a decoder that takes such calls, too.
-    - Not noticed: a condition on the sum of two places, or on bytes that belong to no value, which always hold
+    - Not noticed: a condition on the sum of two places, or on bytes between the values, which always hold
       the same here. Traced calls stay as they were made.
+  - The same is done for the bits of a word that its type does not have, such as the upper 96 of an `address`. Decoders of
+    solc before 0.8 ignore them, so code that reads the word can do something else at one value of them. Functions that
+    are the `same` get calls with random bits there, in all words and in one at a time, also in lists. Then these
+    bits, or a part of them, become what the original code compares with them, for up to 8 rounds. A skeleton refuses such calls, so
+    its body runs in a second build, with `pragma abicoder v1;`, whose decoder ignores the bits as well.
+    `unused_bits` counts the functions whose original code took such a call, and `wrong` ones are also in the total.
+    - What the original code refuses is left out, so most contracts of solc from 0.8 on do not count here. Neither
+      do skeletons that the old coder cannot compile: those with a struct or a nested list in any function, and
+      those that need the via-IR pipeline.
     A caller that the code compares with a constant or an immutable, as in `msg.sender == VESTER`, is steered
     too: the calls are made by that account. So is the ether that is sent to a `payable` function.
   - A function that calls other contracts mostly ends there: they refuse a stranger, or the address is a made-up
@@ -323,7 +332,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     other narrow value is set, `short` data ends inside the arguments. A skeleton `refuses` what the original
     code accepts, `accepts` what it refuses, or `differs` in another way. This does not count as `wrong`,
     because no caller that knows the types sends such data, but it changes who can call: solc before 0.8
-    ignores unused bits. Words behind an offset are not changed. `malformed_failures` lists the calls on dev.
+    ignores unused bits. Whether the original code does something else with them is a matter of `unused_bits`. Words
+    behind an offset are not changed. `malformed_failures` lists the calls on dev.
   - It takes `--contracts` of them, equally many of each compiler, so totals are not those of the catalog:
     read `by_stratum`. At most 3 bodies per contract are run, those with conditions
     first, then those with arguments. The others are `not_chosen`, and `coverage` is then null. `have_body` is

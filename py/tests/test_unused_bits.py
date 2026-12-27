@@ -17,6 +17,7 @@ from evm_atlas.arguments import LONGEST, Arguments, encode
 from evm_atlas.behavior_truth import Execution, Outcome, Refusal, judge, replay_unused_bits
 from evm_atlas.call_truth import in_range, shape
 from evm_atlas.compile_rate import Compiled
+from evm_atlas.rpc import RpcError
 from evm_atlas.skeleton_abi import keccak256_hex
 from evm_atlas.steering import other_arguments
 
@@ -199,6 +200,26 @@ def test_nothing_is_asked_without_a_skeleton_that_takes_such_calls():
     texts = members("bytes", "address")
     data = Arguments(texts, SELECTOR + encode(texts, [b"abc", 5])).moved({(0,): 99})
     assert replayed(ignoring, shapes=texts, data=data)[1].rounds == 0
+
+
+def test_calls_that_the_node_does_not_run_are_counted():
+    class Silent(Bits):
+        def call_batch(self, requests):
+            raise RpcError("debug_traceCall", "no", code=-32000)
+
+    class Endless(Bits):
+        def run(self, method, params):
+            found = super().run(method, params)
+            return found if "compared" in found else {"callTracer": {"error": "out of gas"}}
+
+    call = Execution(9, A, OWNER, 0, GOOD)
+    pairs = [(call, [answer(0xABCD)] * 2)]
+    for node, reason in ((Silent, "error -32000"), (Endless, "calls did not finish")):
+        found = replay_unused_bits(
+            node({"0x01": ignoring}), pairs, TWO, b"\x01", lambda: pytest.fail("nothing to run")
+        )
+        assert len(found) == 2 * MAX_TOGETHER and judge(pair for _, pair in found) == "not_replayed"
+        assert {pair.reason for _, pair in found} == {reason}
 
 
 NAMES = {name: keccak256_hex(f"{name}(address)")[:10] for name in ("right", "wrong")}

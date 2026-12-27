@@ -711,11 +711,11 @@ def replay_unused_bits(
         traces = trace_together(
             rpc, group, [code], _TRACER, {"tracer": comparison_tracer(calls[0].account)}
         )
-        if not traces:
-            found += _pairs(group, traces)
+        outcomes = outcomes_of(traces[0], len(group)) if traces else None
+        if outcomes is None:
+            found += _pairs(group, traces if not traces else Refusal("calls did not finish"))
             continue
-        outcomes = outcomes_of(traces[0], len(group)) or []
-        accepted = [call for call, o in zip(group, outcomes, strict=False) if o.succeeded]
+        accepted = [call for call, o in zip(group, outcomes, strict=True) if o.succeeded]
         if accepted:
             other = lenient()
             if other is None:
