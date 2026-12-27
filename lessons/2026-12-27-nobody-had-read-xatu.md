@@ -4,7 +4,7 @@
 - Scope: `canonical_execution_contracts`, public parquet files of 1,000 blocks each. Seven whole files from 2017 to 2025 for the columns, three of them compared with an archive node row by row, and 1,012 files for the numbers (100 evenly spread, the others at random).
 - Yield: `scripts/dev/index_xatu.py FIRST LAST OUT` writes a segment for a range of blocks, without a node: 48,713 contracts of 5,000 blocks in 4 s. `verify-segment` and `promote` take it as it is. Two runs write the same rows, so anybody can check such a segment by making it again and comparing `content_sha256`.
 - The table is not what its columns say:
-  - `code_hash` is the hash of the INIT code, and `init_code_hash` the one of the deployed code, in 62,134 of 62,134 rows. An index made by the names matches no contract of any catalog, and nothing would say so. The script hashes the code itself.
+  - `code_hash` is the hash of the INIT code, and `init_code_hash` the one of the deployed code, in 62,134 of 62,134 rows. An index made by the names matches no contract of any catalog, and nothing would say so. The tool that reads the contracts from the node, cryo, assigns the two the wrong way round (`contracts.rs` in its `datasets`, still so on 2026-12-27), so other files made with it have the same fault. The script hashes the code itself.
   - Up to 3 % of the rows have no code, because the creation failed or left an account without code. They have a `code_hash` all the same.
   - The rows with code are right: of 3,527, the node has the same code at the end of the block for all but 2, which existed only within their transaction. 4 were destroyed later.
 - What it shows about mainnet, with 95 % intervals. Sourcify's daily export has the hash of every code it knows:
