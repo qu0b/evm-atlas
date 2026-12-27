@@ -235,7 +235,7 @@ def test_a_release_whose_layout_nobody_knows(tmp_path):
     assert contract.code == b"\x60\x01" and contract.storage_layout is None
 
 
-@pytest.mark.parametrize("release", ["0.3.7", "0.4.3"])
+@pytest.mark.parametrize("release", ["0.2.16", "0.3.7", "0.4.3"])
 def test_what_the_compiler_prints_is_its_layout(tmp_path, release):
     """The generated source is the same for each run with the same seed, so the slots can be made up."""
     version = tuple(map(int, release.split(".")))

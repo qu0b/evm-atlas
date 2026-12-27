@@ -534,7 +534,7 @@ def test_a_gap_is_wrong_only_where_a_variable_is():
     both = (("x", "0", 0, "bool"), ("y", "1", 0, "bool"))
     # Without the gaps solc would put both into slot 0.
     assert score(layout, solidity(*both, *gaps), (0, 1)) == (2, 2, 2)
-    assert score(layout, solidity(*both, ("pad", "0", 1, "uint248")), (0, 1)) == (2, 3, 2)
+    assert score(layout, solidity(*both, ("__pad", "0", 1, "uint248")), (0, 1)) == (2, 3, 2)
     assert score(layout, solidity(("__gap_0_0", "0", 0, "uint256")), (0, 1)) == (2, 1, 0)
     # Other variables of solc are in the gaps.
     packed = solidity(("a", "0", 0, "bool"), ("b", "0", 12, "address"), ("c", "1", 0, "bool"))
