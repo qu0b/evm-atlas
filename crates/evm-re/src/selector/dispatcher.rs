@@ -16,6 +16,11 @@
 //! match, so the walk only collects the constants compared with the selector. Each is then decided
 //! by running the call: it is a function if the call can succeed in a way that a call with an
 //! unmatched selector cannot.
+//!
+//! Code that hides a function computes something from the selector first, `uint32(msg.sig) ^ KEY == X`.
+//! Such a test is solved for the selector if only one passes. Everything else stays open: a report says
+//! that no other call is accepted only if a call with any other selector fails whatever the tests that
+//! could not be solved say, and if there was enough budget to find out.
 
 use super::Effects;
 use super::word::Word;
@@ -175,6 +180,57 @@ fn is_shift_down(op: u8, constant: Word, constant_on_top: bool) -> bool {
     }
 }
 
+/// A number that `hash` turns into `result`, if any does. `None` if it has a step that cannot be taken back.
+fn invert(hash: &[HashStep], result: Word) -> Option<Word> {
+    hash.iter().rev().try_fold(result, |result, step| {
+        let constant = step.constant;
+        match (step.op, step.constant_on_top) {
+            (0x18, _) => Word::apply(0x18, result, constant),
+            (0x01, _) => Word::apply(0x03, result, constant),
+            (0x03, true) => Word::apply(0x03, constant, result),
+            (0x03, false) => Word::apply(0x01, result, constant),
+            (0x02, _) => Some(result.unmultiply(constant)),
+            (0x1b, true) => Word::apply(0x1c, constant, result),
+            (0x16, _) if is_low_mask(constant) => Some(result),
+            _ => None,
+        }
+    })
+}
+
+/// Whether this mask keeps all low bits up to some place behind the 32nd, and none above it.
+fn is_low_mask(mask: Word) -> bool {
+    let above = Word::apply(0x01, mask, Word::ONE);
+    mask.low_u32() == u32::MAX
+        && above.and_then(|above| Word::apply(0x16, mask, above)) == Some(Word::ZERO)
+}
+
+/// All bits that can be set in a value computed like this.
+fn occupied(hash: &[HashStep]) -> Option<Word> {
+    let selector = Word::new(u32::MAX.into());
+    hash.iter().try_fold(selector, |bits, step| {
+        match (step.op, step.constant_on_top) {
+            (0x17 | 0x18, _) => Word::apply(0x17, bits, step.constant),
+            (0x16, _) => Word::apply(0x16, bits, step.constant),
+            (0x1b | 0x1c, true) => Word::apply(step.op, step.constant, bits),
+            _ => None,
+        }
+    })
+}
+
+/// The only selector that `hash` turns into `result`, or that there is none. `None` if there may be several.
+///
+/// No step that [`invert`] takes back mixes a bit into lower ones. So what two selectors have in common after such
+/// steps are their lowest bits, and if more than one selector gives `result`, so does the one that differs in the
+/// highest bit only.
+fn solve(hash: &[HashStep], result: Word) -> Option<Option<u32>> {
+    let selector = invert(hash, result)?.low_u32();
+    let gives_result = |selector| Some(eval_hash(hash, selector)? == result);
+    if !gives_result(selector)? {
+        return Some(None);
+    }
+    (!gives_result(selector ^ 1 << 31)?).then_some(Some(selector))
+}
+
 fn eval_hash(hash: &[HashStep], selector: u32) -> Option<Word> {
     hash.iter().try_fold(Word::new(selector.into()), |x, step| {
         if step.constant_on_top {
@@ -199,24 +255,40 @@ enum Predicate {
 }
 
 impl Predicate {
-    /// The only selector for which this holds, if it is a plain equality test.
-    fn selector(&self) -> Option<u32> {
-        let Self::Selector {
+    /// `hash(selector) == constant`. What is added to both sides, or taken from both, is left out: then a test of
+    /// the selector itself looks the same however it is written.
+    fn equals(mut hash: SelectorHash, mut constant: Word, from_code: bool) -> Self {
+        while let Some((last, before)) = hash.split_last()
+            && matches!(last.op, 0x01 | 0x03 | 0x18)
+            && let Some(other) = invert(&[*last], constant)
+        {
+            constant = other;
+            hash = before.iter().copied().collect();
+        }
+        Self::Selector {
             hash,
             op: 0x14,
             constant,
-            from_code: false,
-        } = self
-        else {
-            return None;
-        };
-        let aligned = match &**hash {
-            [] => *constant,
-            [LEFT_ALIGN] => Word::apply(0x1c, SELECTOR_SHIFT, *constant)
-                .filter(|&selector| left_align(selector) == *constant)?,
-            _ => return None,
-        };
-        aligned.as_u128().and_then(|v| u32::try_from(v).ok())
+            from_code,
+        }
+    }
+
+    /// The only selector for which this holds, or that it holds for none, if it is an equality test that
+    /// can be solved.
+    fn solution(&self) -> Option<Option<u32>> {
+        match self {
+            Self::Selector {
+                hash,
+                op: 0x14,
+                constant,
+                from_code: false,
+            } => solve(hash, *constant),
+            _ => None,
+        }
+    }
+
+    fn selector(&self) -> Option<u32> {
+        self.solution().flatten()
     }
 
     /// The lowest selector on the upper side of this comparison, if it splits the selectors in two.
@@ -261,6 +333,9 @@ struct Condition {
     predicate: Predicate,
     if_nonzero: Option<bool>,
     if_zero: Option<bool>,
+    /// The value itself, if it is the difference of the compared numbers. Code can go on with it:
+    /// `(msg.sig ^ KEY) & mask == X`.
+    number: Option<SelectorHash>,
 }
 
 impl Condition {
@@ -323,6 +398,7 @@ impl Value {
             predicate: Predicate::ValueIsZero,
             if_nonzero: Some(false),
             if_zero: Some(true),
+            number: None,
         }))
     }
 
@@ -331,14 +407,10 @@ impl Value {
         match self {
             Self::Condition(condition) => Some(condition.as_ref().clone()),
             Self::Selector(hash) => Some(Condition {
-                predicate: Predicate::Selector {
-                    hash: hash.clone(),
-                    op: 0x14,
-                    constant: Word::ZERO,
-                    from_code: false,
-                },
+                predicate: Predicate::equals(hash.clone(), Word::ZERO, false),
                 if_nonzero: Some(false),
                 if_zero: Some(true),
+                number: Some(hash.clone()),
             }),
             _ => None,
         }
@@ -346,9 +418,9 @@ impl Value {
 }
 
 impl Value {
-    /// Whether a `JUMPI` on this value can be `taken` in `call`, and if so, whether that proves the
-    /// call value to be zero.
-    fn outcome(&self, taken: bool, call: Call) -> Option<bool> {
+    /// Whether a `JUMPI` on this value can be `taken` in a call for which `holds` tells what is known, and if
+    /// so, whether that proves the call value to be zero.
+    fn outcome(&self, taken: bool, holds: impl Fn(&Predicate) -> Option<bool>) -> Option<bool> {
         if let Some(word) = self.as_word() {
             return (taken == (word != Word::ZERO)).then_some(false);
         }
@@ -366,7 +438,7 @@ impl Value {
         if condition.predicate == Predicate::ValueIsZero {
             return Some(implied == Some(true));
         }
-        let holds = condition.predicate.holds_for(call.selector());
+        let holds = holds(&condition.predicate);
         (implied.is_none() || holds.is_none() || implied == holds).then_some(false)
     }
 }
@@ -393,6 +465,12 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
         (Value::Condition(_), _) => (None, &a, false),
         _ => (None, &b, true),
     };
+    let number = match other {
+        Value::Condition(condition) if constant.is_some() => condition.number.clone(),
+        _ => None,
+    };
+    let number = number.map(Value::Selector);
+    let other = number.as_ref().unwrap_or(other);
     if let Some(word) = constant {
         match (op, word) {
             // Absorbing and identity elements hold for any operand, known or not.
@@ -424,6 +502,7 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
                         },
                         if_nonzero: equal.filter(|_| op == 0x14),
                         if_zero: equal.filter(|_| op != 0x14),
+                        number: None,
                     }));
                 }
             }
@@ -436,32 +515,41 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
                     (0x11, false) | (0x10, true) => Some(0x11),
                     _ => None,
                 };
+                let step = HashStep {
+                    op,
+                    constant: word,
+                    constant_on_top,
+                };
+                let next = || hash.iter().copied().chain([step]).collect();
                 if let Some(comparison) = comparison {
-                    let equal_is_nonzero = !matches!(op, 0x01 | 0x03 | 0x18);
+                    let from_code = a.is_from_code() || b.is_from_code();
+                    let is_difference = matches!(op, 0x01 | 0x03 | 0x18);
                     let word = if op == 0x01 {
                         Word::apply(0x03, Word::ZERO, word).unwrap_or(word)
                     } else {
                         word
                     };
                     return Value::Condition(Rc::new(Condition {
-                        predicate: Predicate::Selector {
-                            hash: hash.clone(),
-                            op: comparison,
-                            constant: word,
-                            from_code: a.is_from_code() || b.is_from_code(),
+                        predicate: if comparison == 0x14 {
+                            Predicate::equals(hash.clone(), word, from_code)
+                        } else {
+                            Predicate::Selector {
+                                hash: hash.clone(),
+                                op: comparison,
+                                constant: word,
+                                from_code,
+                            }
                         },
-                        if_nonzero: Some(equal_is_nonzero),
-                        if_zero: Some(!equal_is_nonzero),
+                        if_nonzero: Some(!is_difference),
+                        if_zero: Some(is_difference),
+                        number: (is_difference && !from_code && hash.len() < MAX_HASH_STEPS)
+                            .then(next),
                     }));
                 }
                 // Only 32 bits can be set, so the compiler's cleanup masks change nothing.
-                let occupied = match &**hash {
-                    [] => Some(Word::new(u32::MAX.into())),
-                    [LEFT_ALIGN] => Some(selector_mask()),
-                    _ => None,
-                };
                 if op == 0x16
-                    && occupied.is_some_and(|bits| Word::apply(0x16, word, bits) == Some(bits))
+                    && occupied(hash)
+                        .is_some_and(|bits| Word::apply(0x16, word, bits) == Some(bits))
                 {
                     return other.clone();
                 }
@@ -472,12 +560,7 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
                     return Value::Selector(SelectorHash::from_iter([LEFT_ALIGN]));
                 }
                 if hash.len() < MAX_HASH_STEPS {
-                    let step = HashStep {
-                        op,
-                        constant: word,
-                        constant_on_top,
-                    };
-                    return Value::Selector(hash.iter().copied().chain([step]).collect());
+                    return Value::Selector(next());
                 }
             }
             _ => {}
@@ -511,6 +594,7 @@ fn compare_call_size(op: u8, a: &Value, b: &Value) -> Option<bool> {
 /// `AND`/`OR` of a condition with an unrelated value keeps one direction only: a nonzero `AND`
 /// needs both operands nonzero, a zero `OR` needs both operands zero.
 fn weaken(op: u8, mut condition: Condition) -> Value {
+    condition.number = None;
     if op == 0x16 {
         condition.if_zero = None;
     } else {
@@ -531,6 +615,7 @@ fn is_zero(value: &Value) -> Value {
             if_nonzero: c.if_zero,
             if_zero: c.if_nonzero,
             predicate: c.predicate,
+            number: None,
         }))
     })
 }
@@ -882,24 +967,28 @@ impl Machine {
         (self.stack.len() + self.memory.contents.bytes.len()) / 16
     }
 
-    /// Replace what `insn` just computed from the calldata by its value in `call`.
-    fn assume(&mut self, call: Call, insn: &Instruction) {
-        let selector = call.selector();
-        let known = match self.stack.last() {
-            Some(Value::Unknown) if insn.opcode.byte == 0x36 => {
+    /// Replace what `insn` just computed from the calldata by its value in `call`, for which `holds` tells
+    /// what is known.
+    fn assume(
+        &mut self,
+        call: Call,
+        insn: &Instruction,
+        holds: impl Fn(&Predicate) -> Option<bool>,
+    ) {
+        let known = match (self.stack.last(), call.selector()) {
+            (Some(Value::Unknown), _) if insn.opcode.byte == 0x36 => {
                 self.pop();
                 self.push(match call {
                     Call::Zeros(len) => Value::constant(Word::new(len.into())),
-                    Call::Selector(_) => Value::CallSize,
+                    Call::Selector(_) | Call::Other(_) => Value::CallSize,
                 });
                 return;
             }
-            Some(Value::CalldataHead) if matches!(call, Call::Zeros(_)) => Some(Word::ZERO),
-            Some(Value::Selector(hash)) => eval_hash(hash, selector),
+            (Some(Value::CalldataHead), _) if matches!(call, Call::Zeros(_)) => Some(Word::ZERO),
+            (Some(Value::Selector(hash)), Some(selector)) => eval_hash(hash, selector),
             // A nonzero value would contradict the selector.
-            Some(Value::Condition(c))
-                if (c.predicate.holds_for(selector))
-                    .is_some_and(|holds| c.if_nonzero == Some(!holds)) =>
+            (Some(Value::Condition(c)), _)
+                if holds(&c.predicate).is_some_and(|holds| c.if_nonzero == Some(!holds)) =>
             {
                 Some(Word::ZERO)
             }
@@ -1500,14 +1589,18 @@ enum Call {
     Zeros(u8),
     /// At least four bytes, starting with this selector.
     Selector(u32),
+    /// At least four bytes, starting with any selector that is not run on its own. Where the code only asks how
+    /// large it is, the answer is the one for this selector, or any.
+    Other(Option<u32>),
 }
 
 impl Call {
-    /// What `msg.sig` reads as; missing calldata is zero.
-    fn selector(self) -> u32 {
+    /// What `msg.sig` reads as, if that is known; missing calldata is zero.
+    fn selector(self) -> Option<u32> {
         match self {
-            Self::Zeros(_) => 0,
-            Self::Selector(selector) => selector,
+            Self::Zeros(_) => Some(0),
+            Self::Selector(selector) => Some(selector),
+            Self::Other(_) => None,
         }
     }
 }
@@ -1755,7 +1848,14 @@ impl Walker<'_> {
             return;
         }
         let known = |s: &u32| self.found.entries.contains_key(&s.to_be_bytes());
+        // Two bounds can leave a single selector, as `sig > X - 1 && sig < X + 1` does.
+        let parts = self.parts();
+        let single = parts.iter().filter(|part| part.start() == part.end());
+        self.candidates.extend(single.map(|part| *part.start()));
         let is_unmatched = |s: &u32| !known(s) && !self.candidates.contains(s);
+        let candidates: Vec<u32> = (self.candidates.iter().copied())
+            .filter(|s| !known(s))
+            .collect();
         // Any selector will do. This one keeps clear of the values code tends to single out.
         let Some(usual) = (0x9e37_79b9u32..).find(is_unmatched) else {
             return;
@@ -1763,29 +1863,35 @@ impl Walker<'_> {
         let mut budget = MAX_CALL_INSTRUCTIONS;
         let Some(unmatched) = self.follow_call(Call::Selector(usual), None, None, &mut budget)
         else {
+            // For all that is known, the candidates are functions.
+            self.found.accepts_unmatched_calls |= !candidates.is_empty();
             return;
         };
-        let candidates: Vec<u32> = (self.candidates.iter().copied())
-            .filter(|s| !known(s))
-            .collect();
         // The walk also saw what the candidates do. It never misses a success, but may invent one.
         if self.found.accepts_unmatched_calls && !unmatched.succeeds {
-            let succeeds = |len, budget: &mut usize| {
-                self.follow_call(Call::Zeros(len), None, None, budget)
+            let succeeds = |call, budget: &mut usize| {
+                self.follow_call(call, None, None, budget)
                     .is_none_or(|call| call.succeeds)
             };
             // Few contracts tell one to three bytes from none. Each of these calls has a budget of its own, so that
             // they leave as much for the candidates as before.
-            self.found.accepts_unmatched_calls = succeeds(0, &mut budget)
-                || (1..4).any(|len| {
-                    let mut budget = MAX_CALL_INSTRUCTIONS;
-                    succeeds(len, &mut budget)
-                });
+            let accepts_few_bytes = succeeds(Call::Zeros(0), &mut budget)
+                || (1..4).any(|len| succeeds(Call::Zeros(len), &mut { MAX_CALL_INSTRUCTIONS }));
+            // The code can also let selectors through that the walk could not name, as `keccak256(msg.sig) == X`
+            // does. How large they are only matters if some could get through.
+            let others = &mut { MAX_CALL_INSTRUCTIONS };
+            let accepts_others = succeeds(Call::Other(None), others)
+                && (parts.into_iter())
+                    .filter_map(|mut part| part.find(is_unmatched))
+                    .any(|like| succeeds(Call::Other(Some(like)), others));
+            self.found.accepts_unmatched_calls = accepts_few_bytes || accepts_others;
         }
         let mut decided = BTreeMap::new();
         for &selector in &candidates {
             let call = Call::Selector(selector);
             let Some(behavior) = self.follow_call(call, Some(&unmatched), None, &mut budget) else {
+                // So are those that are left.
+                self.found.accepts_unmatched_calls = true;
                 break;
             };
             decided.insert(selector, behavior.entry);
@@ -1834,6 +1940,31 @@ impl Walker<'_> {
         }
     }
 
+    /// The selectors in parts within which all tests of how large a selector is have the same result.
+    fn parts(&self) -> Vec<RangeInclusive<u32>> {
+        let starts = self.found.halves.iter().copied().filter(|&start| start > 0);
+        let ends = starts.clone().map(|start| start - 1).chain([u32::MAX]);
+        (std::iter::once(0).chain(starts).zip(ends))
+            .map(|(start, end)| start..=end)
+            .collect()
+    }
+
+    /// Whether `predicate` holds in `call`, if its first four bytes decide that.
+    fn holds(&self, predicate: &Predicate, call: Call) -> Option<bool> {
+        let like = match call {
+            Call::Zeros(_) => return predicate.holds_for(0),
+            Call::Selector(selector) => return predicate.holds_for(selector),
+            Call::Other(like) => like,
+        };
+        if predicate.upper_side().is_some() {
+            return predicate.holds_for(like?);
+        }
+        let is_run = |s: u32| {
+            self.candidates.contains(&s) || self.found.entries.contains_key(&s.to_be_bytes())
+        };
+        (predicate.solution()?.is_none_or(is_run)).then_some(false)
+    }
+
     /// Follow `call`, taking every branch that its first four bytes do not decide both ways.
     ///
     /// With a `baseline`, stop at the first path that succeeds after doing something the baseline
@@ -1846,6 +1977,7 @@ impl Walker<'_> {
         until: Option<usize>,
         budget: &mut usize,
     ) -> Option<Behavior> {
+        let holds = |predicate: &Predicate| self.holds(predicate, call);
         let mut behavior = Behavior::default();
         let mut paths = VecDeque::from([CallPath {
             pc: 0,
@@ -1893,7 +2025,7 @@ impl Walker<'_> {
                 *budget = budget.checked_sub(1)?;
                 path.machine.note_effects(self.insns, block, at);
                 let step = execute(self.code, &mut path.machine, insn);
-                path.machine.assume(call, insn);
+                path.machine.assume(call, insn, holds);
                 let (target, condition) = match step {
                     Step::Next => continue,
                     Step::Fork(..) => {
@@ -1919,7 +2051,7 @@ impl Walker<'_> {
                     Step::Branch(target, condition) => (target, condition),
                 };
                 let before = path.machine.value_rejected;
-                let outcome = |taken| condition.outcome(taken, call);
+                let outcome = |taken| condition.outcome(taken, holds);
                 next.clear();
                 if let Some(value_is_zero) = outcome(false) {
                     next.push((block.end_pc, before || value_is_zero));
