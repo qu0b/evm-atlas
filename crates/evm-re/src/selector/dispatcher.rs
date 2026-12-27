@@ -973,6 +973,17 @@ impl Machine {
         }
     }
 
+    /// The path goes on only if no value was sent. Then what `CALLVALUE` has left on the stack is a zero.
+    fn reject_value(&mut self) {
+        self.value_rejected = true;
+        let call_value = Value::call_value();
+        for value in &mut self.stack {
+            if *value == call_value {
+                *value = Value::ZERO;
+            }
+        }
+    }
+
     /// What comparing this state costs, in instructions.
     fn weight(&self) -> usize {
         (self.stack.len() + self.memory.contents.bytes.len()) / 16
@@ -2053,14 +2064,17 @@ impl Walker<'_> {
                     }
                 }
             }
-            paths.extend(next.into_iter().map(|(pc, value_rejected)| CallPath {
-                pc,
-                machine: Machine {
-                    value_rejected,
-                    ..path.machine.clone()
-                },
-                entry: path.entry,
-                differs: path.differs,
+            paths.extend(next.into_iter().map(|(pc, value_rejected)| {
+                let mut machine = path.machine.clone();
+                if value_rejected && !machine.value_rejected {
+                    machine.reject_value();
+                }
+                CallPath {
+                    pc,
+                    machine,
+                    entry: path.entry,
+                    differs: path.differs,
+                }
             }));
         }
         Some(behavior)
@@ -2205,7 +2219,8 @@ impl Walker<'_> {
                 && let Some(holds) = if taken { c.if_nonzero } else { c.if_zero }
             {
                 match &c.predicate {
-                    Predicate::ValueIsZero => machine.value_rejected |= holds,
+                    Predicate::ValueIsZero if holds => machine.reject_value(),
+                    Predicate::ValueIsZero => {}
                     Predicate::Selector {
                         hash,
                         op,
@@ -2319,7 +2334,11 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
             let word = m.pop().as_word().and_then(|w| Word::apply_unary(op, w));
             m.push(word.map_or(Value::Unknown, Value::constant));
         }
-        0x34 => m.push(Value::call_value()),
+        0x34 => m.push(if m.value_rejected {
+            Value::ZERO
+        } else {
+            Value::call_value()
+        }),
         // Solar and code written by hand use it as a zero that costs less than `PUSH1 0`.
         0x3d => m.push(if m.may_have_return_data {
             Value::Unknown
