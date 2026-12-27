@@ -178,7 +178,8 @@ pub(crate) fn write_functions(
     }
 }
 
-/// Without `unmatched`, a payable `fallback` stands for whatever accepts such calls.
+/// Without `unmatched`, a payable `fallback` stands for whatever accepts such calls. So it does if none of them
+/// succeeded: the report knows of one that does, for example with a selector whose hash is compared.
 pub(super) fn write_fallbacks(
     out: &mut String,
     analysis: &ContractAnalysis,
@@ -187,7 +188,8 @@ pub(super) fn write_fallbacks(
     if !analysis.dispatch.has_fallback_or_receive {
         return;
     }
-    let calls = unmatched.unwrap_or(UnmatchedCalls {
+    let known = unmatched.filter(|calls| calls.receive || calls.fallback);
+    let calls = known.unwrap_or(UnmatchedCalls {
         receive: false,
         fallback: true,
         fallback_payable: true,
@@ -236,7 +238,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_payable_fallback_is_only_assumed_if_the_calls_could_not_be_followed() {
+    fn a_payable_fallback_is_only_assumed_if_no_call_shows_what_accepts_it() {
         // CALLDATASIZE, PUSH1 5, JUMPI, STOP, JUMPDEST, STOP
         let mut analysis = crate::analyze_bytecode(&[0x36, 0x60, 0x05, 0x57, 0x00, 0x5b, 0x00]).0;
         let mut declared = |unmatched, flag| {
@@ -246,8 +248,14 @@ mod tests {
             out
         };
         let refused = UnmatchedCalls::default();
-        assert_eq!(declared(Some(refused), true), "");
-        assert!(declared(None, true).contains("fallback() external payable"));
-        assert_eq!(declared(None, false), "");
+        let unpaid = UnmatchedCalls {
+            fallback: true,
+            ..refused
+        };
+        assert!(declared(Some(unpaid), true).contains("fallback() external {"));
+        for unmatched in [None, Some(refused)] {
+            assert!(declared(unmatched, true).contains("fallback() external payable"));
+            assert_eq!(declared(unmatched, false), "");
+        }
     }
 }

@@ -1613,10 +1613,10 @@ pub(super) fn unmatched_calls(
     let data = follow(Call::Selector(unknown))?;
     let empty = follow(Call::Zeros(0))?;
     let mut short = vec![follow(Call::Zeros(1))?];
-    // Few contracts tell two or three bytes from one. Where one byte fits into the budget, these do as well.
+    // Few contracts tell two or three bytes from one. With a budget of their own, these calls fit where one byte does.
     for len in 2..4 {
-        let mut budget = MAX_CALL_INSTRUCTIONS;
-        short.extend(walker.follow_call(Call::Zeros(len), None, None, &mut budget));
+        let budget = &mut { MAX_CALL_INSTRUCTIONS };
+        short.push(walker.follow_call(Call::Zeros(len), None, None, budget)?);
     }
     let is_separate = !(short.iter()).any(|call| empty.blocks.is_subset(&call.blocks))
         || !(short.iter().chain([&data])).any(|call| call.accepts_value);

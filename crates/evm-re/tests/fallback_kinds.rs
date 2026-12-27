@@ -133,6 +133,38 @@ fn code_that_takes_too_long_to_follow_keeps_a_payable_fallback() {
 }
 
 #[test]
+fn a_call_of_two_bytes_that_takes_too_long_to_follow_is_not_denied() {
+    // if calldatasize == 2 { any number of PUSH0 and POP; stop } revert
+    let program = |pairs: usize| {
+        let mut code = vec![
+            0x36, 0x60, 0x02, 0x14, 0x60, 0x0a, 0x57, 0x5f, 0x5f, 0xfd, 0x5b,
+        ];
+        code.extend([0x5f, 0x50].repeat(pairs));
+        code.push(0x00);
+        code
+    };
+    assert_eq!(declared(&program(100)), [PAYABLE]);
+    assert_eq!(declared(&program(30_000)), [PAYABLE]);
+    // Only the call of two bytes gets there, and it is refused as well.
+    let mut refused = program(100);
+    *refused.last_mut().unwrap() = 0xfe;
+    assert_eq!(declared(&refused), [""; 0]);
+}
+
+#[test]
+fn a_selector_without_a_name_needs_a_fallback() {
+    // mstore(0, msg.sig) if keccak256(0, 32) == H { sstore(0, caller) stop } revert
+    let hashed = format!(
+        "5f3560e01c5f5260205f207f{}14603357 5f5ffd 5b335f5500",
+        "a7".repeat(32)
+    );
+    assert_eq!(declared_hex(&hashed.replace(' ', "")), [PAYABLE]);
+    // The same behind a test that no selector passes: msg.sig < 0.
+    let nobody = "5f3560e01c5f901060 0e57 5f5ffd 5b335f5500".replace(' ', "");
+    assert_eq!(declared_hex(&nobody), [""; 0]);
+}
+
+#[test]
 fn truncated_code_does_not_panic() {
     for (_, _, code) in rows().step_by(7) {
         for end in 0..code.len() {
