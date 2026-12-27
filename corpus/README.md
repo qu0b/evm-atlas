@@ -291,6 +291,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     The body has to do the same there: it is compiled with a decoder that takes such calls, too.
     - Not noticed: a condition on the sum of two places, or on bytes between the values, which always hold
       the same here. Traced calls stay as they were made.
+    - Code that computes with a place or a size before it compares it, as in `offset * 255 == x`, is mostly missed: of 90
+      random conditions on the encoding from another generator, about half are noticed.
   - The same is done for the bits of a word that its type does not have, such as the upper 96 of an `address`. Decoders of
     solc before 0.8 ignore them, so code that reads the word can do something else at one value of them. Functions that
     are the `same` get calls with random bits there, in all words and in one at a time, also in lists. Then these
