@@ -83,6 +83,7 @@ def new_file(path):
     from compression import zstd
 
     partial = f"{path}.partial"
+    os.makedirs(os.path.dirname(partial) or ".", exist_ok=True)
     try:
         with (zstd.open if path.endswith(".zst") else open)(partial, "wt") as file:
             yield file

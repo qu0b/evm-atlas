@@ -84,10 +84,10 @@ class IndexXatu(unittest.TestCase):
 
     def test_a_row_has_the_hash_of_the_bytecode(self):
         files = {7000: [(7001, 0, address(1), "0x6000", "0x00")]}
-        self.run_script(files, 7000, 7999, self.dir / "a.ndjson.zst")
+        self.run_script(files, 7000, 7999, self.dir / "staging/indexed/a.ndjson.zst")
         partition = {"kind": "xatu", "network": "mainnet", "partition": "7000"}
         self.assertEqual(
-            self.rows("a.ndjson.zst"),
+            self.rows("staging/indexed/a.ndjson.zst"),
             [
                 {
                     "chain_id": 1,
