@@ -1,4 +1,6 @@
-use crate::util::{http_client, parse_block_num, print_err, printable, rpc_call, rpc_call_as};
+use crate::util::{
+    Reverted, http_client, parse_block_num, print_err, printable, rpc_call, rpc_call_as,
+};
 use anyhow::{Context, Result, bail};
 use evm_re::proxy::ProxyKind;
 use evm_re::{ContractAnalysis, analyze_bytecode, decode_hex_bytecode};
@@ -253,7 +255,8 @@ impl Fetcher<'_> {
                     print_err(format_args!(
                         "warning: {addr}: failed to read slot {slot}: {err}"
                     ));
-                    continue;
+                    // The later slots only count if this one is empty.
+                    break;
                 }
             };
             let Some(probed) = value.as_str().and_then(parse_storage_address) else {
@@ -262,11 +265,16 @@ impl Fetcher<'_> {
             if !slot.eq_ignore_ascii_case(EIP1967_BEACON_SLOT) {
                 return Some(probed);
             }
-            let implementation = self.ask_beacon(&probed);
-            if implementation.is_some() {
-                return implementation;
+            match self.ask_beacon(&probed) {
+                Ok(None) => beacon = Some(probed),
+                Ok(implementation) => return implementation,
+                Err(err) => {
+                    let err = printable(&format!("{err:#}"));
+                    print_err(format_args!(
+                        "warning: {addr}: failed to ask the beacon {probed}: {err}"
+                    ));
+                }
             }
-            beacon = Some(probed);
             break;
         }
         if proxy.kind == ProxyKind::None {
@@ -291,16 +299,18 @@ impl Fetcher<'_> {
         beacon
     }
 
-    fn ask_beacon(&self, beacon: &str) -> Option<String> {
-        rpc_call(
+    /// The implementation that a beacon names, or `None` if it was asked and names none.
+    fn ask_beacon(&self, beacon: &str) -> Result<Option<String>> {
+        let answer = rpc_call(
             self.client,
             self.rpc,
             "eth_call",
             json!([{"to": beacon, "data": IMPLEMENTATION_SELECTOR}, self.block_tag]),
-        )
-        .ok()?
-        .as_str()
-        .and_then(parse_abi_address)
+        );
+        match answer {
+            Err(err) if err.is::<Reverted>() => Ok(None),
+            answer => Ok(answer?.as_str().and_then(parse_abi_address)),
+        }
     }
 
     /// Call a function that the contract does not have, and see where it forwards the call to.

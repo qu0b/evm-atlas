@@ -4,6 +4,7 @@ use reqwest::header::RETRY_AFTER;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::fmt;
 use std::io::{ErrorKind, Read};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -194,14 +195,31 @@ fn rpc_attempt<T: DeserializeOwned>(
     if let Some(err) = response.error {
         // "Limit exceeded" in EIP-1474; some providers repeat the HTTP status here.
         let busy = matches!(err["code"].as_i64(), Some(-32005 | 429));
-        return Err(RpcFailure::new(
-            anyhow!("RPC error for {method}: {err}"),
-            busy,
-        ));
+        let mut error = anyhow!("RPC error for {method}: {err}");
+        if is_revert(&err) {
+            error = error.context(Reverted);
+        }
+        return Err(RpcFailure::new(error, busy));
     }
     response
         .result
         .ok_or_else(|| RpcFailure::new(anyhow!("missing JSON-RPC result field"), false))
+}
+
+/// Marks an error of `eth_call` that is the answer of the contract, not a problem of the node.
+#[derive(Debug)]
+pub struct Reverted;
+
+impl fmt::Display for Reverted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the contract reverted the call")
+    }
+}
+
+/// The code is 3 only if there is data, and else one that nodes also use for their own errors. The word
+/// is in the message or, with Nethermind, in the data.
+fn is_revert(error: &Value) -> bool {
+    error["code"] == 3 || error.to_string().to_ascii_lowercase().contains("revert")
 }
 
 /// `url` for a message: without a user, a password, and the query, which signs a private object.
