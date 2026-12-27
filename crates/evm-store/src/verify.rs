@@ -38,7 +38,7 @@ mod solc;
 mod solc_before_json;
 mod vyper;
 
-pub use compiler::CompiledRuntime;
+pub use compiler::{CompiledRuntime, is_source_path};
 pub(crate) use compiler::{HostFault, shorten};
 pub(crate) use json_values::{MAX_JSON_VALUES, charge_json_values};
 pub use solc::{build_solc_standard_json, compile_submission_with_solc};

@@ -6,7 +6,7 @@ use evm_store::AtlasStore;
 use evm_store::dataset::{read_bundle_json, write_atomic};
 use evm_store::verify::{
     Compilers, SubmissionBundle, VerificationReport, VerificationTier,
-    compile_submission_with_solc, verify_submission_with_compiler,
+    compile_submission_with_solc, is_source_path, verify_submission_with_compiler,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -125,6 +125,48 @@ fn read_input(path: &Path) -> Result<Input> {
     })
 }
 
+/// Leave out of the settings what names a file or directory of this machine, and return it. Sources have
+/// relative names, so none of them can use such a remapping, library, or search path, and the code stays
+/// the same. Only the digest that solc writes behind the code covers the settings as well.
+fn leave_out_local_paths(input: &mut Input) -> Vec<String> {
+    let mut left_out = Vec::new();
+    let Some(settings) = &mut input.settings else {
+        return left_out;
+    };
+    let mut check = |text: &str, stays: bool| {
+        if !stays {
+            left_out.push(text.to_string());
+        }
+        stays
+    };
+    let is_usable = |path: &str| path.is_empty() || is_source_path(path);
+    let contents = input.sources.values().flat_map(|source| &source.content);
+    if let Some(Value::Array(remappings)) = settings.get_mut("remappings") {
+        remappings.retain(|remapping| {
+            // `context:prefix=target`. An import starts with the prefix, so that can be any text.
+            let text = remapping.as_str().unwrap_or_default();
+            let (import, target) = text.split_once('=').unwrap_or((text, ""));
+            let (context, prefix) = import.split_once(':').unwrap_or(("", import));
+            let is_imported = |prefix| contents.clone().any(|text| text.contains(prefix));
+            let stays = is_usable(context)
+                && is_usable(target)
+                && (is_usable(prefix) || is_imported(prefix));
+            check(text, stays)
+        });
+    }
+    if let Some(Value::Object(libraries)) = settings.get_mut("libraries") {
+        // `File.sol`, or `File.sol:Name` in metadata.
+        libraries.retain(|library, _| check(library, is_usable(library)));
+    }
+    if let Some(Value::Array(paths)) = settings.get_mut("search_paths") {
+        paths.retain(|path| {
+            let path = path.as_str().unwrap_or_default();
+            check(path, is_usable(path))
+        });
+    }
+    left_out
+}
+
 /// Verify the submission without the files that its compiler does not name, or with all of them if
 /// that is better. A project has many that do not belong to the contract. Nobody else should get them,
 /// and one can have a license that does not allow it.
@@ -158,7 +200,8 @@ fn verify(
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let input = read_input(&args.input)?;
+    let mut input = read_input(&args.input)?;
+    let left_out = leave_out_local_paths(&mut input);
     let mut sources = BTreeMap::new();
     for (name, source) in input.sources {
         let content = source
@@ -229,6 +272,9 @@ pub fn run(args: Args) -> Result<()> {
     );
     for file in submission.sources.keys() {
         out += &format!("    {file}\n");
+    }
+    for text in &left_out {
+        out += &format!("  left out, because it names a directory of this machine: {text}\n");
     }
     for part in &report.not_checked {
         out += &format!("  not checked: {}\n", part.explain());

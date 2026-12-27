@@ -101,6 +101,11 @@ pub(super) fn validate_source_path(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a source of a submission can have this name, or be in a directory of this name.
+pub fn is_source_path(name: &str) -> bool {
+    validate_source_path(name).is_ok()
+}
+
 /// The file and the name in `contract_name`: `Name`, or `path/File.sol:Name` where several files
 /// declare the same name. Sourcify has `:Name` for contracts compiled before solc 0.4.9, which did not
 /// know the file. No source can have an empty path, so this does not name one.

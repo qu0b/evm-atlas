@@ -210,6 +210,59 @@ fn a_candidate_has_no_other_files_either() {
     assert_eq!(names(&submission), [TOKEN.0]);
 }
 
+/// The settings of a build can name directories of the machine that it ran on.
+#[test]
+fn no_directory_of_the_machine_is_published() {
+    let right = solc_output(CODE, &[TOKEN.0]);
+    let dir = TempDir::new("paths", &right, &right);
+    let source = ("src/Token.sol", "import \"/abs/A.sol\"; contract Token {}");
+    let write = |remappings: &[&str], libraries: Value| {
+        let mut input = input(&[source]);
+        input["settings"]["remappings"] = json!(remappings);
+        input["settings"]["libraries"] = libraries;
+        let build = json!({"solcLongVersion": "0.8.28", "input": input});
+        dir.write("build.json", &build.to_string());
+        dir.submit("build.json", &[]).unwrap()
+    };
+    // `/abs/` is in the source already, and the empty name of a file stands for every file.
+    let used = ["math/=lib/math/", "lib/a:b/=lib/b/", "all=", "/abs/=lib/"];
+    let unused = [
+        "/srv/acme/:foo/=lib/foo/",
+        "foo/=/srv/acme/foo/",
+        "/srv/acme/=lib/",
+        "foo/=../acme/foo/",
+        // solc splits at the first colon.
+        "lib:/srv/acme/:foo/=lib/foo/",
+        "foo/=D:\\acme\\foo\\",
+        "D:\\acme\\:foo/=lib/foo/",
+    ];
+    let library = json!({"L": ADDRESS});
+    let (submission, shown) = write(
+        &[&used[..], &unused[..]].concat(),
+        json!({"src/B.sol": library, "": library, "/srv/acme/B.sol": library}),
+    );
+    let settings = &submission["compiler_settings"];
+    assert_eq!(settings["remappings"], json!(used));
+    assert_eq!(
+        settings["libraries"],
+        json!({"src/B.sol": library, "": library})
+    );
+    assert!(!submission.to_string().contains("acme"), "{submission}");
+    for text in unused.iter().chain(&["/srv/acme/B.sol"]) {
+        assert!(
+            shown.contains(&format!("this machine: {text}\n")),
+            "{shown}"
+        );
+    }
+    assert_eq!(shown.matches("this machine").count(), unused.len() + 1);
+
+    // The form of metadata files.
+    let flat = json!({"src/B.sol:L": ADDRESS, "/srv/acme/B.sol:L": ADDRESS});
+    let (submission, _) = write(&[], flat);
+    let settings = &submission["compiler_settings"];
+    assert_eq!(settings["libraries"], json!({"src/B.sol:L": ADDRESS}));
+}
+
 #[test]
 fn a_source_file_becomes_a_submission() {
     let output = |file: &str| {
@@ -245,7 +298,11 @@ fn a_source_file_becomes_a_submission() {
 
     // Vyper does not say which files it used, so the verifier has to find out.
     let file = json!({"content": "x: uint256\n"});
-    let input = json!({"language": "Vyper", "sources": {"Token.vy": file, "Other.vy": file}});
+    let input = json!({
+        "language": "Vyper",
+        "sources": {"Token.vy": file, "Other.vy": file},
+        "settings": {"search_paths": [".", "/srv/acme", "lib"]},
+    });
     dir.write("input.json", &input.to_string());
     let error = dir.submit("input.json", &options).unwrap_err();
     assert!(error.contains("--contract"), "{error}");
@@ -261,6 +318,8 @@ fn a_source_file_becomes_a_submission() {
     let (submission, shown) = dir.submit("input.json", &options[..6]).unwrap();
     assert_eq!(names(&submission), ["Token.vy"]);
     assert!(shown.contains("files: 1 of 2"), "{shown}");
+    let paths = &submission["compiler_settings"]["search_paths"];
+    assert_eq!(paths, &json!([".", "lib"]));
 }
 
 #[test]
