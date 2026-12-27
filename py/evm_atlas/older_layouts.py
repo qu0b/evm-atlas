@@ -77,6 +77,8 @@ def modernize(nodes: Mapping[int, dict[str, Any]], order: Sequence[int]) -> None
             if part.get("isConstructor"):
                 part["kind"] = "constructor"
             elif kind in ("FunctionDefinition", "ModifierDefinition"):
+                if kind == "ModifierDefinition":
+                    part["visibility"] = "internal"  # 0.4.12 says that they are public
                 parameters = part["parameters"]["parameters"]
                 types = [p["typeDescriptions"]["typeString"] for p in parameters]
                 same.setdefault((kind, part["name"], *types), []).append(part)

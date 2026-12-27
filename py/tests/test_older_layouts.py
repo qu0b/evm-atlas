@@ -265,6 +265,20 @@ def test_overrides_follow_from_names_and_parameters():
     assert {a["id"], b["id"], c["id"]} <= used and not {d["id"], e["id"], f["id"]} & used
 
 
+@pytest.mark.parametrize("visibility", ["public", "internal"])
+def test_a_modifier_that_no_function_has_does_not_run(visibility):
+    """solc 0.4.12 calls all of them public."""
+    tree = Tree()
+    a, b = (tree.state(name, tree.type("uint")) for name in "ab")
+    kind = {"visibility": visibility, "kind": "ModifierDefinition"}
+    used, unused = (
+        tree.function("used", uses=[a], **kind),
+        tree.function("unused", uses=[b], **kind),
+    )
+    main = tree.contract("Main", a, b, used, unused, tree.function("run", uses=[used]))
+    assert reachable(tree, main)[1] & {a["id"], b["id"]} == {a["id"]}
+
+
 def test_of_three_versions_only_the_last_one_runs():
     tree = Tree()
     uint = tree.type("uint")
