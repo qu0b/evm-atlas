@@ -695,7 +695,16 @@ fn source_paths_stay_in_the_bundle() {
         b.sources = BTreeMap::from([(path.to_string(), "contract A {}".to_string())]);
         build_solc_standard_json(&b)
     };
-    for path in ["A.sol", "home/alice/A.sol", "@lib/v1..2/A.sol", "./A.sol"] {
+    for path in [
+        "A.sol",
+        "home/alice/A.sol",
+        "@lib/v1..2/A.sol",
+        "./A.sol",
+        "https://example.com/A.sol",
+        "project:/A.sol",
+        "a:b/A.sol",
+        "file/A.sol",
+    ] {
         assert!(with(path).is_ok(), "{path}");
     }
     for path in [
@@ -705,6 +714,9 @@ fn source_paths_stay_in_the_bundle() {
         "../A.sol",
         "src/../../A.sol",
         "C:\\A.sol",
+        "C:/A.sol",
+        "file:///srv/A.sol",
+        "FILE:/srv/A.sol",
         "A\0.sol",
         "A\n.sol",
         "A\u{1b}[2J.sol",

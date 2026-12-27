@@ -231,6 +231,8 @@ fn no_directory_of_the_machine_is_published() {
         "foo/=/srv/acme/foo/",
         "/srv/acme/=lib/",
         "foo/=../acme/foo/",
+        "foo/=D:/acme/foo/",
+        "foo/=file:///srv/acme/foo/",
         // solc splits at the first colon.
         "lib:/srv/acme/:foo/=lib/foo/",
         "foo/=D:\\acme\\foo\\",

@@ -87,8 +87,14 @@ pub(super) fn validate_source_path(name: &str) -> Result<()> {
             name.len()
         );
     }
+    // Windows has absolute names with a drive, and solc writes them with slashes: `C:/src/A.sol`.
+    let has_drive =
+        matches!(name.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic());
+    let scheme = name.split_once(':').map_or("", |(scheme, _)| scheme);
     if name.trim().is_empty()
         || name.starts_with('/')
+        || has_drive
+        || scheme.eq_ignore_ascii_case("file")
         || name.contains('\\')
         || name.contains(char::is_control)
         || name.split('/').any(|seg| seg == "..")
