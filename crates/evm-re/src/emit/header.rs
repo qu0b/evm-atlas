@@ -93,4 +93,25 @@ pub(crate) fn write_header(out: &mut String, analysis: &ContractAnalysis) {
             .collect();
         let _ = writeln!(out, "/// @dev Probe slots: {}", probe_slots.join(", "));
     }
+    let proxy = &analysis.proxy;
+    let targets = sanitize_line_comment(&proxy.targets.join(", "));
+    // The lines above name the target of most proxies.
+    let is_named = |target: &String| {
+        proxy.static_target.as_ref() == Some(target)
+            || target.strip_prefix("slot ") == proxy.slots_to_probe.first().map(String::as_str)
+    };
+    if proxy.targets.len() > 1 {
+        let _ = writeln!(
+            out,
+            "/// @dev CAUTION: unmatched calls can run the code of {} places: {targets}",
+            proxy.targets.len()
+        );
+    } else if !proxy.targets.iter().all(is_named) {
+        let _ = writeln!(out, "/// @dev Unmatched calls run the code of: {targets}");
+    }
+    if proxy.targets_incomplete {
+        out.push_str(
+            "/// @dev CAUTION: unmatched calls may run the code of other contracts on ways that could not be followed\n",
+        );
+    }
 }

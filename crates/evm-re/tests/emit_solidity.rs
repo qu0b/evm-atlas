@@ -25,6 +25,8 @@ fn base_analysis() -> ContractAnalysis {
             static_target: None,
             slots_to_probe: Vec::new(),
             has_delegatecall: false,
+            targets: Vec::new(),
+            targets_incomplete: false,
         },
         dispatch: DispatchAnalysis {
             functions: Vec::new(),
@@ -216,6 +218,8 @@ fn header_includes_metadata_and_proxy_classification() {
         static_target: None,
         slots_to_probe: vec!["0xdeadbeef".to_string(), "0xcafebabe".to_string()],
         has_delegatecall: true,
+        targets: Vec::new(),
+        targets_incomplete: false,
     };
 
     let (fn_names, ev_names) = empty_maps();
@@ -371,6 +375,51 @@ fn fallback_is_emitted_only_when_detected() {
     assert!(out.contains("fallback() external payable { /* detected */ }"));
 }
 
+/// The header has a line about the targets if it names one that no other line does.
+#[test]
+fn header_names_every_target_of_a_proxy() {
+    let slot = format!("0x{:064x}", 7);
+    let address = format!("0x{}", "11".repeat(20));
+    let header = |targets: &[String], is_static: bool, incomplete: bool| {
+        let mut analysis = base_analysis();
+        analysis.proxy = ProxyInfo {
+            kind: ProxyKind::CustomDelegatecallProxy,
+            static_target: is_static.then(|| address.clone()),
+            slots_to_probe: vec![slot.clone()],
+            has_delegatecall: true,
+            targets: targets.to_vec(),
+            targets_incomplete: incomplete,
+        };
+        let (fn_names, ev_names) = empty_maps();
+        let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+        let lines = out.lines().filter(|line| line.contains("nmatched calls"));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let in_slot = format!("slot {slot}");
+    let answer = format!("answer of {address}");
+    assert!(header(&[], false, false).is_empty());
+    assert!(header(std::slice::from_ref(&in_slot), false, false).is_empty());
+    assert!(header(std::slice::from_ref(&address), true, false).is_empty());
+    assert_eq!(
+        header(std::slice::from_ref(&answer), false, false),
+        [format!(
+            "/// @dev Unmatched calls run the code of: {answer}"
+        )]
+    );
+    assert_eq!(
+        header(&[address.clone(), in_slot.clone()], false, false),
+        [format!(
+            "/// @dev CAUTION: unmatched calls can run the code of 2 places: {address}, {in_slot}"
+        )]
+    );
+    assert_eq!(
+        header(&[in_slot], false, true),
+        [
+            "/// @dev CAUTION: unmatched calls may run the code of other contracts on ways that could not be followed"
+        ]
+    );
+}
+
 #[test]
 fn header_natspec_attaches_to_contract_after_pragma() {
     let mut analysis = base_analysis();
@@ -379,6 +428,8 @@ fn header_natspec_attaches_to_contract_after_pragma() {
         static_target: None,
         slots_to_probe: vec!["0xdeadbeef".to_string()],
         has_delegatecall: true,
+        targets: Vec::new(),
+        targets_incomplete: false,
     };
     let (fn_names, ev_names) = empty_maps();
     let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
@@ -524,6 +575,8 @@ fn untrusted_metadata_and_storage_strings_cannot_escape_comments() {
         static_target: Some("0xabc\n    function injected() external {}".to_string()),
         slots_to_probe: vec!["0x1\n// injected".to_string()],
         has_delegatecall: true,
+        targets: vec!["0x2\n    function injected() external {}".to_string()],
+        targets_incomplete: false,
     };
     analysis.symbolic.storage_slots = vec![slot(
         "0x1\n    function injected() external {}",
