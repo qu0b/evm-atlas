@@ -172,3 +172,35 @@ def test_a_missing_catalog_is_an_error(tmp_path):
     with pytest.raises(FileNotFoundError):
         trace_activity(tmp_path / "typo.db", tmp_path, Node())
     assert not (tmp_path / "typo.db").exists()
+
+
+def test_a_contract_that_was_given_as_the_token_does_not_get_its_functions(world, tmp_path):
+    """`token.balanceOf(this)` with the contract as `token` ends in the fallback of the contract."""
+    db = world()
+
+    class Calling(Node):
+        def call_batch(self, calls):
+            found = super().call_batch(calls)
+            for trace in found:
+                for call in trace.get("calls", ()) if isinstance(trace, dict) else ():
+                    call["calls"] = [
+                        {"type": "CALL", "from": A, "to": A, "input": OTHER, "value": "0x1"},
+                        {
+                            "type": "CALL",
+                            "from": A,
+                            "to": A,
+                            "input": SEL,
+                            "logs": call.pop("logs", []),
+                        },
+                    ]
+            for trace in found:  # one entry for each frame, in the same order
+                if isinstance(trace, list):
+                    trace += [trace[0] | {"written": ["1"]}, trace[0] | {"read": ["0"]}]
+            return found
+
+    trace_activity(db, tmp_path, Calling())
+    seen = stored(db)[keccak_hex(CODE)]
+    assert (seen.selectors, seen.writers, seen.readers) == ({SEL}, {SEL}, {SEL})
+    assert not seen.paid and not seen.forwarded
+    # What its code did there it can do.
+    assert seen.events == {EVENT} and "0x1" in seen.stored_values

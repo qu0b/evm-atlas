@@ -28,6 +28,7 @@ from .generated import generate_catalog, load_compiler
 from .layout_truth import refine_layouts
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
 from .mutability_truth import evaluate_mutability, load_releases
+from .older_layouts import FIRST_WITH_TREE
 from .proxy_truth import evaluate_proxies
 from .recompiled import recompile_catalog
 from .regression_suite import write_suite
@@ -363,7 +364,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_refine = sub.add_parser(
         "refine-layouts",
-        help="Complete the storage layouts of a catalog: structs in diamond storage, unused variables",
+        help="Complete the storage layouts of a catalog, and make those that solc before 0.5.13 did not print",
     )
     p_refine.add_argument("--db", type=Path, required=True)
     p_refine.add_argument(
@@ -371,7 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="compilers",
         nargs="+",
         required=True,
-        help="Compilers. Each contract gets its own release, or else the next one of its line",
+        help="Compilers from 0.4.12 on. Each contract gets its own release, or else the next one of its line",
     )
     p_refine.add_argument("--jobs", type=int, default=4)
 
@@ -713,7 +714,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "refine-layouts":
-        compilers = [load_compiler(path) for path in args.compilers]
+        compilers = [load_compiler(path, FIRST_WITH_TREE) for path in args.compilers]
         print(json.dumps(refine_layouts(args.db, compilers, jobs=args.jobs), indent=2))
         return 0
 

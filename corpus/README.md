@@ -61,8 +61,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   reading of a constant getter or a missed read. `nonpayable` predicted for a declared `view` is an
   error from solc 0.5 on, unless the function calls an external library: that takes a `DELEGATECALL`,
   and no bytecode shows that the library only reads.
-- Storage slots are scored against solc's `storageLayout` (available from solc 0.5.13 on; generated Vyper
-  contracts have one too), separately for mappings and for all other variables. A slot of the wrong
+- Storage slots are scored against solc's `storageLayout` (printed from solc 0.5.13 on, and made by `refine-layouts` for
+  older releases; generated Vyper contracts have one too), separately for mappings and for all other variables. A slot of the wrong
   kind is wrong. Layouts omit slots that inline assembly picks: undeclared hashes, such as EIP-1967
   slots, are therefore counted as `unlisted_slots` and not judged, while an undeclared small slot counts
   as wrong although it can be real. **Judge the precision of storage by `source-eval`**, which looks both
@@ -70,13 +70,21 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
 - Do not aim for a storage `attainable_recall` of 1.0. Small numbers occur in any code, so it still counts
   low slots that no deployed code accesses: unused variables, those that only the constructor sets,
   and those that are only handed to external libraries. Take recall from `activity-eval`, or run `refine-layouts`.
-- **`refine-layouts` completes the layouts of a real catalog** from the syntax trees of its sources (solc 0.6 on). It
+- **`refine-layouts` completes the layouts of a real catalog** from the syntax trees of its sources. It
   changes the catalog, so use a copy if others compare scores on it:
 
 ```bash
-uv run evm-atlas-py refine-layouts --db "$COPY" --solc /path/to/solc-0.6.* /path/to/solc-0.7.* /path/to/solc-0.8.*
+uv run evm-atlas-py refine-layouts --db "$COPY" --solc /path/to/solc-0.4.1[2-9] /path/to/solc-0.4.2* /path/to/solc-0.[5-8].*
 uv run evm-atlas-py eval --fresh --db "$COPY"
 ```
+
+  - **It makes the layouts that solc before 0.5.13 does not print,** a quarter of the solc contracts in both catalogs. The
+    syntax tree lists the variables, and a contract that declares the same ones makes a current release print their
+    layout. For 236 contracts of 0.5.13 to 0.5.17, which have a layout to compare with, all 2,449 variables get the same
+    names, slots, offsets, and types. No release before 0.4.12 prints a tree that can be read here, so the sources of
+    those go through a later one of 0.4, which refused 30 of 198 on dev. From 0.4.12 on, 1 of 675 was refused.
+  - Such a layout cannot show what a local variable without a data location does: before 0.5 it is a pointer to
+    slot 0, and writing to it changes other variables. One dev contract has eight "wrong" slots for this reason.
 
   - It adds the structs that assembly places at a constant slot, as diamonds and ERC-7201 do. solc prints their layouts
     for a small contract that declares them. Then each member counts, and an undeclared slot up to 255 behind the start
@@ -148,7 +156,7 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     selector, whose first four bytes mean something else.
   - `mappings`, `values`: storage variables that were accessed, and not found with the right kind. The
     slot number comes from the preimages of the hashes that the code computed, so this works for every
-    compiler, while a `storageLayout` needs solc 0.5.13. Only slots that are constants of the code
+    compiler, Vyper too. Only slots that are constants of the code
     count, and members of a struct at a large constant such as an ERC-7201 base. An element of a fixed-size array can still be counted as a variable of its own, when its
     slot happens to equal some other constant.
   - `writers`: functions that stored, logged, created, or sent value, but are labelled `view` or `pure`.
@@ -165,6 +173,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     `behavior-eval`, and stores what the code does. The engine under test only chooses the types of the arguments if
     there is no ABI. Another run adds to what is known. Most functions that change something refuse a stranger, so
     this shows few events: read the counts, not only the rates.
+    An empty text as a key makes `keccak(key . slot)` the start of an array at that slot, so a mapping with `string` keys
+    can be listed under missed `values`.
 - `flow-eval` compares the code that the engine reaches from each function's entry with the jumps that
   traced calls took. Everything else is recovered from reached code only, so look here first when several
   scores drop together. `trace-flow` records the jumps, in seconds for 60 blocks.

@@ -12,6 +12,8 @@ optimizer keeps the access, so what is left can still be impossible to find.
 
 Only functions that the contract itself can run count: not its constructor, nor those of contracts that it
 deploys. A slot that is not a constant is left out: an element of some array, or an argument from outside.
+
+solc before 0.5.13 prints no layout at all. `older_layouts` makes one from the syntax tree.
 """
 
 from __future__ import annotations
@@ -30,12 +32,20 @@ import httpx
 
 from .generated import Compiler, Version, run_standard_json
 from .limits import LIMITS
+from .older_layouts import (
+    DERIVED,
+    FIRST_WITH_LAYOUT,
+    FIRST_WITH_OVERRIDES,
+    FIRST_WITH_TREE,
+    accepted_by_later,
+    layout_from_tree,
+    modernize,
+)
 from .sourcify import fetch_sourcify_contract
 from .split import is_blind, keccak_hex
 from .storage_truth import KEYED, PLACED, UNUSED
 
 _WORD = 1 << 256
-_OLDEST: Version = (0, 6, 0)  # before, the syntax tree has assembly as text
 _MAX_DEPTH = 32
 _MAX_ADDRESSES = 3
 _PROBE = "__structs.sol"
@@ -111,7 +121,9 @@ def _assigned(function: Any) -> set[int]:
 class _Program:
     """The syntax trees of all files, and which functions the contract `name` in `file` can run."""
 
-    def __init__(self, trees: Mapping[str, Any], file: str, name: str) -> None:
+    def __init__(
+        self, trees: Mapping[str, Any], file: str, name: str, *, old: bool = False
+    ) -> None:
         self.nodes: dict[int, dict[str, Any]] = {}
         self.files: dict[int, str] = {}
         self.contracts: dict[int, dict[str, Any]] = {}  # that a function belongs to
@@ -124,7 +136,10 @@ class _Program:
         targets = [
             n for n in _nodes(trees[file]) if _is(n, "ContractDefinition") and n["name"] == name
         ]
-        self.bases = set(targets[0]["linearizedBaseContracts"]) if targets else set()
+        self.order: list[int] = targets[0]["linearizedBaseContracts"] if targets else []
+        self.bases = set(self.order)
+        if old:
+            modernize(self.nodes, self.order)
         self.variables: dict[str, set[int]] = {}  # inherited ones too, by name
         for number, node in self.nodes.items():
             if node.get("stateVariable") and self.contracts.get(number, {}).get("id") in self.bases:
@@ -420,6 +435,33 @@ def _compile(compiler: Compiler, request: Any, more: dict[str, str], outputs: An
     return None if output is None or errors else output
 
 
+def _trees(
+    release: Version, request: dict[str, Any], compilers: Sequence[Compiler]
+) -> tuple[Compiler, dict[str, Any], dict[str, Any]] | str:
+    """The syntax trees with the compiler and the request that made them, or why there are none."""
+    # Its own release, or else the next one: sources often accept later ones.
+    oldest = max(release, FIRST_WITH_TREE)
+    line = sorted(
+        (c for c in compilers if c.version[:2] == oldest[:2] and c.version >= oldest),
+        key=lambda c: c.version,
+    )
+    if not line:
+        return "no_compiler"
+    tried = line[:1]
+    if release < FIRST_WITH_OVERRIDES:
+        texts = {path: source["content"] for path, source in request["sources"].items()}
+        later = {path: {"content": accepted_by_later(text)} for path, text in texts.items()}
+        request = request | {"sources": later}
+        # Each release forbids something more, but the last one accepts the newest syntax.
+        tried += line[1:][-1:]
+    for compiler in tried:
+        output = _compile(compiler, request, {}, {"*": {"": ["ast"]}})
+        if output is not None:
+            trees = {path: source["ast"] for path, source in output["sources"].items()}
+            return compiler, request, trees
+    return "refused"
+
+
 def _probe(placed: Sequence[Placed]) -> str:
     """A contract that declares each struct as an ordinary variable."""
     files = sorted({item.file for item in placed})
@@ -455,34 +497,38 @@ def _renamed(types: dict[str, Any]) -> dict[str, Any]:
 
 
 def refine_layout(
-    given: Any, layout: dict[str, Any], compilers: Sequence[Compiler]
+    given: Any, layout: dict[str, Any] | None, compilers: Sequence[Compiler]
 ) -> tuple[dict[str, Any], Counter[str]] | str:
     """`layout` with marks and with the structs that the contract places itself, or why not.
 
     `given` is what Sourcify has: `stdJsonInput` and `compilation`. What an earlier run added is replaced.
+    Without a `layout`, one is made if the release was too old to print it.
     """
     given = given if isinstance(given, dict) else {}
     compilation, request = given.get("compilation") or {}, given.get("stdJsonInput") or {}
     file, _, name = str(compilation.get("fullyQualifiedName") or "").rpartition(":")
     release = _release(compilation.get("compilerVersion"))
-    if not file or release is None or not request.get("sources"):
+    if not name or release is None or not request.get("sources"):
         return "no_sources"
     if request.get("language", "Solidity") != "Solidity":
         return "not_solidity"
-    if release < _OLDEST:
-        return "too_old"
-    # Its own release, or else the next one: sources often accept later ones.
-    line = [c for c in compilers if c.version[:2] == release[:2] and c.version >= release]
-    if not line:
-        return "no_compiler"
-    compiler = min(line, key=lambda c: c.version)
-    output = _compile(compiler, request, {}, {"*": {"": ["ast"]}})
-    if output is None:
-        return "refused"
-    trees = {path: source["ast"] for path, source in output["sources"].items()}
+    newest = max(compilers, key=lambda c: c.version)
+    without = layout is None or bool(layout.get(DERIVED))
+    if without and (release >= FIRST_WITH_LAYOUT or newest.version < FIRST_WITH_OVERRIDES):
+        return "no_layout"
+    made = _trees(release, request, compilers)
+    if isinstance(made, str):
+        return made
+    compiler, request, trees = made
+    if not file:  # Sourcify does not name the only file of old contracts
+        file = next(iter(trees)) if len(trees) == 1 else file
     if file not in trees:
         return "no_sources"
-    program = _Program(trees, file, name)
+    program = _Program(trees, file, name, old=release < FIRST_WITH_OVERRIDES)
+    if without:
+        layout = layout_from_tree(program.nodes, program.order, newest) if program.order else None
+    if layout is None:
+        return "layout_refused"
     places, unknown = program.placed()
     placed, structs = sorted(places), {"storage": [], "types": {}}
     if placed:
@@ -499,6 +545,7 @@ def refine_layout(
     counts = Counter(
         variables=len(own),
         unused_variables=sum(UNUSED in entry for entry in storage),
+        derived=int(without),
         structs=len(placed),
         with_structs=int(bool(placed)),
         slots_not_constant=unknown,
@@ -519,7 +566,10 @@ def refine_layouts(
     fetch: Callable[[str], Any] | None = None,
     jobs: int = 4,
 ) -> dict[str, Any]:
-    """Refine all layouts in a catalog that solc made. Returns totals only, so a holdout is fine."""
+    """Refine all layouts in a catalog that solc made, and make those that it was too old to print.
+
+    Returns totals only, so a holdout is fine.
+    """
     compilers = [c for c in compilers if c.name == "solc"]
     if not compilers:
         raise ValueError("needs solc")
@@ -527,8 +577,8 @@ def refine_layouts(
     try:
         blind = is_blind(conn)
         rows = conn.execute(
-            "SELECT codehash, sources_json FROM verified_ground_truth WHERE json_valid(sources_json) "
-            "AND json_extract(sources_json, '$.storageLayout') IS NOT NULL ORDER BY codehash"
+            "SELECT codehash, sources_json, compiler, compiler_version FROM verified_ground_truth "
+            "WHERE json_valid(sources_json) ORDER BY codehash"
         ).fetchall()
         addresses: dict[str, list[str]] = {}
         for codehash, address in conn.execute(
@@ -537,10 +587,16 @@ def refine_layouts(
             addresses.setdefault(codehash, []).append(address)
     finally:
         conn.close()
-    # Generated contracts list these structs already.
-    items = [
-        (h, s) for h, text in rows if not (s := json.loads(text))["storageLayout"].get("exact")
-    ]
+    items = []
+    for codehash, text, name, version in rows:
+        sources = json.loads(text)
+        if not isinstance(sources, dict):
+            sources = {"files": sources}
+        layout = sources.get("storageLayout")
+        is_older = name == "solc" and (_release(version) or FIRST_WITH_LAYOUT) < FIRST_WITH_LAYOUT
+        # Generated contracts list these structs already.
+        if is_older if layout is None else not layout.get("exact"):
+            items.append((codehash, sources))
 
     with (
         httpx.Client(timeout=60.0, follow_redirects=True, **LIMITS) as http,
@@ -560,7 +616,7 @@ def refine_layouts(
             origin = sources.get("sourcesOf")
             for address in [origin] if origin else addresses.get(codehash, [])[:_MAX_ADDRESSES]:
                 try:
-                    outcome = refine_layout(get(address), sources["storageLayout"], compilers)
+                    outcome = refine_layout(get(address), sources.get("storageLayout"), compilers)
                 except httpx.HTTPError:
                     outcome = "not_fetched"
                 if outcome not in ("no_sources", "not_fetched"):

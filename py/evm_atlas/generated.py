@@ -128,7 +128,7 @@ class Compiler:
         return int(major), int(minor), int(patch)
 
 
-def load_compiler(path: str) -> Compiler:
+def load_compiler(path: str, oldest_solc: Version = OLDEST_SOLC) -> Compiler:
     result = subprocess.run([path, "--version"], capture_output=True, text=True, check=True)
     # Vyper prints nothing but the version. Solar prints its own first, then the one that it stands for.
     is_solar = result.stdout.startswith("solar ")
@@ -138,7 +138,7 @@ def load_compiler(path: str) -> Compiler:
         raise ValueError(f"{path} does not report a solc or Vyper version")
     name = "solar" if is_solar else "solc" if match.group(1) else "vyper"
     compiler = Compiler(path, match.group(2), name)
-    oldest = OLDEST_VYPER if name == "vyper" else OLDEST_SOLC
+    oldest = OLDEST_VYPER if name == "vyper" else oldest_solc
     if compiler.version < oldest:
         raise ValueError(f"{path} is older than {'.'.join(map(str, oldest))}")
     return compiler

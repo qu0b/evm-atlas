@@ -31,6 +31,7 @@ def observe_calls(
 ) -> tuple[Activity, Refusal | None]:
     """Return what `code` does in calls to one of its functions, and why the node did not run them all."""
     account, seen = calls[0].account, Activity()
+    asked = {f"0x{call.data[:4].hex()}" for call in calls}
     for attempt in (lambda: calls, lambda: fill(rpc, calls, code)):
         made = attempt()
         traces = trace_together(rpc, made, [code], *_TRACERS) if made else made
@@ -41,7 +42,12 @@ def observe_calls(
         root, slots = traces
         for frame, used in zip(frames(root), slots, strict=True):
             frame["slots"] = used
-        seen.update(observe_transaction(root, {account: code}).get(account, Activity()))
+        done = observe_transaction(root, {account: code}).get(account, Activity())
+        # The contract can also be the token or the oracle that it was given. Then it calls itself, and the
+        # fallback may accept what none of its functions does.
+        for name in ("selectors", "writers", "readers", "paid", "forwarded"):
+            getattr(done, name).intersection_update(asked)
+        seen.update(done)
     return seen, None
 
 

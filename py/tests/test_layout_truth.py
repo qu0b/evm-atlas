@@ -225,7 +225,7 @@ def compilation(monkeypatch, *outputs):
         (None, "no_sources"),
         ({"compilation": {"fullyQualifiedName": "a.sol:Main"}}, "no_sources"),
         (given(language="Yul"), "not_solidity"),
-        (given(version="0.5.17"), "too_old"),
+        (given(version="0.5.17"), "no_compiler"),
         (given(version="0.8.21"), "no_compiler"),
         (given(version="0.7.6"), "no_compiler"),
     ],
