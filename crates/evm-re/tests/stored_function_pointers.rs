@@ -241,11 +241,14 @@ fn a_stored_word_that_is_not_the_target_changes_nothing() {
         "5f54 6001 01 5f35 56",
     ] {
         assert_eq!(label(body), View, "{body}");
-        // A target from the calldata can be anything, one from memory was written by the code.
+        // The first word of the calldata begins with the selector, so a jump there always fails. An argument can be
+        // any address, and what is in memory was written by the code.
         let from_memory = body.replace("5f35 56", "5f51 56");
+        assert_eq!(label_next_to_a_write(body), View, "{body}");
         assert_eq!(label_next_to_a_write(&from_memory), View, "{from_memory}");
         if from_memory != body {
-            assert_eq!(label_next_to_a_write(body), Nonpayable, "{body}");
+            let argument = body.replace("5f35 56", "6004 35 56");
+            assert_eq!(label_next_to_a_write(&argument), Nonpayable, "{argument}");
         }
     }
 }

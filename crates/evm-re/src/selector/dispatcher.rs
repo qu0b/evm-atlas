@@ -1382,7 +1382,7 @@ pub(super) fn follow_all_paths(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     jumpdests: &Jumpdests,
-    entry_pc: usize,
+    (selector, entry_pc): ([u8; 4], usize),
     max_work: usize,
     limits: &mut Limits,
 ) -> Result<Body, Unfollowed> {
@@ -1465,6 +1465,8 @@ pub(super) fn follow_all_paths(
                         }
                     }
                     Value::Unknown => unknown.any = true,
+                    // The calldata begins with the selector. If that is not zero, no address is as large.
+                    Value::CalldataHead if selector != [0; 4] => unknown.any = true,
                     _ => {
                         unknown.any = true;
                         unknown.stored.insert(insn.pc);
@@ -2029,8 +2031,11 @@ impl Walker<'_> {
             Call::Selector(selector) => return predicate.holds_for(selector),
             Call::Other(like) => like,
         };
-        if predicate.upper_side().is_some() {
-            return predicate.holds_for(like?);
+        if let Some(start) = predicate.upper_side() {
+            // `like` stands for a part that ends at each comparison the walk saw. Where that stopped early, a later
+            // comparison may divide the part again.
+            let like = like.filter(|_| self.found.halves.contains(&start))?;
+            return predicate.holds_for(like);
         }
         let is_run = |s: u32| {
             self.candidates.contains(&s) || self.found.entries.contains_key(&s.to_be_bytes())

@@ -177,11 +177,12 @@ fn describe_functions(
         .collect();
     let jumpdests = Jumpdests::new(insns, cfg);
     for max_work in dispatcher::BODY_WORK_LIMITS {
-        for (entry, body) in dispatcher.entries.values().zip(&mut bodies) {
+        for ((selector, entry), body) in dispatcher.entries.iter().zip(&mut bodies) {
             if matches!(body, Err(Unfollowed::OutOfWork)) {
-                let (pc, limits) = (entry.pc, &mut limits);
-                *body = dispatcher::follow_all_paths(insns, cfg, &jumpdests, pc, max_work, limits)
-                    .map(explored);
+                let (from, limits) = ((*selector, entry.pc), &mut limits);
+                *body =
+                    dispatcher::follow_all_paths(insns, cfg, &jumpdests, from, max_work, limits)
+                        .map(explored);
             }
         }
     }
