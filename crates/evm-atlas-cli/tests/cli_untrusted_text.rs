@@ -105,7 +105,10 @@ fn promote_says_why_without_letting_a_file_name_speak() {
         let lines = text.lines().filter(|line| line.starts_with(start));
         lines.collect::<Vec<_>>()
     };
-    assert_eq!(line("  segments: "), ["  segments: promoted=0 rejected=2"]);
+    assert_eq!(
+        line("  segments: "),
+        ["  segments: promoted=0 rejected=2 not_checked=0"]
+    );
     let [why] = line("  not accepted: 2")[..] else {
         panic!("{text:?}");
     };
