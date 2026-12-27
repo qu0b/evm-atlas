@@ -8,13 +8,14 @@ pub mod opcode;
 pub mod proxy;
 pub mod selector;
 
+use cfa::ResolvedLogTopic;
 use cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use disasm::{Instruction, disassemble};
-use ir::{SymbolicSummary, analyze_symbolic};
+use ir::{SymbolicSummary, symbolic_and_topics};
 use metadata::{ContractMetadata, strip_metadata};
 use opcode::decode_opcode;
 use proxy::{ProxyInfo, detect_proxy};
-use selector::{DispatchAnalysis, analyze_dispatch_and_events};
+use selector::{DispatchAnalysis, EventTopic, analyze_dispatch_and_events, data_start_pc};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -121,7 +122,30 @@ pub fn analyze_bytecode(
         let again = analyze_dispatch_and_events(&running, &ControlFlowGraph::build(&[])).events;
         events.extend((again.into_iter()).filter(|event| known.insert(event.topic0.clone())));
     }
-    let symbolic = analyze_symbolic(&insns, &runnable);
+    let (symbolic, topics) = symbolic_and_topics(&insns, &runnable);
+    // The exploration for `dispatch` has a lower limit, which large contracts reach.
+    // Respect the same appended-data/creation-code boundary as `selector::events`.
+    if !topics.is_empty() {
+        let entry_pcs: Vec<usize> = dispatch.functions.iter().map(|f| f.entry_pc).collect();
+        let data_start = data_start_pc(&insns, &runnable, &entry_pcs);
+        for (_, topic) in topics {
+            let ResolvedLogTopic {
+                topic0,
+                log_arity,
+                pc,
+            } = topic;
+            if pc < data_start
+                && runnable.block_containing_pc(pc).is_some()
+                && dispatch.events.iter().all(|known| known.topic0 != topic0)
+            {
+                dispatch.events.push(EventTopic {
+                    topic0,
+                    log_arity,
+                    pc,
+                });
+            }
+        }
+    }
 
     let analysis = ContractAnalysis {
         codehash,
