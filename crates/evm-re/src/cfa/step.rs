@@ -1,7 +1,7 @@
 use super::bounds::{BlockTest, Comparison};
 use super::domain::{
-    AbsState, AbsVal, HashOrder, HashedRange, Layout, MAX_STACK, OrderEvidence, Position, Region,
-    ResolvedLogTopic, StorageAccess, is_likely_bitmask,
+    AbsState, AbsVal, HashOrder, HashedRange, InPlace, MAX_STACK, OrderEvidence, Position, Region,
+    ResolvedLogTopic, StorageAccess, gcd, is_likely_bitmask,
 };
 use super::hash::Seeded;
 use super::hash_end::{Hashed, hash_ends};
@@ -21,8 +21,8 @@ pub(super) struct Facts {
     pub(super) storage: BTreeSet<StorageAccess>,
     /// Addresses of the `SSTORE`s that were reached with a slot that is not known.
     pub(super) unknown_writes: BTreeSet<usize>,
-    /// The first and the last slot of each array in place, as far as its index has a bound, and the `SSTORE`s to it.
-    pub(super) in_place: BTreeMap<(Word, Word), BTreeSet<usize>>,
+    /// The arrays in place whose index has a bound, and the `SSTORE`s to each.
+    pub(super) in_place: BTreeMap<InPlace, BTreeSet<usize>>,
     /// Words loaded from the code: literals that solc keeps behind it.
     pub(super) data_words: BTreeSet<Word>,
     pub(super) hash_order: OrderEvidence,
@@ -34,19 +34,47 @@ pub(super) struct Facts {
 
 impl Facts {
     /// The `SSTORE`s to an array in place whose index can be larger than the array, because it reaches another variable.
-    /// Several arrays that overlap are the members of the structs in one.
+    ///
+    /// The members of the structs in an array are arrays that overlap. Their elements are as far apart as the structs
+    /// are, so no element of one is an element of another.
     pub(super) fn writes_beyond_arrays(&self) -> BTreeSet<usize> {
-        let starts: BTreeSet<Word> = self.in_place.keys().map(|(start, _)| *start).collect();
-        let variables = self.storage.iter().filter(|a| !a.is_mapping);
-        let variables: BTreeSet<Word> = variables.map(|a| a.slot).collect();
-        let is_beyond = |(start, last): &(Word, Word)| {
-            let mut reached = variables.range((Bound::Excluded(*start), Bound::Included(*last)));
-            start < last && reached.any(|slot| !starts.contains(slot))
+        // How far apart the elements of a variable are, and 0 for one that is accessed at its slot.
+        let mut strides: BTreeMap<Word, BTreeSet<u128>> = BTreeMap::new();
+        for access in self.storage.iter().filter(|a| !a.is_mapping) {
+            strides.entry(access.slot).or_default().insert(0);
+        }
+        for array in self.in_place.keys() {
+            strides.entry(array.first).or_default().insert(array.stride);
+        }
+        let mut left = MAX_COMPARED_ARRAYS;
+        let mut is_beyond = |array: &InPlace| {
+            if array.first >= array.last {
+                return false;
+            }
+            let behind = strides.range((Bound::Excluded(array.first), Bound::Included(array.last)));
+            let mut others =
+                behind.flat_map(|(slot, of)| of.iter().map(move |stride| (slot, stride)));
+            others.any(|(slot, &stride)| {
+                left = left.saturating_sub(1);
+                let distance = fold_binary(0x03, slot, &array.first);
+                let distance = distance.and_then(|word| AbsVal::Const(word).range());
+                let step = gcd(array.stride, stride);
+                left == 0
+                    || distance.is_none_or(|(n, _)| n.checked_rem(step).is_none_or(|n| n == 0))
+            })
         };
-        let beyond = self.in_place.iter().filter(|(slots, _)| is_beyond(slots));
+        let written = self
+            .in_place
+            .iter()
+            .filter(|(_, writes)| !writes.is_empty());
+        let beyond = written.filter(|(array, _)| is_beyond(array));
         beyond.flat_map(|(_, writes)| writes).copied().collect()
     }
 }
+
+/// Pairs of an array in place that is written and a variable behind its start. Hostile code can have thousands of
+/// both, and then the rest of the writes count as if they reached another variable.
+const MAX_COMPARED_ARRAYS: usize = 1 << 16;
 
 /// Bytes of call data that are recorded in `Facts`. Heads of arguments are shorter.
 const CALLDATA_ARGUMENTS: RangeInclusive<u64> = 4..=4096;
@@ -480,6 +508,13 @@ fn is_negative(value: AbsVal) -> bool {
     value.as_word32().is_some_and(|word| word[..8] == [0xff; 8])
 }
 
+/// Whether a member or an element can be this far from the address of its variable. Vyper's gauges have arrays of 10^30
+/// words. A number that leads from a hash to a slot of somebody's choice is as long as the hash, and to find a hash that
+/// is this close to such a slot takes 2^128 attempts.
+fn is_distance(number: &Word) -> bool {
+    [[0; 16], [0xff; 16]].contains(&std::array::from_fn(|at| number[at]))
+}
+
 /// What a formula computes from the hash of constants, such as the slot of a struct with a namespace. The sum with a
 /// small number is the address of an element or a member, and so stays one. Nobody needs the sum of two hashes.
 fn fold_hashes(op: u8, operands: [ValueId; 2], values: &Values) -> Option<AbsVal> {
@@ -519,16 +554,15 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
             element
         }
         (AbsVal::Region(_), AbsVal::Region(_)) => AbsVal::Top,
-        (AbsVal::Region(r), _) | (_, AbsVal::Region(r)) if r.layout == Layout::InPlace => {
-            AbsVal::Top
-        }
+        (AbsVal::Elements(_), _) | (_, AbsVal::Elements(_)) => AbsVal::Top,
         // A struct member or array element stays within its variable.
         (AbsVal::Region(r), other) | (other, AbsVal::Region(r)) if op == 0x01 => {
             // In front of the variable. `a[index - 1]` adds the index first.
             if is_negative(*other) && matches!(r.position, Position::Start(_)) {
                 return AbsVal::Top;
             }
-            let has_bound = other.as_word32().is_some() || matches!(other, AbsVal::Range(_));
+            let is_near = other.as_word32().is_some_and(|number| is_distance(&number));
+            let has_bound = is_near || matches!(other, AbsVal::Range(_));
             let position = match r.position {
                 Position::Start(_) | Position::Anywhere if has_bound => Position::Anywhere,
                 _ => Position::Unbounded,
@@ -571,6 +605,7 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
 
 #[cfg(test)]
 mod tests {
+    use super::super::domain::Layout;
     use super::*;
 
     const MAX: Word = [0xff; 32];

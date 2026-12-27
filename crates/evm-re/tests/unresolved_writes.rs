@@ -9,7 +9,7 @@ use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::{StorageAccessKind, SymbolicSummary, analyze_symbolic};
 use oracle::generate::{Rng, interesting_words};
-use oracle::{Input, Machine, U256};
+use oracle::{Input, Machine, U256, keccak};
 
 const MATRIX: &str = include_str!("fixtures/unresolved_writes/matrix.txt");
 const SLOAD: u8 = 0x54;
@@ -165,22 +165,116 @@ fn behind_a_jump_that_nobody_can_follow_only_the_block_itself_counts() {
     }
 }
 
-/// An array in place whose index can be larger than the array, and structs in place, whose members lie between each other.
+/// An array in place whose index can be larger than the array, at slot 5 and at a hash. Elements of `size` slots only reach
+/// a variable whose distance is a multiple of it.
 #[test]
 fn an_index_in_place_may_reach_another_variable() {
-    let element = |slot: u8, last: u8| format!("600435 60{last:02x} 16 60{slot:02x} 01");
-    let write = |slot, last| format!("6007 {} 55", element(slot, last));
-    let read = |slot, last| format!("{} 54 50", element(slot, last));
-    // Slot 9 is behind an array of 4 at slot 5 or of 8 at slot 2, and in an array of 8.
-    for (slot, last, writes) in [(5, 3, 0), (2, 7, 1), (5, 7, 1), (9, 7, 0), (10, 7, 0)] {
-        let code = format!("{READ_NINE} {} 00", write(slot, last));
-        assert_eq!(summary(&code).0, writes, "{slot} to {}", slot + last);
+    let hash = "290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e5";
+    // Where the array starts, and four slots behind that.
+    for (start, behind) in [
+        ("6005".to_string(), "6009".to_string()),
+        (format!("7f{hash}63"), format!("7f{hash}67")),
+    ] {
+        let element = |slot: &str, last: u8, size: u8| {
+            format!("600435 60{last:02x} 16 60{size:02x} 02 {slot} 01")
+        };
+        let count = |last, size, read: &str| {
+            let write = format!("6007 {} 55", element(&start, last, size));
+            summary(&format!("{read} 54 50 {write} 00")).0
+        };
+        for (last, size, writes) in [
+            (3, 1, 0),
+            (7, 1, 1),
+            (1, 4, 1),
+            (1, 3, 0),
+            (3, 2, 1),
+            (3, 3, 0),
+            (3, 5, 0),
+            (7, 0, 0),
+        ] {
+            let found = count(last, size, &behind);
+            assert_eq!(found, writes, "{start}: {last} * {size}");
+        }
+        // Another array starts four slots behind the first one. In structs of three and five slots, both are members.
+        for (size, other_size, writes) in [
+            (3, 3, 0),
+            (5, 5, 0),
+            (1, 1, 1),
+            (2, 2, 1),
+            (4, 4, 1),
+            (3, 1, 1),
+            (6, 4, 1),
+        ] {
+            let found = count(7, size, &element(&behind, 3, other_size));
+            assert_eq!(found, writes, "{start}: {size} and {other_size}");
+        }
+        let load = format!("{behind} 54 50 {} 54 50 00", element(&start, 7, 1));
+        assert_eq!(summary(&load).0, 0, "a load changes nothing");
     }
-    let load = format!("{READ_NINE} {} 00", read(2, 7));
-    assert_eq!(summary(&load).0, 0, "a load changes nothing");
-    // The members at slots 5 and 9 of structs in one array.
-    let structs = format!("{} {} 00", write(5, 7), read(9, 7));
-    assert_eq!(summary(&structs), (0, Some(StorageAccessKind::Read)));
+    // Slot 9 is in the array, or in front of it.
+    for (slot, writes) in [(9, 0), (10, 0), (2, 1)] {
+        let write = format!("6007 600435 6007 16 60{slot:02x} 01 55");
+        assert_eq!(
+            summary(&format!("{READ_NINE} {write} 00")).0,
+            writes,
+            "{slot}"
+        );
+    }
+}
+
+/// Whoever writes the contract can choose a key and then the distance from its element to `owner`. That is as long as a
+/// hash, and members and elements of real variables are not that far away.
+#[test]
+fn a_long_literal_leads_from_an_element_to_any_slot() {
+    let element = "600435 5f52 6001 6020 52 60405f20";
+    let nested = "33 5f52 6001 6020 52 60405f20 6020 52 600435 5f52 60405f20";
+    let word = |first: &str, last: &str| format!("7f{first:0<62}{last}");
+    let zeros = |bytes: usize| "00".repeat(bytes);
+    let ones = |bytes: usize| "ff".repeat(bytes);
+    // 9 - keccak256(0x1234 . 1), as in the matrix, and halves of such a number.
+    let far = word("3c1f9ab4e80277d1", "09");
+    let index = "600435 60ff 16 01";
+    for (what, moves, writes) in [
+        ("nowhere", String::new(), 0),
+        ("a member", "6003 01".into(), 0),
+        ("an element", index.into(), 0),
+        (
+            "behind a huge array",
+            format!("{} 01", word(&(zeros(16) + "80"), "00")),
+            0,
+        ),
+        (
+            "the one before",
+            format!("{index} {} 01", word(&ones(31), "ff")),
+            0,
+        ),
+        ("one literal", format!("{far} 01"), 1),
+        ("two literals", format!("{far} 01 {far} 01"), 1),
+        ("a literal and a member", format!("{far} 01 6003 01"), 1),
+        ("an index and a literal", format!("{index} {far} 01"), 1),
+        ("subtracted", format!("{far} 90 03"), 1),
+        (
+            "2^128",
+            format!("{} 01", word(&(zeros(15) + "01"), "00")),
+            1,
+        ),
+        (
+            "an index and -2^128",
+            format!("{index} {} 01", word(&ones(16), "00")),
+            0,
+        ),
+        (
+            "an index and less",
+            format!("{index} {} 01", word(&(ones(15) + "fe"), "00")),
+            1,
+        ),
+    ] {
+        for start in [element, nested] {
+            let code = format!("{READ_NINE} 6007 {start} {moves} 55 00");
+            let expected = (writes, Some(StorageAccessKind::Read));
+            assert_eq!(summary(&code), expected, "{what}");
+        }
+    }
 }
 
 /// Each row is `<program> <kind> <compiler/setting> <code>`. In every program, `owner` is at slot 0 and has a getter, and
@@ -215,13 +309,29 @@ fn compiled_writes_that_reach_another_variable_are_not_silent() {
     );
 }
 
+fn push32(code: &mut Vec<u8>, word: U256) {
+    code.push(0x7f);
+    code.extend(word.to_be());
+}
+
+/// A number to add to an address that is `from` in some run: it leads to one of the first slots, or not far away.
+fn distance(rng: &mut Rng, from: U256) -> U256 {
+    let small = U256::from(rng.below(12) as u64);
+    match rng.below(6) {
+        0..=2 => small.sub(from),
+        3 => small,
+        4 => small.neg(),
+        _ => small.add(U256::from(1).shl(rng.pick(&[64, 127, 128, 191, 192, 255]))),
+    }
+}
+
 /// Code that pushes one word: a constant, something the caller chooses, or what is computed from two such words, on the
 /// stack, through memory, by a hash, or on one of two ways that meet again.
 fn word(rng: &mut Rng, code: &mut Vec<u8>, depth: usize) {
     let kind = if depth == 0 {
         rng.below(5)
     } else {
-        rng.below(14)
+        rng.below(16)
     };
     match kind {
         0..=2 => code.extend([0x60, rng.below(8) as u8]),
@@ -253,6 +363,28 @@ fn word(rng: &mut Rng, code: &mut Vec<u8>, depth: usize) {
             word(rng, code, depth - 1);
             code.extend([0x60, 0x20, 0x5f, 0x20, 0x80, 0x91, 0x01, 0x03]);
         }
+        13 => {
+            // An element of the mapping at `slot`, and a literal that was chosen for the key in one of the runs.
+            let slot = U256::from(rng.below(8) as u64);
+            let key = rng.pick(&interesting_words());
+            code.extend([0x60, rng.pick(&[4, 0x24]), 0x35, 0x5f, 0x52]);
+            code.extend([0x60, slot.0[0] as u8, 0x60, 0x20, 0x52]);
+            code.extend([0x60, 0x40, 0x5f, 0x20]);
+            let hash = keccak(&[key.to_be(), slot.to_be()].concat());
+            push32(code, distance(rng, hash));
+            code.push(0x01);
+        }
+        14 => {
+            // An index into structs at a hash, moved like that.
+            let first = keccak(&[rng.below(4) as u8]);
+            code.extend([0x60, rng.pick(&[4, 0x24]), 0x35]);
+            code.extend([0x60, rng.pick(&[1, 3, 7]), 0x16]);
+            code.extend([0x60, rng.pick(&[1, 2, 3]), 0x02]);
+            push32(code, first);
+            code.push(0x01);
+            push32(code, distance(rng, first));
+            code.push(0x01);
+        }
         _ => {
             // msg.value ? word : word
             let label = |code: &mut Vec<u8>, jump: u8| {
@@ -275,9 +407,18 @@ fn word(rng: &mut Rng, code: &mut Vec<u8>, depth: usize) {
     }
 }
 
-/// Reads slots 0 to 11, and writes one or two that are computed.
+/// Reads slots 0 to 11, sometimes as the first ones of arrays, and writes one or two that are computed.
 fn program(rng: &mut Rng) -> Vec<u8> {
-    let mut code: Vec<u8> = (0..12).flat_map(|slot| [0x60, slot, SLOAD, 0x50]).collect();
+    let mut code = Vec::new();
+    for slot in 0..12 {
+        if rng.below(4) == 0 {
+            code.extend([0x60, 4, 0x35, 0x60, rng.pick(&[1, 3, 7]), 0x16]);
+            code.extend([0x60, rng.pick(&[1, 2, 3]), 0x02]);
+            code.extend([0x60, slot, 0x01, SLOAD, 0x50]);
+        } else {
+            code.extend([0x60, slot, SLOAD, 0x50]);
+        }
+    }
     for _ in 0..1 + rng.below(2) {
         code.extend([0x60, 7]);
         word(rng, &mut code, 3);
