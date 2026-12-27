@@ -47,7 +47,8 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             // Errors quote files from others, for example a source line in a compiler message.
-            eprintln!("Error: {}", util::printable(&format!("{err:?}")));
+            let err = util::printable(&format!("{err:?}"));
+            util::print_err(format_args!("Error: {err}"));
             ExitCode::FAILURE
         }
     }

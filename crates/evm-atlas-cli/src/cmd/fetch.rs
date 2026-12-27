@@ -1,4 +1,4 @@
-use crate::util::{http_client, parse_block_num, printable, rpc_call, rpc_call_as};
+use crate::util::{http_client, parse_block_num, print_err, printable, rpc_call, rpc_call_as};
 use anyhow::{Context, Result, bail};
 use evm_re::proxy::ProxyKind;
 use evm_re::{ContractAnalysis, analyze_bytecode, decode_hex_bytecode};
@@ -210,7 +210,9 @@ impl Fetcher<'_> {
             Some(number) => Some(number),
             None => block_of_tag(self.client, self.rpc, block).unwrap_or_else(|err| {
                 let err = printable(&format!("{err:#}"));
-                eprintln!("warning: failed to look up block {block:?}: {err}");
+                print_err(format_args!(
+                    "warning: failed to look up block {block:?}: {err}"
+                ));
                 None
             }),
         };
@@ -248,7 +250,9 @@ impl Fetcher<'_> {
                 Ok(value) => value,
                 Err(err) => {
                     let err = printable(&format!("{err:#}"));
-                    eprintln!("warning: {addr}: failed to read slot {slot}: {err}");
+                    print_err(format_args!(
+                        "warning: {addr}: failed to read slot {slot}: {err}"
+                    ));
                     continue;
                 }
             };
@@ -274,15 +278,15 @@ impl Fetcher<'_> {
         match self.trace_implementation(addr, analysis) {
             Ok(Some(target)) => return Some(target),
             Ok(None) => {}
-            Err(err) => eprintln!(
+            Err(err) => print_err(format_args!(
                 "warning: {addr}: implementation not found in storage, and tracing a call failed: {}",
                 printable(&format!("{err:#}"))
-            ),
+            )),
         }
         if let Some(beacon) = &beacon {
-            eprintln!(
+            print_err(format_args!(
                 "warning: {addr}: beacon {beacon} names no implementation; recording the beacon"
-            );
+            ));
         }
         beacon
     }
@@ -332,7 +336,10 @@ impl Fetcher<'_> {
         .to_string();
         let bytes = decode_hex_bytecode(&code_hex)?;
         if bytes.is_empty() {
-            eprintln!("{addr}: EOA or empty code at {}", self.block_tag);
+            print_err(format_args!(
+                "{addr}: EOA or empty code at {}",
+                self.block_tag
+            ));
             return Ok(None);
         }
 
@@ -350,19 +357,19 @@ impl Fetcher<'_> {
             proxy_impl.as_deref(),
         )?;
         if self.block_num.is_none() {
-            eprintln!(
+            print_err(format_args!(
                 "warning: {addr}: stored without a block number, so it replaces any other code, \
                  even newer code"
-            );
+            ));
         }
         if let Some((kept, Some(block))) = self.store.code_at(addr)?
             && kept != analysis.codehash
         {
-            eprintln!(
+            print_err(format_args!(
                 "{addr}: the catalog keeps the code of block {block}, which is newer; \
                  use --codehash {} for the code fetched now",
                 analysis.codehash
-            );
+            ));
         }
 
         if self.json {
@@ -443,7 +450,10 @@ pub fn run(args: Args) -> Result<()> {
         match fetched {
             Ok(()) => in_a_row = 0,
             Err(err) => {
-                eprintln!("error: {addr}: {}", printable(&format!("{err:#}")));
+                print_err(format_args!(
+                    "error: {addr}: {}",
+                    printable(&format!("{err:#}"))
+                ));
                 failed += 1;
                 in_a_row += 1;
             }
