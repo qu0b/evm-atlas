@@ -84,7 +84,8 @@ fn peak_bytes<T>(run: impl FnOnce() -> T) -> usize {
     PEAK.get() - before
 }
 
-fn assert_bounded(code: &[u8]) {
+/// Returns the number of bytes that are printed.
+fn assert_bounded(code: &[u8]) -> usize {
     assert!(code.len() <= MAX_CODE_LEN, "{} bytes of code", code.len());
     let mut output = 0;
     let peak = peak_bytes(|| {
@@ -101,6 +102,7 @@ fn assert_bounded(code: &[u8]) {
     );
     assert!(peak <= MAX_PEAK_BYTES, "held {} MiB", peak >> 20);
     assert!(output <= MAX_OUTPUT_BYTES, "printed {} MiB", output >> 20);
+    output
 }
 
 /// `snippet(0)`, `snippet(1)`, ... behind `prefix`, as many as a contract has room for.
@@ -271,4 +273,47 @@ fn jump_tables_that_lead_to_jump_tables() {
 #[test]
 fn one_type_that_many_slots_have() {
     assert_bounded(&one_type_behind_many_slots());
+}
+
+/// `x` is on the stack, and each turn of a loop adds 1 to it and does `turn`. There is a `REVERT` of four bytes at 3.
+fn counting_loop(x: &str, turn: &str) -> Vec<u8> {
+    let start = format!("600856 5b60045ffd 5b {x}").replace(' ', "");
+    let top = start.len() / 2;
+    let code = format!("{start} 5b 600101 {turn} 60{top:02x} 56");
+    hex::decode(code.replace(' ', "")).expect("hex")
+}
+
+/// For each list that a report has, a loop that gets to another entry on every turn. Such a contract costs next to
+/// nothing, so it must not print much.
+#[test]
+fn a_loop_of_a_few_bytes_does_not_fill_a_report() {
+    let address = "7311223344556677889900aabbccddeeff00112233";
+    let programs = [
+        ("functions", "6310203040", "5f3560e01c 8114 600357"),
+        ("events", "6001", "80 5f5fa1"),
+        ("errors", "6310203040", "8060e01b 5f52 36 600357"),
+        ("offsets in the calldata", "6001", "803550"),
+        ("slots that are read", "6001", "805450"),
+        ("slots that are written", "6001", "808055"),
+        ("mappings", "6001", "80602052 335f52 60405f20 5450"),
+        ("arrays", "6001", "805f52 60205f20 5450"),
+        (
+            "contracts that are delegated to",
+            address,
+            "5f5f5f5f845af4 50",
+        ),
+        ("with CALLCODE", address, "5f5f5f5f5f855af2 50"),
+        ("by their slot", "6001", "5f5f5f5f84545af4 50"),
+        (
+            "by an answer",
+            address,
+            "60205f5f5f845afa50 5f5f5f5f5f515af4 50",
+        ),
+    ];
+    for (list, x, turn) in programs {
+        let code = counting_loop(x, turn);
+        assert!(code.len() < 64, "{list}");
+        let printed = assert_bounded(&code);
+        assert!(printed <= 32 << 10, "{list}: {} KiB", printed >> 10);
+    }
 }
