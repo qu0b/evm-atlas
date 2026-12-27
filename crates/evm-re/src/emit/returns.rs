@@ -1020,7 +1020,8 @@ impl Compiler {
     }
 
     /// `None` if this is neither solc nor Solar, which compiles Solidity too. Others return words as
-    /// they are, which says nothing about types.
+    /// they are, which says nothing about types. In code of solx, LLVM has dropped or moved the cleanups,
+    /// so a `uint8` can look like a `bool`.
     fn detect(analysis: &ContractAnalysis, program: &Program) -> Option<Self> {
         let metadata = analysis.metadata.as_ref();
         let name = metadata.and_then(|m| m.compiler.as_deref());

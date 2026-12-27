@@ -733,7 +733,7 @@ fn version_of_solx_has_a_longer_length_than_it_needs() {
     let (code, meta) = strip_metadata(&tail);
     let meta = meta.expect("metadata of solx");
     assert_eq!(code, [0xfe]);
-    assert_eq!(meta.compiler.as_deref(), Some("solc"));
+    assert_eq!(meta.compiler.as_deref(), Some("solx"));
     assert_eq!(
         meta.compiler_version.as_deref(),
         Some("solx:0.1.8;solc:0.8.34")

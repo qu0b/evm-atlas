@@ -7,7 +7,7 @@ pub struct ContractMetadata {
     pub offset: usize,
     /// Total stripped tail length including the trailing 2-byte big-endian length field.
     pub tail_len: usize,
-    /// Compiler family if recognized ("solc", "solar", "vyper", "fe", "solang", or "huff").
+    /// Compiler family if recognized ("solc", "solx", "solar", "vyper", "fe", "solang", or "huff").
     pub compiler: Option<String>,
     /// Compiler version string if present (e.g., "0.8.26").
     pub compiler_version: Option<String>,
@@ -284,8 +284,10 @@ fn parse_metadata_at_end(bytecode: &[u8], end: usize) -> Option<ContractMetadata
             }
             "solc" => {
                 has_known_key = true;
-                compiler = Some("solc".to_string());
                 compiler_version = read_version_value(&mut cur, 2)?;
+                // solx has the frontend of solc, and names itself in front of its version.
+                let is_solx = (compiler_version.as_deref()).is_some_and(|v| v.starts_with("solx:"));
+                compiler = Some(if is_solx { "solx" } else { "solc" }.to_string());
             }
             "vyper" => {
                 has_known_key = true;

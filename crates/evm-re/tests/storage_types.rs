@@ -4,7 +4,7 @@
 //! have the same accesses share one name: `uint256` for `int256` and `bytes32`, `string` for `bytes`.
 
 use evm_re::analyze_bytecode;
-use evm_re::emit::{emit_solidity_skeleton, emit_solidity_skeleton_with_code};
+use evm_re::emit::{emit_solidity_skeleton, emit_solidity_skeleton_with_code, return_types};
 use evm_re::ir::{StorageAccessKind, StorageSlotSummary};
 use std::collections::BTreeMap;
 
@@ -735,6 +735,29 @@ fn variables_that_are_alone_in_their_slot_are_narrow_for_solar_too() {
             !is_right(line) && expected.iter().any(|line| line.ends_with(name))
         });
         assert_eq!(wrong.count(), 0, "{contract} {compiler} {found:?}");
+    }
+}
+
+/// solx has the frontend of solc, but LLVM drops or moves what shows a type. The rules for solc find a `bool` in place
+/// of `uint8 level` there, and a `uint32` in the middle of `uint256 number`. So nothing is said about types.
+#[test]
+fn nothing_is_said_about_the_types_of_solx() {
+    let rows = parse(include_str!("fixtures/storage_types/solx.txt"));
+    assert_eq!(rows.len(), 4);
+    for (contract, compiler, code) in rows {
+        let report = analyze_bytecode(&code).0;
+        let metadata = report.metadata.as_ref().expect("metadata");
+        assert_eq!(metadata.compiler.as_deref(), Some("solx"));
+        assert!(report.symbolic.storage_slots.len() >= 7, "{compiler}");
+        assert!(return_types(&code, &report).is_empty(), "{compiler}");
+        let found = declared(&code);
+        let variables = found.iter().filter(|line| !line.contains(" constant "));
+        let types = variables.filter_map(|line| line.split_once(" internal "));
+        for (ty, name) in types {
+            let mut words = ty.split(|c: char| !c.is_alphanumeric());
+            let is_open = words.all(|word| ["", "mapping", "uint256"].contains(&word));
+            assert!(is_open, "{contract} {compiler}: {ty} {name}");
+        }
     }
 }
 
