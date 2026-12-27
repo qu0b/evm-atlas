@@ -1,4 +1,4 @@
-use super::bounds::{always_reverts, assume};
+use super::bounds::{StoredBounds, always_reverts, assume};
 use super::domain::{
     AbsState, AbsVal, CfaResult, EntryConstants, Frontier, HashOrder, OrderEvidence,
     ResolvedLogTopic, StorageAccess, is_likely_bitmask,
@@ -184,7 +184,7 @@ fn explore_function(
                     out.unresolved_jump = true;
                 }
                 let test = program.block_test(blk.insn_start, blk.insn_end);
-                let compared = exit.compared.as_ref();
+                let compared = (&exit, program.stored_bounds);
                 let reverts = |pc: Option<usize>| pc.is_some_and(|pc| always_reverts(cfg, pc));
                 if const_cond != Some(false)
                     && let Some(tpc) = true_pc
@@ -318,6 +318,8 @@ pub(crate) struct ContractFacts {
     pub(crate) storage: BTreeSet<StorageAccess>,
     /// Addresses of the `SSTORE`s that may write to a slot which is not known, without any assumption.
     pub(crate) unknown_writes: BTreeSet<usize>,
+    /// Whether somebody can store a number that is no length where the length of a list is expected.
+    has_broken_length: bool,
     /// Literals that are not in a `PUSH`.
     pub(crate) data_words: BTreeSet<Word>,
     /// Like those of [`run_rc_cfa`], which has a lower limit on states and misses events of large contracts.
@@ -333,17 +335,23 @@ pub(crate) struct ContractFacts {
 }
 
 pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> ContractFacts {
-    let explore = |order, private| facts_in_order(insns, cfg, order, private);
-    let (mut facts, evidence) = explore(HashOrder::default(), 0..0);
+    let explore = |order, private, stored| facts_in_order(insns, cfg, order, private, stored);
+    let checked = StoredBounds::Checked;
+    let (mut facts, evidence) = explore(HashOrder::default(), 0..0, checked);
     // Which order the contract uses is only known after all of it was explored.
     let order = evidence.conclusion();
     if let Some(order) = order {
-        facts = explore(order, 0..0).0;
+        facts = explore(order, 0..0, checked).0;
+    }
+    if facts.has_broken_length {
+        // Only this one question depends on it.
+        let unknown = explore(order.unwrap_or_default(), 0..0, StoredBounds::Unknown).0;
+        facts.unknown_writes = unknown.unknown_writes;
     }
     let private = private_memory(insns);
     // Without constants, the budget was used up, and hostile code should not get another one.
     if !private.is_empty() && facts.constants.iter().any(|c| c.at_entry.is_some()) {
-        facts.extend(explore(order.unwrap_or_default(), private).0);
+        facts.extend(explore(order.unwrap_or_default(), private, StoredBounds::Assumed).0);
     }
     facts
 }
@@ -364,8 +372,11 @@ fn facts_in_order(
     cfg: &ControlFlowGraph,
     order: HashOrder,
     private_memory: Range<u64>,
+    stored_bounds: StoredBounds,
 ) -> (ContractFacts, OrderEvidence) {
-    let program = Program::new(insns, order).assuming_private(private_memory.clone());
+    let program = Program::new(insns, order)
+        .assuming_private(private_memory.clone())
+        .with_stored_bounds(stored_bounds);
     // Telling functions apart takes more states. Where they do not suffice, it is better to join
     // functions than to miss some of them.
     let explore = |max_states, tell_functions_apart, facts| {
@@ -430,12 +441,14 @@ fn facts_in_order(
         for pc in callers {
             enter(pc, &mut budget);
         }
-        facts
-            .unknown_writes
-            .extend(writes_from_anywhere(insns, cfg, &program));
+        let anywhere = writes_from_anywhere(insns, cfg, &program);
+        facts.unknown_writes.extend(anywhere.unknown_writes);
+        facts.large_numbers.extend(anywhere.large_numbers);
     }
     facts.unknown_writes.extend(facts.writes_beyond_arrays());
+    let has_broken_length = facts.has_broken_length();
     let known = ContractFacts {
+        has_broken_length,
         constants: vec![Constants {
             at_entry,
             private_memory,
@@ -451,13 +464,13 @@ fn facts_in_order(
     (known, facts.hash_order)
 }
 
-/// The `SSTORE`s whose slot is not known if their block is entered with any state, as it may be after a jump that nobody
-/// could follow. Then it does not matter which slots were seen on the paths that are known.
+/// What the `SSTORE`s do if their block is entered with any state, as it may be after a jump that nobody could follow. Then
+/// it does not matter which slots were seen on the paths that are known.
 fn writes_from_anywhere(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     program: &Program<'_>,
-) -> BTreeSet<usize> {
+) -> Facts {
     let mut facts = Facts::default();
     let writes = |blk: &BasicBlock| {
         let insns = &insns[blk.insn_start..blk.insn_end];
@@ -467,7 +480,7 @@ fn writes_from_anywhere(
         // One state is the block alone.
         explore_function(insns, cfg, program, pc, 1, 0, Some(&mut facts));
     }
-    facts.unknown_writes
+    facts
 }
 
 /// Explored blocks that push the address of a block that was not explored. That is where a call should have
@@ -672,7 +685,8 @@ fn explore(
                     let mut false_state = state;
 
                     let test = program.block_test(blk.insn_start, blk.insn_end);
-                    let (compared, values) = (exit.compared.as_ref(), &mut frontier.values);
+                    let compared = (&exit, program.stored_bounds);
+                    let values = &mut frontier.values;
                     let reverts = |pc: Option<usize>| pc.is_some_and(|pc| always_reverts(cfg, pc));
                     let is_required = || reverts(false_pc);
                     assume(&mut true_state, &test, compared, true, is_required, values);

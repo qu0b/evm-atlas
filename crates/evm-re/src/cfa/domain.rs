@@ -47,6 +47,9 @@ pub(super) enum AbsVal {
     ///
     /// Below 2^128, so it is an index or an amount and not a storage address that was hashed.
     Range(Range),
+    /// Word that was loaded from a known slot, such as the length of a list. Only explorations with
+    /// `StoredBounds::Checked` know it, on the stack.
+    Loaded(Loaded),
     /// Unknown like `Top`, but one of the values was a constant, or it was computed from such a value.
     /// The variable of a loop over slots looks like this, and it is not an index that starts at zero.
     Varying,
@@ -72,6 +75,77 @@ pub(super) struct Range {
     /// It is `start` plus a multiple of this: the size of an element.
     stride: Number,
     origin: Origin,
+    /// The slot of the number that it was compared with, if `high` is only assumed because of that. `TOP` if nothing is
+    /// assumed, and `VARYING` for several slots or one that is not known.
+    trusts: ValueId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Loaded {
+    pub(super) slot: ValueId,
+    pub(super) kind: LoadedKind,
+}
+
+/// How a number is related to the one that is stored. All of these stay below a limit if that one does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum LoadedKind {
+    /// It is that number, or a small one was added.
+    Same,
+    /// The same, and it is not 0.
+    Positive,
+    /// A small multiple or a part of it, such as the distance of an element from the first one.
+    Scaled,
+}
+
+/// The slots that an address can be, to tell whether two accesses may meet. All elements of a mapping count as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Extent {
+    /// What was hashed for it, and how often, see [`Region`].
+    hashed: Option<(Layout, u8)>,
+    /// As in [`Region`], if it was hashed.
+    offset: u32,
+    first: Word,
+    last: Word,
+}
+
+impl Extent {
+    /// All elements of the list at `slot`.
+    pub(super) fn of_elements(slot: Word) -> Self {
+        Self {
+            hashed: Some((Layout::Array, 1)),
+            offset: UNKNOWN_OFFSET,
+            first: slot,
+            last: slot,
+        }
+    }
+
+    /// The first slot, if it was not hashed here.
+    pub(super) fn start(&self) -> Option<&Word> {
+        self.hashed.is_none().then_some(&self.first)
+    }
+
+    pub(super) fn may_meet(&self, other: &Self) -> bool {
+        // The optimizer computes the hashes of constants, and then nothing shows which variable it is.
+        let is_hash = |extent: &Self| is_like_a_hash(&extent.first);
+        match (self.hashed, other.hashed) {
+            (None, None) => self.first <= other.last && other.first <= self.last,
+            (Some(_), None) => is_hash(other),
+            (None, Some(_)) => is_hash(self),
+            (Some((layout, depth)), Some((other_layout, other_depth))) => {
+                let may_be_as_deep = depth == other_depth || depth == 0 || other_depth == 0;
+                let offsets = [self.offset, other.offset];
+                let is_same_member = offsets[0] == offsets[1] || offsets.contains(&UNKNOWN_OFFSET);
+                let is_same_variable = self.first == other.first && layout == other_layout;
+                is_same_variable && may_be_as_deep && is_same_member
+            }
+        }
+    }
+}
+
+/// Whether the first bytes are not all zeros or ones, as they are in slots that a compiler numbers and in small
+/// negative numbers.
+fn is_like_a_hash(word: &Word) -> bool {
+    word[..8] != [0; 8] && word[..8] != [0xff; 8]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,6 +156,8 @@ pub(super) struct Elements {
     reach: Option<Number>,
     /// As in `Range`.
     stride: Number,
+    /// As in `Range`.
+    trusts: ValueId,
 }
 
 /// The slots of an array in place.
@@ -139,7 +215,17 @@ pub(super) struct Region {
     /// too long for a slot.
     pub(super) shows_order: bool,
     pub(super) position: Position,
+    /// How often something was hashed since the slot: an element of a list in a mapping is one deeper than the length
+    /// of that list. 0 if that is not known.
+    pub(super) depth: u8,
+    /// The distance from the hash, which tells the members of a struct apart. `UNKNOWN_OFFSET` if it is not a constant,
+    /// or if no one needs it.
+    pub(super) offset: u32,
+    /// As in `Range`: the slot of the number without which nothing would tell that the address is in this variable.
+    pub(super) trusts: ValueId,
 }
+
+pub(super) const UNKNOWN_OFFSET: u32 = u32::MAX;
 
 /// Where in its variable a hashed storage address is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -153,7 +239,7 @@ pub(super) enum Position {
     Unbounded,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Layout {
     /// Solidity dynamic array, `bytes`, or `string`: `keccak256(slot)`.
     Array,
@@ -268,6 +354,41 @@ impl AbsVal {
         }
     }
 
+    /// The slots that this can be, if they are known.
+    pub(super) fn extent(self) -> Option<Extent> {
+        let of = |first, last, hashed| Extent {
+            hashed,
+            offset: UNKNOWN_OFFSET,
+            first,
+            last,
+        };
+        match self {
+            AbsVal::Region(r) => {
+                let hashed = Some((r.layout, r.depth));
+                (r.position != Position::Unbounded).then(|| Extent {
+                    offset: r.offset,
+                    ..of(r.root, r.root, hashed)
+                })
+            }
+            AbsVal::Range(_) | AbsVal::Elements(_) => {
+                let slots = self.slots_in_place()?;
+                Some(of(slots.first, slots.last, None))
+            }
+            _ => self.as_word32().map(|slot| of(slot, slot, None)),
+        }
+    }
+
+    /// The slot whose number has to be small for what is claimed about this, see `Range::trusts`.
+    pub(super) fn trusts(self) -> ValueId {
+        match self {
+            AbsVal::Range(r) => r.trusts,
+            AbsVal::Region(r) => r.trusts,
+            AbsVal::Elements(e) => e.trusts,
+            AbsVal::Loaded(l) => l.slot,
+            _ => ValueId::TOP,
+        }
+    }
+
     /// The slots that this can be, if it is an element of an array in place.
     pub(super) fn slots_in_place(self) -> Option<InPlace> {
         match self {
@@ -286,7 +407,25 @@ impl AbsVal {
     }
 }
 
+/// What the result of two numbers trusts, if they trust these.
+pub(super) fn both(a: ValueId, b: ValueId) -> ValueId {
+    match (a, b) {
+        _ if a == b => a,
+        (ValueId::TOP, other) | (other, ValueId::TOP) => other,
+        _ => ValueId::VARYING,
+    }
+}
+
 impl Range {
+    /// What it trusts once it is known not to exceed `limit`.
+    fn trusts_below(self, limit: u128) -> ValueId {
+        if limit <= self.high.0 {
+            ValueId::TOP
+        } else {
+            self.trusts
+        }
+    }
+
     /// Whether this is the address of an element of an array in place, if it is one of storage.
     fn is_element(self) -> bool {
         match self.origin {
@@ -345,8 +484,26 @@ impl AbsVal {
             return AbsVal::Region(Region {
                 shows_order: a.shows_order && b.shows_order,
                 position,
+                depth: if a.depth == b.depth { a.depth } else { 0 },
+                offset: if a.offset == b.offset {
+                    a.offset
+                } else {
+                    UNKNOWN_OFFSET
+                },
+                trusts: both(a.trusts, b.trusts),
                 ..a
             });
+        }
+        if let (AbsVal::Loaded(a), AbsVal::Loaded(b)) = (self, other)
+            && a.slot == b.slot
+        {
+            let is_scaled = [a.kind, b.kind].contains(&LoadedKind::Scaled);
+            let kind = if is_scaled {
+                LoadedKind::Scaled
+            } else {
+                LoadedKind::Same
+            };
+            return AbsVal::Loaded(Loaded { kind, ..a });
         }
         if let (AbsVal::Elements(a), AbsVal::Elements(b)) = (self, other)
             && a.first == b.first
@@ -359,6 +516,7 @@ impl AbsVal {
                     .filter(|(a, b)| range || a == b)
                     .map(|(a, b)| Number(a.0.max(b.0))),
                 stride: Number(gcd(a.stride.0, b.stride.0)),
+                trusts: both(a.trusts, b.trusts),
             });
         }
         if range && let (Some(a), Some(b)) = (self.bounds(), other.bounds()) {
@@ -374,7 +532,8 @@ impl AbsVal {
                 a.start.min(b.start),
                 origin,
             )
-            .in_steps_of(stride);
+            .in_steps_of(stride)
+            .trusting(both(self.trusts(), other.trusts()));
         }
         let was_constant = |v: Self| v.is_varying() || v.as_word32().is_some();
         if was_constant(self) || was_constant(other) {
@@ -422,7 +581,26 @@ impl AbsVal {
             start: Number(start),
             stride: Number(1),
             origin,
+            trusts: ValueId::TOP,
         })
+    }
+
+    /// The same number, if its bound is assumed because of the number at `slot`.
+    fn trusting(self, slot: ValueId) -> Self {
+        match self {
+            AbsVal::Range(r) => AbsVal::Range(Range { trusts: slot, ..r }),
+            _ => self,
+        }
+    }
+
+    /// The same number when it was compared with the one at `slot`, which is assumed not to exceed `limit`.
+    pub(super) fn at_most_stored(self, limit: u128, slot: ValueId) -> Self {
+        match (self, self.range()) {
+            // The other number is assumed to be small as well, and to know which one this is says more.
+            (AbsVal::Loaded(_), _) => self,
+            (_, Some((_, high))) if high <= limit => self.at_most(limit).trusting(self.trusts()),
+            _ => self.at_most(limit).trusting(slot),
+        }
     }
 
     /// The same number, if it is known to be `start` plus a multiple of `stride`. Of 0, that is one number, and any
@@ -454,9 +632,12 @@ impl AbsVal {
 
     /// The same number when it is known not to exceed `limit`.
     pub(super) fn at_most(self, limit: u128) -> Self {
-        let (low, high, stride) = match self {
-            AbsVal::Top | AbsVal::Varying => (0, limit, 1),
-            AbsVal::Range(r) => (r.low.0, limit.min(r.high.0), gcd(r.stride.0, r.start.0)),
+        let (low, high, stride, trusts) = match self {
+            AbsVal::Top | AbsVal::Varying | AbsVal::Loaded(_) => (0, limit, 1, ValueId::TOP),
+            AbsVal::Range(r) => {
+                let stride = gcd(r.stride.0, r.start.0);
+                (r.low.0, limit.min(r.high.0), stride, r.trusts_below(limit))
+            }
             _ => return self,
         };
         if low <= high {
@@ -467,7 +648,9 @@ impl AbsVal {
                 Origin::Checked
             };
             // An index is compared before the slot is added to it, so it counts from zero from here on.
-            AbsVal::between(low, high, 0, origin).in_steps_of(stride)
+            AbsVal::between(low, high, 0, origin)
+                .in_steps_of(stride)
+                .trusting(trusts)
         } else {
             // This branch is never taken.
             self
@@ -483,6 +666,7 @@ impl AbsVal {
             _ => Origin::Checked,
         };
         let origin = origin(a).max(origin(b));
+        let trusts = both(a.trusts(), b.trusts());
         let (a, b) = (a.bounds()?, b.bounds()?);
         let power = |n: u128| 1u128.checked_shl(u32::try_from(n).ok()?);
         let apply = |a: u128, b: u128| match op {
@@ -507,7 +691,7 @@ impl AbsVal {
             0x04 => b.is_constant(),
             _ => a.is_constant(),
         };
-        Some(if is_linear {
+        let result = if is_linear {
             // A step of 1 is always right.
             let divided = |n: Bounds, by: u128| {
                 let is_whole = n.start.is_multiple_of(by) && n.stride.is_multiple_of(by);
@@ -524,19 +708,23 @@ impl AbsVal {
             AbsVal::between(low, high, apply(a.start, b.start)?, origin).in_steps_of(stride)
         } else {
             AbsVal::between(low, high, 0, origin.max(Origin::Masked))
-        })
+        };
+        Some(result.trusting(trusts))
     }
 
     /// The remainder of a division by a known number.
     pub(super) fn remainder(self, divisor: Self) -> Option<Self> {
         let last = divisor.as_word32().and(divisor.range())?.1.checked_sub(1)?;
-        let (high, origin) = match self {
-            AbsVal::Top => (last, Origin::Masked),
-            AbsVal::Varying => (last, Origin::Varying),
-            AbsVal::Range(r) => (last.min(r.high.0), r.origin.max(Origin::Masked)),
+        let (high, origin, trusts) = match self {
+            AbsVal::Top => (last, Origin::Masked, ValueId::TOP),
+            AbsVal::Varying => (last, Origin::Varying, ValueId::TOP),
+            AbsVal::Range(r) => {
+                let origin = r.origin.max(Origin::Masked);
+                (last.min(r.high.0), origin, r.trusts_below(last))
+            }
             _ => return None,
         };
-        Some(AbsVal::between(0, high, 0, origin))
+        Some(AbsVal::between(0, high, 0, origin).trusting(trusts))
     }
 
     /// `BYTE(index, self)`: one of the bytes of a known word, which compilers use as a small table.
@@ -577,13 +765,13 @@ impl AbsVal {
     /// A number of which `mask` clears some bits.
     pub(super) fn masked(self, mask: Self) -> Option<Self> {
         let limit = mask.as_word32().and(mask.range())?.1;
-        let (high, origin) = match self {
-            AbsVal::Top => (limit, Origin::Masked),
-            AbsVal::Varying => (limit, Origin::Varying),
-            AbsVal::Range(r) => (limit.min(r.high.0), r.origin),
+        let (high, origin, trusts) = match self {
+            AbsVal::Top => (limit, Origin::Masked, ValueId::TOP),
+            AbsVal::Varying => (limit, Origin::Varying, ValueId::TOP),
+            AbsVal::Range(r) => (limit.min(r.high.0), r.origin, r.trusts_below(limit)),
             _ => return None,
         };
-        Some(AbsVal::between(0, high, 0, origin))
+        Some(AbsVal::between(0, high, 0, origin).trusting(trusts))
     }
 
     /// `SHR(distance, self)` of an unknown word: a number of the bits that are left, as after a mask.
@@ -603,17 +791,17 @@ impl AbsVal {
     /// Sum of an index, or the offset of a member, and a slot that is a hash.
     pub(super) fn fold_element(a: Self, b: Self) -> Option<Self> {
         // `n - 1` is the sum of `n` and a word that starts with ones.
-        let is_hash = |w: &Word| w[..8] != [0; 8] && w[..8] != [0xff; 8];
         let is_index = |v: Self| matches!(v, AbsVal::Range(r) if r.origin != Origin::Varying);
         let base = |v: Self, other: Self| match v {
             AbsVal::Elements(e) => Some(e),
             _ => v
                 .as_word32()
-                .filter(|w| is_hash(w) && is_index(other))
+                .filter(|w| is_like_a_hash(w) && is_index(other))
                 .map(|first| Elements {
                     first,
                     reach: Some(Number(0)),
                     stride: Number(0),
+                    trusts: ValueId::TOP,
                 }),
         };
         let (base, offset) = match base(a, b) {
@@ -630,11 +818,12 @@ impl AbsVal {
             _ => (offset.as_word32()?, reach, base.stride.0),
         };
         let first = fold_binary(0x01, &base.first, &by)?;
+        let trusts = both(base.trusts, offset.trusts());
         // Code that nobody compiled can add any number, and so go on from a hash to slots that a compiler numbered.
         if let Some((start, _)) = AbsVal::Const(first).range() {
             let last = start.checked_add(reach?)?;
             let elements = AbsVal::between(start, last, start, Origin::Checked);
-            return Some(elements.in_steps_of(stride));
+            return Some(elements.in_steps_of(stride).trusting(trusts));
         }
         // Behind the last slot is the first one.
         let ends = first[..16] == [0xff; 16];
@@ -642,6 +831,7 @@ impl AbsVal {
             first,
             reach: reach.map(Number),
             stride: Number(stride),
+            trusts,
         }))
     }
 
@@ -771,6 +961,9 @@ pub(super) struct AbsState {
     pub(super) callvalue_guarded: bool,
     /// Whether no path to this state has made a call or a creation, so that `RETURNDATASIZE` is 0 (EIP-211).
     pub(super) nothing_returned: bool,
+    /// A constant slot whose number is not 0 on any path to this state, as after `require(list.length > 0)`. Otherwise
+    /// `TOP`.
+    pub(super) not_zero: ValueId,
     /// PC where the external function that was called starts. None before the dispatcher has found it, and
     /// where functions were joined.
     function: Option<NonZeroU32>,
@@ -787,6 +980,7 @@ impl AbsState {
             last_store_at: None,
             callvalue_guarded: false,
             nothing_returned: false,
+            not_zero: ValueId::TOP,
             function: None,
         }
     }
@@ -851,6 +1045,10 @@ impl AbsState {
         }
         if self.nothing_returned && !other.nothing_returned {
             self.nothing_returned = false;
+            changed = true;
+        }
+        if self.not_zero != ValueId::TOP && self.not_zero != other.not_zero {
+            self.not_zero = ValueId::TOP;
             changed = true;
         }
         if self.const_mem.0 == other.const_mem.0 {
@@ -1013,10 +1211,26 @@ impl AbsState {
                 layout,
                 shows_order,
                 position: Position::Start(ValueId::TOP),
+                depth: 1,
+                offset: UNKNOWN_OFFSET,
+                trusts: ValueId::TOP,
             })
         };
+        // If the slot is an element of an array in place.
+        let with_trust = |region: Option<Region>, word: Option<AbsVal>| {
+            let trusts = word.map_or(ValueId::TOP, AbsVal::trusts);
+            region.map(|region| Region { trusts, ..region })
+        };
+        // A hash of the address of an element is one deeper.
         let nested = |word: Option<AbsVal>| match word {
-            Some(AbsVal::Region(r)) => Some(r),
+            Some(AbsVal::Region(r)) => Some(Region {
+                depth: if r.depth == 0 {
+                    0
+                } else {
+                    r.depth.saturating_add(1)
+                },
+                ..r
+            }),
             _ => None,
         };
         let is_slot =
@@ -1025,7 +1239,7 @@ impl AbsState {
         match len.as_u64() {
             Some(0x20) => {
                 let slot = first.map(AbsVal::element_base);
-                nested(first).or_else(|| root(slot, Layout::Array, false))
+                nested(first).or_else(|| with_trust(root(slot, Layout::Array, false), first))
             }
             Some(0x40) if order == HashOrder::SlotFirst => nested(first).or_else(|| {
                 let slot = first.filter(AbsVal::is_declared_slot);
@@ -1049,7 +1263,7 @@ impl AbsState {
                     .or_else(|| nested(first).filter(|r| r.layout == Layout::SlotThenKey))
                     .or_else(|| {
                         let slot = second.map(AbsVal::element_base).filter(|w| !is_key(w));
-                        root(slot, Layout::KeyThenSlot, !may_be_slot)
+                        with_trust(root(slot, Layout::KeyThenSlot, !may_be_slot), second)
                     })
                     .or_else(|| {
                         let slot = first.filter(|_| may_be_vyper);
@@ -1106,7 +1320,7 @@ impl AbsState {
                     };
                     let is_placed = |w: &AbsVal| (ends_there || is_hash(w)) && !is_text(w);
                     let slot = slot.filter(|w| is_slot(w) || is_placed(w));
-                    root(slot, Layout::KeyThenSlot, false)
+                    with_trust(root(slot, Layout::KeyThenSlot, false), last_store)
                         .filter(|r| may_be_zero || r.root != [0; 32])
                 })
             }
@@ -1471,6 +1685,9 @@ mod tests {
                 layout,
                 shows_order,
                 position: Position::Start(ValueId::TOP),
+                depth: 1,
+                offset: UNKNOWN_OFFSET,
+                trusts: ValueId::TOP,
             })
         };
         let (map, list) = (Layout::KeyThenSlot, Layout::Array);
@@ -1553,6 +1770,9 @@ mod tests {
                     layout: Layout::KeyThenSlot,
                     shows_order: true,
                     position,
+                    depth: 1,
+                    offset: UNKNOWN_OFFSET,
+                    trusts: ValueId::TOP,
                 })
             };
             for (a, b) in [(a, b), (b, a)] {
@@ -1704,6 +1924,7 @@ mod tests {
                 first: [first; 32],
                 reach: reach.map(Number),
                 stride: Number(stride),
+                trusts: ValueId::TOP,
             })
         };
         let near = elements(7, Some(8), 4);

@@ -1,7 +1,7 @@
 //! Every instruction is executed on a concrete machine and on the abstract state side by side, and
 //! each value the abstract state claims to know must be the concrete one.
 
-use super::bounds::{BlockTest, MAX_STORED_BOUND, assume};
+use super::bounds::{BlockTest, MAX_STORED_BOUND, StoredBounds, assume};
 use super::domain::{AbsState, AbsVal, HashOrder};
 use super::step::{Exit, Program, step_insn};
 use super::values::{Values, return_pcs};
@@ -103,7 +103,7 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> usize {
             assume(
                 &mut state,
                 &test,
-                exit.compared.as_ref(),
+                (&exit, StoredBounds::Assumed),
                 taken,
                 || true,
                 &mut values,

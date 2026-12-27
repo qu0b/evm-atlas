@@ -4,9 +4,9 @@
   as it is zero. A review found the first hole, and a generator that aims at slots found two more.
 - Scope: 6,000 random programs in an interpreter, 6 compiled programs in 5 builds each (solc 0.4.26 to 0.8.28), 20,000
   random chains of operations on indexes against every value they can have, dev and blind before and after.
-- Yield: three holes closed, and one found that is still open (see the end).
+- Yield: three holes closed, and a fourth one found (see the end).
 - Killed by: -
-- Worth retrying: the open one, with values that know where they were loaded.
+- Worth retrying: no.
 
 **What is behind a hash belongs to a variable only if it is near.** Three rules said "this is an element of that variable"
 without asking how far away it is:
@@ -33,9 +33,6 @@ contracts. 67 of the 82 arrays behind them are ordinary lists: the optimizer wri
 `list[k]` looks like an array in place and `list[1]` like a variable in it. The report shows both as the list at slot 8, so
 they are not compared any more. The random programs cannot find that, because they only complain about silence.
 
-**Still open, confirmed in 10 of 10 builds:** `k < list.length` is taken for a bound, although a contract may let anybody set
-the length, by `list.length--` without a check (solc up to 0.5, the "Alien Codex" bug) or by assembly. Then `list[k] = v`
-reaches every slot, and nothing is counted. An honest `list.push(v)` is counted. So for lists the number says the opposite of
-what it should. The fix needs to know where a value was loaded, so that every write to the length can be checked: a sum of
-the old length and a small number, or a difference behind a check for zero. A constructor can store any length as well, and
-the runtime code does not show that.
+**Open then, confirmed in 10 of 10 builds:** `k < list.length` was taken for a bound, although a contract may let anybody set
+the length, by `list.length--` without a check (solc up to 0.5, the "Alien Codex" bug) or by assembly. An honest
+`list.push(v)` was counted at the same time. See `2026-12-27-who-can-store-a-length` for the fix.

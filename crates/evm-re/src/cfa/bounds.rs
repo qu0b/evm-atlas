@@ -4,8 +4,9 @@
 //! The check consumes a copy, so what it proves has to be carried over to the other copies.
 //! Legacy solc also tests the result of a `try` twice, with the copies one `DUP1` apart.
 
-use super::domain::{AbsState, AbsVal, MAX_STACK};
-use super::values::Values;
+use super::domain::{AbsState, AbsVal, Loaded, LoadedKind, MAX_STACK};
+use super::step::Exit;
+use super::values::{ValueId, Values};
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
 
@@ -26,6 +27,17 @@ const PUSH32: u8 = 0x7f;
 /// Assumed limit of a stored number that another number has to stay below, such as the length of an
 /// array. It is more than any length and far from any hash.
 pub(super) const MAX_STORED_BOUND: u128 = 1 << 96;
+
+/// What an exploration takes for granted about a stored number that an index was compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoredBounds {
+    /// It is at most `MAX_STORED_BOUND`. Nothing keeps record of it.
+    Assumed,
+    /// The same, and `Facts` tell whether somebody can store a larger one.
+    Checked,
+    /// Nothing, because somebody can.
+    Unknown,
+}
 
 /// `LT` or `GT` with its operands, top of the stack first.
 #[derive(Debug, Clone, Copy)]
@@ -128,6 +140,8 @@ pub(super) struct BlockTest {
     conditions: Vec<Condition>,
     /// The innermost condition, if it is an `LT` or `GT`.
     comparison: Option<Compared>,
+    /// Where the innermost condition was loaded, if it is a word from storage.
+    loaded_at: Option<usize>,
     /// Whether an odd number of `ISZERO` lies between that condition and the first one.
     is_negated: bool,
     /// Whether the jump is taken if two numbers are equal of which one is as long as a selector.
@@ -150,8 +164,8 @@ struct Compared {
     op: u8,
     /// By operand, top of the stack first.
     copies: [Vec<usize>; 2],
-    /// Opcodes that computed the operands, if they did not come from another block.
-    written_by: [Option<u8>; 2],
+    /// Address and opcode of what computed the operands, if they did not come from another block.
+    written_by: [Option<(usize, u8)>; 2],
 }
 
 impl BlockTest {
@@ -202,8 +216,12 @@ impl BlockTest {
                 pc: block[condition].pc,
                 op,
                 copies: operands[condition].map(copies),
-                written_by: operands[condition].map(opcode),
+                written_by: operands[condition]
+                    .map(|of| block.get(of).map(|insn| (insn.pc, insn.opcode.byte))),
             });
+        }
+        if opcode(condition) == Some(SLOAD) {
+            test.loaded_at = Some(block[condition].pc);
         }
         let tests_equality = match opcode(condition) {
             Some(EQ) => Some(true),
@@ -248,12 +266,12 @@ pub(super) fn always_reverts(cfg: &ControlFlowGraph, mut pc: usize) -> bool {
 }
 
 /// Narrow every copy of a value that a block tested against zero or found to be below a bound. `state` is
-/// the one after the jump, which was `taken` or not, and `compared` the last comparison. `is_required` tells
-/// whether the other side of the jump only reverts.
+/// the one after the jump, which was `taken` or not, and `exit` what the block has computed for it. `is_required`
+/// tells whether the other side of the jump only reverts.
 pub(super) fn assume(
     state: &mut AbsState,
     test: &BlockTest,
-    compared: Option<&Comparison>,
+    (exit, stored): (&Exit, StoredBounds),
     taken: bool,
     is_required: impl Fn() -> bool,
     values: &mut Values,
@@ -271,15 +289,20 @@ pub(super) fn assume(
     for condition in &test.conditions {
         let holds = taken != condition.is_negated;
         // What is not zero is only known if it is a flag.
-        if !holds || condition.is_flag {
-            let known = AbsVal::from_u64(u64::from(holds));
-            narrow(&condition.copies, &|v| {
-                if v.is_unknown() { known } else { v }
-            });
-        }
+        let known = (!holds || condition.is_flag).then(|| AbsVal::from_u64(u64::from(holds)));
+        narrow(&condition.copies, &|v| match known {
+            None => not_zero(v),
+            Some(known) if v.is_unknown() || matches!(v, AbsVal::Loaded(_)) => known,
+            Some(_) => v,
+        });
     }
     let holds = taken != test.is_negated;
-    let (Some(test), Some(compared)) = (&test.comparison, compared) else {
+    // Before 0.6, solc loads the length once more to make a list shorter.
+    let loaded = exit.loaded.filter(|_| holds);
+    if let Some((_, slot)) = loaded.filter(|(at, _)| test.loaded_at == Some(*at)) {
+        state.not_zero = slot;
+    }
+    let (Some(test), Some(compared)) = (&test.comparison, &exit.compared) else {
         return;
     };
     if test.pc != compared.pc {
@@ -291,10 +314,25 @@ pub(super) fn assume(
     } else {
         (1, 0)
     };
-    let written_by = test.written_by[greater];
-    let limit = match compared.operands[greater].range() {
-        Some((_, high)) => high,
-        None if written_by == Some(SLOAD) => MAX_STORED_BOUND,
+    let (at, written_by) = test.written_by[greater].unzip();
+    let bound = compared.operands[greater];
+    let least = compared.operands[lesser].range().map_or(0, |(low, _)| low);
+    if holds || least > 0 {
+        narrow(&test.copies[greater], &not_zero);
+        if let Some((_, slot)) = exit.loaded.filter(|(pc, _)| at == Some(*pc)) {
+            state.not_zero = slot;
+        }
+    }
+    let (limit, trusts) = match bound.range() {
+        Some((_, high)) => (high, None),
+        None if written_by == Some(SLOAD) && stored != StoredBounds::Unknown => {
+            let slot = match bound {
+                AbsVal::Loaded(l) => l.slot,
+                _ if stored == StoredBounds::Checked => ValueId::VARYING,
+                _ => ValueId::TOP,
+            };
+            (MAX_STORED_BOUND, Some(slot))
+        }
         None => return,
     };
     // The length of an array is usually part of the check. An end that comes from elsewhere may be that of
@@ -311,7 +349,21 @@ pub(super) fn assume(
     let Some(high) = limit.checked_sub(u128::from(holds)) else {
         return;
     };
-    narrow(&test.copies[lesser], &|v| v.at_most(high));
+    narrow(&test.copies[lesser], &|v| match trusts {
+        Some(slot) => v.at_most_stored(high, slot),
+        None => v.at_most(high),
+    });
+}
+
+/// The same value, if it is known not to be zero.
+fn not_zero(value: AbsVal) -> AbsVal {
+    match value {
+        AbsVal::Loaded(l) if l.kind == LoadedKind::Same => AbsVal::Loaded(Loaded {
+            kind: LoadedKind::Positive,
+            ..l
+        }),
+        _ => value,
+    }
 }
 
 #[cfg(test)]
