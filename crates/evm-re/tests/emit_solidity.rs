@@ -89,7 +89,8 @@ fn empty_and_minimal_bytecode_emit_without_panicking() {
         assert!(!out.contains("// --- Recovered Storage Slots ---"));
         assert!(!out.contains("// --- Recovered Events ---"));
         assert!(!out.contains("// --- Recovered External Functions ---"));
-        assert!(!out.contains("fallback() external payable"));
+        // `solc --via-ir` compiles `contract F { fallback() external payable {} }` to `00`.
+        assert_eq!(out.contains("fallback() external payable"), bytes == [0x00]);
     }
 }
 
