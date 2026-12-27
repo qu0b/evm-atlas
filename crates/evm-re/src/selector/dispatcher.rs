@@ -195,11 +195,10 @@ fn invert(hash: &[HashStep], result: Word) -> Option<Word> {
     })
 }
 
-/// Whether this mask keeps all low bits up to some place behind the 32nd, and none above it.
+/// Whether this mask keeps all low bits up to some place, and none above it.
 fn is_low_mask(mask: Word) -> bool {
     let above = Word::apply(0x01, mask, Word::ONE);
-    mask.low_u32() == u32::MAX
-        && above.and_then(|above| Word::apply(0x16, mask, above)) == Some(Word::ZERO)
+    above.and_then(|above| Word::apply(0x16, mask, above)) == Some(Word::ZERO)
 }
 
 /// All bits that can be set in a value computed like this.
@@ -215,18 +214,62 @@ fn occupied(hash: &[HashStep]) -> Option<Word> {
     })
 }
 
-/// The only selector that `hash` turns into `result`, or that there is none. `None` if there may be several.
+/// All selectors with the same lowest bits as one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Solutions {
+    lowest: u32,
+    /// How many bits they have in common, 32 if there is only one.
+    common_bits: u32,
+}
+
+impl Solutions {
+    /// Those in `range`, in ascending order.
+    fn within(self, range: RangeInclusive<u32>) -> impl Iterator<Item = u32> {
+        let step = 1u64 << self.common_bits;
+        let (lowest, start) = (u64::from(self.lowest), u64::from(*range.start()));
+        let first = lowest + start.saturating_sub(lowest).div_ceil(step) * step;
+        (0..)
+            .map(move |n| first + n * step)
+            .map_while(move |s| u32::try_from(s).ok().filter(|s| s <= range.end()))
+    }
+
+    /// The only one in `range`.
+    fn only(self, range: RangeInclusive<u32>) -> Option<u32> {
+        let mut found = self.within(range);
+        found.next().filter(|_| found.next().is_none())
+    }
+}
+
+/// The selectors that `hash` turns into `result`, or that there is none. `None` if it has a step that cannot be
+/// taken back.
 ///
-/// No step that [`invert`] takes back mixes a bit into lower ones. So what two selectors have in common after such
-/// steps are their lowest bits, and if more than one selector gives `result`, so does the one that differs in the
-/// highest bit only.
-fn solve(hash: &[HashStep], result: Word) -> Option<Option<u32>> {
+/// No step that [`invert`] takes back mixes a bit into lower ones. So how far up two numbers have the same bits
+/// changes by the same amount for all of them, and those with the same result are the ones that have their lowest
+/// bits in common.
+fn solve(hash: &[HashStep], result: Word) -> Option<Option<Solutions>> {
     let selector = invert(hash, result)?.low_u32();
     let gives_result = |selector| Some(eval_hash(hash, selector)? == result);
     if !gives_result(selector)? {
         return Some(None);
     }
-    (!gives_result(selector ^ 1 << 31)?).then_some(Some(selector))
+    // The lowest bit that makes no difference. None above it does either.
+    let (mut common_bits, mut free) = (0, 32);
+    if !gives_result(selector ^ 1 << 31)? {
+        common_bits = 32;
+    }
+    while common_bits < free {
+        let middle = (common_bits + free) / 2;
+        if gives_result(selector ^ 1 << middle)? {
+            free = middle;
+        } else {
+            common_bits = middle + 1;
+        }
+    }
+    let lowest = selector & 1u32.checked_shl(common_bits).unwrap_or(0).wrapping_sub(1);
+    Some(Some(Solutions {
+        lowest,
+        common_bits,
+    }))
 }
 
 fn eval_hash(hash: &[HashStep], selector: u32) -> Option<Word> {
@@ -276,9 +319,9 @@ impl Predicate {
         }
     }
 
-    /// The only selector for which this holds, or that it holds for none, if it is an equality test that
-    /// can be solved.
-    fn solution(&self) -> Option<Option<u32>> {
+    /// The selectors for which this holds, or that it holds for none, if it is an equality test that can
+    /// be solved.
+    fn solutions(&self) -> Option<Option<Solutions>> {
         match self {
             Self::Selector {
                 hash,
@@ -290,8 +333,9 @@ impl Predicate {
         }
     }
 
+    /// The only selector for which this holds.
     fn selector(&self) -> Option<u32> {
-        self.solution().flatten()
+        self.solutions()??.only(0..=u32::MAX)
     }
 
     /// The lowest selector on the upper side of this comparison, if it splits the selectors in two.
@@ -394,6 +438,16 @@ impl Value {
                 ..
             }
         )
+    }
+
+    /// Whether the sign bit is known to be zero.
+    fn is_positive(&self) -> bool {
+        let bits = match self {
+            Self::Const { word, .. } => Some(*word),
+            Self::Selector(hash) => occupied(hash),
+            _ => None,
+        };
+        bits.and_then(|bits| Word::apply(0x1c, Word::new(255), bits)) == Some(Word::ZERO)
     }
 
     fn as_usize(&self) -> Option<usize> {
@@ -512,6 +566,19 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
                         number: None,
                     }));
                 }
+                if let Some((op, selector)) = compare_head(op, word, constant_on_top) {
+                    return Value::Condition(Rc::new(Condition {
+                        predicate: Predicate::Selector {
+                            hash: SelectorHash::from_iter([]),
+                            op,
+                            constant: selector,
+                            from_code: a.is_from_code() || b.is_from_code(),
+                        },
+                        if_nonzero: Some(true),
+                        if_zero: Some(false),
+                        number: None,
+                    }));
+                }
             }
             Value::Selector(hash) => {
                 // `XOR`/`SUB` are zero exactly when both sides are equal. solc folds the `SUB` of a
@@ -577,6 +644,22 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
         (0x16 | 0x17, Value::Condition(condition)) => weaken(op, condition.as_ref().clone()),
         _ => Value::Unknown,
     }
+}
+
+/// `LT` or `GT` of the selector with a number, if that is the same as comparing the first word of the calldata
+/// with `constant`. Behind the selector are the arguments. They make no difference if the constant goes on with
+/// zeros there and the word has to be less, or with ones and it has to be greater.
+fn compare_head(op: u8, constant: Word, constant_on_top: bool) -> Option<(u8, Word)> {
+    let selector = Word::apply(0x1c, SELECTOR_SHIFT, constant)?;
+    let rest = Word::apply(0x18, constant, left_align(selector))?;
+    let (op, needed) = match (op, constant_on_top) {
+        (0x10, false) | (0x11, true) => (0x10, Word::ZERO),
+        (0x11, false) | (0x10, true) => {
+            (0x11, Word::apply(0x03, left_align(Word::ONE), Word::ONE)?)
+        }
+        _ => return None,
+    };
+    (rest == needed).then_some((op, selector))
 }
 
 /// Comparisons with a constant that any calldata of at least four bytes decides.
@@ -873,6 +956,28 @@ impl Drop for Facts {
 }
 
 impl Facts {
+    /// The selectors that the comparisons on this path let through.
+    fn range(&self) -> RangeInclusive<u32> {
+        let (mut start, mut end) = (0, u32::MAX);
+        let mut next = &self.0;
+        while let Some(fact) = next {
+            if let Some(upper) = fact.predicate.upper_side()
+                && let Predicate::Selector { op, .. } = fact.predicate
+            {
+                if (op == 0x11) == fact.holds {
+                    start = start.max(upper);
+                } else if let Some(below) = upper.checked_sub(1) {
+                    end = end.min(below);
+                } else {
+                    // No selector is less than zero.
+                    (start, end) = (1, 0);
+                }
+            }
+            next = &fact.rest.0;
+        }
+        start..=end
+    }
+
     fn with(&self, predicate: Predicate, holds: bool) -> Self {
         let own = match &predicate {
             Predicate::Selector { hash, .. } => 1 + hash.len(),
@@ -911,6 +1016,18 @@ impl Facts {
         }
         true
     }
+}
+
+/// The only selector for which `predicate` holds on a path with these facts.
+///
+/// An optimizer that knows from the comparisons before a test that the highest bits are zero leaves them out of
+/// it: `selector & 0x3fffffff == X` behind `selector < 0x2f9991e2`.
+fn only_selector(predicate: &Predicate, facts: &Facts, steps: &mut usize) -> Option<u32> {
+    let solutions = predicate.solutions()??;
+    solutions.only(0..=u32::MAX).or_else(|| {
+        *steps += facts.steps();
+        solutions.only(facts.range())
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1810,7 +1927,11 @@ impl Walker<'_> {
                 path.insn += 1;
                 if let Some(Value::Condition(condition)) = path.machine.peek(0) {
                     let predicate = &condition.predicate;
-                    self.candidates.extend(predicate.selector());
+                    self.candidates.extend(only_selector(
+                        predicate,
+                        &path.history.facts,
+                        &mut self.checked_steps,
+                    ));
                     self.found.halves.extend(predicate.upper_side());
                 }
             }
@@ -2016,7 +2137,22 @@ impl Walker<'_> {
         let is_run = |s: u32| {
             self.candidates.contains(&s) || self.found.entries.contains_key(&s.to_be_bytes())
         };
-        (predicate.solution()?.is_none_or(is_run)).then_some(false)
+        let Some(solutions) = predicate.solutions()? else {
+            return Some(false);
+        };
+        // The walk has run some of them, so they end soon if they are all known.
+        let part = like.map_or(0..=u32::MAX, |like| self.part(like));
+        (solutions.within(part).all(is_run)).then_some(false)
+    }
+
+    /// The part of [`Self::parts`] with this selector.
+    fn part(&self, selector: u32) -> RangeInclusive<u32> {
+        let halves = &self.found.halves;
+        let start = halves.range(..=selector).next_back().copied().unwrap_or(0);
+        let next = selector
+            .checked_add(1)
+            .and_then(|s| halves.range(s..).next());
+        start..=next.map_or(u32::MAX, |next| next - 1)
     }
 
     /// Follow `call`, taking every branch that its first four bytes do not decide both ways.
@@ -2301,10 +2437,17 @@ impl Walker<'_> {
                             self.found.accepts_unmatched_calls |= selector == 0;
                             continue;
                         }
-                        history = history.assuming(c.predicate.clone(), holds);
                         if hash.is_empty() && *op == 0x14 && holds {
                             proven = Some((*constant, *from_code));
+                        } else if holds {
+                            let only = only_selector(
+                                &c.predicate,
+                                &history.facts,
+                                &mut self.checked_steps,
+                            );
+                            proven = only.map(|only| (Word::new(only.into()), false));
                         }
+                        history = history.assuming(c.predicate.clone(), holds);
                     }
                 }
             }
@@ -2389,6 +2532,15 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
                 return fork;
             }
             m.push(binary(op, a, b));
+        }
+        // Without a sign bit, a comparison is the same with and without a sign.
+        0x12 | 0x13 => {
+            let (a, b) = (m.pop(), m.pop());
+            m.push(if a.is_positive() && b.is_positive() {
+                binary(op - 2, a, b)
+            } else {
+                Value::Unknown
+            });
         }
         0x15 => {
             let value = m.pop();
