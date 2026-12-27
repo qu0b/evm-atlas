@@ -2,8 +2,8 @@ use crate::util::{print, printable};
 use anyhow::{Result, bail};
 use evm_store::AtlasStore;
 use evm_store::dataset::{
-    ExportIndexedOptions, PromoteOptions, export_indexed_segment, export_sourcify_refs_segment,
-    promote_staging, verify_segment_file,
+    ExportIndexedOptions, PromoteOptions, RejectedBundle, export_indexed_segment,
+    export_sourcify_refs_segment, promote_staging, verify_segment_file,
 };
 use evm_store::progress::{SegmentKind, render_progress_summary};
 use evm_store::verify::Compilers;
@@ -215,12 +215,14 @@ pub fn run(args: Args) -> Result<()> {
                 ),
             };
             // Contributors choose the names of their files, so they must not start a line of their own.
+            let in_one_line = |file: &RejectedBundle| {
+                printable(&format!("{}: {}", file.path, file.reason)).replace('\n', " ")
+            };
             let rejected = summary.rejected_details.first().map(|first| {
-                let first = printable(&format!("{}: {}", first.path, first.reason));
                 format!(
                     "  not accepted: {}, all are listed with --json, the first is {}\n",
                     summary.rejected_details.len(),
-                    first.replace('\n', " ")
+                    in_one_line(first)
                 )
             });
             let rejected = rejected.unwrap_or_default();
@@ -248,10 +250,9 @@ pub fn run(args: Args) -> Result<()> {
             // not take these for rejected.
             if let Some(first) = summary.not_checked_details.first() {
                 bail!(
-                    "{} staged files or directories were neither accepted nor rejected; run this again when the cause is gone. The first is {}: {}",
+                    "{} staged files or directories were neither accepted nor rejected; run this again when the cause is gone. The first is {}",
                     summary.not_checked_details.len(),
-                    first.path,
-                    first.reason
+                    in_one_line(first)
                 );
             }
             Ok(())

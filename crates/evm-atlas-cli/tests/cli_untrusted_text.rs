@@ -120,3 +120,33 @@ fn promote_says_why_without_letting_a_file_name_speak() {
     );
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_name_does_not_start_a_line_of_the_error_either() {
+    let dir =
+        std::env::temp_dir().join(format!("evm-atlas-untrusted-error-{}", std::process::id()));
+    fs::create_dir_all(dir.join("staging/bundles")).unwrap();
+    // Without a compiler and a catalog, nobody can check this one.
+    let bundle = json!({
+        "schema_version": 1, "codehash": "00", "submitter": "a", "license": "MIT",
+        "language": "solidity", "compiler": "solc", "compiler_version": "0.8.28", "sources": {},
+    });
+    let name = format!("a{HOSTILE}\nAll files were checked.\n.json");
+    fs::write(dir.join("staging/bundles").join(name), bundle.to_string()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+        .args(["dataset", "promote"])
+        .arg("--staging")
+        .arg(dir.join("staging"))
+        .arg("--segments")
+        .arg(dir.join("segments"))
+        .arg("--index")
+        .arg(dir.join("index"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("All files were checked."), "{error:?}");
+    let error = error.strip_suffix('\n').unwrap();
+    assert!(!error.contains(char::is_control), "{error:?}");
+    fs::remove_dir_all(&dir).unwrap();
+}
