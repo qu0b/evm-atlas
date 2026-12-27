@@ -8,7 +8,7 @@ use evm_store::verify::{
 };
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn cli_bin() -> &'static str {
@@ -773,6 +773,139 @@ fn staged_links_and_pipes_do_not_stop_a_promotion() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Nobody can tell whether the contributor or the promoter's own machine is the reason, and what
+/// was not read can be good.
+#[cfg(unix)]
+#[test]
+fn staged_files_that_cannot_be_read_stay_staged() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("unreadable");
+    let staging = root.join("staging");
+    let row = |i: u8| {
+        serde_json::json!({
+            "chain_id": 1, "address": hex::encode([i; 20]), "codehash": hex::encode([i; 32]),
+            "block_number": 1, "bytecode_ref": {"kind": "rpc", "block_number": 1, "tx_hash": null},
+        })
+        .to_string()
+    };
+    let unreadable = ["alice", "bob/indexed", "bundles/b.json", "indexed/b.ndjson"];
+    // At the top of a volume, and only root can read it.
+    fs::create_dir_all(&staging).unwrap();
+    fs::create_dir(staging.join("lost+found")).unwrap();
+    let set_lost_and_found = |mode: u32| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(staging.join("lost+found"), mode).unwrap();
+    };
+    set_lost_and_found(0o000);
+    for (path, content) in [
+        ("alice/indexed/a.ndjson", row(1)),
+        ("bob/indexed/a.ndjson", row(2)),
+        ("bundles/b.json", "{}".to_string()),
+        ("indexed/a.ndjson", row(3)),
+        ("indexed/b.ndjson", row(4)),
+    ] {
+        let path = staging.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    let set_mode = |files: u32, directories: u32| {
+        for path in unreadable.map(|path| staging.join(path)) {
+            let mode = if path.is_dir() { directories } else { files };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    let promote = |more: &[&str]| {
+        Command::new(cli_bin())
+            .args(["dataset", "promote", "--staging"])
+            .arg(&staging)
+            .arg("--segments")
+            .arg(root.join("segments"))
+            .arg("--index")
+            .arg(root.join("index"))
+            .args(more)
+            .output()
+            .unwrap()
+    };
+    let summary = |out: &std::process::Output| -> PromotionSummary {
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    set_mode(0o000, 0o000);
+    // Permissions do not stop root.
+    if fs::read(staging.join("indexed/b.ndjson")).is_err() {
+        let out = promote(&["--json"]);
+        assert_eq!(out.status.code(), Some(1));
+        let first = summary(&out);
+        assert_eq!(first.rejected_details, []);
+        let mut not_checked = Vec::new();
+        for file in &first.not_checked_details {
+            let path = Path::new(&file.path).strip_prefix(&staging).unwrap();
+            not_checked.push(path.to_str().unwrap());
+            assert!(file.reason.contains("os error 13"), "{file:?}");
+        }
+        not_checked.sort_unstable();
+        assert_eq!(not_checked, unreadable);
+        assert_eq!((first.segments_promoted, first.segments_rejected), (1, 0));
+        assert_eq!(
+            (first.segments_not_checked, first.bundles_not_checked),
+            (2, 1)
+        );
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            message.contains("4 staged files or directories"),
+            "{message}"
+        );
+        let text = String::from_utf8(promote(&[]).stdout).unwrap();
+        assert!(
+            text.contains("segments: promoted=1 rejected=0 not_checked=2"),
+            "{text}"
+        );
+    }
+
+    set_mode(0o644, 0o755);
+    let out = promote(&["--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let second = summary(&out);
+    assert_eq!(second.segments_promoted, 4);
+    assert_eq!(second.progress.totals.total_addresses, 4);
+    // Only what a file says can refuse it.
+    let [rejected] = &second.rejected_details[..] else {
+        panic!("{second:?}");
+    };
+    assert!(rejected.reason.contains("invalid SubmissionBundle JSON"));
+    set_lost_and_found(0o755);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Directories can be nested as deep as a path may be long, about 2,000 levels.
+#[cfg(unix)]
+#[test]
+fn deep_staging_directories_do_not_need_an_open_file_each() {
+    let root = temp_dir("deep");
+    let mut dir = root.join("staging/indexed");
+    dir.extend(["d"; 200]);
+    fs::create_dir_all(&dir).unwrap();
+    let row = serde_json::json!({
+        "chain_id": 1, "address": "11".repeat(20), "codehash": "22".repeat(32), "block_number": 1,
+        "bytecode_ref": {"kind": "rpc", "block_number": 1, "tx_hash": null},
+    });
+    fs::write(dir.join("a.ndjson"), row.to_string()).unwrap();
+    let out = Command::new("sh")
+        .args(["-c", r#"ulimit -n 64 && exec "$@""#, "sh", cli_bin()])
+        .args(["dataset", "promote", "--json", "--staging"])
+        .arg(root.join("staging"))
+        .arg("--segments")
+        .arg(root.join("segments"))
+        .arg("--index")
+        .arg(root.join("index"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let summary: PromotionSummary = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary.segments_promoted, 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn promote_confirms_references_only_with_a_database() {
     let root = temp_dir("confirm_refs");
@@ -969,7 +1102,7 @@ fn promote_fails_after_its_work_if_the_machine_could_not_check_a_bundle() {
     assert!(root.join("index/progress.json").is_file());
     let message = String::from_utf8(out.stderr).unwrap();
     for part in [
-        "1 of 1 bundles were neither accepted nor rejected",
+        "1 staged files or directories were neither accepted nor rejected",
         "a.json",
         "os error 2",
     ] {

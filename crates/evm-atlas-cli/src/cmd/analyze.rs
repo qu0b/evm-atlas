@@ -1,6 +1,6 @@
 use crate::api::v1::{self, ErrorCode, ExitCode, Record, Stream};
 use crate::cmd::Format;
-use crate::util::{load_bytecode_arg, print};
+use crate::util::{load_bytecode_arg, print, print_err};
 use anyhow::Result;
 use evm_re::emit::emit_solidity_skeleton;
 use evm_re::selector::Mutability;
@@ -33,11 +33,11 @@ pub enum Include {
 pub fn run(args: Args) -> Result<ExitCode> {
     if args.format == Format::Human {
         let Some(bytecode) = args.bytecode.filter(|_| args.input.is_none()) else {
-            eprintln!("error: --input requires --format ndjson");
+            print_err(format_args!("error: --input requires --format ndjson"));
             return Ok(ExitCode::Usage);
         };
         if !args.include.is_empty() {
-            eprintln!("error: --include requires --format ndjson");
+            print_err(format_args!("error: --include requires --format ndjson"));
             return Ok(ExitCode::Usage);
         }
         let bytes = load_bytecode_arg(&bytecode)?;
@@ -101,7 +101,7 @@ fn fail(
     error_code: ErrorCode,
     message: String,
 ) -> Result<ExitCode> {
-    eprintln!("error: {message}");
+    print_err(format_args!("error: {message}"));
     stream.fail(code, error_code, message)?;
     Ok(stream.finish()?)
 }

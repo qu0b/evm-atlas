@@ -74,7 +74,7 @@ fn run(cli: Cli) -> ExitCode {
             v1::CONTRACT,
             v1::CONTRACT_VERSION
         );
-        eprintln!("error: {message}");
+        util::print_err(format_args!("error: {message}"));
         return refuse(
             ExitCode::Refused,
             ErrorCode::UnsupportedContractVersion,
@@ -98,7 +98,10 @@ fn run(cli: Cli) -> ExitCode {
     };
     result.unwrap_or_else(|err| {
         // Errors quote files from others, for example a source line in a compiler message.
-        eprintln!("Error: {}", util::printable(&format!("{err:?}")));
+        util::print_err(format_args!(
+            "Error: {}",
+            util::printable(&format!("{err:?}"))
+        ));
         ExitCode::Fatal
     })
 }

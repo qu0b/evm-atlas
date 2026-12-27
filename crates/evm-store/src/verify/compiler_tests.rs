@@ -124,6 +124,25 @@ fn a_release_is_recognized_in_every_spelling() {
 }
 
 #[test]
+fn the_language_and_version_tell_which_compiler_it_is() {
+    for (language, version, name) in [
+        ("solidity", "0.8.28", "solc"),
+        ("Solidity", "0.8.28+commit.7893614a", "solc"),
+        ("solidity", "0.8.39+commit.a849fe3d.solar.0.3.1", "solar"),
+        ("Vyper", "0.3.10+commit.91361694", "vyper"),
+        // Nothing runs for it, so nothing is known.
+        ("fe", "26.1.0", "said"),
+    ] {
+        let submission: SubmissionBundle = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "codehash": "", "submitter": "a", "license": "MIT",
+            "language": language, "compiler": "said", "compiler_version": version, "sources": {},
+        }))
+        .unwrap();
+        assert_eq!(submission.compiler_name(), name, "{language} {version}");
+    }
+}
+
+#[test]
 fn a_contract_name_without_a_file_names_no_file() {
     for (contract_name, file, name) in [
         (None, None, None),

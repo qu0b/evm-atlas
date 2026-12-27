@@ -1,4 +1,4 @@
-use crate::util::{http_client, parse_block_num, printable, rpc_call};
+use crate::util::{http_client, parse_block_num, print_err, printable, rpc_call};
 use anyhow::{Context, Result, bail};
 use evm_re::proxy::ProxyInfo;
 use evm_re::{analyze_bytecode, decode_hex_bytecode};
@@ -176,7 +176,9 @@ impl Fetcher<'_> {
             Some(number) => Some(number),
             None => block_of_tag(self.client, self.rpc, block).unwrap_or_else(|err| {
                 let err = printable(&format!("{err:#}"));
-                eprintln!("warning: failed to look up block {block:?}: {err}");
+                print_err(format_args!(
+                    "warning: failed to look up block {block:?}: {err}"
+                ));
                 None
             }),
         };
@@ -239,7 +241,10 @@ impl Fetcher<'_> {
         .to_string();
         let bytes = decode_hex_bytecode(&code_hex)?;
         if bytes.is_empty() {
-            eprintln!("{addr}: EOA or empty code at {}", self.block_tag);
+            print_err(format_args!(
+                "{addr}: EOA or empty code at {}",
+                self.block_tag
+            ));
             return Ok(None);
         }
 
@@ -257,19 +262,19 @@ impl Fetcher<'_> {
             proxy_impl.as_deref(),
         )?;
         if self.block_num.is_none() {
-            eprintln!(
+            print_err(format_args!(
                 "warning: {addr}: stored without a block number, so it replaces any other code, \
                  even newer code"
-            );
+            ));
         }
         if let Some((kept, Some(block))) = self.store.code_at(addr)?
             && kept != analysis.codehash
         {
-            eprintln!(
+            print_err(format_args!(
                 "{addr}: the catalog keeps the code of block {block}, which is newer; \
                  use --codehash {} for the code fetched now",
                 analysis.codehash
-            );
+            ));
         }
 
         if self.json {
