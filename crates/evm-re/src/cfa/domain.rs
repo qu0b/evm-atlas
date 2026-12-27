@@ -4,7 +4,11 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
-pub(super) const MAX_CALL_STRING: usize = 8;
+/// solc's nested ABI encoders alone put nine return addresses on the stack.
+pub(super) const MAX_CALL_STRING: usize = 12;
+const MAX_COARSE_CALL_STRING: usize = 8;
+/// A loop that pushes a word per turn enters its blocks in a new context every time.
+const MAX_FINE_CONTEXTS_PER_BLOCK: usize = 128;
 const MAX_KEY_LITERALS: usize = 2;
 pub(super) const MAX_MEM_RETS: usize = 4;
 /// Known memory words tracked per state (4 KiB). Copy and join cost on diverging states is linear in
@@ -46,6 +50,9 @@ pub(super) struct Number(u128);
 pub(super) struct Range {
     low: Number,
     high: Number,
+    /// Whether nothing else was known about the number, so that it is an index from zero. The variable
+    /// of a loop may start anywhere in the range.
+    is_index: bool,
 }
 
 /// The variable a hashed storage address belongs to, however deeply nested the access is.
@@ -138,7 +145,7 @@ impl StorageAccess {
                 (r.root, is_mapping)
             }
             // An element of an array in place, which starts at the lowest possible address.
-            AbsVal::Range(r) => (word_from(r.low.0), false),
+            AbsVal::Range(r) if r.is_index => (word_from(r.low.0), false),
             _ => (address.as_word32()?, false),
         };
         Some(Self {
@@ -176,8 +183,8 @@ impl AbsVal {
         self.as_u64().and_then(|v| usize::try_from(v).ok())
     }
 
-    /// Least upper bound: the most precise value covering both operands.
-    fn join(self, other: Self) -> Self {
+    /// The most precise value covering both operands, among numbers only if they may form a `range`.
+    fn join(self, other: Self, range: bool) -> Self {
         if self == other {
             return self;
         }
@@ -192,11 +199,25 @@ impl AbsVal {
             let shows_order = false;
             return AbsVal::Region(Region { shows_order, ..a });
         }
-        let is_varying = |v: Self| v == AbsVal::Varying || v.as_word32().is_some();
-        if is_varying(self) || is_varying(other) {
+        if range && let (Some(a), Some(b)) = (self.range(), other.range()) {
+            let is_index = |v: Self| matches!(v, AbsVal::Range(r) if r.is_index);
+            let is_index = is_index(self) && is_index(other);
+            return AbsVal::between(a.0.min(b.0), a.1.max(b.1), is_index);
+        }
+        let was_constant = |v: Self| v.is_varying() || v.as_word32().is_some();
+        if was_constant(self) || was_constant(other) {
             AbsVal::Varying
         } else {
             AbsVal::Top
+        }
+    }
+
+    /// Whether this is a number that was a constant on some path, or computed from one.
+    pub(super) fn is_varying(&self) -> bool {
+        match self {
+            AbsVal::Varying => true,
+            AbsVal::Range(r) => !r.is_index,
+            _ => false,
         }
     }
 
@@ -222,20 +243,24 @@ impl AbsVal {
         self.as_word32().is_some() && self.range().is_some()
     }
 
-    fn between(low: u128, high: u128) -> Self {
+    fn between(low: u128, high: u128, is_index: bool) -> Self {
         let (low, high) = (Number(low), Number(high));
-        AbsVal::Range(Range { low, high })
+        AbsVal::Range(Range {
+            low,
+            high,
+            is_index,
+        })
     }
 
     /// The same number when it is known not to exceed `limit`.
     pub(super) fn at_most(self, limit: u128) -> Self {
         let (low, high) = match self {
-            AbsVal::Top => (0, limit),
+            AbsVal::Top | AbsVal::Varying => (0, limit),
             AbsVal::Range(r) => (r.low.0, limit.min(r.high.0)),
             _ => return self,
         };
         if low <= high {
-            AbsVal::between(low, high)
+            AbsVal::between(low, high, !self.is_varying())
         } else {
             // This branch is never taken.
             self
@@ -245,6 +270,7 @@ impl AbsVal {
     /// Arithmetic on numbers of which at least one is only known to be in a range. `a` is the top of
     /// the stack. Every operation here is monotonic, so the bounds of the operands give the result's.
     pub(super) fn fold_range(op: u8, a: Self, b: Self) -> Option<Self> {
+        let is_index = !a.is_varying() && !b.is_varying();
         let (a, b) = (a.range()?, b.range()?);
         let power = |n: u128| 1u128.checked_shl(u32::try_from(n).ok()?);
         let (low, high) = match op {
@@ -256,7 +282,7 @@ impl AbsVal {
             0x1c => (b.0 / power(a.1)?, b.1 / power(a.0)?),
             _ => return None,
         };
-        Some(AbsVal::between(low, high))
+        Some(AbsVal::between(low, high, is_index))
     }
 
     /// Sum of an index, or the offset of a member, and a slot that is a hash.
@@ -267,7 +293,7 @@ impl AbsVal {
             AbsVal::Region(r) if r.layout == Layout::InPlace => Some(r.root),
             _ => v
                 .as_word32()
-                .filter(|w| is_hash(w) && matches!(other, AbsVal::Range(_))),
+                .filter(|w| is_hash(w) && matches!(other, AbsVal::Range(r) if r.is_index)),
         };
         let (base, offset) = match base(a, b) {
             Some(slot) => (slot, b),
@@ -288,7 +314,7 @@ impl AbsVal {
     /// alone, with no slot added to it, may be any number that is hashed next to another one.
     fn element_base(self) -> Self {
         match self {
-            AbsVal::Range(r) if r.low.0 > 0 => AbsVal::Const(word_from(r.low.0)),
+            AbsVal::Range(r) if r.is_index && r.low.0 > 0 => AbsVal::Const(word_from(r.low.0)),
             AbsVal::Region(r) if r.layout == Layout::InPlace => AbsVal::Const(r.root),
             _ => self,
         }
@@ -310,6 +336,16 @@ impl AbsVal {
     }
 }
 
+/// How much of the stack tells the contexts of a block apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Precision {
+    /// Up to `MAX_CALL_STRING` return PCs, their depths, and the depth of the stack.
+    Fine,
+    /// Up to `MAX_COARSE_CALL_STRING` return PCs. Recursive functions combine a few return PCs and
+    /// depths to more fine contexts with every level, and would use up the whole budget.
+    Coarse,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct CfaContextKey {
     pub(super) block_pc: usize,
@@ -317,8 +353,14 @@ pub(super) struct CfaContextKey {
     /// Kept in the key so guarded and unguarded paths to the same block are never merged
     /// (which would otherwise let a guarded path mask an unguarded one and misclassify a block).
     pub(super) callvalue_guarded: bool,
-    /// Active return-PC `JUMPDEST` constants currently on the operand stack (top-most first).
-    pub(super) call_string: Vec<usize>,
+    /// Active return-PC `JUMPDEST` constants currently on the operand stack `(depth, target_pc)`
+    /// (top-most first), and then the depth of the stack with target 0. The depth is in the upper half
+    /// of each number, because these keys are hashed for every state, and all ones if it is `Coarse`.
+    ///
+    /// Joined stacks are aligned at the top, so what is below is lost unless it is equally deep in
+    /// both. Vyper 0.2 saves the variables of a caller, one of which is its return PC, in a loop that
+    /// pushes one word per turn.
+    pub(super) call_string: Vec<u64>,
     /// Active return-PC `JUMPDEST` constants stored in Vyper static memory slots `(slot, target_pc)`.
     pub(super) mem_rets: Vec<(u64, usize)>,
     /// Distinguished literals on the operand stack (top-most first).
@@ -387,9 +429,10 @@ impl AbsState {
         }
     }
 
-    /// Widen `self` to cover `other` as well; returns whether anything was lost.
-    pub(super) fn join_from(&mut self, other: &Self) -> bool {
-        let mut changed = join_stack(&mut self.stack, &other.stack);
+    /// Widen `self` to cover `other` as well; returns whether anything was lost. Different numbers
+    /// become a range, or unknown without `ranges`.
+    pub(super) fn join_from(&mut self, other: &Self, ranges: bool) -> bool {
+        let mut changed = join_stack(&mut self.stack, &other.stack, ranges);
         if self.last_store.is_some() && self.last_store != other.last_store {
             self.last_store = None;
             changed = true;
@@ -400,7 +443,7 @@ impl AbsState {
         let mut theirs = other.const_mem.0.iter().peekable();
         let mut joined_word = |slot: u64, mine: AbsVal| {
             while theirs.next_if(|e| e.0 < slot).is_some() {}
-            let word = theirs.next_if(|e| e.0 == slot)?.1.join(mine);
+            let word = theirs.next_if(|e| e.0 == slot)?.1.join(mine, ranges);
             (!word.is_unknown()).then_some((slot, word))
         };
         let joined: Vec<_> = self
@@ -426,14 +469,16 @@ impl AbsState {
             return;
         }
         self.last_store = None;
-        let (start, end) = match offset.as_word32() {
-            None => (0, u64::MAX),
-            Some(_) => {
-                // A constant offset beyond `u64` cannot alias a tracked slot.
-                let Some(off) = offset.as_u64() else { return };
-                let end = len.as_u64().map_or(u64::MAX, |l| off.saturating_add(l));
-                (off.saturating_sub(31), end)
+        let (start, end) = match offset.range() {
+            Some((low, high)) => {
+                // An offset beyond `u64` cannot alias a tracked slot.
+                let Ok(low) = u64::try_from(low) else { return };
+                let high = u64::try_from(high).unwrap_or(u64::MAX);
+                let end = len.as_u64().map_or(u64::MAX, |l| high.saturating_add(l));
+                (low.saturating_sub(31), end)
             }
+            None if offset.as_word32().is_some() => return,
+            None => (0, u64::MAX),
         };
         self.const_mem.remove_range(start, end);
         self.mem_returns.remove_range(start, end);
@@ -532,12 +577,12 @@ impl AbsState {
 
 /// Widen `stack` to cover `other` as well; returns whether anything was lost. Stacks align at the
 /// top, and a dropped bottom item reads back as `Top` through stack underflow.
-fn join_stack(stack: &mut Vec<AbsVal>, other: &[AbsVal]) -> bool {
+fn join_stack(stack: &mut Vec<AbsVal>, other: &[AbsVal], ranges: bool) -> bool {
     let extra = stack.len().saturating_sub(other.len());
     stack.drain(..extra);
     let mut changed = extra > 0;
     for (mine, theirs) in stack.iter_mut().rev().zip(other.iter().rev()) {
-        let joined = mine.join(*theirs);
+        let joined = mine.join(*theirs, ranges);
         changed |= joined != *mine && !mine.is_unknown();
         *mine = joined;
     }
@@ -561,6 +606,10 @@ pub(super) struct Frontier<'a> {
     precise: VecDeque<(usize, AbsState)>,
     widened: BTreeSet<CfaContextKey>,
     seen: HashMap<CfaContextKey, Seen>,
+    /// States that may still be explored before new contexts become `Coarse`.
+    fine_budget: usize,
+    /// Number of `Fine` contexts by block PC.
+    fine_contexts: HashMap<usize, usize>,
 }
 
 /// What holds whenever a block is entered.
@@ -584,7 +633,10 @@ struct Seen {
 }
 
 impl<'a> Frontier<'a> {
+    /// For an exploration of up to `max_states`. Fine contexts get a third of them, so that a contract
+    /// that has many still gets most of its code explored.
     pub(super) fn new(
+        max_states: usize,
         precise_visits: usize,
         valid_jumpdests: &'a BTreeSet<usize>,
         literals: BTreeSet<Word>,
@@ -596,13 +648,38 @@ impl<'a> Frontier<'a> {
             precise: VecDeque::new(),
             widened: BTreeSet::new(),
             seen: HashMap::new(),
+            fine_budget: max_states / 3,
+            fine_contexts: HashMap::new(),
         }
     }
 
-    pub(super) fn push(&mut self, block_pc: usize, state: AbsState) {
-        let key = build_context_key(block_pc, &state, self.valid_jumpdests, &self.literals);
+    /// The context of `state`. Fine ones that exist keep their states, so every state is covered by the
+    /// join of its own context.
+    fn context(&self, block_pc: usize, state: &AbsState) -> (CfaContextKey, Precision) {
+        let (jumpdests, literals) = (self.valid_jumpdests, &self.literals);
+        let key = |precision| {
+            let key = build_context_key(block_pc, state, jumpdests, literals, precision);
+            (key, precision)
+        };
+        let fine = key(Precision::Fine);
+        let count = self.fine_contexts.get(&block_pc);
+        let is_open =
+            self.fine_budget > 0 && count.is_none_or(|&n| n < MAX_FINE_CONTEXTS_PER_BLOCK);
+        if is_open || self.seen.contains_key(&fine.0) {
+            fine
+        } else {
+            key(Precision::Coarse)
+        }
+    }
+
+    /// Enter `block_pc` from the block at `from`.
+    pub(super) fn push(&mut self, from: usize, block_pc: usize, state: AbsState) {
+        let (key, precision) = self.context(block_pc, &state);
         if let Some(seen) = self.seen.get_mut(&key) {
-            seen.explored &= !seen.joined.join_from(&state);
+            // A loop could extend a range on every turn. Each one has a jump that does not go forward,
+            // so it is enough to give up there.
+            let ranges = block_pc > from || seen.visits < self.precise_visits;
+            seen.explored &= !seen.joined.join_from(&state, ranges);
             if seen.explored {
                 return;
             }
@@ -618,11 +695,15 @@ impl<'a> Frontier<'a> {
                 explored: true,
             };
             self.seen.insert(key, first);
+            if precision == Precision::Fine {
+                *self.fine_contexts.entry(block_pc).or_default() += 1;
+            }
         }
         self.precise.push_back((block_pc, state));
     }
 
     pub(super) fn pop(&mut self) -> Option<(usize, AbsState)> {
+        self.fine_budget = self.fine_budget.saturating_sub(1);
         if let Some(next) = self.precise.pop_front() {
             return Some(next);
         }
@@ -641,7 +722,7 @@ impl<'a> Frontier<'a> {
                     slot.insert(seen.joined);
                 }
                 Entry::Occupied(mut slot) => {
-                    slot.get_mut().join_from(&seen.joined);
+                    slot.get_mut().join_from(&seen.joined, false);
                 }
             }
         }
@@ -695,19 +776,29 @@ fn build_context_key(
     state: &AbsState,
     valid_jumpdests: &BTreeSet<usize>,
     literals: &BTreeSet<Word>,
+    precision: Precision,
 ) -> CfaContextKey {
-    let mut call_string = Vec::with_capacity(MAX_CALL_STRING);
+    let limit = match precision {
+        Precision::Fine => MAX_CALL_STRING,
+        Precision::Coarse => MAX_COARSE_CALL_STRING,
+    };
+    let entry = |depth: usize, pc: usize| {
+        let depth = match precision {
+            Precision::Fine => depth as u64,
+            Precision::Coarse => u64::from(u32::MAX),
+        };
+        (depth << 32) | pc as u64
+    };
     // Collect top-most valid JUMPDEST constants on stack (skipping tiny 0x00/0x20/0x40/0x60/0x80
-    // constants that are overwhelmingly memory offsets rather than return continuations).
-    for val in state.stack.iter().rev() {
-        if let Some(pc) = mem_return_pc(val, valid_jumpdests) {
-            // Repeats count: nested calls of one helper must not share a context. The length limit
-            // bounds recursion.
-            call_string.push(pc);
-            if call_string.len() >= MAX_CALL_STRING {
-                break;
-            }
-        }
+    // constants that are overwhelmingly memory offsets rather than return continuations). Repeats
+    // count: nested calls of one helper must not share a context. The limit bounds recursion.
+    let values = state.stack.iter().rev().enumerate();
+    let returns =
+        values.filter_map(|(depth, v)| Some(entry(depth, mem_return_pc(v, valid_jumpdests)?)));
+    let mut call_string = Vec::with_capacity(limit);
+    call_string.extend(returns.take(limit));
+    if precision == Precision::Fine && call_string.len() < limit {
+        call_string.push(entry(state.stack.len(), 0));
     }
 
     let mut mem_rets = Vec::with_capacity(MAX_MEM_RETS);

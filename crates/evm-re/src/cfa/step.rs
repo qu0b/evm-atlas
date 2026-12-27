@@ -174,8 +174,13 @@ pub(super) fn step_insn(
                     (Some(x), Some(y)) => {
                         fold_binary(b, &x, &y).map_or(AbsVal::Top, AbsVal::DeployConst)
                     }
-                    _ if [a, c].contains(&AbsVal::Varying) => AbsVal::Varying,
-                    _ => AbsVal::fold_range(b, a, c).unwrap_or(AbsVal::Top),
+                    _ => {
+                        AbsVal::fold_range(b, a, c).unwrap_or(if a.is_varying() || c.is_varying() {
+                            AbsVal::Varying
+                        } else {
+                            AbsVal::Top
+                        })
+                    }
                 },
             });
         }

@@ -1,13 +1,15 @@
-//! What a `JUMPI` proves about a number it compared with a bound.
+//! What a `JUMPI` proves about the values it tested.
 //!
 //! Compilers check an array index right before they use it (`x; PUSH N; DUP2; LT; PUSH ok; JUMPI`).
 //! The check consumes a copy, so what it proves has to be carried over to the other copies.
+//! Legacy solc also tests the result of a `try` twice, with the copies one `DUP1` apart.
 
 use super::domain::{AbsState, AbsVal};
 use crate::disasm::Instruction;
 
 const LT: u8 = 0x10;
 const GT: u8 = 0x11;
+const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
 const SLOAD: u8 = 0x54;
 const JUMPI: u8 = 0x57;
@@ -49,12 +51,13 @@ impl Names {
     }
 }
 
-/// Narrow every copy of a number that `block`, which ends with a `JUMPI`, found to be below a bound.
-/// `state` is the one after the jump, which was `taken` or not, and `compared` the last comparison.
+/// Narrow every copy of a value that `block`, which ends with a `JUMPI`, tested against zero or found to
+/// be below a bound. `state` is the one after the jump, which was `taken` or not, and `compared` the last
+/// comparison.
 pub(super) fn assume(
     state: &mut AbsState,
     block: &[Instruction],
-    compared: &Comparison,
+    compared: Option<&Comparison>,
     taken: bool,
 ) {
     let mut names = Names {
@@ -95,11 +98,22 @@ pub(super) fn assume(
 
     let opcode = |name: usize| block.get(name).map(|insn| insn.opcode.byte);
     let mut holds = taken;
-    while opcode(condition) == Some(ISZERO) {
+    loop {
+        // What is not zero is only known if it is a flag.
+        let is_flag = matches!(opcode(condition), Some(LT..=EQ | ISZERO));
+        if !holds || is_flag {
+            let copies = names.stack.iter().rev().zip(state.stack.iter_mut().rev());
+            for (_, value) in copies.filter(|(name, v)| **name == condition && v.is_unknown()) {
+                *value = AbsVal::from_u64(u64::from(holds));
+            }
+        }
+        if opcode(condition) != Some(ISZERO) {
+            break;
+        }
         condition = operands[condition][0];
         holds = !holds;
     }
-    let Some(op @ (LT | GT)) = opcode(condition) else {
+    let (Some(op @ (LT | GT)), Some(compared)) = (opcode(condition), compared) else {
         return;
     };
     if block[condition].pc != compared.pc {

@@ -79,17 +79,23 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng) -> usize {
                 // Functions are also analyzed on their own, where nothing is known about the caller.
                 0 => state = AbsState::new(),
                 1 | 2 if !earlier.is_empty() => {
-                    state.join_from(&earlier[rng.below(earlier.len())]);
+                    let earlier = &earlier[rng.below(earlier.len())];
+                    state.join_from(earlier, rng.below(2) == 0);
                 }
                 _ => earlier.push(state.clone()),
             }
         }
         step_insn(&mut state, insn, &program, &mut exit, None);
         if insn.opcode.byte == 0x57
-            && let (Some(compared), Some(condition)) = (&exit.compared, machine.peek(1))
+            && let Some(condition) = machine.peek(1)
         {
             let block = &insns[block_start..=at];
-            assume(&mut state, block, compared, !condition.is_zero());
+            assume(
+                &mut state,
+                block,
+                exit.compared.as_ref(),
+                !condition.is_zero(),
+            );
         }
         if machine.step().is_some() {
             break;
