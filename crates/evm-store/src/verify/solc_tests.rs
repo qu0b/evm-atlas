@@ -3,11 +3,10 @@
 
 use super::*;
 use crate::verify::{
-    Compilers, VerificationTier, keccak256_hex, verify_recompiled, verify_submission_with_compiler,
+    HostFault, NotChecked, VerificationTier, check_declared_ranges, verify_recompiled,
 };
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
 
 const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/solc/legacy-0.4.26.json"),
@@ -17,6 +16,9 @@ const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/solc/viair-0.8.28.json"),
 ];
 const FILE: &str = "src/Vault.sol";
+
+/// What the report leaves open if the code matches, and no digest confirms the text of the sources.
+const OTHER_TEXT: [NotChecked; 2] = [NotChecked::Constructor, NotChecked::NamesAndComments];
 
 /// `Vault` has a constant that looks like metadata and contains the address of its owner.
 const CONSTANT: &str = include_str!("../../tests/fixtures/solc/constant-0.8.28.json");
@@ -113,6 +115,8 @@ fn deployed_contracts_match_and_their_values_are_reported() {
             };
             assert_eq!(report.tier, Some(expected), "{version} {contract}");
             assert_eq!(report.immutable_values, values);
+            assert_eq!(report.source_digests, BTreeMap::new());
+            assert_eq!(report.not_checked, [NotChecked::Constructor]);
             assert_eq!(
                 report.recompiled_with.as_deref(),
                 Some(compiled.compiler_version.as_str())
@@ -127,7 +131,8 @@ fn every_byte_the_compiler_fixes_must_match() {
         let compiled = compiled(&fixture, "Vault");
         let (target, _) = deploy(&compiled);
         let digest = digest_at_end(&compiled).unwrap();
-        assert!(digest.start > parse_metadata(&target).unwrap().offset);
+        let metadata = parse_metadata(&target).unwrap().offset;
+        assert!(digest.start > metadata);
         let open = |i: usize| {
             digest.contains(&i)
                 || compiled
@@ -138,7 +143,8 @@ fn every_byte_the_compiler_fixes_must_match() {
         for i in (0..target.len()).filter(|i| !open(*i)) {
             let mut other = target.clone();
             other[i] ^= 1;
-            let tier = verify_recompiled(&other, &compiled).tier;
+            let report = verify_recompiled(&other, &compiled);
+            let tier = report.tier;
             assert!(
                 !matches!(
                     tier,
@@ -146,6 +152,70 @@ fn every_byte_the_compiler_fixes_must_match() {
                 ),
                 "byte {i}: {tier:?}"
             );
+            // The report only blames the compiler if the code itself is the same.
+            let says_code_matches = report.reason.contains("matches up to its metadata");
+            assert_eq!(says_code_matches, i >= metadata, "byte {i}");
+        }
+    }
+}
+
+/// Whether the text of the sources is the one that the contract was compiled from. The code is the same
+/// for any names and comments, so only its digest can tell.
+#[test]
+fn only_the_digest_confirms_names_and_comments() {
+    for fixture in fixtures() {
+        // `Vault` has immutables, so T1 is the best it can get, and `Child` has none.
+        for contract in ["Vault", "Child"] {
+            let compiled = compiled(&fixture, contract);
+            let (target, values) = deploy(&compiled);
+            let digest = digest_at_end(&compiled).unwrap();
+            let flipped = |i: usize| {
+                let mut code = target.clone();
+                code[i] ^= 1;
+                code
+            };
+            let same = verify_recompiled(&target, &compiled);
+            assert_eq!(same.not_checked, [NotChecked::Constructor], "{contract}");
+            assert!(!same.reason.contains("except for"), "{}", same.reason);
+
+            // Each byte of it counts.
+            for i in digest.clone() {
+                let other = verify_recompiled(&flipped(i), &compiled);
+                assert_eq!(other.tier, Some(VerificationTier::BytecodeExecMatch));
+                assert_eq!(other.not_checked, OTHER_TEXT, "{contract} {i}");
+                let except = "bytecode match except for the source digest in the metadata";
+                assert!(other.reason.starts_with(except), "{}", other.reason);
+            }
+
+            // The same code from a compiler that was told to write no digest, or no metadata at all.
+            let end = parse_metadata(&target).unwrap().offset;
+            let version = b"\xa1\x64solc\x43\x00\x08\x1c\x00\x0a";
+            for (metadata, without_digest) in [(&version[..], false), (&[][..], true)] {
+                let cut = |code: &[u8]| [&code[..end], metadata].concat();
+                let compiled = CompiledRuntime {
+                    runtime: cut(&compiled.runtime),
+                    without_digest,
+                    ..compiled.clone()
+                };
+                let report = verify_recompiled(&cut(&target), &compiled);
+                let best = if values.is_empty() {
+                    VerificationTier::BytecodeExact
+                } else {
+                    VerificationTier::BytecodeExecMatch
+                };
+                assert_eq!(report.tier, Some(best), "{contract}");
+                assert_eq!(report.not_checked, OTHER_TEXT, "{contract}");
+            }
+
+            // Anybody can copy a digest into other code.
+            let copied = verify_recompiled(&flipped(end - 1), &compiled);
+            assert_eq!(copied.tier, Some(VerificationTier::CandidateCompiled));
+            let unknown = [
+                NotChecked::Constructor,
+                NotChecked::Functions,
+                NotChecked::NamesAndComments,
+            ];
+            assert_eq!(copied.not_checked, unknown, "{contract}");
         }
     }
 }
@@ -179,13 +249,21 @@ fn a_factory_matches_despite_the_source_digest_of_its_child() {
         let changed = runtime(&fixture["other_comment_factory"]);
         let compiled = confirm(compiled, &changed);
         assert_eq!(compiled.embedded_digests.len(), 1);
+        let end = digest_at_end(&compiled).unwrap();
         // The changed source only told where the digest is. The target can have any.
         let third = invert(&changed, &compiled.embedded_digests);
         for target in [changed, third] {
             let report = verify_recompiled(&target, &compiled);
             assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+            assert_eq!(report.not_checked, OTHER_TEXT);
             assert!(report.masked_bytes > 0 && report.masked_bytes <= 34);
             assert!(report.reason.contains("embedded metadata digest bytes"));
+
+            // Code can read them, so nobody has to guess what they are.
+            let digests = [&compiled.embedded_digests[0], &end];
+            let values =
+                digests.map(|r| (r.start, format!("0x{}", hex::encode(&target[r.clone()]))));
+            assert_eq!(report.source_digests, BTreeMap::from(values));
 
             // Only the digest is free, not the rest of the child or of its metadata.
             let child = &find_all_metadata(&target)[0];
@@ -210,7 +288,7 @@ fn a_factory_matches_despite_the_source_digest_of_its_child() {
 fn a_constant_that_looks_like_metadata_must_match() {
     let fixture: Value = serde_json::from_str(CONSTANT).unwrap();
     let compiled = compiled(&fixture, "Vault");
-    let candidates = digest_candidates(&compiled);
+    let candidates = digest_candidates(&compiled, compiled.runtime.len());
     assert_eq!(candidates.len(), 2, "the child and the constant");
 
     let compiled = confirm(compiled, &runtime(&fixture["with_newline"]));
@@ -238,7 +316,7 @@ fn a_constant_that_looks_like_metadata_must_match() {
 fn a_digest_is_confirmed_by_most_of_its_bytes() {
     let fixture = fixtures().last().unwrap();
     let compiled = compiled(&fixture, "Factory");
-    let digest = digest_candidates(&compiled).remove(0);
+    let digest = digest_candidates(&compiled, compiled.runtime.len()).remove(0);
     let confirmed = |changed: Range<usize>| {
         let changed = invert(&compiled.runtime, &[changed]);
         confirm(compiled.clone(), &changed).embedded_digests
@@ -357,22 +435,83 @@ fn a_report_names_the_compiler_of_the_target_if_it_is_another() {
     let compiled = compiled(&fixture.unwrap(), "Child");
     let end = parse_metadata(&compiled.runtime).unwrap().offset;
     for (version, named) in [
-        (vec![0x43, 0, 8, 30], Some("(the target names solc 0.8.30)")),
+        (vec![0x43, 0, 8, 30], Some("solc 0.8.30")),
         // The same version with other settings, and text that is not a version number.
         (vec![0x43, 0, 8, 28], None),
         (text("0.8.30-\u{1b}[31m a terminal obeys this"), None),
+        (b"\x680.8\x1b[31m".to_vec(), None),
         (text("0.8.30000000000000000000000000"), None),
     ] {
         let tail = metadata(&[("bzzr1", &digest), ("solc", &version)]);
-        let report = verify_recompiled(&[&compiled.runtime[..end], &tail].concat(), &compiled);
-        assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
-        assert_eq!(
-            report
-                .reason
-                .split_once("settings ")
-                .map(|(_, named)| named),
-            named
-        );
+        let reason = |code: &[u8]| {
+            let report = verify_recompiled(&[code, &tail].concat(), &compiled);
+            assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+            report.reason
+        };
+        // Another version can also change the code, or only its length.
+        let mut changed = compiled.runtime[..end].to_vec();
+        changed[1] ^= 0x40;
+        let longer = [&compiled.runtime[..end], &[0x5b; 40]].concat();
+        for (code, same_code) in [
+            (&compiled.runtime[..end], true),
+            (&changed, false),
+            (&longer, false),
+        ] {
+            let reason = reason(code);
+            assert_eq!(reason.contains("matches up to its metadata"), same_code);
+            assert_eq!(
+                reason.split_once("the target names ").map(|(_, name)| name),
+                named,
+                "{reason}"
+            );
+        }
+    }
+
+    // A prerelease of solc writes its whole version, so this is the release.
+    let nightly = CompiledRuntime {
+        compiler_version: "0.8.30-nightly.2025.4.9+commit.0c3888ab".into(),
+        ..compiled.clone()
+    };
+    let tail = metadata(&[("ipfs", &digest), ("solc", &[0x43, 0, 8, 30])]);
+    let report = verify_recompiled(&[&compiled.runtime[..end], &tail].concat(), &nightly);
+    assert!(report.reason.ends_with("; the target names solc 0.8.30"));
+}
+
+#[test]
+fn other_code_with_the_same_metadata_may_lack_an_unused_file() {
+    for fixture in fixtures() {
+        let compiled = compiled(&fixture, "Child");
+        let hint = |target: &[u8], compiled: &CompiledRuntime| {
+            let report = verify_recompiled(target, compiled);
+            assert!(report.tier < Some(VerificationTier::BytecodeExecMatch));
+            report.reason.contains("a file that no other one imports")
+        };
+        let end = parse_metadata(&compiled.runtime).unwrap().offset;
+        let (code, tail) = compiled.runtime.split_at(end);
+        let longer = [code, &[0x5b; 801]].concat();
+        let mut changed = code.to_vec();
+        changed[0] ^= 1;
+        for other in [&longer, &changed, &code[..end - 1].to_vec()] {
+            assert!(hint(&[other, tail].concat(), &compiled));
+        }
+
+        // Each byte of the metadata says that the source, a setting, or the compiler is another one.
+        for i in 0..tail.len() {
+            let mut tail = tail.to_vec();
+            tail[i] ^= 1;
+            assert!(!hint(&[&longer, &tail[..]].concat(), &compiled), "byte {i}");
+        }
+        assert!(!hint(&longer, &compiled));
+        assert!(!hint(&[&longer, tail, &[0]].concat(), &compiled));
+
+        // Metadata without a digest is the same for all sources.
+        let mut plain = compiled.clone();
+        plain.runtime = [code, &metadata(&[("solc", &[0x43, 0, 8, 28])])].concat();
+        let target = [&longer, &plain.runtime[end..]].concat();
+        assert!(!hint(&target, &plain));
+        plain = compiled.clone();
+        plain.without_digest = true;
+        assert!(!hint(&[&longer, tail].concat(), &plain));
     }
 }
 
@@ -421,7 +560,7 @@ fn bundle_settings_reach_the_compiler_or_are_refused() {
     .unwrap();
     assert_eq!(input["settings"]["remappings"][0], "@lib/=lib/");
     assert!(input["settings"].get("compilationTarget").is_none());
-    let selected = input["settings"]["outputSelection"]["*"]["*"]
+    let selected = input["settings"]["outputSelection"]["*"]["Vault"]
         .as_array()
         .unwrap();
     assert!(!selected.contains(&json!("ir")));
@@ -439,9 +578,85 @@ fn bundle_settings_reach_the_compiler_or_are_refused() {
         assert!(err.to_string().contains(key), "{err}");
     }
 
-    let mut both = bundle(&fixture, "Vault");
-    both.optimizer_runs = Some(200);
-    assert!(build_solc_standard_json(&both).is_err());
+    let mut other = bundle(&fixture, "Vault");
+    other.language = "Yul".into();
+    let err = build_solc_standard_json(&other).unwrap_err().to_string();
+    assert!(err.contains("only supports language"), "{err}");
+    let mut empty = bundle(&fixture, "Vault");
+    empty.sources.clear();
+    let err = build_solc_standard_json(&empty).unwrap_err().to_string();
+    assert!(err.contains("empty `sources`"), "{err}");
+
+    let both = |change: &dyn Fn(&mut SubmissionBundle)| {
+        let mut b = bundle(&fixture, "Vault");
+        change(&mut b);
+        build_solc_standard_json(&b).unwrap_err().to_string()
+    };
+    for err in [
+        both(&|b| b.optimizer_runs = Some(200)),
+        both(&|b| b.evm_version = Some("paris".into())),
+        both(&|b| b.via_ir = true),
+    ] {
+        assert!(err.contains("set one or the other"), "{err}");
+    }
+
+    // A bundle without `compiler_settings` has a field for each of the usual ones.
+    let mut short = bundle(&fixture, "Vault");
+    short.compiler_settings = None;
+    let settings = |b: &SubmissionBundle| Value::Object(solc_settings(b).unwrap());
+    assert_eq!(settings(&short), json!({"optimizer": {"enabled": false}}));
+    short.via_ir = true;
+    short.optimizer_runs = Some(1);
+    short.evm_version = Some("paris".into());
+    let expected = json!({
+        "viaIR": true, "optimizer": {"enabled": true, "runs": 1}, "evmVersion": "paris",
+    });
+    assert_eq!(settings(&short), expected);
+}
+
+/// The others only cost time, and can fail where the submitted one compiles.
+#[test]
+fn only_the_submitted_contract_is_compiled() {
+    let fixture = fixtures().last().unwrap();
+    let selected = |version: &str, contract: Option<&str>| {
+        let mut b = bundle(&fixture, "");
+        b.compiler_version = version.into();
+        b.contract_name = contract.map(Into::into);
+        let input = build_solc_standard_json(&b).unwrap();
+        let files = input["settings"]["outputSelection"].as_object().unwrap();
+        // Any file, or a second contract of this name would not be noticed.
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["*"]);
+        let contracts: Vec<String> = files["*"].as_object().unwrap().keys().cloned().collect();
+        contracts.join(",")
+    };
+    for version in [
+        "0.8.4",
+        "v0.8.28+commit.7893614a",
+        "0.8.38+commit.a2b44354.solar.0.3.0-dev",
+        "0.10.0",
+        "1.0.0",
+    ] {
+        for contract in [
+            "Vault",
+            ":Vault",
+            "src/Vault.sol:Vault",
+            "https://a/b.sol:Vault",
+        ] {
+            assert_eq!(selected(version, Some(contract)), "Vault", "{version}");
+        }
+        assert_eq!(selected(version, None), "*");
+    }
+    // These print nothing if a name is asked for, or fail for some contracts.
+    for version in [
+        "0.4.11",
+        "0.5.8",
+        "0.5.9",
+        "0.7.1",
+        "0.8.3",
+        "0.8.4-nightly.2021.4.8+commit.1a2b3c4d",
+    ] {
+        assert_eq!(selected(version, Some("Vault")), "*", "{version}");
+    }
 }
 
 #[test]
@@ -491,10 +706,85 @@ fn source_paths_stay_in_the_bundle() {
         "src/../../A.sol",
         "C:\\A.sol",
         "A\0.sol",
+        "A\n.sol",
+        "A\u{1b}[2J.sol",
+        "A\u{9b}2J.sol",
     ] {
         let err = with(path).unwrap_err().to_string();
         assert!(err.contains("use a relative path"), "{path:?}: {err}");
     }
+    assert!(with(&"a".repeat(MAX_NAME_LEN)).is_ok());
+    let err = with(&"a".repeat(MAX_NAME_LEN + 1)).unwrap_err().to_string();
+    assert!(err.contains("1025 bytes, and at most 1024"), "{err}");
+}
+
+/// Each call of a library needs six bytes of source, and each reference keeps the name.
+#[test]
+fn a_long_library_name_is_not_copied_for_each_reference() {
+    let fixture = fixtures().last().unwrap();
+    let read = |len: usize| {
+        let mut output = fixture["output"].clone();
+        let vault = &mut output["contracts"][FILE]["Vault"]["evm"]["deployedBytecode"];
+        let by_name = vault["linkReferences"][FILE].as_object_mut().unwrap();
+        let references = std::mem::take(by_name).into_iter().next().unwrap().1;
+        assert!(!references.as_array().unwrap().is_empty());
+        by_name.insert("L".repeat(len), references);
+        read_solc_output(&bundle(&fixture, "Vault"), &output)
+    };
+    let ranges = read(MAX_NAME_LEN).unwrap().open_ranges;
+    let label = format!("library_{FILE}:{}", "L".repeat(MAX_NAME_LEN));
+    assert!(ranges.iter().any(|r| r.label.as_ref() == Some(&label)));
+    let err = read(MAX_NAME_LEN + 1).unwrap_err().to_string();
+    assert!(err.contains("a name of 1025 bytes"), "{err}");
+}
+
+/// Code can hold metadata within metadata, and the search keeps all of it: 100 bytes for each byte.
+#[test]
+fn digests_are_not_searched_in_code_that_cannot_match() {
+    let vault = compiled(&serde_json::from_str(CONSTANT).unwrap(), "Vault");
+    let len = vault.runtime.len();
+    assert!(!digest_candidates(&vault, len).is_empty());
+    for other in [0, len - 1, len + 1] {
+        assert!(digest_candidates(&vault, other).is_empty());
+    }
+}
+
+/// As many ranges as fit into a bundle, next to the references of code of 128 KiB. Comparing each
+/// with each takes hours.
+#[test]
+fn declared_ranges_are_checked_without_comparing_them_with_each_reference() {
+    let range = |offset, len| ImmutableRange {
+        offset,
+        len,
+        label: None,
+    };
+    let compiled = CompiledRuntime {
+        runtime: vec![0; 128 << 10],
+        open_ranges: (0..2000).map(|i| range(i * 60, 20)).collect(),
+        ..compiled(&fixtures().last().unwrap(), "Vault")
+    };
+    let mut declared = vec![range(1999 * 60, 20); 700_000];
+    let started = Instant::now();
+    check_declared_ranges(&declared, &compiled).unwrap();
+    let taken = started.elapsed();
+    assert!(taken < std::time::Duration::from_secs(20), "{taken:?}");
+
+    // Two references without a gap are free as a whole, and the last range counts, too.
+    let next_to_each_other = CompiledRuntime {
+        open_ranges: vec![range(0, 20), range(20, 20)],
+        ..compiled.clone()
+    };
+    assert!(check_declared_ranges(&[range(10, 20)], &next_to_each_other).is_ok());
+    declared.push(range(1999 * 60, 21));
+    assert!(check_declared_ranges(&declared, &compiled).is_err());
+
+    // Numbers that no compiler prints are an error of the output, not a panic.
+    let impossible = CompiledRuntime {
+        open_ranges: vec![range(usize::MAX, 20)],
+        ..compiled
+    };
+    let err = check_declared_ranges(&[range(0, 1)], &impossible).unwrap_err();
+    assert!(err.to_string().contains("out of bounds"), "{err}");
 }
 
 #[test]
@@ -508,6 +798,12 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
     assert!(read(&|_, _| {}).is_ok());
     assert!(read(&|b, _| b.contract_name = Some(format!("{FILE}:Vault"))).is_ok());
     assert!(read(&|b, _| b.contract_name = Some("Other.sol:Vault".into())).is_err());
+    let misspelled = read(&|b, output| {
+        b.contract_name = Some("Vualt".into());
+        // What solc prints if it was only asked for that one.
+        output.as_object_mut().unwrap().remove("contracts");
+    });
+    assert!(misspelled.unwrap_err().contains("Vualt"));
     assert!(
         read(&|b, _| b.contract_name = None)
             .unwrap_err()
@@ -597,6 +893,7 @@ fn malformed_output_is_an_error_and_never_a_panic() {
 fn a_directory_provides_the_compiler_for_each_version() {
     let root = std::env::temp_dir().join(format!("evm_atlas_solc_dir_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
+    let of_vvm = format!("vyper-0.3.7{}", std::env::consts::EXE_SUFFIX);
     for file in [
         "solc-0.8.1/solc-0.8.1",
         "0.8.2/solc-0.8.2",
@@ -604,6 +901,7 @@ fn a_directory_provides_the_compiler_for_each_version() {
         "solc-..",
         "solc-0.5.3-nightly.2018.12.20",
         "v0.4.1b4/vyper",
+        &of_vvm,
     ] {
         fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
         fs::write(root.join(file), "").unwrap();
@@ -626,10 +924,20 @@ fn a_directory_provides_the_compiler_for_each_version() {
         resolve_compiler(&root, "vyper", "0.4.1b4+commit.4507d2a6").unwrap(),
         root.join("v0.4.1b4/vyper")
     );
+    assert_eq!(
+        resolve_compiler(&root, "vyper", "0.3.7+commit.6020b8bb").unwrap(),
+        root.join(&of_vvm)
+    );
     let error = |version| {
-        resolve_compiler(&root, "solc", version)
-            .unwrap_err()
-            .to_string()
+        let err = resolve_compiler(&root, "solc", version).unwrap_err();
+        // An invalid version is the fault of the submission, a missing compiler is not.
+        let message = format!("{err:#}");
+        assert_eq!(
+            err.is::<HostFault>(),
+            message.contains("no solc"),
+            "{message}"
+        );
+        message
     };
     // Another build of a release is not a substitute for it.
     for version in ["0.8.4", "0.5.3", "0.8.3-nightly.2021.3.1", "0.8.3-.."] {
@@ -646,6 +954,8 @@ fn a_directory_provides_the_compiler_for_each_version() {
         "0.8.3\\x",
         "0.8.3\0",
         "0.8.x",
+        "0.x.3",
+        "x.8.3",
         "nightly",
     ] {
         assert!(error(version).contains("invalid"), "{version:?}");
@@ -654,6 +964,12 @@ fn a_directory_provides_the_compiler_for_each_version() {
         resolve_compiler(Path::new("solc"), "solc", "").unwrap(),
         Path::new("solc")
     );
+    // Compilers run in another directory, where a relative path would name another file.
+    let relative = Path::new("bin/solc");
+    assert_eq!(
+        resolve_compiler(relative, "solc", "").unwrap(),
+        std::env::current_dir().unwrap().join(relative)
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -661,6 +977,10 @@ fn a_directory_provides_the_compiler_for_each_version() {
 mod with_fake_compiler {
     use super::*;
     use crate::verify::compiler::Limits;
+    use crate::verify::{
+        Compilers, MAX_UNUSED_NAMES_LEN, keccak256_hex, verify_submission_with_compiler,
+    };
+    use std::path::PathBuf;
     use std::time::Duration;
 
     fn fake_solc() -> PathBuf {
@@ -695,7 +1015,8 @@ mod with_fake_compiler {
             |_| {},
         )
         .unwrap_err();
-        assert!(err.to_string().contains("did not finish"), "{err}");
+        assert!(format!("{err:#}").contains("did not finish"), "{err:#}");
+        assert!(err.is::<HostFault>());
 
         // A compiler that stops without reading its input: the message is its own.
         let err = run_standard_json(
@@ -714,6 +1035,34 @@ mod with_fake_compiler {
         run_standard_json("solc", &fake_solc(), input.into(), limits, |_| {})
             .map(|output| String::from_utf8(output).unwrap())
             .map_err(|err| err.to_string())
+    }
+
+    /// A slow machine must not cost anyone their submission, and an endless compilation must end.
+    #[test]
+    fn only_cpu_time_counts_against_a_submission() {
+        let limits = Limits {
+            cpu: Duration::from_secs(1),
+            time: Duration::from_secs(120),
+            ..COMPILER_LIMITS
+        };
+        let err = run_standard_json("solc", &fake_solc(), compute_forever(), limits, |_| {});
+        let err = err.unwrap_err();
+        assert_eq!(err.to_string(), "solc used more than 1 seconds of CPU time");
+        assert!(!err.is::<HostFault>());
+
+        // The same compilation, but the machine is too busy to get to that limit.
+        let limits = Limits {
+            time: Duration::from_secs(1),
+            ..COMPILER_LIMITS
+        };
+        let err = run_standard_json("solc", &fake_solc(), compute_forever(), limits, |_| {});
+        assert!(err.unwrap_err().is::<HostFault>());
+    }
+
+    fn compute_forever() -> Vec<u8> {
+        json!({"sources": {"a": {"content": "compute without end"}}})
+            .to_string()
+            .into()
     }
 
     #[test]
@@ -773,7 +1122,7 @@ mod with_fake_compiler {
                 ..COMPILER_LIMITS
             };
             let err = run_standard_json("solc", &fake_solc(), input.clone(), limit, |_| {});
-            assert!(err.unwrap_err().to_string().contains("did not finish"));
+            assert!(format!("{:#}", err.unwrap_err()).contains("did not finish"));
             let id = fs::read_to_string(&file).ok()?;
             id.ends_with('\n').then_some(id)
         });
@@ -810,6 +1159,194 @@ mod with_fake_compiler {
         assert!(reason.contains("32 embedded metadata digest bytes"));
         let (other_owner, _) = tier(&runtime(&fixture["other_owner"]));
         assert_eq!(other_owner, Some(VerificationTier::CandidateCompiled));
+    }
+
+    /// The stand-in prints the content of the first file, by name.
+    #[test]
+    fn files_that_the_contract_does_not_use_are_found() {
+        let fixture = fixtures().last().unwrap();
+        let (target, _) = deploy(&compiled(&fixture, "Vault"));
+        let output = fixture["output"].to_string();
+        let verify = |version: &str, files: &[(&str, &str)]| {
+            let mut b = bundle(&fixture, "Vault");
+            b.compiler_version = version.into();
+            let sources = files.iter().map(|(name, content)| {
+                // The metadata has the version, too.
+                let content = content.replace("0.8.28", version);
+                (name.to_string(), content)
+            });
+            b.sources = sources.collect();
+            b.codehash = keccak256_hex(&target);
+            let report = verify_submission_with_compiler(&b, &target, &with_solc()).unwrap();
+            assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+            let published = b.without(&report.unused_files).published().unwrap();
+            let published: SubmissionBundle = serde_json::from_slice(&published).unwrap();
+            let kept: Vec<String> = published.sources.into_keys().collect();
+            (
+                report.unused_files.join(" "),
+                report.not_checked,
+                kept.join(" "),
+            )
+        };
+        let constructor = NotChecked::Constructor;
+        let vault = (FILE, output.as_str());
+        let (decoy, other) = ("src/Vault2.sol", "src/a/Vault.sol");
+        for version in ["0.8.28", "0.4.13", "0.4.14"] {
+            assert_eq!(
+                verify(version, &[vault]),
+                (String::new(), vec![constructor], FILE.into()),
+                "{version}"
+            );
+            let files = [vault, (decoy, "contract Vault {}"), (other, "")];
+            assert_eq!(
+                verify(version, &files),
+                (format!("{decoy} {other}"), vec![constructor], FILE.into()),
+                "{version}"
+            );
+        }
+
+        // Since 0.4.14, the metadata names the files that the contract uses. Before, it names all.
+        let naming = output.replace(
+            &format!("\\\"{FILE}\\\":{{"),
+            &format!("\\\"{decoy}\\\":{{}},\\\"{FILE}\\\":{{"),
+        );
+        assert_ne!(naming, output);
+        let files = [(FILE, naming.as_str()), (decoy, "contract Vault {}")];
+        let all = format!("{FILE} {decoy}");
+        assert_eq!(
+            verify("0.8.28", &files),
+            (String::new(), vec![constructor], all)
+        );
+        assert_eq!(
+            verify("0.4.13", &files),
+            (decoy.into(), vec![constructor], FILE.into())
+        );
+
+        // The digest of old versions covers all files, and the published ones match exactly.
+        let mut b = bundle(&fixture, "Vault");
+        b.sources = BTreeMap::from([
+            (FILE.into(), output.clone()),
+            (decoy.into(), "contract Vault {}".into()),
+        ]);
+        let exact = compiled(&fixture, "Vault").runtime;
+        b.codehash = keccak256_hex(&exact);
+        let report = verify_submission_with_compiler(&b, &exact, &with_solc()).unwrap();
+        assert_eq!(report.tier, Some(VerificationTier::BytecodeExact));
+        assert_eq!(report.unused_files, [decoy]);
+
+        // Without another file, the digest at the end can be the right one. The report is about what is
+        // published.
+        let digest = digest_at_end(&compiled(&fixture, "Vault")).unwrap();
+        let digest = hex::encode(&exact[digest]);
+        let other_digest = output.replace(&digest, &"ab".repeat(32));
+        assert_ne!(other_digest, output);
+        b.sources = BTreeMap::from([
+            ("src/A.sol".into(), other_digest),
+            (FILE.into(), output.clone()),
+        ]);
+        let report = verify_submission_with_compiler(&b, &exact, &with_solc()).unwrap();
+        assert_eq!(report.tier, Some(VerificationTier::BytecodeExact));
+        assert_eq!(
+            (report.unused_files, report.source_digests.len()),
+            (vec!["src/A.sol".into()], 0)
+        );
+
+        // A result with their names waits for those of earlier bundles.
+        for (files, accepted) in [
+            (MAX_UNUSED_NAMES_LEN / 1000, true),
+            (MAX_UNUSED_NAMES_LEN / 1000 + 1, false),
+        ] {
+            let names = (0..files).map(|i| (format!("src/Z{i:0>995}"), String::new()));
+            b.sources = names.chain([(FILE.to_string(), output.clone())]).collect();
+            let result = verify_submission_with_compiler(&b, &exact, &with_solc());
+            let result = result.map(|report| report.unused_files.len());
+            let refused = format!(
+                "the contract does not use {files} files of the submission; leave them out"
+            );
+            let expected = if accepted { Ok(files) } else { Err(refused) };
+            assert_eq!(result.map_err(|err| err.to_string()), expected);
+        }
+
+        // Until 0.4.13, nobody says which files the contract uses, but this compiler prints nothing
+        // without the first one. So the other two are tried on their own.
+        let first = "src/A.sol";
+        let files = [
+            (first, output.as_str()),
+            (decoy, ""),
+            (FILE, "{}"),
+            (other, ""),
+        ];
+        let used = format!("{first} {FILE}");
+        assert_eq!(
+            verify("0.4.13", &files),
+            (format!("{decoy} {other}"), vec![constructor], used.clone())
+        );
+
+        // One of them can need another one, whose name comes first.
+        let needs = format!("import {decoy}");
+        let files = [
+            (first, output.as_str()),
+            (decoy, ""),
+            (FILE, "{}"),
+            (other, needs.as_str()),
+        ];
+        assert_eq!(
+            verify("0.4.13", &files),
+            (format!("{decoy} {other}"), vec![constructor], used.clone())
+        );
+
+        // After one file less gave a better result, another one must not take it away again.
+        let same_digest = output.as_str();
+        let other_digest = output.replace(&digest, &"ab".repeat(32));
+        let files = [
+            ("src/0.sol", other_digest.as_str()),
+            (first, same_digest),
+            ("src/B.sol", other_digest.as_str()),
+            (FILE, "{}"),
+        ];
+        assert_eq!(
+            verify("0.4.13", &files),
+            ("src/0.sol src/B.sol".into(), vec![constructor], used)
+        );
+
+        // Its digest covers every file that was given, so one that nothing uses can be a part of it.
+        // Without that file the text would no longer be confirmed.
+        let version = |content: &str| content.replace("0.8.28", "0.4.13");
+        let (same_digest, other_digest) = (version(same_digest), version(&other_digest));
+        b.compiler_version = "0.4.13".into();
+        b.sources = BTreeMap::from([(first.into(), same_digest), (FILE.into(), other_digest)]);
+        for target in [&exact, &target] {
+            b.codehash = keccak256_hex(target);
+            let report = verify_submission_with_compiler(&b, target, &with_solc()).unwrap();
+            assert_eq!(report.unused_files, [""; 0]);
+            assert_eq!(report.not_checked, [constructor]);
+        }
+
+        // Without this file there is code as well, but another one. So it is not imported, and only a
+        // digest can tell that it belongs to the contract.
+        let other_code = output.replace("\"6080", "\"6081");
+        assert_ne!(other_code, output);
+        let other_digest = output.replace(&digest, &"ab".repeat(32));
+        for (content, unknown) in [
+            (&output, vec![constructor]),
+            (
+                &other_digest,
+                vec![constructor, NotChecked::NamesAndComments, NotChecked::Files],
+            ),
+        ] {
+            let files = [(first, content.as_str()), (FILE, other_code.as_str())];
+            let all = format!("{first} {FILE}");
+            assert_eq!(verify("0.4.13", &files), (String::new(), unknown, all));
+        }
+
+        // Since 0.4.14: without this file, the compiler prints nothing or other code. The metadata does
+        // not name it, so it stays, and the report says so.
+        for vault in ["{}", other_code.as_str()] {
+            let files = [(first, output.as_str()), (FILE, vault)];
+            let unknown = vec![constructor, NotChecked::Files];
+            let all = format!("{first} {FILE}");
+            assert_eq!(verify("0.8.28", &files), (String::new(), unknown, all));
+        }
     }
 
     #[test]

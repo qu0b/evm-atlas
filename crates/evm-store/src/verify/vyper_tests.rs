@@ -2,10 +2,7 @@
 //! contain, so these tests need no compiler.
 
 use super::*;
-use crate::verify::{
-    Compilers, VerificationReport, VerificationTier, keccak256_hex, verify_recompiled,
-    verify_submission_with_compiler,
-};
+use crate::verify::{VerificationReport, VerificationTier, verify_recompiled};
 
 const FIXTURES: &[&str] = &[
     include_str!("../../tests/fixtures/vyper/0.2.16.json"),
@@ -75,6 +72,33 @@ fn is_bytecode_match(report: &VerificationReport) -> bool {
         report.tier,
         Some(VerificationTier::BytecodeExact | VerificationTier::BytecodeExecMatch)
     )
+}
+
+#[test]
+fn a_report_names_the_compiler_of_the_target_if_it_is_another() {
+    // Only 0.3.5 to 0.3.9 write their version into the deployed code.
+    let fixture = fixtures().find(|f| f["compiler_version"] == "0.3.7");
+    let fixture = fixture.unwrap();
+    let mut target = deploy(&fixture);
+    let name = target
+        .windows(9)
+        .rposition(|w| w == b"\x65vyper\x83\x00\x03");
+    target[name.unwrap() + 9] = 9;
+    for (version, named) in [
+        ("0.3.7+commit.6020b8bb", true),
+        ("0.3.8b1", true),
+        // A prerelease only writes these three numbers, too.
+        ("0.3.9b1", false),
+        ("0.3.9", false),
+    ] {
+        let compiled = CompiledRuntime {
+            compiler_version: version.into(),
+            ..compiled(&fixture)
+        };
+        let reason = verify_recompiled(&target, &compiled).reason;
+        let hint = reason.ends_with("; the target names vyper 0.3.9");
+        assert_eq!(hint, named, "{version}: {reason}");
+    }
 }
 
 #[test]
@@ -175,6 +199,8 @@ fn a_constant_that_looks_like_a_source_digest_must_match() {
         open_ranges: vec![],
         compiler_version: "0.4.3".into(),
         without_digest: true,
+        maybe_unused: vec![],
+        names_used_files: false,
     };
     let report = verify_recompiled(&with_constant(0xbb), &compiled);
     assert!(!is_bytecode_match(&report), "{}", report.reason);
@@ -294,6 +320,31 @@ fn json_interfaces_have_the_form_that_the_version_reads() {
 }
 
 #[test]
+fn the_values_of_all_json_interfaces_are_limited_together() {
+    // `[0,0,...]` has as many values that are charged as separators.
+    let abi = |values: usize| format!("[0{}]", ",0".repeat(values - 1));
+    let input = |version: &str, sizes: &[usize]| {
+        let mut b = bundle(&fixtures().last().unwrap());
+        b.compiler_version = version.into();
+        b.sources = BTreeMap::from([(FILE.into(), String::new())]);
+        let files = sizes.iter().enumerate();
+        b.sources
+            .extend(files.map(|(i, &size)| (format!("interfaces/{i}.json"), abi(size))));
+        build_vyper_standard_json(&b)
+    };
+    let half = MAX_JSON_VALUES / 2;
+    for sizes in [&[MAX_JSON_VALUES][..], &[half, half]] {
+        input("0.3.10", sizes).unwrap();
+    }
+    for sizes in [&[MAX_JSON_VALUES + 1][..], &[half, half, 1]] {
+        let err = input("0.3.10", sizes).unwrap_err().to_string();
+        assert!(err.contains("JSON values"), "{err}");
+        // Only text for this version, which the compiler reads within its own limits.
+        input("0.4.3", sizes).unwrap();
+    }
+}
+
+#[test]
 fn the_compiler_input_is_ascii_json() {
     let value = json!({"é": "# © Curve \u{1f680} \\ \" \n"});
     let json = ascii_json(&value);
@@ -355,6 +406,19 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
         assert_eq!(result.is_ok(), ok, "{claimed:?}");
     }
     assert!(read_changed(&|_, out| out["compiler"] = json!(null)).is_err());
+    // Vyper writes its prereleases in another way than Sourcify and the names of its binaries.
+    for (claimed, ok) in [
+        ("0.1.0-beta.17+commit.0671b7b", true),
+        ("0.1.0b17", true),
+        ("0.1.0-beta.16+commit.5e4a94a", false),
+        ("0.1.0", false),
+    ] {
+        let result = read_changed(&|b, out| {
+            b.compiler_version = claimed.into();
+            out["compiler"] = json!("vyper-0.1.0beta17");
+        });
+        assert_eq!(result.is_ok(), ok, "{claimed:?}");
+    }
 
     let err = read_changed(&|_, out| {
         let contract = out["contracts"][FILE].take();
@@ -487,6 +551,10 @@ fn malformed_output_is_an_error_and_never_a_panic() {
 #[cfg(unix)]
 mod with_fake_compiler {
     use super::*;
+    use crate::verify::{
+        Compilers, HostFault, MAX_FILES_TRIED, NotChecked, keccak256_hex, leave_out_unused_files,
+        recompile, verify_submission_with_compiler,
+    };
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -566,6 +634,85 @@ mod with_fake_compiler {
         assert!(verify_submission_with_compiler(&b, &target, &with_vyper()).is_err());
     }
 
+    /// Vyper does not say which files a contract imports. The stand-in never needs another one.
+    #[test]
+    fn files_that_the_contract_does_not_use_are_found() {
+        for fixture in fixtures_with_immutables() {
+            let (mut b, target) = printing(&fixture, &fixture["output"]);
+            b.sources.insert("Vault.vy".into(), "# no owner".into());
+            let report = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap();
+            assert!(is_bytecode_match(&report));
+            assert_eq!(report.unused_files, ["Vault.vy"]);
+            // Vyper writes no digest of the source, so a comment in the one that is left can be false.
+            let unknown = [NotChecked::Constructor, NotChecked::NamesAndComments];
+            assert_eq!(report.not_checked, unknown);
+        }
+    }
+
+    /// A false file must not hide behind one that the contract imports.
+    #[test]
+    fn each_file_that_the_contract_does_not_import_is_found() {
+        let imports = ["interfaces/A.vy", "interfaces/B.vy", "interfaces/C.vy"];
+        for fixture in fixtures_with_immutables() {
+            let mut output = fixture["output"].clone();
+            output["imports"] = json!(imports);
+            let (mut b, target) = printing(&fixture, &output);
+            let add = |b: &mut SubmissionBundle, names: &[&str]| {
+                let files = names.iter().map(|name| (name.to_string(), String::new()));
+                b.sources.extend(files);
+            };
+            let unknown = [NotChecked::Constructor, NotChecked::NamesAndComments];
+            add(&mut b, &imports);
+            let report = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap();
+            assert!(is_bytecode_match(&report));
+            // All of them are needed, so nobody has to doubt one.
+            assert_eq!(report.unused_files, [""; 0]);
+            assert_eq!(report.not_checked, unknown);
+
+            let decoys = ["Vault.vy", "interfaces/B2.vy", "z/Vault.vy"];
+            add(&mut b, &decoys);
+            let report = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap();
+            assert!(is_bytecode_match(&report));
+            assert_eq!(report.unused_files, decoys);
+            assert_eq!(report.not_checked, unknown);
+
+            // It ends if that takes too long, and then the report has the doubt.
+            let compile = |b: &SubmissionBundle| recompile(b, &target, &with_vyper());
+            let compiled = compile(&b).unwrap();
+            let all = (compiled.clone(), verify_recompiled(&target, &compiled));
+            let none = Duration::ZERO;
+            let result = leave_out_unused_files(&b, &target, all.clone(), compile, none);
+            let (_, report) = result.unwrap();
+            assert!(is_bytecode_match(&report));
+            assert_eq!(report.unused_files, [""; 0]);
+            assert_eq!(report.not_checked.last(), Some(&NotChecked::Files));
+
+            // That the machine cannot compile it does not mean that the contract needs a file.
+            let killed = |_: &SubmissionBundle| Err(anyhow::anyhow!("killed").context(HostFault));
+            let result = leave_out_unused_files(&b, &target, all, killed, Duration::MAX);
+            assert!(result.unwrap_err().is::<HostFault>());
+        }
+    }
+
+    #[test]
+    fn only_so_many_files_are_left_out_one_at_a_time() {
+        let fixture = fixtures().last().unwrap();
+        let mut output = fixture["output"].clone();
+        output["imports"] = json!(["lib.vy"]);
+        for (files, is_known) in [(MAX_FILES_TRIED, true), (MAX_FILES_TRIED + 1, false)] {
+            let (mut b, target) = printing(&fixture, &output);
+            let unused = Vec::from_iter((1..files).map(|i| format!("z/{i:02}.vy")));
+            let names = unused.iter().cloned().chain(["lib.vy".to_string()]);
+            b.sources.extend(names.map(|name| (name, String::new())));
+            let report = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap();
+            assert!(is_bytecode_match(&report));
+            let found = if is_known { unused } else { Vec::new() };
+            assert_eq!(report.unused_files, found, "{files}");
+            let doubt = report.not_checked.contains(&NotChecked::Files);
+            assert_eq!(doubt, !is_known, "{files}");
+        }
+    }
+
     #[test]
     fn a_compiler_without_fixed_order_is_run_until_it_gives_the_target() {
         let verify = |fixture: &Value, orders: Vec<Value>| {
@@ -597,8 +744,10 @@ mod with_fake_compiler {
         let old = fixtures().nth(2).unwrap();
         let orders = json!([old["output"], "hang"]);
         let (b, _) = printing(&old, &orders);
+        // The extra time for a busy machine is only for the first attempt.
         let limits = Limits {
-            time: Duration::from_secs(4),
+            cpu: Duration::from_secs(4),
+            time: Duration::from_secs(60),
             ..COMPILER_LIMITS
         };
         let vyper = with_vyper().vyper.unwrap();
@@ -615,7 +764,7 @@ mod with_fake_compiler {
                     });
                     assert_eq!(&result.unwrap(), first);
                     // An attempt with a limit of its own would end here at the earliest.
-                    assert!(started.elapsed() < used + limits.time);
+                    assert!(started.elapsed() < used + limits.cpu);
                 });
             }
         });
@@ -623,11 +772,14 @@ mod with_fake_compiler {
         // Without any result there is nothing to fall back to.
         let (b, _) = printing(&old, &json!("hang"));
         let limits = Limits {
-            time: Duration::from_secs(1),
+            cpu: Duration::from_secs(1),
+            time: Duration::from_secs(3),
             ..limits
         };
+        let started = Instant::now();
         let err = compile_within(limits, &b, &vyper, |_| true).unwrap_err();
-        assert!(err.to_string().contains("did not finish"), "{err}");
+        assert!(started.elapsed() > Duration::from_secs(2));
+        assert!(format!("{err:#}").contains("did not finish"), "{err:#}");
     }
 
     #[test]
@@ -640,9 +792,21 @@ mod with_fake_compiler {
         };
         // Never fall back to the bytecode of the submitter.
         let err = verify_submission_with_compiler(&b, &target, &only_solc).unwrap_err();
-        assert!(err.to_string().contains("--vyper"), "{err}");
+        assert!(format!("{err:#}").contains("--vyper"), "{err:#}");
+        assert!(err.is::<HostFault>());
         b.language = "solidity".into();
         let err = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap_err();
-        assert!(err.to_string().contains("--solc"), "{err}");
+        assert!(format!("{err:#}").contains("--solc"), "{err:#}");
+        assert!(err.is::<HostFault>());
+
+        // No option and no machine helps here, so the submission is refused.
+        for language in ["fe", "yul", "", "solidity ", "Vyper\n"] {
+            b.language = language.into();
+            for compilers in [&only_solc, &with_vyper()] {
+                let err = verify_submission_with_compiler(&b, &target, compilers).unwrap_err();
+                assert!(format!("{err:#}").contains("is not supported"), "{err:#}");
+                assert!(!err.is::<HostFault>(), "{language:?}");
+            }
+        }
     }
 }

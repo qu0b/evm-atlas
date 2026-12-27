@@ -478,6 +478,20 @@ fn offline_store_round_trip() {
         "unexpected ingest output: {ingest_stdout}"
     );
 
+    // The same rows of another chain need another database.
+    let other_db = dir.path().join("chain-10.db");
+    let other_db = other_db.to_str().expect("utf-8 db path");
+    for (db, success) in [(db_str.as_str(), false), (other_db, true)] {
+        let args = ["ingest-jsonl", jsonl_str, "--chain-id", "10", "--db", db];
+        let ingest = run_in(dir.path(), &args, None);
+        assert_eq!(ingest.status.success(), success, "{db}");
+        let args = ["progress", "show", "--json", "--db", db];
+        let shown: Value = serde_json::from_slice(&run_in(dir.path(), &args, None).stdout)
+            .expect("the report is JSON");
+        assert_eq!(shown["chain_id"], if success { 10 } else { 1 });
+        assert_eq!(shown["totals"]["total_addresses"], 2);
+    }
+
     let stats = run_in(dir.path(), &["stats", "--db", &db_str], None);
     assert_success(&stats, "stats");
     let stats_json: Value = serde_json::from_slice(&stats.stdout).expect("stats output is JSON");
@@ -552,6 +566,8 @@ fn offline_store_round_trip() {
         None,
     );
     assert_success(&zero_limit, "query-selector --limit 0");
+    let warning = stderr_str(&zero_limit);
+    assert!(warning.contains("more than 0 contracts"), "{warning}");
     assert_eq!(stdout_str(&zero_limit), "");
 
     let one_limit = run_in(
@@ -568,6 +584,7 @@ fn offline_store_round_trip() {
     );
     assert_success(&one_limit, "query-selector --limit 1");
     assert_eq!(stdout_str(&one_limit).lines().count(), 1);
+    assert_eq!(stderr_str(&one_limit), "", "the list is complete");
 
     let unknown_selector = run_in(
         dir.path(),
@@ -665,6 +682,153 @@ fn offline_store_round_trip() {
 }
 
 #[test]
+fn ingest_jsonl_counts_and_stores_every_batch() {
+    // More rows than are written at once, with one contract for each two addresses.
+    const ROWS: usize = 2 * 1024 + 3;
+    let dir = TempDir::new("batches");
+    let mut lines = vec![String::new(), "  ".to_string()];
+    for n in 0..ROWS {
+        let code = format!("60{:02x}60{:02x}00", (n / 2) >> 8, (n / 2) & 0xff);
+        lines.push(format!(
+            r#"{{"address":"0x{n:040x}","bytecode":"0x{code}"}}"#
+        ));
+    }
+    lines.insert(1000, r#"{"address":null,"bytecode":"0x"}"#.to_string());
+    lines.push(r#"{"bytecode":""}"#.to_string());
+    std::fs::write(dir.path().join("rows.jsonl"), lines.join("\n")).unwrap();
+
+    // The second time, everything is there already.
+    for _ in 0..2 {
+        let args = ["ingest-jsonl", "rows.jsonl", "--db", "atlas.db"];
+        let ingest = run_in(dir.path(), &args, None);
+        assert_success(&ingest, "ingest-jsonl");
+        let shown = stdout_str(&ingest);
+        let counted = format!("Ingested {ROWS} rows (2 empty skipped)");
+        assert!(shown.starts_with(&counted), "{shown}");
+        let stored = format!(
+            " Store now has {} unique bytecodes across {ROWS} addresses.\n",
+            ROWS.div_ceil(2)
+        );
+        assert!(shown.ends_with(&stored), "{shown}");
+    }
+}
+
+/// Dumps name the chain and the hash of the code as well. If these do not fit, the code would be
+/// stored for a contract that has another one.
+#[test]
+fn ingest_jsonl_refuses_rows_that_contradict_themselves() {
+    let dir = TempDir::new("contradictions");
+    let code = "0x6001600055";
+    let analyze = run_in(dir.path(), &["analyze", code], None);
+    let analysis: Value = serde_json::from_slice(&analyze.stdout).unwrap();
+    let codehash = analysis["codehash"].as_str().unwrap().to_string();
+    assert!(codehash.starts_with("0x7efcce47"));
+    let upper = codehash[2..].to_uppercase();
+    let row = |more: &str| {
+        let address = "11".repeat(20);
+        format!(r#"{{"address":"0x{address}","bytecode":"{code}"{more}}}"#)
+    };
+    let mut n = 0;
+    let mut ingest = |lines: &str, args: &[&str]| {
+        n += 1;
+        std::fs::write(dir.path().join("rows.jsonl"), lines).unwrap();
+        let db = format!("{n}.db");
+        let output = run_in(
+            dir.path(),
+            &[&["ingest-jsonl", "rows.jsonl", "--db", &db], args].concat(),
+            None,
+        );
+        let store = evm_store::AtlasStore::open_existing(&dir.path().join(&db)).unwrap();
+        let stored = store.code_at(&"11".repeat(20)).unwrap();
+        (output, stored)
+    };
+
+    for (more, args, block) in [
+        ("", &[][..], None),
+        (
+            r#","codehash":null,"chain_id":null,"block_number":null"#,
+            &[],
+            None,
+        ),
+        (&format!(r#","codehash":"{codehash}""#), &[], None),
+        (&format!(r#","codehash":"{upper}""#), &[], None),
+        (r#","chain_id":1,"block_number":7"#, &[], Some(7)),
+        // As BigQuery exports integers, and as nodes write them.
+        (r#","chain_id":"1","block_number":"7""#, &[], Some(7)),
+        (
+            r#","chain_id":"0xa","block_number":"0x7""#,
+            &["--chain-id", "10"],
+            Some(7),
+        ),
+    ] {
+        let (output, stored) = ingest(&row(more), args);
+        assert_success(&output, more);
+        assert_eq!(stored, Some((codehash.clone(), block)), "{more}");
+    }
+
+    let other = format!(r#","codehash":"0x{}""#, "22".repeat(32));
+    for (more, args, message) in [
+        (
+            other.as_str(),
+            &[][..],
+            "but its bytecode hashes to 0x7efcce47",
+        ),
+        (r#","codehash":"""#, &[], "but its bytecode hashes to"),
+        (r#","chain_id":10"#, &[], "about chain 10, not chain 1;"),
+        (r#","chain_id":"10""#, &[], "about chain 10, not chain 1;"),
+        (
+            r#","chain_id":1"#,
+            &["--chain-id", "10"],
+            "about chain 1, not chain 10;",
+        ),
+        (
+            r#","chain_id":"mainnet""#,
+            &[],
+            "\"mainnet\" is not a whole number",
+        ),
+        (
+            r#","block_number":"-7""#,
+            &[],
+            "\"-7\" is not a whole number",
+        ),
+        (r#","block_number":7.5"#, &[], "expected a whole number"),
+    ] {
+        // Behind a row without code, which has nothing to compare, and an empty line.
+        let empty = format!(r#"{{"bytecode":"0x"{other}}}"#);
+        let lines = format!("{empty}\n\n{}\n", row(more));
+        let (output, stored) = ingest(&lines, args);
+        let stderr = assert_failure(&output, more);
+        assert!(stderr.contains("invalid row on line 3"), "{stderr}");
+        assert!(stderr.contains(message), "{more}: {stderr}");
+        assert_eq!(stored, None, "{more}");
+    }
+}
+
+/// `dataset promote` takes no larger ones, so this must not tell a contributor that one is fine.
+#[test]
+fn verify_submission_has_the_size_limit_of_a_promotion() {
+    const LIMIT: u64 = 16 << 20;
+    let dir = TempDir::new("large-bundle");
+    let bundle = std::fs::File::create(dir.path().join("bundle.json")).unwrap();
+    for (len, message) in [
+        (LIMIT, "invalid SubmissionBundle JSON"),
+        (LIMIT + 1, "bundle is larger than 16777216 bytes"),
+        (1 << 40, "bundle is larger than 16777216 bytes"),
+    ] {
+        // Holes in the file: it takes no space.
+        bundle.set_len(len).unwrap();
+        let args = ["verify-submission", "--submission", "bundle.json"];
+        let output = run_in(
+            dir.path(),
+            &[&args[..], &["--bytecode", "0x00"]].concat(),
+            None,
+        );
+        let stderr = assert_failure(&output, message);
+        assert!(stderr.contains(message), "{len}: {stderr}");
+    }
+}
+
+#[test]
 fn query_selector_handles_empty_db_and_malformed_input() {
     let dir = TempDir::new("query-empty");
     let db = dir.path().join("nested").join("atlas.db");
@@ -702,4 +866,80 @@ fn query_selector_handles_empty_db_and_malformed_input() {
         !bad_db.exists(),
         "malformed selector must fail before opening the db"
     );
+}
+
+#[test]
+fn commands_for_stored_contracts_do_not_create_a_database() {
+    let dir = TempDir::new("missing-db");
+    let bundle = r#"{"schema_version": 1, "codehash": "0x00", "submitter": "a", "license": "MIT",
+        "language": "solidity", "compiler": "solc", "compiler_version": "0.8.28"}"#;
+    std::fs::write(dir.path().join("bundle.json"), bundle).unwrap();
+    let hash = format!("0x{}", "11".repeat(32));
+    for command in [
+        vec!["disasm", "--codehash", &hash],
+        vec!["emit", "--codehash", &hash],
+        vec!["progress", "show"],
+        vec!["reanalyze"],
+        vec!["verify-submission", "--submission", "bundle.json"],
+        vec!["dataset", "export-indexed", "--out", "out.ndjson"],
+        vec!["dataset", "export-sourcify-refs", "--out", "out.ndjson"],
+        vec![
+            "dataset",
+            "promote",
+            "--staging",
+            "a",
+            "--segments",
+            "b",
+            "--index",
+            "c",
+        ],
+    ] {
+        let args = [command.as_slice(), &["--db", "no/such.db"]].concat();
+        let output = run_in(dir.path(), &args, None);
+        let err = assert_failure(&output, &command.join(" "));
+        assert!(err.contains("no database at no/such.db"), "{err}");
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(files, ["bundle.json"], "{command:?}");
+    }
+}
+
+/// The address was ignored, so the report looked as if it was about that contract.
+#[test]
+fn verify_submission_refuses_an_address_without_a_database() {
+    let dir = TempDir::new("address-without-db");
+    let mut args = vec!["verify-submission", "--submission", "bundle.json"];
+    args.extend(["--address", "0x1111111111111111111111111111111111111111"]);
+    for bytecode in [&[][..], &["--bytecode", "0x00"]] {
+        let output = run_in(dir.path(), &[&args, bytecode].concat(), None);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(stderr_str(&output).contains("--db <DB>"), "{output:?}");
+    }
+}
+
+/// `stats` and `query-selector` create a missing database, but must not add tables to another one.
+#[test]
+fn reading_commands_refuse_a_file_that_is_not_a_catalog() {
+    let dir = TempDir::new("not-a-catalog");
+    let notes = dir.path().join("notes.txt");
+    let text = "not a database, ".repeat(100);
+    std::fs::write(&notes, &text).unwrap();
+    std::fs::write(dir.path().join("empty.db"), "").unwrap();
+    for command in [
+        vec!["stats"],
+        vec!["query-selector", "0xa9059cbb"],
+        vec!["progress", "show"],
+        vec!["reanalyze"],
+        vec!["emit", "--codehash", "0x00"],
+    ] {
+        for db in ["notes.txt", "empty.db"] {
+            let args = [command.as_slice(), &["--db", db]].concat();
+            let err = assert_failure(&run_in(dir.path(), &args, None), &args.join(" "));
+            assert!(err.contains("as an evm-atlas database"), "{err}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), text);
+    assert_eq!(std::fs::read(dir.path().join("empty.db")).unwrap(), b"");
 }

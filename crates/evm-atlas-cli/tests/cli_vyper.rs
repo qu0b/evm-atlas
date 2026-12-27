@@ -124,18 +124,69 @@ fn promote_recompiles_vyper() {
             compiler.to_str().unwrap(),
             "--json",
         ]);
-        assert!(
+        let summary: PromotionSummary = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
             out.status.success(),
+            summary.bundles_not_checked == 0,
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        serde_json::from_slice::<PromotionSummary>(&out.stdout).unwrap()
+        summary
     };
 
     let summary = promote("--solc", &fake_vyper().with_file_name("fake-solc.py"));
-    assert_eq!((summary.bundles_accepted, summary.bundles_rejected), (0, 1));
-    assert!(summary.rejected_details[0].reason.contains("no --vyper"));
+    assert_eq!((summary.bundles_accepted, summary.bundles_rejected), (0, 0));
+    assert_eq!(summary.bundles_not_checked, 1);
+    let reason = &summary.not_checked_details[0].reason;
+    assert!(reason.contains("no --vyper"), "{reason}");
 
     let summary = promote("--vyper", &fake_vyper());
     assert_eq!((summary.bundles_accepted, summary.bundles_rejected), (1, 0));
+}
+
+#[test]
+fn a_record_names_only_a_compiler_that_ran_and_starts_a_line_of_its_own() {
+    let dir = TempDir::new("record");
+    let target = hex::encode(target());
+    let mut offline: serde_json::Value = serde_json::from_str(&bundle()).unwrap();
+    offline["compiled_runtime_hex"] = json!(target);
+    let submission = dir.write("token.json", &offline.to_string());
+    let vyper = fake_vyper();
+    let record = |file: &str, options: &[&str]| {
+        let mut args = vec!["verify-submission", "--submission", &submission];
+        args.extend(["--bytecode", &target, "--record-out", file]);
+        args.extend(options);
+        run(&args)
+    };
+    let verified = |file: &str| {
+        let args = ["dataset", "verify-segment", "--kind", "submissions", file];
+        run(&args).status.success()
+    };
+
+    // The last line of a file that somebody edited, or whose writer was killed, can have no end.
+    let records = dir.write("records.ndjson", "");
+    assert!(record(&records, &[]).status.success());
+    let first = fs::read_to_string(&records).unwrap();
+    fs::write(&records, first.trim_end()).unwrap();
+    let recompiled = record(&records, &["--vyper", vyper.to_str().unwrap()]);
+    assert!(recompiled.status.success(), "{recompiled:?}");
+    assert!(record(&records, &[]).status.success());
+    assert!(verified(&records));
+    let lines = fs::read_to_string(&records).unwrap();
+    let versions: Vec<_> = lines
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|row| row["compiler_version"].clone())
+        .collect();
+    // The bundle states 0.4.3+commit.bff19ea2, but only the second time anybody looked.
+    assert_eq!(versions, [json!(null), json!("0.4.3"), json!(null)]);
+    assert!(lines.ends_with("}\n"), "{lines}");
+
+    // Readers take a file with this name for a compressed one.
+    let compressed = dir.0.join("records.ndjson.zst");
+    let refused = record(compressed.to_str().unwrap(), &[]);
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("leave out .zst"), "{stderr}");
+    assert!(!compressed.exists());
 }

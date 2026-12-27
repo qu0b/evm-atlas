@@ -3,6 +3,7 @@ mod util;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
@@ -33,6 +34,7 @@ enum Command {
     /// Query stored contracts implementing a 4-byte selector (e.g. 0xa9059cbb).
     QuerySelector(cmd::query_selector::Args),
     /// Deterministically verify a source/decompilation submission against target runtime bytecode.
+    /// The report lists what this does not check, such as the constructor.
     VerifySubmission(cmd::verify_submission::Args),
     /// Roll up or display overarching decompilation progress across indexed contracts.
     Progress(cmd::progress::Args),
@@ -40,8 +42,19 @@ enum Command {
     Dataset(cmd::dataset::Args),
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            // Errors quote files from others, for example a source line in a compiler message.
+            let err = util::printable(&format!("{err:?}"));
+            util::print_err(format_args!("Error: {err}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Command::Disasm(args) => cmd::disasm::run(args),
         Command::Analyze(args) => cmd::analyze::run(args),
