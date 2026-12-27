@@ -96,6 +96,7 @@ fn verify_submission_promotes_t0_t1_t3_and_rejects_bad_submissions() {
         via_ir: false,
         sources: BTreeMap::from([("Token.sol".into(), "contract Token {}".into())]),
         contract_name: Some("Token".into()),
+        compiler_settings: None,
         immutable_ranges: vec![],
         compiled_runtime_hex: target_hex.clone(),
         pass_name: Some("recompile".into()),
@@ -125,6 +126,9 @@ fn verify_submission_promotes_t0_t1_t3_and_rejects_bad_submissions() {
     let report: VerificationReport = serde_json::from_slice(&out.stdout).unwrap();
     assert!(report.accepted);
     assert_eq!(report.tier, Some(VerificationTier::BytecodeExact));
+    // Nothing was compiled, and the report must not look as if it was.
+    assert_eq!(report.recompiled_with, None);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pass --solc"));
 
     // 2. T1 executable match (different CBOR salt) via --db lookup
     let db_path = root.join("atlas.db");
@@ -436,6 +440,7 @@ print(json.dumps({{
     "contracts": {{
         "Vault.sol": {{
             "Vault": {{
+                "metadata": json.dumps({{"compiler": {{"version": "0.8.26+commit.8a97fa7a"}}}}),
                 "evm": {{
                     "deployedBytecode": {{
                         "object": "{compiled_hex}",
@@ -469,6 +474,7 @@ print(json.dumps({{
         via_ir: false,
         sources: BTreeMap::from([("Vault.sol".into(), "contract Vault {}".into())]),
         contract_name: Some("Vault".into()),
+        compiler_settings: None,
         immutable_ranges: vec![],
         compiled_runtime_hex: String::new(),
         pass_name: Some("solc-recompile".into()),
@@ -500,6 +506,14 @@ print(json.dumps({{
     assert!(rep.accepted);
     assert_eq!(rep.tier, Some(VerificationTier::BytecodeExecMatch));
     assert_eq!(rep.masked_bytes, 20);
+    assert_eq!(
+        rep.recompiled_with.as_deref(),
+        Some("0.8.26+commit.8a97fa7a")
+    );
+    assert_eq!(
+        rep.immutable_values["immutable_42"],
+        format!("0x{}", "aa".repeat(20))
+    );
 
     // 2. Path traversal in source filename is rejected before invoking solc
     let mut bad_path_bundle = bundle.clone();

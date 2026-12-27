@@ -25,6 +25,8 @@ fn base_analysis() -> ContractAnalysis {
             static_target: None,
             slots_to_probe: Vec::new(),
             has_delegatecall: false,
+            targets: Vec::new(),
+            targets_incomplete: false,
         },
         dispatch: DispatchAnalysis {
             functions: Vec::new(),
@@ -89,7 +91,8 @@ fn empty_and_minimal_bytecode_emit_without_panicking() {
         assert!(!out.contains("// --- Recovered Storage Slots ---"));
         assert!(!out.contains("// --- Recovered Events ---"));
         assert!(!out.contains("// --- Recovered External Functions ---"));
-        assert!(!out.contains("fallback() external payable"));
+        // `solc --via-ir` compiles `contract F { fallback() external payable {} }` to `00`.
+        assert_eq!(out.contains("fallback() external payable"), bytes == [0x00]);
     }
 }
 
@@ -171,7 +174,7 @@ fn output_is_deterministic_and_sorted_regardless_of_input_order() {
     let p_flat_1 = out.find("uint256 internal slot_1;").unwrap();
     let p_flat_2 = out.find("uint256 internal slot_2;").unwrap();
     let p_map_2 = out
-        .find("mapping(uint256 => uint256) internal mapping_slot_2;")
+        .find("// mapping_slot_2: same slot as the variable above (slot=0x2 access=read+write)")
         .unwrap();
     let p_flat_10 = out.find("uint256 internal slot_10;").unwrap();
     assert!(p_flat_1 < p_flat_2 && p_flat_2 < p_map_2 && p_map_2 < p_flat_10);
@@ -179,10 +182,10 @@ fn output_is_deterministic_and_sorted_regardless_of_input_order() {
     // Events sorted by resolved name, unresolved fallback by topic0.
     let p_unknown_event = out.find("// event UnknownEvent_01234567").unwrap();
     let p_approval = out
-        .find("event Approval(address,address,uint256);")
+        .find("event Approval(address indexed,address indexed,uint256);")
         .unwrap();
     let p_transfer = out
-        .find("event Transfer(address,address,uint256);")
+        .find("event Transfer(address indexed,address indexed,uint256);")
         .unwrap();
     assert!(p_unknown_event < p_approval && p_approval < p_transfer);
 
@@ -215,6 +218,8 @@ fn header_includes_metadata_and_proxy_classification() {
         static_target: None,
         slots_to_probe: vec!["0xdeadbeef".to_string(), "0xcafebabe".to_string()],
         has_delegatecall: true,
+        targets: Vec::new(),
+        targets_incomplete: false,
     };
 
     let (fn_names, ev_names) = empty_maps();
@@ -300,7 +305,7 @@ fn events_render_resolved_and_unresolved_declarations() {
 
     let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
     assert!(out.contains(&format!(
-        "event Transfer(address,address,uint256); // topic0={resolved_topic} log_arity=3"
+        "event Transfer(address indexed,address indexed,uint256); // topic0={resolved_topic} log_arity=3"
     )));
     assert!(out.contains(&format!(
         "// event UnknownEvent_01234567 (LOG2, topic0={unresolved_topic})"
@@ -370,6 +375,51 @@ fn fallback_is_emitted_only_when_detected() {
     assert!(out.contains("fallback() external payable { /* detected */ }"));
 }
 
+/// The header has a line about the targets if it names one that no other line does.
+#[test]
+fn header_names_every_target_of_a_proxy() {
+    let slot = format!("0x{:064x}", 7);
+    let address = format!("0x{}", "11".repeat(20));
+    let header = |targets: &[String], is_static: bool, incomplete: bool| {
+        let mut analysis = base_analysis();
+        analysis.proxy = ProxyInfo {
+            kind: ProxyKind::CustomDelegatecallProxy,
+            static_target: is_static.then(|| address.clone()),
+            slots_to_probe: vec![slot.clone()],
+            has_delegatecall: true,
+            targets: targets.to_vec(),
+            targets_incomplete: incomplete,
+        };
+        let (fn_names, ev_names) = empty_maps();
+        let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+        let lines = out.lines().filter(|line| line.contains("nmatched calls"));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let in_slot = format!("slot {slot}");
+    let answer = format!("answer of {address}");
+    assert!(header(&[], false, false).is_empty());
+    assert!(header(std::slice::from_ref(&in_slot), false, false).is_empty());
+    assert!(header(std::slice::from_ref(&address), true, false).is_empty());
+    assert_eq!(
+        header(std::slice::from_ref(&answer), false, false),
+        [format!(
+            "/// @dev Unmatched calls run the code of: {answer}"
+        )]
+    );
+    assert_eq!(
+        header(&[address.clone(), in_slot.clone()], false, false),
+        [format!(
+            "/// @dev CAUTION: unmatched calls can run the code of 2 places: {address}, {in_slot}"
+        )]
+    );
+    assert_eq!(
+        header(&[in_slot], false, true),
+        [
+            "/// @dev CAUTION: unmatched calls may run the code of other contracts on ways that could not be followed"
+        ]
+    );
+}
+
 #[test]
 fn header_natspec_attaches_to_contract_after_pragma() {
     let mut analysis = base_analysis();
@@ -378,6 +428,8 @@ fn header_natspec_attaches_to_contract_after_pragma() {
         static_target: None,
         slots_to_probe: vec!["0xdeadbeef".to_string()],
         has_delegatecall: true,
+        targets: Vec::new(),
+        targets_incomplete: false,
     };
     let (fn_names, ev_names) = empty_maps();
     let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
@@ -474,10 +526,10 @@ fn malicious_signatures_are_rejected_or_normalized_never_injected() {
     assert!(out.contains("function unresolved_bbbbbbbb() external {"));
     assert!(out.contains("function unresolved_cccccccc() external pure {"));
     assert!(out.contains(
-        "event Transfer(address,address,uint256); // topic0=0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa log_arity=2"
+        "event Transfer(address indexed,address,uint256); // topic0=0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa log_arity=2"
     ));
     assert!(out.contains(
-        "event SafeEvent(bytes,(address,uint256)[]); // topic0=0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc log_arity=3"
+        "event SafeEvent(bytes indexed,Struct_0[] indexed); // topic0=0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc log_arity=3"
     ));
     assert!(out.contains("// event UnknownEvent_bbbbbbbb (LOG1,"));
 
@@ -523,6 +575,8 @@ fn untrusted_metadata_and_storage_strings_cannot_escape_comments() {
         static_target: Some("0xabc\n    function injected() external {}".to_string()),
         slots_to_probe: vec!["0x1\n// injected".to_string()],
         has_delegatecall: true,
+        targets: vec!["0x2\n    function injected() external {}".to_string()],
+        targets_incomplete: false,
     };
     analysis.symbolic.storage_slots = vec![slot(
         "0x1\n    function injected() external {}",
@@ -587,16 +641,16 @@ fn signatures_normalize_data_locations_tuple_types_and_whitespace() {
     let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
 
     assert!(out.contains(
-        "function withRefs(string calldata,bytes calldata,uint256[] calldata,(address,uint256)[] calldata,(address,bytes) calldata,bytes32,address) external view {"
+        "function withRefs(string calldata,bytes calldata,uint256[] calldata,Struct_0[] calldata,Struct_1 calldata,bytes32,address) external view {"
     ));
     assert!(out.contains("function transferFrom(address,uint256) external {"));
-    assert!(
-        out.contains(
-            "event TransferWithRefs(address,string,bytes,(address,uint256)[],uint256[2]);"
-        )
-    );
-    assert!(out.contains("event Deposit(string,uint256[]);"));
-    assert!(!out.contains("indexed"));
+    assert!(out.contains(
+        "event TransferWithRefs(address indexed,string indexed,bytes,Struct_0[],uint256[2]);"
+    ));
+    // Solidity has no inline tuple types; tuples are declared as structs with the same encoding.
+    assert!(out.contains("struct Struct_0 { address field0; uint256 field1; }"));
+    assert!(out.contains("struct Struct_1 { address field0; bytes field1; }"));
+    assert!(out.contains("event Deposit(string indexed,uint256[]);"));
     assert!(!out.contains("memory"));
     assert!(!out.contains("storage"));
 }
@@ -644,15 +698,15 @@ fn duplicate_identifiers_and_overloads_are_disambiguated() {
     let out = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
 
     assert!(out.contains("uint256 internal slot_ab; // slot=0xAB access=read"));
-    assert!(out.contains("uint256 internal slot_ab_2; // slot=0xab access=read"));
+    assert!(out.contains("// slot_ab: same slot as the variable above (slot=0xab access=read)"));
     assert!(
         out.contains(
             "mapping(uint256 => uint256) internal mapping_slot_2; // slot=0x2 access=read"
         )
     );
-    assert!(out.contains(
-        "mapping(uint256 => uint256) internal mapping_slot_2_2; // slot=0x2 access=write"
-    ));
+    assert!(
+        out.contains("// mapping_slot_2: same slot as the variable above (slot=0x2 access=write)")
+    );
 
     assert_eq!(out.matches("function foo() external view {").count(), 1);
     assert!(out.contains("function unresolved_bbbbbbbb() external view {"));

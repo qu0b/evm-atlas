@@ -21,8 +21,8 @@ pub struct Args {
     /// Optional contract address in --db (defaults to looking up submission.codehash directly).
     #[arg(long)]
     pub address: Option<String>,
-    /// Optional solc binary path; when set, deterministically compiles `submission.sources` via
-    /// `solc --standard-json` instead of trusting `compiled_runtime_hex`.
+    /// solc binary, or directory with one per version (as kept by solc-select or svm). Compiles
+    /// `submission.sources` instead of trusting `compiled_runtime_hex`.
     #[arg(long)]
     pub solc: Option<PathBuf>,
     /// Optional path to write a VerifiedSubmissionRecord JSON line when accepted.
@@ -70,6 +70,12 @@ pub fn run(args: Args) -> Result<()> {
     let report =
         verify_submission_with_compiler(&submission, &target_runtime, args.solc.as_deref())?;
 
+    if report.accepted && report.recompiled_with.is_none() {
+        eprintln!(
+            "warning: compared the submitted compiled_runtime_hex only; pass --solc to check that the sources produce it"
+        );
+    }
+
     if report.accepted
         && let (Some(tier), Some(record_out)) = (report.tier, &args.record_out)
     {
@@ -84,7 +90,10 @@ pub fn run(args: Args) -> Result<()> {
             submitter: submission.submitter.clone(),
             license: submission.license.clone(),
             compiler: Some(submission.compiler.clone()),
-            compiler_version: Some(submission.compiler_version.clone()),
+            compiler_version: report
+                .recompiled_with
+                .clone()
+                .or_else(|| Some(submission.compiler_version.clone())),
             pass_name: submission.pass_name.clone(),
             model: submission.model.clone(),
             selector_f1: Some(report.selector_f1),
@@ -118,6 +127,7 @@ pub fn run(args: Args) -> Result<()> {
              compiled_codehash: {}\n\
              exec_len: target={} compiled={} (masked={})\n\
              selector_f1: {:.4}\n\
+             recompiled_with: {}\n\
              reason: {}\n",
             report.target_codehash,
             report.compiled_codehash,
@@ -125,6 +135,7 @@ pub fn run(args: Args) -> Result<()> {
             report.compiled_exec_len,
             report.masked_bytes,
             report.selector_f1,
+            report.recompiled_with.as_deref().unwrap_or("none"),
             report.reason
         )
     };

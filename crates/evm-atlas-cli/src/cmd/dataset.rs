@@ -97,7 +97,8 @@ pub struct PromoteArgs {
     /// Optional local SQLite DB used to look up target runtime bytecode for staged SubmissionBundles.
     #[arg(long)]
     pub db: Option<PathBuf>,
-    /// Optional solc binary path for live deterministic recompilation of staged SubmissionBundles.
+    /// solc binary, or directory with one per version (as kept by solc-select or svm), used to
+    /// recompile staged SubmissionBundles. Without it every bundle is rejected.
     #[arg(long)]
     pub solc: Option<PathBuf>,
     #[arg(long, default_value_t = 1)]
