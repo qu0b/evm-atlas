@@ -18,6 +18,7 @@ from evm_atlas.slot_trace import TRACER
 from evm_atlas.split import keccak_hex
 
 SEL, OTHER, STRANGER = "0x11223344", "0x55667788", "0x" + "5e" * 20
+THIRD = "0x99aabbcc"
 EVENT, ERROR = "0x" + "e7" * 32, "0xbadc0de5"
 EMPTY, USED = "0x" + "0" * 64, "0x" + "1".zfill(64)
 # The compiler evaluated the hash that says where the elements of the array at slot 1 are.
@@ -176,7 +177,7 @@ def test_a_missing_catalog_is_an_error(tmp_path):
 
 def test_a_contract_that_was_given_as_the_token_does_not_get_its_functions(world, tmp_path):
     """`token.balanceOf(this)` with the contract as `token` ends in the fallback of the contract."""
-    db = world()
+    db, passed_on = world(), {"type": "DELEGATECALL", "from": A, "to": B, "input": THIRD}
 
     class Calling(Node):
         def call_batch(self, calls):
@@ -185,6 +186,8 @@ def test_a_contract_that_was_given_as_the_token_does_not_get_its_functions(world
                 for call in trace.get("calls", ()) if isinstance(trace, dict) else ():
                     call["calls"] = [
                         {"type": "CALL", "from": A, "to": A, "input": OTHER, "value": "0x1"},
+                        # Its fallback can also pass the call on.
+                        {"type": "CALL", "from": A, "to": A, "input": THIRD, "calls": [passed_on]},
                         {
                             "type": "CALL",
                             "from": A,
@@ -195,7 +198,12 @@ def test_a_contract_that_was_given_as_the_token_does_not_get_its_functions(world
                     ]
             for trace in found:  # one entry for each frame, in the same order
                 if isinstance(trace, list):
-                    trace += [trace[0] | {"written": ["1"]}, trace[0] | {"read": ["0"]}]
+                    trace += [
+                        trace[0] | {"written": ["1"]},
+                        trace[0],
+                        trace[0],
+                        trace[0] | {"read": ["0"]},
+                    ]
             return found
 
     trace_activity(db, tmp_path, Calling())

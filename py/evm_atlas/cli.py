@@ -485,7 +485,10 @@ def format_eval_summary(report: dict[str, Any]) -> str:
             f"named={c['pred']} of {c['gt']}), version right={v['tp']} named={v['pred']} of {v['gt']}"
         )
     if "storage" in report:
-        lines.append(f"  Storage, {report['storage']['contracts']} contracts with a known layout:")
+        lines.append(
+            f"  Storage, {report['storage']['contracts']} contracts with a known layout"
+            f" ({report.get('without_layout', 'few')} have none):"
+        )
         for kind in (*KINDS, "namespaces"):
             k = report["storage"].get(kind)
             if k is None:  # only layouts of generated contracts list namespaces

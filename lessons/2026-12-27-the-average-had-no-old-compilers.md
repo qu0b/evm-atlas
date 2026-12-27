@@ -7,13 +7,14 @@
   and 3,801 of 3,802). Of the values it reports, 4,554 of 4,565 are right, and 4,485 of 4,753 for `main`.
 - **The declared types are not.** Of the mappings of solc 0.1 to 0.3, 47 of 109 had the right encoding on dev and 39 of 101 on blind, next to 99 %
   from 0.4 on. The score of types had shown .99 for weeks, because a contract without a layout is not in it, and nobody had asked how
-  many those are. **Print next to each score how many contracts it leaves out, and which.**
+  many those are. **Print next to each score how many contracts it leaves out, and which.** `eval` and
+  `compile-rate` do now (`without_layout`).
 - The first cause that came to mind was wrong. Old releases do not clean arguments, so every key that is an argument should be taken for a number.
   Six small programs with such keys were all right. Only a list of the contracts showed that the mappings were `public`: the getter, which the
   compiler writes itself, is the one place that does not clean the key (`corpus/idioms/storage/getter-that-does-not-clean-its-key.toml`).
 - Two independent checks: solc's own layouts of 236 contracts, where all 2,449 variables are the same, and what 123 contracts did when their
-  functions were called. Of 662 slots, 621 are in the layouts with the same kind, 35 are hashes in one contract, and 6 are mappings with an empty
-  text as the key. The first comparison with solc differed in 33 contracts, because `address payable` was written as `address`.
+  functions were called. Of 662 slots, 621 are in the layouts with the same kind, 6 are mappings with an empty text as the key, and 35 are
+  elements of a mapping with a fixed address as the key: solc 0.3.1 left only the hash in the code, and the source has the addresses. The first comparison with solc differed in 33 contracts, because `address payable` was written as `address`.
 - What looked like faults of the engine and was none:
   - `uint256[][15] orders;` as a local variable is a pointer to slot 0 before 0.5, and the code really writes there.
   - A made-up call passes the contract itself as the token. Then it calls itself, and its fallback accepts `balanceOf(address)`.

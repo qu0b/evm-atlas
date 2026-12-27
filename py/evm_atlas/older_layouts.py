@@ -79,18 +79,14 @@ def modernize(nodes: Mapping[int, dict[str, Any]], order: Sequence[int]) -> None
             elif kind in ("FunctionDefinition", "ModifierDefinition"):
                 parameters = part["parameters"]["parameters"]
                 types = [p["typeDescriptions"]["typeString"] for p in parameters]
-                # The arguments of a modifier are no part of its name.
-                key = (kind, part["name"], *(types if kind == "FunctionDefinition" else ()))
-                same.setdefault(key, []).append(part)
+                same.setdefault((kind, part["name"], *types), []).append(part)
             elif part.get("stateVariable") and part.get("visibility") == "public":
                 key = ("FunctionDefinition", part["name"], *_arguments(part["typeName"]))
                 for replaced in same.get(key, ()):
                     replaced["visibility"] = "internal"
                 same[key] = [part]
-    for (kind, *_), (*bases, last) in same.items():
-        if last["nodeType"] != "VariableDeclaration":
-            name = "baseFunctions" if kind == "FunctionDefinition" else "baseModifiers"
-            last[name] = [part["id"] for part in bases]
+    for *bases, last in same.values():
+        last["baseFunctions"] = [part["id"] for part in bases]
     for node in nodes.values():
         if node["nodeType"] == "InlineAssembly":  # `{"x_slot": {..}}` became `{..}`
             references = node.get("externalReferences") or ()

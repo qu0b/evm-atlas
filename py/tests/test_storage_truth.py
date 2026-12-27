@@ -338,11 +338,24 @@ def test_eval_reports_storage_only_for_contracts_with_a_layout(tmp_path, capsys)
     assert report["by_stratum"]["solidity 0.8"]["storage"] == report["storage"]
     assert [c["storage"] is None for c in report["per_contract"]] == [False, True]
     assert cli.main(["eval", "--db", str(db)]) == 0
-    assert "1 contracts with a known layout" in capsys.readouterr().out
+    assert "1 contracts with a known layout (1 have none)" in capsys.readouterr().out
+    # Without this number, nobody notices a compiler that is missing in the score.
+    assert report["without_layout"] == report["by_stratum"]["solidity 0.8"]["without_layout"] == 1
 
-    empty = tmp_path / "empty.db"
-    make_catalog(empty, [None])
-    assert "storage" not in evaluate_store(empty)
+    for number, (known, without) in enumerate([(None, 1), (layout(), 0), ("unusable", 1)]):
+        empty = tmp_path / f"empty{number}.db"
+        make_catalog(empty, [known])
+        report = evaluate_store(empty)
+        assert "storage" not in report and report["without_layout"] == without
+
+
+@pytest.mark.parametrize(("without", "published"), [(0, True), (1, False), (4, False), (5, True)])
+def test_blind_eval_hides_few_contracts_without_a_layout(tmp_path, without, published):
+    db = tmp_path / "holdout.db"
+    make_catalog(db, [layout(("uint", 0))] * 6 + [None] * without, split="holdout")
+    report = evaluate_store(db)
+    assert report["storage"]["contracts"] == 6
+    assert report.get("without_layout", "few") == (without if published else "few")
 
 
 @pytest.mark.parametrize(("known", "published"), [(4, False), (5, True)])

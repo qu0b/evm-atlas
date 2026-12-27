@@ -177,21 +177,29 @@ def test_skeleton_that_does_not_compile_declares_nothing():
 
 
 @pytest.mark.parametrize(
-    "unusable",
+    ("unusable", "without"),
     [
-        None,
-        {},
-        layout(),
-        {"types": None, "storage": []},
+        (None, 1),
+        ({}, 1),
+        # Here the layout is known, and there is nothing to judge.
+        (layout(), 0),
+        ({"types": None, "storage": []}, 0),
         # Generated Vyper has no labels, because Solidity types cannot describe its storage.
-        {
-            "types": {"word": {"encoding": "inplace", "numberOfBytes": "32"}},
-            "storage": [{"type": "word", "slot": "0"}],
-        },
+        (
+            {
+                "types": {"word": {"encoding": "inplace", "numberOfBytes": "32"}},
+                "storage": [{"type": "word", "slot": "0"}],
+            },
+            1,
+        ),
     ],
 )
-def test_layouts_that_cannot_judge(unusable):
-    assert not score_storage_types(unusable, layout(("uint256", 0)), analysis([0]))
+def test_layouts_that_cannot_judge(unusable, without):
+    counts = score_storage_types(unusable, layout(("uint256", 0)), analysis([0]))
+    assert dict(counts) == {"without_layout": without}
+    judged = score_storage_types(layout(("bool", 0)), layout(("bool", 0)), analysis([0]))
+    report = summarize_storage_types(judged + counts + counts)
+    assert (report["contracts"], report["without_layout"]) == (1, 2 * without)
     assert not storage_type_differences(unusable, layout(("uint256", 0)), analysis([0]))
 
 

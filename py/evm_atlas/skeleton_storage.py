@@ -176,7 +176,7 @@ def score_storage_types(layout: Any, skeleton_layout: Any, analysis: Any) -> Cou
         for grade in _KIND_GRADES[kind]:
             judged = _judged(layout, skeleton_layout, analysis, grade, kind)
             if judged is None:
-                return Counter()
+                return Counter(without_layout=int(typed_variables(layout, grade) is None))
             truth, declared = judged
             counts[f"gt_{kind}"], counts[f"pred_{kind}"] = len(truth), len(declared)
             counts[f"correct_{grade}_{kind}"] = sum(
@@ -212,7 +212,10 @@ def storage_type_differences(layout: Any, skeleton_layout: Any, analysis: Any) -
 
 
 def summarize_storage_types(counts: Counter[str]) -> dict[str, Any]:
-    summary: dict[str, Any] = {"contracts": counts["contracts"]}
+    summary: dict[str, Any] = {
+        "contracts": counts["contracts"],
+        "without_layout": counts["without_layout"],
+    }
     for kind in KINDS:
         pred, gt = counts[f"pred_{kind}"], counts[f"gt_{kind}"]
         # Contracts, not variables: many wrong types in one of them have one cause.

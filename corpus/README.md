@@ -62,7 +62,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   error from solc 0.5 on, unless the function calls an external library: that takes a `DELEGATECALL`,
   and no bytecode shows that the library only reads.
 - Storage slots are scored against solc's `storageLayout` (printed from solc 0.5.13 on, and made by `refine-layouts` for
-  older releases; generated Vyper contracts have one too), separately for mappings and for all other variables. A slot of the wrong
+  older releases; generated Vyper contracts have one too). **`without_layout` counts the contracts that this score leaves
+  out,** for each compiler. Before it was there, a third of the catalogs was missing without a word. It scores separately for mappings and for all other variables. A slot of the wrong
   kind is wrong. Layouts omit slots that inline assembly picks: undeclared hashes, such as EIP-1967
   slots, are therefore counted as `unlisted_slots` and not judged, while an undeclared small slot counts
   as wrong although it can be real. **Judge the precision of storage by `source-eval`**, which looks both

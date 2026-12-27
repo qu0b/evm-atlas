@@ -40,7 +40,7 @@ from .split import (
     require_not_blind,
     strip_trailing_zero_bits,
 )
-from .storage_truth import score_storage, summarize_storage
+from .storage_truth import declared_variables, score_storage, summarize_storage
 
 _ABI_TYPE_RE = re.compile(r"^(?P<base>[A-Za-z0-9_]+)(?P<suffix>(?:\[\d*\])*)$")
 _SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
@@ -178,6 +178,7 @@ class ContractEvalResult:
     mut_exact: int = 0
     # None if the compiler's storage layout is unknown.
     storage: dict[str, Any] | None = None
+    without_layout: bool = True
     # None if it is unknown where the contract's own code ends.
     code: dict[str, Any] | None = None
 
@@ -568,6 +569,7 @@ def evaluate_contract(
         mut_checked=len(tp_s),
         mut_exact=mut_exact,
         storage=score_storage(storage_layout, analysis, code),
+        without_layout=declared_variables(storage_layout) is None,
         code=score_code(
             analysis, code, own_instructions, pushes_targets=compiler.lower() != "solar"
         ),
@@ -601,6 +603,7 @@ def _add_to_group(
             counts[f"attainable_{kind}"] += attainable
             counts[f"with_code_{kind}"] += 1
     counts["unlistable_errors"] += result.unlistable_errors
+    counts["without_layout"] += result.without_layout
     if result.storage is not None:
         bucket["storage"].update(result.storage["counts"])
     if result.code is not None:
@@ -639,6 +642,9 @@ def _summarize(bucket: dict[str, Any], min_known: int) -> dict[str, Any]:
         "accuracy": round(exact / checked, 4) if checked else 0.0,
     }
     summary["mutability_confusion"] = _sorted_confusion(bucket["confusion"])
+    # A group without any layout has no `storage`, and nobody misses it. So say how many it leaves out.
+    if not 0 < counts["without_layout"] < min_known:
+        summary["without_layout"] = counts["without_layout"]
     if bucket["storage"]["contracts"] >= min_known:
         summary["storage"] = summarize_storage(bucket["storage"])
     if bucket["code"]["contracts"] >= min_known:

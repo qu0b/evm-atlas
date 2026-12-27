@@ -87,7 +87,8 @@ class Tree:
         return self.add("Mapping", keyType=key, valueType=value)
 
     def array(self, base, length=None):
-        text = f"whatever storage ref[{length or ''}] storage pointer"
+        inner = base.get("typeDescriptions", {}).get("typeString", "struct A.B storage ref")
+        text = f"{inner.removesuffix(' storage pointer')}[{length or ''}] storage pointer"
         given = None if length is None else self.add("Identifier", referencedDeclaration=0)
         described = {"typeString": text}
         return self.add("ArrayTypeName", baseType=base, length=given, typeDescriptions=described)
@@ -155,6 +156,7 @@ def test_a_layout_has_the_names_and_types_of_the_source():
         tree.state("same", address),
         tree.state("items", tree.array(tree.to(item), 3)),
         tree.state("list", tree.array(tree.array(uint, 2))),
+        tree.state("grid", tree.array(tree.array(uint, 2), 3)),
         tree.state("seen", tree.mapping(address, tree.array(tree.type("uint8"), 40))),
         tree.state("inside", tree.add("FunctionTypeName", visibility="internal")),
         tree.state("outside", tree.add("FunctionTypeName", visibility="external")),
@@ -171,9 +173,10 @@ def test_a_layout_has_the_names_and_types_of_the_source():
         ("same", 2, 0, "address"),
         ("items", 3, 0, "struct Base.Item[3]"),
         ("list", 12, 0, "uint256[2][]"),
-        ("seen", 13, 0, "mapping(address => uint8[40])"),
-        ("inside", 14, 0, "function ()"),
-        ("outside", 14, 8, "function () external"),  # 8 and 24 bytes share a slot
+        ("grid", 13, 0, "uint256[2][3]"),
+        ("seen", 19, 0, "mapping(address => uint8[40])"),
+        ("inside", 20, 0, "function ()"),
+        ("outside", 20, 8, "function () external"),  # 8 and 24 bytes share a slot
     ]
     [struct] = [kind for kind in layout["types"].values() if "members" in kind]
     assert [(m["label"], m["slot"], m["offset"]) for m in struct["members"]] == [
@@ -195,6 +198,16 @@ def test_a_layout_has_the_names_and_types_of_the_source():
         for letter in "CES"
         for n in tree.nodes
     )
+
+
+@needs_solc
+@pytest.mark.parametrize(("size", "is_known"), [(256, True), (257, False)])
+def test_an_enum_that_needs_two_bytes_gives_no_layout(size, is_known):
+    """Old releases accepted that many values, current ones do not, and one byte would be wrong."""
+    tree = Tree()
+    kind = tree.add("EnumDefinition", canonicalName="Main.Kind", members=[{}] * size)
+    main = tree.contract("Main", kind, tree.state("a", tree.to(kind)))
+    assert (printed(tree, main) is not None) is is_known
 
 
 @needs_solc
@@ -385,6 +398,15 @@ def test_which_compilers_are_asked(monkeypatch, release, available, answers, ask
         assert made == ["0.8.20"]
     else:
         assert outcome == ("refused" if asked else "no_compiler") and not made
+
+
+def test_a_layout_of_an_earlier_run_is_made_again(monkeypatch):
+    compilation(monkeypatch, simple())
+    made = PLAIN | {"storage": [{"label": "a", "slot": "0"}], DERIVED: True}
+    monkeypatch.setattr(layout_truth, "layout_from_tree", lambda *_: made)
+    stale = PLAIN | {"storage": [{"label": "b", "slot": "1"}], DERIVED: True}
+    layout, counts = refine_layout(older(), stale, releases("0.4.18", "0.8.20"))
+    assert [entry["label"] for entry in layout["storage"]] == ["a"] and counts["derived"] == 1
 
 
 def test_sources_are_changed_for_old_releases_only(monkeypatch):
