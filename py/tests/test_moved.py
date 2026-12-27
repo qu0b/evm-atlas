@@ -184,9 +184,6 @@ def test_a_text_goes_where_the_code_asks_for_it():
     # Without a branch in between, both comparisons have to become true at once.
     asked = [(1, "EQ", f"{100:x}", f"{292:x}", 1, 0), (2, "EQ", f"{548:x}", f"{164:x}", 1, 0)]
     assert stands(TWO, other_arguments(asked, TWO, [GOOD])[0]) == [288, 544]
-    # The code added two places, and what it compares with is 1000 more. Other ways come first.
-    summed = compared("EQ", 100 + 164, 100 + 164 + 1000)
-    assert [96, 1160] in summed and summed.index([96, 1160]) > summed.index([96, 160])
     # A second step starts from there.
     data = Arguments(TWO, GOOD).moved({(1,): 300})
     other = other_arguments([(7, "EQ", "9", "7", 1, 0)], TWO, [data])[0]

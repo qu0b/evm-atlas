@@ -344,13 +344,6 @@ def _moved(arguments: Arguments, value: int, new: int) -> Iterator[bytes | None]
             yield arguments.moved(dict.fromkeys((path, *others), wanted))
 
 
-def _moved_on(arguments: Arguments, value: int, new: int) -> Iterator[bytes | None]:
-    """Yield the calldata with a text or list as much further as a `value` that is a sum has to grow."""
-    if new > value:
-        for path, (_, offset) in arguments.stands.items():
-            yield arguments.moved({path: offset + new - value})
-
-
 def _all_moved(comparisons: Iterable[Sequence[Any]], arguments: Arguments) -> bytes | None:
     """Return the calldata with each text and list where an equality asks for it, all at once."""
     wanted: dict[Path, int] = {}
@@ -383,14 +376,12 @@ def other_arguments(
         found.setdefault(_all_moved(comparisons, arguments), -1)
     better: Counter[tuple[int, int, int, int]] = Counter()
     itself, *guesses = (partial(_written, lengths=way) for way in (_itself, _multiplied, _added))
-    for way, (at, arguments) in product((itself, _moved, *guesses, _moved_on), enumerate(made)):
-        # Any number that is too small can be a sum with a place in it.
-        first = 4 if way is _moved_on else 0
+    for way, (at, arguments) in product((itself, _moved, *guesses), enumerate(made)):
         for pc, name, left, right, time, *_ in comparisons:
             for value, new in other_values(name, int(left, 16), int(right, 16)):
                 for changed in way(arguments, value, new):
                     if changed not in (None, arguments.data) and changed not in found:
-                        found[changed] = max(better[at, pc, time, value], first)
+                        found[changed] = better[at, pc, time, value]
                         better[at, pc, time, value] += 1
     kept = [data for data in found if data is not None and data not in datas]
     return sorted(kept, key=lambda data: found[data])[:MAX_CHANGES]
