@@ -192,13 +192,22 @@ fn describe_functions(
     } else {
         BTreeMap::new()
     };
+    let anywhere = (cfg.valid_jumpdests.iter())
+        .filter_map(|pc| behind.get(pc).copied())
+        .fold(Effects::default(), Effects::or);
     let max_states = (MAX_CONTRACT_STATES / unfinished.max(1)).min(MAX_FUNCTION_STATES);
 
     (dispatcher.entries.iter().zip(guards).zip(bodies))
         .map(|(((selector, entry), has_nonpayable_guard), body)| {
             let body = body.unwrap_or_else(|unfollowed| {
                 let mut body = explore(insns, cfg, entry, max_states, &behind);
-                body.effects.writes |= unfollowed == Unfollowed::StoredJump;
+                // `effects_behind` knows where a return may lead, because compilers write the address of a block
+                // as a literal. A jump to anything else can land at any `JUMPDEST`.
+                if unfollowed == Unfollowed::StoredJump
+                    || unfollowed == Unfollowed::OutOfWork && body.has_unresolved_jumps
+                {
+                    body.effects = body.effects.or(anywhere);
+                }
                 body
             });
             let effects = body.effects.or(entry.before);
