@@ -5,6 +5,7 @@
 //! for exact `LOG1..LOG4` `topic0` extraction, and identifies global/dominating
 //! `CALLVALUE == 0` revert guards.
 
+mod bounds;
 mod domain;
 #[cfg(test)]
 mod lockstep;
@@ -13,10 +14,10 @@ mod step;
 mod word;
 
 pub use domain::{CfaResult, ResolvedLogTopic};
-pub(crate) use domain::{EntryConstants, EntryState};
-pub(crate) use reachability::entry_constants;
+pub(crate) use domain::{EntryConstants, EntryState, StorageAccess};
 pub use reachability::run_rc_cfa;
-pub(crate) use word::{Word, fold_binary, fold_unary};
+pub(crate) use reachability::{ContractFacts, contract_facts};
+pub(crate) use word::{Word, fold_binary, fold_unary, is_namespace};
 
 #[cfg(test)]
 mod tests {

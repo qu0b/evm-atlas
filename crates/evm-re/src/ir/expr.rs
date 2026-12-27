@@ -162,11 +162,6 @@ pub(crate) fn bound_or_unknown(expr: SymExpr, fallback: impl FnOnce() -> SymExpr
     }
 }
 
-/// Return true when an expression is within the depth/node budgets.
-pub(crate) fn is_bounded(expr: &SymExpr) -> bool {
-    expr.within_budget()
-}
-
 /// Fold constant `u64` binary operations.
 ///
 /// Operands are in EVM stack order: `lhs` is the top of stack (first popped), `rhs` is

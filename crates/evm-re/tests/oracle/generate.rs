@@ -121,7 +121,20 @@ pub fn program(rng: &mut Rng) -> Vec<u8> {
                 }
             }
         }
-        match rng.below(8) {
+        match rng.below(11) {
+            // Compare a copy of a stack item with a bound or with another item.
+            8..=10 => {
+                code.push(0x80 + rng.below(4) as u8);
+                match rng.below(4) {
+                    0 => code.push(0x80 + rng.below(4) as u8),
+                    _ => code.extend([0x60, rng.pick(&[0, 1, 2, 9, 0xff])]),
+                }
+                code.extend(std::iter::repeat_n(0x90, rng.below(2)));
+                code.push(rng.pick(&[0x10, 0x11]));
+                code.extend(std::iter::repeat_n(0x15, rng.below(3)));
+                push_label(&mut code, rng);
+                code.push(0x57);
+            }
             0 | 1 => {
                 push_label(&mut code, rng);
                 code.push(0x56);

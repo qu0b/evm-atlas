@@ -1,5 +1,7 @@
 //! 256-bit constant folding with exact EVM semantics (RFC section 3.2).
 
+use std::collections::BTreeSet;
+
 pub(crate) type Word = [u8; 32];
 
 /// `(high, low)` 128-bit halves; tuple ordering is unsigned 256-bit ordering.
@@ -128,6 +130,17 @@ pub(crate) fn fold_binary(op: u8, a: &Word, b: &Word) -> Option<Word> {
         0x1d => sar(shift_amount(a), b),
         _ => return None,
     }))
+}
+
+/// Whether `word` looks like an ERC-7201 namespace slot.
+///
+/// ERC-7201 storage slots are computed as
+/// `keccak256(abi.encode(uint256(keccak256(id)) - 1)) & ~bytes32(uint256(0xff))`,
+/// so genuine namespace bases are full 256-bit, high-entropy words whose low byte is
+/// cleared. Requiring those properties keeps ordinary 32-byte constants (padded
+/// addresses, masks, sentinels, and non-ERC-7201 proxy slots) out of the list.
+pub(crate) fn is_namespace(word: &Word) -> bool {
+    word[0] != 0 && word[31] == 0 && word.iter().collect::<BTreeSet<_>>().len() >= 8
 }
 
 #[cfg(test)]
