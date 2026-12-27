@@ -1,0 +1,9 @@
+# 2026-12-26: an output that we ask for on the side can refuse a contract
+
+- Tried: Vyper 0.5 (`0.5.0a1`, `0.5.0b1`, `0.5.0b3`) and solc 0.8.36 to 0.9.0 with the Amsterdam EVM version through `verify-submission`, with own contracts in every form that decides about the code (store-cli). The target is what the creation code returns when it runs.
+- Scope: `crates/evm-store/src/verify/vyper.rs`; `tests/fixtures/vyper/0.5.0b3.json` is unmodified compiler output.
+- Yield: two faults, both only in Vyper 0.5. (1) Its settings `optLevel`, `venom`, and `disableStaticExceptions` were refused. (2) The size of the immutables was read from the output `ir`. Since 0.5 the two code generators are separate, and `ir` always runs the old one, also when the new one makes the code. The old one refuses types without a bound (`DynArray[uint256, INF]`), so every contract with one was refused although it compiles. The size is read from `layout` since 0.5. Solidity had no fault, including `block.slotnum` and code above 24,576 bytes.
+- Retry of: no
+- Killed by: the sample. only 1 of 582 Vyper contracts of the dev catalogs was compiled with 0.5, and it verified before, since it uses neither a new setting nor a new type. The list of settings was right for the releases that existed when it was written.
+- Worth retrying: yes, for each new minor release of a compiler. Read the function that parses its JSON settings and compare the keys with our list; that takes a minute and needs no contract. Then ask of each requested output what the compiler runs to make it. Not shown: that 0.5 always compiles one input to the same code. Repeated runs agreed, but so did those of 0.3.7, which is known to vary, so the check could not have failed.
+- Evidence: branch `work/store-cli-vyper-verify`; `the_size_of_the_immutables_is_the_end_of_the_code_layout` and the fixture of 0.5.0b3 in `crates/evm-store/src/verify/vyper_tests.rs`.
