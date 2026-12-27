@@ -8,7 +8,7 @@ use evm_store::verify::{
 };
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 fn cli_bin() -> &'static str {
@@ -839,7 +839,9 @@ fn staged_files_that_cannot_be_read_stay_staged() {
         assert_eq!(first.rejected_details, []);
         let mut not_checked = Vec::new();
         for file in &first.not_checked_details {
-            let path = Path::new(&file.path).strip_prefix(&staging).unwrap();
+            let path = std::path::Path::new(&file.path)
+                .strip_prefix(&staging)
+                .unwrap();
             not_checked.push(path.to_str().unwrap());
             assert!(file.reason.contains("os error 13"), "{file:?}");
         }

@@ -3,8 +3,7 @@
 
 use super::*;
 use crate::verify::{
-    HostFault, MAX_UNUSED_NAMES_LEN, NotChecked, VerificationTier, check_declared_ranges,
-    verify_recompiled,
+    HostFault, NotChecked, VerificationTier, check_declared_ranges, verify_recompiled,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -978,7 +977,9 @@ fn a_directory_provides_the_compiler_for_each_version() {
 mod with_fake_compiler {
     use super::*;
     use crate::verify::compiler::Limits;
-    use crate::verify::{Compilers, keccak256_hex, verify_submission_with_compiler};
+    use crate::verify::{
+        Compilers, MAX_UNUSED_NAMES_LEN, keccak256_hex, verify_submission_with_compiler,
+    };
     use std::path::PathBuf;
     use std::time::Duration;
 
