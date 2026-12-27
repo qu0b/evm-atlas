@@ -13,7 +13,8 @@
 
   Nearly each `address` is declared as `uint256`. The emitter reads types from masks, and Vyper has none: it checks an argument once and then
   uses it as it is (`corpus/idioms/storage/types-from-checks-of-arguments.toml`). The code even says that it claims nothing for other
-  compilers than solc and Solar. Nobody knew what that costs, because no score counted these contracts.
+  compilers than solc and Solar. No score in this repository showed what that costs. Only the
+  author of the waiting branch had measured it, on 348 contracts and with a script of their own.
 - Two schemes, read off the code that the releases make, not from their documentation:
   - Up to 0.2.12 a variable has one slot, whatever its type. Arrays, structs, and texts lie behind the hash of that slot, and so on for what is
     in them. The locks are at `0xffffff` up to 0.2.8, and behind the variables in 0.2.11 and 0.2.12.
