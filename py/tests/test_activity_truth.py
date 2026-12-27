@@ -1,0 +1,437 @@
+"""Offline tests for truth taken from block traces, against a fake archive node."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+import zstandard
+from test_split import GOLDEN, write_exe
+
+from evm_atlas import activity_truth, cli
+from evm_atlas.activity_truth import (
+    Activity,
+    embedded_compiler,
+    evaluate_activity,
+    observe_transaction,
+    sample_active,
+    score_activity,
+    split_of,
+)
+from evm_atlas.slot_trace import TRACER
+from evm_atlas.split import keccak_hex, mark_split
+
+A, B, C = ("0x" + digit * 40 for digit in "abc")
+SEL, OTHER = "0x11223344", "0x55667788"
+TOPIC = keccak_hex(b"Moved(address,uint256)")
+ARGS = "00" * 32
+
+
+def frame(to=A, data=SEL + ARGS, kind="CALL", value=0, topics=(), calls=(), **extra):
+    logs = [{"address": to, "topics": [topic]} for topic in topics]
+    return {
+        "type": kind,
+        "from": C,
+        "to": to,
+        "input": data,
+        "value": hex(value),
+        "logs": logs,
+        "calls": list(calls),
+        **extra,
+    }
+
+
+def slots(read=(), written=(), hashed=(), tload=False, tstore=False):
+    return {
+        "read": list(read),
+        "written": list(written),
+        "hashed": list(hashed),
+        "tload": tload,
+        "tstore": tstore,
+    }
+
+
+def reverted(output, **kwargs):
+    return frame(error="execution reverted", output=output, **kwargs)
+
+
+# --- reading traces ---------------------------------------------------------
+
+
+def test_logs_belong_to_the_code_that_ran_them():
+    seen = observe_transaction(
+        frame(calls=[frame(to=B, data=OTHER, kind="DELEGATECALL", topics=[TOPIC])])
+    )
+    assert (seen[A].events, seen[B].events) == (set(), {TOPIC})
+    assert (seen[A].selectors, seen[B].selectors) == ({SEL}, {OTHER})
+
+
+@pytest.mark.parametrize(
+    "topic",
+    [
+        SEL + "00" * 28,  # ds-note logs msg.sig as topic 0
+        "0x" + "00" * 31 + "01",
+        "0x" + "00" * 12 + "ab" * 20,  # an address
+    ],
+)
+def test_topics_that_are_not_hashes_are_ignored(topic):
+    assert observe_transaction(frame(topics=[topic]))[A].events == set()
+
+
+@pytest.mark.parametrize(
+    ("call", "writes"),
+    [
+        (frame(topics=[TOPIC]), True),
+        (frame(calls=[frame(to=B, topics=[TOPIC])]), True),
+        (frame(calls=[frame(to=B, value=1)]), True),
+        (frame(calls=[frame(to=B, kind="CREATE2")]), True),
+        (frame(calls=[frame(to=B, kind="SELFDESTRUCT")]), True),
+        (frame(slots=slots(written=["0"])), True),
+        (frame(slots=slots(tstore=True)), True),
+        (
+            frame(calls=[frame(B, OTHER, "DELEGATECALL", slots=slots(written=["0"]))]),
+            True,
+        ),
+        (frame(calls=[reverted("0x", to=B, slots=slots(written=["0"]))]), False),
+        (frame(slots=slots(read=["0"], tload=True)), False),
+        (frame(), False),
+        (frame(calls=[frame(to=B)]), False),
+        (frame(calls=[frame(to=B, kind="STATICCALL")]), False),
+        # The callee reverted, so whatever it did is undone, and STATICCALL would revert too.
+        (frame(calls=[reverted("0x", to=B, value=1)]), False),
+        # The delegate inherits the value; none is sent.
+        (frame(calls=[frame(to=B, kind="DELEGATECALL", value=1)]), False),
+    ],
+)
+def test_writers(call, writes):
+    assert observe_transaction(call)[A].writers == ({SEL} if writes else set())
+
+
+@pytest.mark.parametrize(
+    ("used", "reads"),
+    [
+        (slots(read=["0"]), True),
+        (slots(written=["0"]), True),
+        (slots(tload=True), True),
+        (slots(tstore=True), True),
+        (slots(hashed=["0x" + ARGS]), False),
+    ],
+)
+def test_readers(used, reads):
+    assert observe_transaction(frame(slots=used))[A].readers == ({SEL} if reads else set())
+    assert observe_transaction(reverted("0x", slots=used))[A].readers == set()
+
+
+def test_variables_belong_to_the_code_that_accessed_them():
+    codes = {A: bytes.fromhex("6005"), B: bytes.fromhex("6007")}
+    accessed = slots(read=["5", "7"])
+    delegate = frame(to=B, data=OTHER, kind="DELEGATECALL", slots=accessed)
+    seen = observe_transaction(reverted("0x", calls=[delegate], slots=accessed), codes)
+    assert (seen[A].values, seen[B].values) == ({"0x5"}, {"0x7"})  # even if the call failed
+    unknown = observe_transaction(frame(slots=accessed))[A]
+    assert unknown.values == set() and unknown.readers == {SEL}
+
+
+def test_only_a_call_with_value_proves_payable():
+    assert observe_transaction(frame(value=1))[A].paid == {SEL}
+    # Library functions accept inherited value although they cannot be declared payable.
+    assert observe_transaction(frame(value=1, kind="DELEGATECALL"))[A].paid == set()
+    assert observe_transaction(reverted("0x", value=1))[A].paid == set()
+
+
+def test_errors_belong_to_the_code_that_raised_them():
+    error = SEL + ARGS
+    seen = observe_transaction(reverted(error, calls=[reverted(error, to=B, data=OTHER)]))
+    assert (seen[A].errors, seen[B].errors) == (set(), {SEL})
+    assert seen[A].selectors == set()  # a failed call does not show that the function exists
+
+
+@pytest.mark.parametrize("output", ["0x", "0x08c379a0" + ARGS * 3, "0x4e487b71" + ARGS, SEL + "00"])
+def test_other_revert_data_is_not_a_custom_error(output):
+    assert observe_transaction(reverted(output))[A].errors == set()
+    out_of_gas = frame(error="out of gas", output=SEL)
+    assert observe_transaction(out_of_gas)[A].errors == set()
+
+
+def test_forwarded_calldata_may_have_arguments_appended():
+    data = SEL + ARGS
+    for passed in (data, data + "ff" * 20):
+        seen = observe_transaction(
+            frame(data=data, calls=[frame(to=B, data=passed, kind="DELEGATECALL")])
+        )
+        assert (seen[A].forwarded, seen[A].selectors, seen[B].selectors) == ({SEL}, set(), {SEL})
+    seen = observe_transaction(frame(calls=[frame(to=B, data=data, kind="CALL")]))
+    assert (seen[A].forwarded, seen[A].selectors) == (set(), {SEL})
+
+
+def test_creations_and_short_calldata_are_not_calls_to_a_function():
+    assert observe_transaction(frame(kind="CREATE")) == {}
+    assert observe_transaction({"type": "CREATE", "from": C}) == {}  # failed creation
+    assert not observe_transaction(frame(data="0x1122"))[A]
+
+
+# --- scoring ----------------------------------------------------------------
+
+CODE = bytes.fromhex("63" + SEL[2:] + "14" + "7f" + TOPIC[2:] + "a1")
+
+
+def analysis(selector=SEL, mutability="payable", topic=TOPIC, proxy="none"):
+    return {
+        "dispatch": {
+            "functions": [{"selector": selector, "mutability": mutability}],
+            "events": [{"topic0": topic}],
+        },
+        "proxy": {"kind": proxy},
+    }
+
+
+def test_perfect_analysis_has_no_errors():
+    activity = Activity(selectors={SEL}, writers={SEL}, paid={SEL}, events={TOPIC})
+    assert score_activity(activity, analysis(), CODE)["errors"] == {}
+
+
+@pytest.mark.parametrize("mutability", ["view", "pure"])
+def test_contradicted_mutability(mutability):
+    activity = Activity(selectors={SEL}, writers={SEL}, paid={SEL})
+    errors = score_activity(activity, analysis(mutability=mutability), CODE)["errors"]
+    assert errors == {"writers_wrong": [SEL], "paid_wrong": [SEL]}
+
+
+def test_reading_storage_contradicts_pure_only():
+    activity = Activity(selectors={SEL}, readers={SEL})
+    assert score_activity(activity, analysis(mutability="view"), CODE)["errors"] == {}
+    errors = score_activity(activity, analysis(mutability="pure"), CODE)["errors"]
+    assert errors == {"readers_wrong": [SEL]}
+
+
+def test_a_slot_of_the_wrong_kind_is_missed():
+    recovered = [{"slot": "0x05", "is_mapping": True}, {"slot": "0x7", "is_mapping": False}]
+    activity = Activity(mappings={"0x5"}, values={"0x5", "0x7"})
+    score = score_activity(activity, {"symbolic": {"storage_slots": recovered}}, CODE)
+    assert score["errors"] == {"values": ["0x5"]}
+    assert (score["counts"]["values_found"], score["counts"]["values_attainable"]) == (1, 2)
+
+
+def test_missed_functions_and_events():
+    activity = Activity(selectors={SEL}, writers={SEL}, events={TOPIC}, errors={SEL})
+    score = score_activity(activity, {}, CODE)
+    assert score["errors"] == {"selectors": [SEL], "events": [TOPIC], "errors": [SEL]}
+    assert score["counts"]["writers"] == 0  # no label to contradict
+
+
+@pytest.mark.parametrize("selector", [OTHER, "0x00000001", "0x00001122", "0x11220000"])
+def test_first_calldata_bytes_that_the_code_cannot_test_are_not_functions(selector):
+    code = CODE + bytes(8) + b"\x11\x22\0\0" + b"\0\0\x11\x22"
+    score = score_activity(Activity(selectors={selector}), {}, code)
+    counts = score["counts"]
+    assert (counts["selectors_observed"], counts["selectors_attainable"]) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("selector", "code", "found"),
+    [
+        ("0x00abcdef", "62abcdef", True),  # the leading zero byte is not pushed
+        ("0x11223344", "6304488cd160e21b", True),  # `msg.sig ==`: shifted right by two
+        ("0x11223344", "6304488cd260e21b", False),
+        ("0x11223344", "04488cd1", False),  # not an immediate
+        ("0x40010000", "61400160101b", False),  # two bytes occur anywhere
+    ],
+)
+def test_selector_encodings(selector, code, found):
+    counts = score_activity(Activity(selectors={selector}), {}, bytes.fromhex(code))["counts"]
+    assert counts["selectors_attainable"] == found
+
+
+def test_forwarding_is_a_proxy_only_for_selectors_missing_from_the_code():
+    declared = score_activity(Activity(forwarded={SEL}), {}, CODE)
+    assert declared["counts"]["proxies"] == 0 and declared["errors"] == {}
+    unknown = Activity(forwarded={SEL, OTHER})
+    assert score_activity(unknown, {}, CODE)["errors"] == {"proxy": [SEL, OTHER]}
+    found = score_activity(unknown, analysis(proxy="custom_delegatecall"), CODE)
+    assert found["counts"]["proxies_found"] == 1
+
+
+@pytest.mark.parametrize(
+    ("trailer", "expected"),
+    [
+        (b"\x64solc\x43\x00\x08\x1c\x00\x33", "solidity 0.8"),
+        (b"\x65vyper\x83\x00\x03\x0a\x00\x33", "vyper 0.3"),
+        (b"\xa1\x65bzzr0\x58\x20" + b"\x11" * 32 + b"\x00\x29", "solidity <0.5.9"),
+        (b"\x64solc\x43\x00", "no version"),  # truncated
+        (b"\x64solc\x43\x36\x15\x00", "no version"),  # data that a verifier compares with
+        (b"", "no version"),
+    ],
+)
+def test_embedded_compiler(trailer, expected):
+    assert embedded_compiler(CODE + trailer) == expected
+
+
+# --- sampling and catalogs --------------------------------------------------
+
+INGEST = """
+import json, sqlite3, sys, zstandard
+from Crypto.Hash import keccak
+assert sys.argv[sys.argv.index("--source") + 1] == "trace"
+conn = sqlite3.connect(sys.argv[sys.argv.index("--db") + 1])
+conn.executescript('''
+CREATE TABLE IF NOT EXISTS bytecodes (codehash PRIMARY KEY, analysis_json, bytecode_zstd);
+CREATE TABLE IF NOT EXISTS addresses (address PRIMARY KEY, codehash, block_number);
+CREATE TABLE IF NOT EXISTS verified_ground_truth (codehash, contract_name, abi_json);
+''')
+for line in open(sys.argv[2], encoding="utf-8"):
+    row = json.loads(line)
+    code = bytes.fromhex(row["bytecode"][2:])
+    codehash = "0x" + keccak.new(digest_bits=256, data=code).hexdigest()
+    blob = zstandard.ZstdCompressor().compress(code)
+    conn.execute("INSERT INTO bytecodes VALUES (?, '{}', ?)", (codehash, blob))
+    conn.execute("INSERT INTO addresses VALUES (?, ?, ?)",
+                 (row["address"], codehash, row["block_number"]))
+conn.commit()
+"""
+
+
+class FakeNode:
+    """Every block runs all `codes`; each logs once and stores to a constant slot per call."""
+
+    def __init__(self, codes: dict[str, bytes]) -> None:
+        self.codes = codes
+
+    def block_number(self) -> int:
+        return 1000
+
+    def call(self, method, params):
+        assert method == "debug_traceBlockByNumber"
+        block, tracer = int(params[0], 16), params[1]["tracer"]
+        if tracer == "prestateTracer":
+            accounts = {a: {"code": "0x" + code.hex()} for a, code in self.codes.items()}
+            return [{"result": accounts | {C: {"balance": "0x1"}}}]
+        accounts = [*self.codes, C]
+        failed = [{"error": "tracer timeout"}]  # one transaction that no tracer can replay
+        if tracer == TRACER:
+            return [{"result": [slots(written=[SEL[2:]])]} for _ in accounts] + failed
+        assert params[1]["tracerConfig"] == {"withLog": True}
+        data = "0x63" + f"{block:06x}"
+        return [{"result": frame(to=a, data=data, topics=[TOPIC])} for a in accounts] + failed
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVM_ATLAS_BIN", str(write_exe(tmp_path / "ingest", INGEST)))
+    # Distinct opcode sequences; the metadata-free codes cover both splits.
+    codes = {f"0x{n:040x}": CODE + b"\x01" * n for n in range(1, 25)}
+    return FakeNode(codes), tmp_path
+
+
+def sample(node, db, split, exclude=(), **kwargs):
+    return sample_active(db, split, list(exclude), GOLDEN, rpc=node, blocks=3, **kwargs)
+
+
+def codehashes(db):
+    return {h for (h,) in sqlite3.connect(db).execute("SELECT codehash FROM observed_activity")}
+
+
+def test_splits_partition_the_active_code(world):
+    node, tmp_path = world
+    dev, holdout = tmp_path / "dev.db", tmp_path / "holdout.db"
+    lines: list[str] = []
+    result = sample(node, dev, "dev", progress=lines.append)
+    sample(node, holdout, "holdout")
+    assert codehashes(dev) and codehashes(holdout)
+    assert codehashes(dev).isdisjoint(codehashes(holdout))
+    assert codehashes(dev) | codehashes(holdout) == {keccak_hex(c) for c in node.codes.values()}
+    assert result["stats"]["ingested"] + result["stats"]["other_split"] == len(node.codes)
+    assert "0x" not in json.dumps(result) + "".join(lines)
+
+    # Activity is merged over blocks, and a second run adds nothing it already has.
+    [raw] = sqlite3.connect(dev).execute("SELECT activity_json FROM observed_activity LIMIT 1")
+    activity = Activity.from_json(raw[0])
+    assert len(activity.selectors) == 3 and activity.writers == activity.selectors
+    assert activity.values == {SEL}
+    assert sample(node, dev, "dev")["stats"]["ingested"] == 0
+
+
+def test_excluded_clones_and_delegated_accounts_are_not_sampled(world):
+    node, tmp_path = world
+    verified = tmp_path / "verified.db"
+    conn = sqlite3.connect(verified)
+    conn.executescript(
+        "CREATE TABLE bytecodes (codehash, bytecode_zstd);"
+        "CREATE TABLE verified_ground_truth (contract_name, abi_json);"
+    )
+    clones = [c.replace(bytes.fromhex(SEL[2:]), b"\x99" * 4) for c in node.codes.values()]
+    conn.executemany(
+        "INSERT INTO bytecodes VALUES (?, ?)",
+        [(keccak_hex(c), zstandard.ZstdCompressor().compress(c)) for c in clones],
+    )
+    conn.commit()
+    conn.close()
+    assert "duplicate" in sample(node, tmp_path / "dev.db", "dev", [verified])["stats"]
+    assert not (codehashes_or_empty(tmp_path / "dev.db"))
+
+    eoas = FakeNode({A: bytes.fromhex("ef0100" + "bb" * 20)})
+    assert sample(eoas, tmp_path / "eoa.db", "dev")["stats"] == {
+        "blocks": 3,
+        "codes": 0,
+        "ingested": 0,
+    }
+
+
+def codehashes_or_empty(db):
+    try:
+        return codehashes(db)
+    except sqlite3.OperationalError:
+        return set()
+
+
+def add(db, code, activity, predicted):
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        "CREATE TABLE IF NOT EXISTS bytecodes (codehash, analysis_json, bytecode_zstd);"
+        "CREATE TABLE IF NOT EXISTS observed_activity (codehash, activity_json);"
+    )
+    blob = zstandard.ZstdCompressor().compress(code)
+    codehash = keccak_hex(code)
+    conn.execute("INSERT INTO bytecodes VALUES (?, ?, ?)", (codehash, json.dumps(predicted), blob))
+    conn.execute("INSERT INTO observed_activity VALUES (?, ?)", (codehash, activity.to_json()))
+    conn.commit()
+    conn.close()
+
+
+def test_blind_reports_contain_aggregates_only(tmp_path, capsys):
+    dev, holdout = tmp_path / "dev.db", tmp_path / "holdout.db"
+    mark_split(holdout, "holdout")
+    activity = Activity(selectors={SEL}, writers={SEL}, events={TOPIC})
+    solc = b"\x64solc\x43\x00\x08\x1c\x00\x33"
+    for db in (dev, holdout):
+        for n in range(6):
+            add(db, CODE + bytes([n]) + solc, activity, analysis() if n else {})
+        add(db, CODE, activity, {})
+
+    report = evaluate_activity(dev)
+    assert report["selectors"]["attainable_recall"] == round(5 / 7, 4)
+    assert report["writers"] == {"called_view_or_pure": 0, "total": 5, "accuracy": 1.0}
+    assert {s: r["contracts"] for s, r in report["by_stratum"].items()} == {
+        "no version": 1,
+        "solidity 0.8": 6,
+    }
+    assert [f["selectors"] for f in report["failures"]] == [[SEL], [SEL]]
+
+    assert cli.main(["activity-eval", "--db", str(holdout)]) == 0
+    out = capsys.readouterr().out
+    blind = json.loads(out)
+    assert blind["blind"] is True and blind["selectors"] == report["selectors"]
+    assert set(blind["by_stratum"]) == {"other"}
+    assert "0x" not in out and "failures" not in blind
+
+
+def test_missing_catalog_is_not_created(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        evaluate_activity(tmp_path / "typo.db")
+    assert not (tmp_path / "typo.db").exists()
+
+
+def test_split_is_shared_by_clones():
+    clone = CODE.replace(bytes.fromhex(SEL[2:]), b"\x99" * 4)
+    assert split_of(CODE) == split_of(clone)
+    assert {split_of(CODE + b"\x01" * n) for n in range(16)} == set(activity_truth.SPLITS)

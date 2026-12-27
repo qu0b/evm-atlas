@@ -1,0 +1,47 @@
+# solc stores a repeated 32-byte constant once, after the code, and copies it from there.
+id = "solc-data-section-constants"
+license = "MIT"
+compilers = ["solc legacy", "solc via-ir"]
+
+mechanism = """
+The optimizer replaces `PUSH32 <constant>` when a copy from the code is cheaper for the configured
+number of runs. The constant moves behind the last instruction and each use becomes
+
+    PUSH0 MLOAD                          save memory word 0
+    PUSH1 0x20 PUSH2 <offset> PUSH0 CODECOPY
+    PUSH0 MLOAD                          the constant
+    SWAP1 PUSH0 MSTORE                   restore memory word 0
+
+Older versions use `PUSH1 0` and other DUP/SWAP orders. Event topics, ERC-7201 and EIP-1967 slots,
+and type hashes are all affected. An analysis that only reads PUSH immediates misses them.
+"""
+
+rule = """
+After `CODECOPY(dst, src, 32)` with constant operands, the memory word at `dst` equals the 32 code
+bytes at `src`, until something may overwrite it. Do not match the instruction sequence above.
+"""
+
+# Superficially similar code that the rule must not treat as a source-level constant.
+counterexamples = [
+  "Vyper reads immutables with the same CODECOPY; their value differs per deployment, so it must not prune branches.",
+  "A copy of another length, or one that is overwritten before the MLOAD, does not define the word.",
+  "Data that no CODECOPY refers to, such as embedded creation code, is not used by this contract.",
+]
+
+[reproduction]
+solc = "0.8.28"
+via_ir = true
+optimizer_runs = 1 # with 200 the same source keeps its PUSH32
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+contract Shared {
+    event Moved(address indexed from, uint256 amount);
+    uint256 total;
+    function a(uint256 x) external { total += x; emit Moved(msg.sender, x); }
+    function b(uint256 x) external { total -= x; emit Moved(msg.sender, x + 1); }
+    function c(uint256 x) external { total *= x; emit Moved(msg.sender, x + 2); }
+}
+"""
+runtime = "0x6080806040526004361015610012575f80fd5b5f3560e01c9081634f8dd50d146100da57508063cd580ff3146100925763f0fdf8341461003d575f80fd5b3461008e57602036600319011261008e576004355f5481810180911161007a575f556040519081525f5160206101265f395f51905f5260203392a2005b634e487b7160e01b5f52601160045260245ffd5b5f80fd5b3461008e57602036600319011261008e576004355f5481810390811161007a575f556001810180911161007a576040519081525f5160206101265f395f51905f5260203392a2005b3461008e57602036600319011261008e576004355f548181029080820483149015171561007a575f556002810180911161007a5781525f5160206101265f395f51905f5260203392a200fe5f8c326f855a74f7f47586fc81870663692268d15d98e8f20c0ab3847641a6e7"
+events = ["Moved(address,uint256)"]

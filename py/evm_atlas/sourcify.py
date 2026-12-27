@@ -297,6 +297,7 @@ def ingest_verified_contracts(
     ground_truth_by_addr: dict[str, dict[str, Any]],
     db_path: Path,
     cli_bin: Path,
+    source: str = "sourcify",
 ) -> None:
     """Analyze and store bytecode rows, then link their verified ground truth by codehash."""
     tmp_path: Path | None = None
@@ -315,7 +316,7 @@ def ingest_verified_contracts(
                 "--db",
                 str(db_path),
                 "--source",
-                "sourcify",
+                source,
             ],
             check=True,
         )

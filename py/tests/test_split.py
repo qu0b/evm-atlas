@@ -11,6 +11,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import zstandard
 
 from evm_atlas import cli, compile_rate, sampling
 from evm_atlas.eval_loop import evaluate_store, fresh_catalog, keccak256_hex
@@ -33,7 +34,9 @@ from evm_atlas.split import (
 
 GOLDEN = Path(__file__).resolve().parents[2] / "corpus" / "golden"
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS bytecodes (codehash TEXT PRIMARY KEY, analysis_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bytecodes (
+    codehash TEXT PRIMARY KEY, analysis_json TEXT NOT NULL, bytecode_zstd BLOB
+);
 CREATE TABLE IF NOT EXISTS addresses (
     address TEXT PRIMARY KEY, codehash TEXT NOT NULL, block_number INTEGER
 );
@@ -63,7 +66,8 @@ def add_contract(db: Path, n: int, version: str = "0.8.20", settings: dict | Non
     analysis = {"dispatch": {"functions": [{"selector": selector, "mutability": "view"}]}}
     conn = sqlite3.connect(db)
     conn.executescript(SCHEMA)
-    conn.execute("INSERT INTO bytecodes VALUES (?, ?)", (codehash, json.dumps(analysis)))
+    blob = zstandard.ZstdCompressor().compress(bytes([0x60, n]) + b"\x01" * n)
+    conn.execute("INSERT INTO bytecodes VALUES (?, ?, ?)", (codehash, json.dumps(analysis), blob))
     conn.execute("INSERT INTO addresses VALUES (?, ?, 1)", (f"0x{n:040x}", codehash))
     conn.execute(
         "INSERT INTO verified_ground_truth (codehash, contract_name, compiler, compiler_version,"
@@ -290,7 +294,9 @@ errors = [{"severity": "warning", "type": "Warning", "errorCode": "1", "message"
 if source.startswith("bad"):
     errors.append({"severity": "error", "type": "ParserError", "errorCode": "%s",
                    "message": "secretFn"})
-print(json.dumps({"errors": errors}))
+abi = [{"type": "function", "name": "secretFn1", "inputs": [], "stateMutability": "view"}]
+contracts = {"emitted.sol": {"C": {"abi": abi, "storageLayout": {"storage": [], "types": None}}}}
+print(json.dumps({"errors": errors, "contracts": contracts}))
 """
 FAKE_EMIT = """
 import sys
@@ -317,6 +323,11 @@ def test_compile_rate_dev_and_blind(tmp_path):
         f"0x{2:064x}": "ParserError 3546",
         f"0x{3:064x}": "EmitFailed",
     }
+    # The fake solc reports `secretFn1` for the four that compile; only contract 1 has it. The two
+    # failures declare nothing but still count as truth.
+    functions = report["interface"]["functions"]
+    assert (functions["tp"], functions["pred"], functions["gt"]) == (1, 4, 6)
+    assert report["by_stratum"]["solidity 0.8"]["interface"]["functions"] == functions
 
     blind = compile_rate.measure_compile_rate(holdout, engine, solc)
     assert blind["blind"] is True and blind["rate"] == 0.6667
@@ -329,6 +340,12 @@ def test_compile_rate_rejects_solc_that_cannot_satisfy_pragma(tmp_path):
     add_contract(tmp_path / "dev.db", 2)
     with pytest.raises(ValueError, match="pragma"):
         compile_rate.measure_compile_rate(tmp_path / "dev.db", engine, solc)
+
+
+def test_compile_skeleton_rejects_output_without_exactly_one_contract(tmp_path):
+    solc = write_exe(tmp_path / "solc", "import json; print(json.dumps({'contracts': {}}))")
+    with pytest.raises(ValueError, match="one contract"):
+        compile_rate.compile_skeleton(str(solc), "")
 
 
 # --- sampler ----------------------------------------------------------------
@@ -367,14 +384,16 @@ class FakeChain:
     def details(self, candidates) -> dict[str, sampling.Details]:
         chosen = {c.compilation_id: self.contracts[c.compilation_id] for c in candidates}
         return {
-            a: sampling.Details(c["name"], c["abi"], {"viaIR": c.get("via_ir", False)})
+            a: sampling.Details(
+                c["name"], c["abi"], {"viaIR": c.get("via_ir", False)}, c.get("layout")
+            )
             for a, c in chosen.items()
             if c["abi"] is not None
         }
 
 
 INGEST_STUB = """
-import json, sqlite3, sys
+import json, sqlite3, sys, zstandard
 from Crypto.Hash import keccak
 conn = sqlite3.connect(sys.argv[sys.argv.index("--db") + 1])
 conn.executescript('''@SCHEMA@''')
@@ -382,7 +401,8 @@ for line in open(sys.argv[2], encoding="utf-8"):
     row = json.loads(line)
     code = bytes.fromhex(row["bytecode"][2:])
     codehash = "0x" + keccak.new(digest_bits=256, data=code).hexdigest()
-    conn.execute("INSERT OR REPLACE INTO bytecodes VALUES (?, '{}')", (codehash,))
+    conn.execute("INSERT OR REPLACE INTO bytecodes VALUES (?, '{}', ?)",
+                 (codehash, zstandard.ZstdCompressor().compress(code)))
     conn.execute("INSERT OR REPLACE INTO addresses VALUES (?, ?, ?)",
                  (row["address"], codehash, row["block_number"]))
 conn.commit()
@@ -429,7 +449,7 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
             "0x" + "01" * 20: known,
             "0x" + "02" * 20: contract("6007600901", name="ImmutableClone"),
             "0x" + "03" * 20: contract("600160020101", name="Known"),  # same source, rebuilt
-            "0x" + "04" * 20: contract("600160020303", name="Fresh"),
+            "0x" + "04" * 20: contract("600160020303", name="Fresh", layout={"storage": []}),
             "0x" + "05" * 20: contract("600160020404", name="FreshIr", via_ir=True),
             "0x" + "06" * 20: contract("600160020505", "0.6.12", name="Unwanted"),
             "0x" + "07" * 20: {"code": "0x", "version": "0.8.20", "name": "Gone", "abi": []},
@@ -451,22 +471,27 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
         "ingested": 2,
         "no_code": 1,
         "no_ground_truth": 1,
-        "without_skeleton": 0,
     }
     published = json.dumps(result) + "".join(lines)
     assert lines and "0x" not in published and "Fresh" not in published
     conn = sqlite3.connect(holdout)
     names = {row[0] for row in conn.execute("SELECT contract_name FROM verified_ground_truth")}
-    sources = "".join(r[0] for r in conn.execute("SELECT sources_json FROM verified_ground_truth"))
+    sources = [
+        json.loads(r[0]) for r in conn.execute("SELECT sources_json FROM verified_ground_truth")
+    ]
     assert is_blind(conn)
     conn.close()
     assert names == {"Fresh", "FreshIr"}
-    assert '"files": {}' in sources
+    assert all(s["files"] == {} for s in sources)
+    assert {s["compilerSettings"]["viaIR"]: s["storageLayout"] for s in sources} == {
+        False: {"storage": []},
+        True: None,
+    }
 
-    check = sampling.check_split(holdout, [dev], GOLDEN, chain.rpc())
-    assert check["disjoint"] is True and check["without_skeleton"] == 0
+    check = sampling.check_split(holdout, [dev], GOLDEN)
+    assert check["disjoint"] is True
     # Negative: a catalog is never disjoint from itself.
-    assert sampling.check_split(dev, [dev], GOLDEN, None)["disjoint"] is False
+    assert sampling.check_split(dev, [dev], GOLDEN)["disjoint"] is False
 
 
 def test_sampler_stops_at_quota_and_resumes(tmp_path, ingest_engine):
@@ -497,6 +522,28 @@ def test_sampler_compares_candidates_within_a_batch(tmp_path, ingest_engine):
     assert result["strata"] == {"solidity 0.8": 2}
     assert result["stats"]["duplicate_skeleton"] == 1
     assert result["stats"]["duplicate_interface"] == 1
+
+
+def test_sampler_keeps_only_proxies(tmp_path, ingest_engine, monkeypatch):
+    chain = FakeChain(
+        {f"0x{n:040x}": contract(f"60{n:02x}" + "5f" * n, name=f"C{n}") for n in range(1, 5)}
+    )
+    wanted = {f"0x{n:040x}" for n in (2, 3)}
+    monkeypatch.setattr(sampling, "find_proxies", lambda _, codes: wanted & codes.keys())
+    db = tmp_path / "proxies.db"
+    result = sampling.sample_catalog(
+        db,
+        "holdout",
+        {"solidity 0.8": 9},
+        [],
+        GOLDEN,
+        source=chain,
+        rpc=chain.rpc(),
+        proxies_only=True,
+    )
+    assert result["stats"]["ingested"] == 2 and result["stats"]["not_proxy"] == 2
+    assert result["complete"] is False
+    assert {a for (a,) in sqlite3.connect(db).execute("SELECT address FROM addresses")} == wanted
 
 
 def test_export_queries_against_local_parquet(tmp_path):
@@ -531,7 +578,8 @@ def test_export_queries_against_local_parquet(tmp_path):
                   settings AS compiler_settings, artifacts AS compilation_artifacts,
                   TIMESTAMP_NS '2026-01-01 00:00:00.123456789' AS created_at
            FROM (VALUES
-            ('c1', 'One', '{"viaIR": true}', '{"abi": [{"type": "fallback"}]}'),
+            ('c1', 'One', '{"viaIR": true}',
+             '{"abi": [{"type": "fallback"}], "storageLayout": {"storage": [], "types": null}}'),
             ('c2', 'L2', '{}', '{"abi": []}'), ('c3', 'NoMatch', '{}', '{"abi": []}')
         ) t(id, name, settings, artifacts)""",
     )
@@ -543,24 +591,30 @@ def test_export_queries_against_local_parquet(tmp_path):
     assert (candidate.block_number, candidate.exact_match) == (5, False)
     assert candidate.stratum == "solidity 0.8 via-ir"
     details = export.details([candidate])
-    assert details == {"c1": sampling.Details("One", [{"type": "fallback"}], {"viaIR": True})}
+    layout = {"storage": [], "types": None}
+    assert details == {
+        "c1": sampling.Details("One", [{"type": "fallback"}], {"viaIR": True}, layout)
+    }
+    no_layout = sampling.Candidate(
+        "c2", "", 1, True, "solc", "", False, candidate.created_at, candidate.file
+    )
+    assert export.details([no_layout])["c2"].storage_layout is None
     assert export.details([]) == {}
 
 
 def test_check_split_cli_exit_code(tmp_path, capsys):
     db = tmp_path / "dev.db"
     add_contract(db, 1)
-    argv = ["check-split", "--no-rpc", "--db", str(db), "--against", str(db)]
+    argv = ["check-split", "--db", str(db), "--against", str(db)]
     assert cli.main(argv) == 1
     assert json.loads(capsys.readouterr().out)["overlaps"]["catalog 1"]["codehash"] == 1
 
 
-def test_changed_code_is_reported_as_unchecked(tmp_path):
+def test_catalog_fingerprints_use_stored_bytecode(tmp_path):
+    """Contracts that self-destructed since they were sampled still count."""
     db = tmp_path / "dev.db"
-    add_contract(db, 1)  # its fake codehash can never match real code
-    chain = FakeChain({f"0x{1:040x}": contract("600101")})
-    prints = catalog_fingerprints(db, chain.rpc())
-    assert (len(prints.codehashes), prints.skeletons, prints.without_skeleton) == (1, set(), 1)
+    add_contract(db, 1)
+    assert catalog_fingerprints(db).skeletons == {opcode_skeleton(bytes.fromhex("600101"))}
 
 
 def test_fetch_codes_gives_up_after_persistent_rate_limit():
