@@ -8,7 +8,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod import;
 mod read_only;
+mod replace;
+
+pub use import::{
+    IMPORT_LOCK_WAIT, ImportReport, MAX_SIGNATURE_LEN, import_signatures, is_canonical_signature,
+};
 
 type SigTable = TableDefinition<'static, &'static str, &'static str>;
 
@@ -73,6 +79,14 @@ fn or_warn<T: Default>(result: Result<T, SigsError>) -> T {
     })
 }
 
+/// The database that the environment variable `EVM_ATLAS_SIGS_DB` names. An empty variable names none,
+/// which is what `EVM_ATLAS_SIGS_DB=` in a shell and `${EVM_ATLAS_SIGS_DB:-}` in a script mean.
+pub fn sigs_db_from_env() -> Option<PathBuf> {
+    std::env::var_os("EVM_ATLAS_SIGS_DB")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Candidate signatures per looked-up key.
 pub type SigMap = BTreeMap<String, Vec<String>>;
 
@@ -85,7 +99,8 @@ enum KeyKind {
 /// Read-only wrapper around an optional local 4-byte / event topic0 signature database (`sigs.redb`).
 ///
 /// Any number of processes can read one database at the same time, and reading never modifies the
-/// file. Readers and a writer (such as [`write_signatures`]) exclude each other.
+/// file. Readers and [`write_signatures`] exclude each other; [`import_signatures`] replaces the file
+/// and does not affect readers.
 #[derive(Default)]
 pub struct SigLookup {
     db: Option<(PathBuf, Database)>,
@@ -105,11 +120,11 @@ impl SigLookup {
         })
     }
 
-    /// Open `path` (or `EVM_ATLAS_SIGS_DB` env var) if set. A database that cannot be opened is
+    /// Open `path` (or [`sigs_db_from_env`]) if set. A database that cannot be opened is
     /// reported on stderr and treated as absent; use [`Self::open`] to handle the error instead.
     pub fn open_optional(path: Option<&Path>) -> Self {
         path.map(PathBuf::from)
-            .or_else(|| std::env::var_os("EVM_ATLAS_SIGS_DB").map(PathBuf::from))
+            .or_else(sigs_db_from_env)
             .map(|path| or_warn(Self::open(&path)))
             .unwrap_or_default()
     }
@@ -224,7 +239,7 @@ fn read_if_present(
     norm: &str,
 ) -> Result<Vec<String>> {
     match table {
-        Some(table) => read_table_values(table, norm),
+        Some(table) => read_table_values(table, &table_key_candidates(norm)),
         None => Ok(Vec::new()),
     }
 }
@@ -412,6 +427,52 @@ fn validate_entries(
     Ok(())
 }
 
+/// Remove everything that is not the signature of its key and return it with that key.
+///
+/// [`import_signatures`] never stores such a text, but [`SigLookup`] returns what the file says, and
+/// other tools can have written that: by mistake, or to give a function a harmless name.
+///
+/// The hash alone does not show it. Whoever writes a contract chooses its selectors, so
+/// `transfer(address to,uint256 amount)` can be the text behind one of them. The emitter skips the
+/// parameter names and would declare `transfer(address,uint256)`, which has another selector.
+pub fn remove_false_names(names: &mut SigMap) -> Vec<(String, String)> {
+    let mut removed = Vec::new();
+    names.retain(|key, sigs| {
+        let norm = normalize_key(key);
+        for sig in std::mem::take(sigs) {
+            if is_canonical_signature(&sig)
+                && normalize_key(&evm_re::keccak256_hex(sig.as_bytes())).starts_with(&norm)
+            {
+                sigs.push(sig);
+            } else {
+                removed.push((key.clone(), sig));
+            }
+        }
+        !sigs.is_empty()
+    });
+    removed
+}
+
+/// Put the name that `standard` knows for each of `keys` first, as [`builtin_function_sig`] and
+/// [`builtin_event_sig`] do for common interfaces. Other names stay as alternatives.
+///
+/// First, because collisions with well-known selectors are made on purpose: public lists have
+/// `many_msg_babbage(bytes1)` next to `transfer(address,uint256)`, and it sorts before it.
+pub fn put_standard_names_first(
+    names: &mut SigMap,
+    keys: &[String],
+    standard: fn(&str) -> Option<&'static str>,
+) {
+    for key in keys {
+        if let Some(name) = standard(key) {
+            let sigs = names.entry(output_key(key)).or_default();
+            sigs.retain(|sig| sig != name);
+            sigs.insert(0, name.to_string());
+        }
+    }
+}
+
+/// Every spelling of a key that databases use, the normalized one first.
 fn table_key_candidates(norm: &str) -> Vec<String> {
     let upper = norm.to_ascii_uppercase();
     let mut candidates = Vec::with_capacity(6);
@@ -427,12 +488,12 @@ fn table_key_candidates(norm: &str) -> Vec<String> {
 
 fn read_table_values<T: ReadableTable<&'static str, &'static str>>(
     table: &T,
-    norm: &str,
+    keys: &[String],
 ) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for candidate in table_key_candidates(norm) {
-        if let Some(guard) = table.get(candidate.as_str())? {
+    for key in keys {
+        if let Some(guard) = table.get(key.as_str())? {
             for sig in parse_sig_value(guard.value()) {
                 if seen.insert(sig.clone()) {
                     out.push(sig);
@@ -443,30 +504,73 @@ fn read_table_values<T: ReadableTable<&'static str, &'static str>>(
     Ok(out)
 }
 
+/// Where new signatures go among the ones that a key already has. The first one is the preferred
+/// name; the others are alternatives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    AfterExisting,
+    BeforeExisting,
+}
+
 fn upsert_entries(
     table: &mut redb::Table<'_, &'static str, &'static str>,
     entries: &[(&str, &[&str])],
 ) -> Result<()> {
     for (raw_key, new_sigs) in entries {
-        let norm = normalize_key(raw_key);
-        let mut merged = read_table_values(table, &norm)?;
-        let mut seen: HashSet<String> = merged.iter().cloned().collect();
-        for sig in *new_sigs {
-            let trimmed = sig.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-                merged.push(trimmed.to_string());
-            }
-        }
-        for candidate in table_key_candidates(&norm) {
-            let _ = table.remove(candidate.as_str())?;
-        }
-        if !merged.is_empty() {
-            let json = serde_json::to_string(&merged)
-                .context("failed to serialize signature candidates")?;
-            table.insert(norm.as_str(), json.as_str())?;
-        }
+        let keys = table_key_candidates(&normalize_key(raw_key));
+        let new_sigs = new_sigs.iter().copied();
+        merge_entry(table, &keys, new_sigs, Placement::AfterExisting)?;
     }
     Ok(())
+}
+
+/// Whether some key is not normalized, as in databases written by other tools.
+fn has_other_spellings<T: ReadableTable<&'static str, &'static str>>(table: &T) -> Result<bool> {
+    for entry in table.iter()? {
+        let (key, _) = entry?;
+        if normalize_key(key.value()) != key.value() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Merge `new_sigs` into the entry of `keys[0]`, the normalized key, moving the values of its other
+/// spellings there. Returns how many signatures the entry did not have before.
+fn merge_entry<'a>(
+    table: &mut redb::Table<'_, &'static str, &'static str>,
+    keys: &[String],
+    new_sigs: impl Iterator<Item = &'a str>,
+    placement: Placement,
+) -> Result<usize> {
+    let existing = read_table_values(table, keys)?;
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    if placement == Placement::AfterExisting {
+        merged.clone_from(&existing);
+        seen.extend(existing.iter().cloned());
+    }
+    for sig in new_sigs {
+        extend_dedup(&mut merged, &mut seen, sig);
+    }
+    if placement == Placement::BeforeExisting {
+        for sig in &existing {
+            extend_dedup(&mut merged, &mut seen, sig);
+        }
+    }
+    // With several keys, the values may still have to move to the normalized one.
+    if keys.len() == 1 && merged == existing {
+        return Ok(0);
+    }
+    for key in keys {
+        let _ = table.remove(key.as_str())?;
+    }
+    if !merged.is_empty() {
+        let json =
+            serde_json::to_string(&merged).context("failed to serialize signature candidates")?;
+        table.insert(keys[0].as_str(), json.as_str())?;
+    }
+    Ok(merged.len() - existing.len())
 }
 
 fn extend_dedup(out: &mut Vec<String>, seen: &mut HashSet<String>, raw: &str) {

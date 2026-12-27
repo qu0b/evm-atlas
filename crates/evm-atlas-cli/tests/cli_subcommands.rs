@@ -48,6 +48,8 @@ fn run_in(cwd: &Path, args: &[&str], stdin_data: Option<&[u8]>) -> Output {
     let mut cmd = Command::new(bin());
     cmd.args(args)
         .current_dir(cwd)
+        // The names in a developer's own signature database must not change the output.
+        .env_remove("EVM_ATLAS_SIGS_DB")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(if stdin_data.is_some() {
@@ -437,7 +439,7 @@ fn emit_bytecode_prints_solidity_skeleton() {
     let dir = TempDir::new("emit");
     let output = run_in(
         dir.path(),
-        &["emit", "--bytecode", SAMPLE_SELECTOR_BYTECODE],
+        &["emit", "--bytecode", SAMPLE_SELECTOR_BYTECODE, "--no-sigs"],
         None,
     );
     assert_success(&output, "emit --bytecode");
@@ -640,7 +642,14 @@ fn offline_store_round_trip() {
 
     let emit = run_in(
         dir.path(),
-        &["emit", "--codehash", &codehash, "--db", &db_str],
+        &[
+            "emit",
+            "--codehash",
+            &codehash,
+            "--db",
+            &db_str,
+            "--no-sigs",
+        ],
         None,
     );
     assert_success(&emit, "emit --codehash");

@@ -1,5 +1,6 @@
 use evm_store::sigs::{
-    SigLookup, SigsError, builtin_event_sig, builtin_function_sig, write_signatures,
+    ImportReport, Placement, SigLookup, SigMap, SigsError, builtin_event_sig, builtin_function_sig,
+    import_signatures, put_standard_names_first, remove_false_names, write_signatures,
 };
 use redb::{Database, ReadableTableMetadata, TableDefinition};
 use std::collections::HashSet;
@@ -558,6 +559,13 @@ fn lookup_normalizes_keys_and_ignores_invalid_or_empty_inputs() {
     ]);
     assert!(invalid_events.is_empty());
     assert!(lookup.lookup_events(&[]).is_empty());
+
+    // A key that is too short for either table does not cost the others their names.
+    let mixed = |valid: &str| vec_of(&["", "0x1", "g", valid]);
+    let found = lookup.try_lookup_functions(&mixed("11111111")).unwrap();
+    assert_eq!(found["11111111"], ["alpha()"]);
+    let found = lookup.try_lookup_events(&mixed(&ev)).unwrap();
+    assert_eq!(found[&ev], ["EventAb()"]);
 }
 
 #[test]
@@ -1035,4 +1043,290 @@ fn databases_with_missing_tables_are_not_an_error() {
     let sigs = SigLookup::open(&empty).unwrap();
     assert_eq!(sigs.counts(), (0, 0));
     assert!(sigs.try_lookup_events(&[topic]).unwrap().is_empty());
+}
+
+fn import(path: &Path, input: &str, placement: Placement) -> ImportReport {
+    import_signatures(path, input.as_bytes(), placement, Duration::ZERO).unwrap()
+}
+
+#[test]
+fn import_computes_every_key_and_finds_functions_and_events() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    let input = [FUNCTION_SIGNATURES, EVENT_SIGNATURES]
+        .concat()
+        .join("\r\n");
+    let report = import(&path, &input, Placement::AfterExisting);
+    let total = FUNCTION_SIGNATURES.len() + EVENT_SIGNATURES.len();
+    assert_eq!((report.lines, report.rejected), (total as u64, 0));
+    assert_eq!((report.added, report.selectors), (total as u64, total));
+
+    let sigs = SigLookup::open(&path).unwrap();
+    for sig in FUNCTION_SIGNATURES {
+        let found = sigs.lookup_functions(&[selector_for(sig)]);
+        assert_eq!(found[&selector_for(sig)], [*sig]);
+    }
+    for sig in EVENT_SIGNATURES {
+        let found = sigs.lookup_events(&[topic_for(sig)]);
+        assert_eq!(found[&topic_for(sig)], [*sig]);
+    }
+}
+
+/// These two signatures share the selector 0x42966c68.
+const COLLISION: [&str; 2] = ["burn(uint256)", "collate_propagate_storage(bytes16)"];
+
+#[test]
+fn import_keeps_input_order_and_places_it_around_existing_candidates() {
+    let [burn, junk] = COLLISION;
+    let key = selector_for(burn);
+    assert_eq!(key, selector_for(junk));
+    let old = "existing()";
+    for (placement, input, expected) in [
+        (Placement::AfterExisting, [burn, junk], [old, burn, junk]),
+        (Placement::AfterExisting, [junk, burn], [old, junk, burn]),
+        (Placement::BeforeExisting, [burn, junk], [burn, junk, old]),
+        (Placement::BeforeExisting, [junk, burn], [junk, burn, old]),
+    ] {
+        let dir = TempDir::new();
+        let path = dir.path().join("sigs.redb");
+        // Stored under another spelling of the key, as external databases do.
+        let db = Database::create(&path).unwrap();
+        let transaction = db.begin_write().unwrap();
+        {
+            let mut table = transaction.open_table(FN_TABLE).unwrap();
+            table.insert(key.as_str(), old).unwrap();
+        }
+        transaction.commit().unwrap();
+        drop(db);
+
+        // Lines for other selectors in between must not matter.
+        let input = format!("{}\nname()\n{}\nsymbol()\n{}", input[0], input[1], input[0]);
+        let report = import(&path, &input, placement);
+        assert_eq!((report.lines, report.added, report.selectors), (5, 4, 3));
+        let found = SigLookup::open(&path)
+            .unwrap()
+            .lookup_functions(std::slice::from_ref(&key));
+        assert_eq!(found[&key], expected);
+
+        // Importing the same again changes nothing.
+        let again = import(&path, &input, placement);
+        assert_eq!((again.added, again.selectors), (0, 3));
+        let sigs = SigLookup::open(&path).unwrap();
+        assert_eq!(
+            sigs.lookup_functions(std::slice::from_ref(&key))[&key],
+            expected
+        );
+    }
+}
+
+/// The candidates of one selector stay in order when they are far apart, also in front of old ones.
+#[test]
+fn preferred_names_keep_their_order_across_other_selectors() {
+    for [first, second] in [COLLISION, [COLLISION[1], COLLISION[0]]] {
+        let dir = TempDir::new();
+        let path = dir.path().join("sigs.redb");
+        let input = format!("{first}\nname()\nsymbol()\n{second}");
+        import(&path, &input, Placement::BeforeExisting);
+        let key = selector_for(first);
+        let sigs = SigLookup::open(&path).unwrap();
+        let found = sigs.lookup_functions(std::slice::from_ref(&key));
+        assert_eq!(found[&key], [first, second]);
+    }
+}
+
+#[test]
+fn import_reports_the_first_rejected_lines_and_not_the_blank_ones() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    let bad: Vec<String> = (0..7).map(|n| format!("bad {n}")).collect();
+    let input = format!("\n  \nalpha()\r\n\r\n{}\n\n", bad.join("\n\t\n"));
+    let report = import(&path, &input, Placement::AfterExisting);
+    assert_eq!((report.lines, report.rejected, report.added), (8, 7, 1));
+    assert_eq!(report.rejected_examples, bad[..5]);
+}
+
+#[test]
+fn import_does_not_wait_for_readers() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    import(&path, "alpha()", Placement::AfterExisting);
+    let reader = SigLookup::open(&path).unwrap();
+    let report = import(&path, "beta()", Placement::AfterExisting);
+    assert_eq!((report.added, report.selectors), (1, 2));
+    assert_eq!(reader.counts(), (1, 0));
+    assert_eq!(SigLookup::open(&path).unwrap().counts(), (2, 0));
+}
+
+/// Imports that overlap must wait for each other, or the last one would drop the names of the rest.
+#[test]
+fn parallel_imports_all_arrive() {
+    let dir = TempDir::new();
+    let path = dir.path().join("sigs.redb");
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let (path, start) = (&path, &start);
+            scope.spawn(move || {
+                let input = format!("first{i}()\nsecond{i}(uint256)");
+                start.wait();
+                let wait = Duration::from_secs(60);
+                import_signatures(path, input.as_bytes(), Placement::AfterExisting, wait).unwrap()
+            });
+        }
+    });
+    assert_eq!(SigLookup::open(&path).unwrap().counts(), (16, 0));
+}
+
+/// Another file named by mistake must be refused as it is.
+#[test]
+fn import_into_a_file_that_is_not_a_database_leaves_it_alone() {
+    let dir = TempDir::new();
+    let path = dir.path().join("notes.txt");
+    let content = "not a database\n".repeat(1000);
+    std::fs::write(&path, &content).unwrap();
+    let result = import_signatures(
+        &path,
+        &b"alpha()"[..],
+        Placement::AfterExisting,
+        Duration::ZERO,
+    );
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+}
+
+#[test]
+fn only_texts_that_hash_to_their_key_are_kept() {
+    let transfer = "transfer(address,uint256)";
+    let paid = "Paid(address,uint256)";
+    let selector = selector_for(transfer);
+    let topic = topic_for(paid);
+    // Shares the first 4 bytes with the topic, but not the rest.
+    let other_topic = format!("{}{}", &topic[..10], "00".repeat(28));
+    let unprefixed = topic_for("name()")[2..10].to_string();
+    let upper = format!("0X{}", selector[2..].to_ascii_uppercase());
+    // Everything after the first one would be declared as `transfer(address,uint256)` or as
+    // another function if it was taken for a signature.
+    let texts = [
+        transfer,
+        "claimReward()",
+        "transfer(address, uint256)",
+        "transfer(address to,uint256 amount)",
+        "transfer(address,uint)",
+        " transfer(address,uint256)",
+        "function transfer(address,uint256)",
+        "",
+    ];
+    let mut names: SigMap = [
+        (selector.clone(), vec_of(&texts)),
+        (upper.clone(), vec_of(&[transfer])),
+        (unprefixed.clone(), vec_of(&["symbol()", "name()"])),
+        (topic.clone(), vec_of(&[paid])),
+        (other_topic.clone(), vec_of(&[paid])),
+    ]
+    .into();
+
+    let removed = remove_false_names(&mut names);
+
+    let kept: SigMap = [
+        (selector.clone(), vec_of(&[transfer])),
+        (upper, vec_of(&[transfer])),
+        (unprefixed.clone(), vec_of(&["name()"])),
+        (topic, vec_of(&[paid])),
+    ]
+    .into();
+    assert_eq!(names, kept);
+    let mut expected: Vec<_> = texts[1..]
+        .iter()
+        .map(|text| (selector.clone(), text.to_string()))
+        .collect();
+    expected.push((unprefixed, "symbol()".to_string()));
+    expected.push((other_topic, paid.to_string()));
+    expected.sort();
+    let mut sorted = removed;
+    sorted.sort();
+    assert_eq!(sorted, expected);
+    assert!(remove_false_names(&mut names).is_empty());
+}
+
+/// Whoever writes a contract chooses its selectors, so any text has one that it hashes to. The
+/// emitter reads a signature out of these texts, and that one belongs to another selector.
+#[test]
+fn a_text_that_hashes_to_its_key_must_still_be_a_signature() {
+    for text in [
+        "transfer(address to,uint256 amount)",
+        "transfer(address, uint256)",
+        "transfer(address,uint)",
+        "transfer(address calldata,uint256)",
+        "function transfer(address,uint256)",
+        "transfer(address,uint256) ",
+        "transfer(tuple(address,uint256))",
+        "transfer",
+        "\u{1b}[2J()",
+        "",
+    ] {
+        for key in [selector_for(text), topic_for(text)] {
+            let mut names: SigMap = [(key.clone(), vec_of(&[text]))].into();
+            let removed = remove_false_names(&mut names);
+            assert_eq!(removed, [(key, text.to_string())]);
+            assert!(names.is_empty(), "{text:?}");
+        }
+    }
+    for text in ["a()", "$b_1((address,uint256[2])[],bytes)"] {
+        for key in [selector_for(text), topic_for(text)] {
+            let mut names: SigMap = [(key, vec_of(&[text]))].into();
+            let before = names.clone();
+            assert!(remove_false_names(&mut names).is_empty());
+            assert_eq!(names, before);
+        }
+    }
+}
+
+/// Two texts with the same selector are both true: 4 bytes cannot tell them apart.
+#[test]
+fn colliding_names_are_both_kept_in_order() {
+    let texts = vec_of(&["collate_propagate_storage(bytes16)", "burn(uint256)"]);
+    let mut names: SigMap = [("0x42966c68".to_string(), texts)].into();
+    let before = names.clone();
+    assert!(remove_false_names(&mut names).is_empty());
+    assert_eq!(names, before);
+}
+
+#[test]
+fn standard_names_come_first_and_the_others_stay() {
+    let transfer = "0xa9059cbb".to_string();
+    let owner = " 0X8DA5CB5B ".to_string();
+    let unknown = "0x12345678".to_string();
+    let mut names = SigMap::from([
+        (
+            transfer.clone(),
+            vec_of(&[
+                "many_msg_babbage(bytes1)",
+                "transfer(address,uint256)",
+                "third()",
+            ]),
+        ),
+        (unknown.clone(), vec_of(&["b()", "a()"])),
+    ]);
+    let keys = [transfer.clone(), owner, unknown.clone()];
+    let expected = SigMap::from([
+        (
+            transfer,
+            vec_of(&[
+                "transfer(address,uint256)",
+                "many_msg_babbage(bytes1)",
+                "third()",
+            ]),
+        ),
+        ("0x8da5cb5b".to_string(), vec_of(&["owner()"])),
+        (unknown, vec_of(&["b()", "a()"])),
+    ]);
+    // Doing it twice changes nothing more, also when a key is asked for twice.
+    for _ in 0..2 {
+        put_standard_names_first(&mut names, &keys, builtin_function_sig);
+        assert_eq!(names, expected);
+    }
+
+    let mut empty = SigMap::new();
+    put_standard_names_first(&mut empty, &["0x".into(), "".into()], builtin_event_sig);
+    assert!(empty.is_empty());
 }
