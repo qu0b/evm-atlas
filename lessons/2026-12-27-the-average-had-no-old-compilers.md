@@ -3,7 +3,7 @@
 - Tried: ground truth for the storage of contracts whose compiler prints no `storageLayout`, which are those of solc before 0.5.13.
 - Scope: 941 dev contracts, of which 842 got a layout, and 736 of the 1,103 blind ones (708 got one), scored as totals only.
 - Yield: `refine-layouts` makes these layouts from the syntax trees. The slots that the merge of the open PRs finds are as good as for newer
-  contracts: 1,752 of 1,752 mappings and 4,515 of 4,516 other variables whose slot is in the code and that something uses (blind: 1,347 of 1,347
+  contracts: 1,752 of 1,752 mappings and 4,515 of 4,515 other variables whose slot is in the code and that something uses (blind: 1,347 of 1,347
   and 3,801 of 3,802). Of the values it reports, 4,554 of 4,565 are right, and 4,485 of 4,753 for `main`.
 - **The declared types are not.** Of the mappings of solc 0.1 to 0.3, 47 of 109 had the right encoding on dev and 39 of 101 on blind, next to 99 %
   from 0.4 on. The score of types had shown .99 for weeks, because a contract without a layout is not in it, and nobody had asked how
@@ -19,7 +19,8 @@
   - `uint256[][15] orders;` as a local variable is a pointer to slot 0 before 0.5, and the code really writes there.
   - A made-up call passes the contract itself as the token. Then it calls itself, and its fallback accepts `balanceOf(address)`.
   - An empty text as a key hashes the slot alone, like an array.
-- `superFunction` in the trees of 0.4.12 to 0.4.15 is always empty, and a public variable can replace a function of a base before 0.5. So overrides are
+- The trees of 0.4.12 call modifiers public, so a variable that only an unused modifier reads looked used. The last miss that was left showed it: **read
+  the last one, too.** `superFunction` in the trees of 0.4.12 to 0.4.15 is always empty, and a public variable can replace a function of a base before 0.5. So overrides are
   computed from names and parameters.
 - Retry of: 2026-12-26-solc-can-print-what-its-layout-omits
 - Killed by: -
