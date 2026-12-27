@@ -604,17 +604,17 @@ fn an_unknown_jump_may_land_on_every_address_the_function_wrote() {
             "storage, calldata",
             [0x60, 0x1f, 0x54, 0x50, 0x5f, 0x35, 0x56],
         ),
-        // 0x20 is not a jump target.
-        ("other number", [0x60, 0x20, 0x5f, 0x51, 0x16, 0x56, 0xfe]),
+        // 0x20 is not a jump target. (As a mask, it would say that the target is 0 or 0x20.)
+        ("other number", [0x60, 0x20, 0x5f, 0x51, 0x80, 0x56, 0xfe]),
     ] {
         assert_eq!(behind_unknown_jump(&before, &store), View, "{name}");
     }
     // In code with two-byte addresses, a one-byte literal is data.
     let mut long = store.to_vec();
     long.resize(0x100, 0xfe);
-    let one_byte = [0x60, 0x1e, 0x5f, 0x51, 0x16, 0x56];
+    let one_byte = [0x60, 0x1e, 0x5f, 0x51, 0x80, 0x56];
     assert_eq!(behind_unknown_jump(&one_byte, &long), View);
-    let two_bytes = [0x61, 0x00, 0x1f, 0x5f, 0x51, 0x16, 0x56];
+    let two_bytes = [0x61, 0x00, 0x1f, 0x5f, 0x51, 0x80, 0x56];
     assert_eq!(behind_unknown_jump(&two_bytes, &long), Nonpayable);
     // Without an unknown jump, a number is just a number: mstore(0, 0x1c); stop.
     let stored = [0x60, 0x1c, 0x5f, 0x52, 0x00];

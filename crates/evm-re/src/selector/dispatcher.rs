@@ -1967,8 +1967,11 @@ impl Walker<'_> {
             Call::Selector(selector) => return predicate.holds_for(selector),
             Call::Other(like) => like,
         };
-        if predicate.upper_side().is_some() {
-            return predicate.holds_for(like?);
+        if let Some(start) = predicate.upper_side() {
+            // `like` stands for a part that ends at each comparison the walk saw. Where that stopped early, a later
+            // comparison may divide the part again.
+            let like = like.filter(|_| self.found.halves.contains(&start))?;
+            return predicate.holds_for(like);
         }
         let is_run = |s: u32| {
             self.candidates.contains(&s) || self.found.entries.contains_key(&s.to_be_bytes())
