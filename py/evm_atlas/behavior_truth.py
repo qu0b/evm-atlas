@@ -22,7 +22,7 @@ from collections import Counter
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from functools import partial
+from functools import cache, partial
 from heapq import heappop, heappush
 from itertools import chain
 from pathlib import Path
@@ -38,12 +38,14 @@ from .abi_calls import (
     make_calls,
     moved,
     spoil,
+    widened,
+    with_unused_bits,
     words_in,
 )
 from .activity_truth import CALLS, embedded_compiler, frames
 from .arguments import is_plain
 from .call_truth import Shape, compare, shape
-from .compile_rate import Compiled, EmitError, compile_skeleton, emit
+from .compile_rate import Compiled, EmitError, compile_skeleton, emit, needs_via_ir
 from .eval_loop import (
     VIA_IR_SQL,
     as_hashed,
@@ -76,6 +78,9 @@ _MAX_STATES = 8  # to which calls to a function with conditions are steered
 _MAX_ASKING = 6  # more of them, if the function calls other contracts
 _MAX_CALLED_BACK = 2  # states in which those who are called change the storage
 _MAX_REWRITTEN = 6  # slots
+# Ignores bits that belong to no value, as decoders did before solc 0.8.
+_OLD_CODER = "pragma abicoder v1;\n"
+_MAX_UNUSED = 8  # rounds of calls with bits that belong to no value
 _MAX_DOUBLED = 2  # states in which each 1 in storage is a 2 as well
 _MAX_PARTS = 16  # of the ones in such a state, to find the one that matters
 _MAX_BODIES = 3  # per verified contract, so that a few large ones do not take all the time
@@ -679,6 +684,53 @@ def replay_moved(
     return found
 
 
+def replay_unused_bits(
+    rpc: ArchiveRpcClient,
+    pairs: Pairs,
+    members: Sequence[Shape],
+    code: Code,
+    lenient: Callable[[], Code | None],
+) -> Pairs:
+    """Repeat calls with bits in their arguments that belong to no value, and steer these bits.
+
+    Decoders before solc 0.8 ignore them, so code that looks at them does something that no usual call shows.
+    `lenient` returns the skeleton with such a decoder, or None if there is none for its types. What the
+    original code refuses is left out: a body says nothing about it.
+    """
+    calls = _telling(pairs)
+    refused = not calls
+    calls = [c for c in calls or _telling(pairs, refused=True) if is_plain(members, c.data)]
+    waiting = with_unused_bits([call.data for call in calls], members, "unused")
+    wide = [widened(member) for member in members]
+    known: set[tuple[int, int]] = set()
+    found: Pairs = []
+    for _ in range(_MAX_UNUSED):
+        if not waiting:
+            break
+        group = [calls[0]._replace(data=data) for data in waiting.pop(0)]
+        traces = trace_together(
+            rpc, group, [code], _TRACER, {"tracer": comparison_tracer(calls[0].account)}
+        )
+        if not traces:
+            found += _pairs(group, traces)
+            continue
+        outcomes = outcomes_of(traces[0], len(group)) or []
+        accepted = [call for call, o in zip(group, outcomes, strict=False) if o.succeeded]
+        if accepted:
+            other = lenient()
+            if other is None:
+                return []
+            made = _compare(rpc, accepted, code, other)
+            found += [(call, pair) for call, pair in made if not pair or pair[0].succeeded]
+        if accepted or refused:
+            compared = [item for item in traces[1]["compared"] if (item[0], item[4]) not in known]
+            known.update((item[0], item[4]) for item in compared)
+            datas = [call.data for call in accepted or group]
+            datas = other_arguments(compared, wide, datas, in_parts=True)
+            waiting += [datas[at : at + MAX_TOGETHER] for at in range(0, len(datas), MAX_TOGETHER)]
+    return found
+
+
 def replay_malformed(
     rpc: ArchiveRpcClient,
     pairs: Pairs,
@@ -997,6 +1049,9 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
         "doubled": {name: counts[f"doubled_{name}"] for name in names[:4]},
         # Of those that are the `same`, how many still are if texts and lists stand in other places.
         "moved": {name: counts[f"moved_{name}"] for name in names[:4]},
+        # Of those that are the `same`, how many still are with bits that belong to no value of an
+        # argument, if the original code takes them.
+        "unused_bits": {name: counts[f"unused_bits_{name}"] for name in names[:4]},
         # Of the functions that are the `same` for good calls: what happens to malformed arguments.
         "malformed": {
             kind: {name: counts[f"{kind}_{name}"] for name in _DECODING}
@@ -1144,12 +1199,14 @@ def evaluate_behavior(
         progress(f"{len(calls)} contracts called in {len(by_block)} blocks")
     published = blind_strata(list(strata.values())) if blind else {s: s for s in strata.values()}
 
-    def compiled(codehash: str) -> Compiled:
+    def compiled(codehash: str, coder: str = "") -> Compiled:
         try:
             with names:
-                source = emit(cli_bin, db_path, codehash, no_sigs)
+                source = coder + emit(cli_bin, db_path, codehash, no_sigs)
         except EmitError as error:
             return Compiled(str(error))
+        if coder and needs_via_ir(source):
+            return Compiled("NoOldCoder")  # solc warns and takes the new one
         blocks = [call.block for seen in calls[codehash].values() for call in seen]
         first = min(blocks or [block or 1])
         version = evm_version(first - 1)  # the state is that of the block before
@@ -1161,6 +1218,11 @@ def evaluate_behavior(
         return compile_skeleton(
             solc, source, ("ast", "abi", "evm.deployedBytecode.object"), version, strings
         )
+
+    @cache
+    def lenient(codehash: str) -> bytes:
+        made = compiled(codehash, _OLD_CODER)
+        return b"" if made.error else made.runtime
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         skeletons = dict(zip(calls, pool.map(compiled, calls), strict=True))
@@ -1201,12 +1263,12 @@ def evaluate_behavior(
 
     def run(
         job: tuple[str, str, Body, list[Execution]],
-    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs]:
+    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs, Pairs]:
         codehash, selector, body, seen = job
         code = codes[codehash]
         other = Skeleton(skeletons[codehash].runtime, selector, body.selector, code)
         if not made_up:
-            return [(call, replay(rpc, call, code, other)) for call in seen], {}, [], [], []
+            return [(call, replay(rpc, call, code, other)) for call in seen], {}, [], [], [], []
         pairs = replay_together(rpc, seen, code, other)
         is_payable = selector in payable_functions(known[codehash][1])
         if any(call.value and pair and pair[0].succeeded for call, pair in pairs):
@@ -1218,12 +1280,19 @@ def evaluate_behavior(
         # Always: a body that lost its condition looks as if there was nothing to steer.
         pairs += replay_steered(rpc, seen, members, code, other, is_payable=is_payable)
         if judge(pair for _, pair in pairs) != "same":
-            return pairs, {}, [], [], []
+            return pairs, {}, [], [], [], []
         malformed = replay_malformed(rpc, pairs, members, code, other)
         is_clean = cleans_flags(strata[codehash], releases.get(codehash))
         twos = replay_doubled(rpc, pairs, code, other) if is_clean else []
         elsewhere = replay_moved(rpc, pairs, members, code, other)
-        return pairs, malformed, replay_called_back(rpc, pairs, code, other), twos, elsewhere
+
+        def taking_all() -> Skeleton | None:
+            runtime = lenient(codehash)
+            return other._replace(runtime=runtime) if runtime else None
+
+        unused = replay_unused_bits(rpc, pairs, members, code, taking_all)
+        called_back = replay_called_back(rpc, pairs, code, other)
+        return pairs, malformed, called_back, twos, elsewhere, unused
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         results = list(zip(pending, pool.map(run, pending), strict=True))
@@ -1235,9 +1304,9 @@ def evaluate_behavior(
     judged: dict[tuple[str, str], Pairs] = {}
     replayed, refused = 0, Counter[str]()
     misread = []
-    for (codehash, selector, *_), (pairs, malformed, called_back, twos, elsewhere) in results:
+    for (codehash, selector, *_), (pairs, malformed, called_back, *more) in results:
         judged.setdefault((codehash, selector), []).extend(pairs)
-        for kind, others in (("doubled", twos), ("moved", elsewhere)):
+        for kind, others in zip(("doubled", "moved", "unused_bits"), more, strict=True):
             if others:
                 verdict = judge(pair for _, pair in others)
                 if verdict == "wrong":
@@ -1251,7 +1320,7 @@ def evaluate_behavior(
             elif not any(pair and rewrites_shown(call, pair[0]) for call, pair in called_back):
                 verdict = "unseen"
             count(codehash, **{f"called_back_{verdict}": 1})
-        for _, pair in chain(pairs, called_back, twos, elsewhere, *malformed.values()):
+        for _, pair in chain(pairs, called_back, *more, *malformed.values()):
             if isinstance(pair, Refusal):
                 refused[pair.reason] += 1
             else:

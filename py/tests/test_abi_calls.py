@@ -646,7 +646,12 @@ def test_malformed_arguments_are_counted_apart_from_wrong_bodies(tmp_path, monke
     bodies = [function(name, selector, 1) for name, selector in TAKERS.items()]
     skeleton = Compiled(None, runtime=b"\xaa", ast=tree(*bodies))
     monkeypatch.setattr(behavior_truth, "emit", lambda *_: "source")
-    monkeypatch.setattr(behavior_truth, "compile_skeleton", lambda *_: skeleton)
+    monkeypatch.setattr(
+        behavior_truth,
+        "compile_skeleton",
+        # Without one that takes such calls, they do not count as a wrong body.
+        lambda _, source, *__: skeleton if source == "source" else Compiled("TypeError"),
+    )
     node = PickyNode({})
     report = behavior_truth.evaluate_behavior(db, tmp_path / "evm-atlas", node)
     assert (report["same"], report["wrong"]) == (1, 1)

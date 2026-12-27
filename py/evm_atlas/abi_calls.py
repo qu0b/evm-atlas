@@ -121,6 +121,42 @@ def spoil(datas: Sequence[bytes], members: Sequence[Shape], seed: str) -> dict[s
     return {"dirty": list(dict.fromkeys(dirty)), "short": list(dict.fromkeys(short))}
 
 
+def widened(item: Shape) -> Shape:
+    """Return the same shape for words that hold anything."""
+    kind, size, detail = item
+    if kind == "word":
+        return kind, size, "uint256"
+    if kind == "tuple":
+        return kind, size, [widened(member) for member in detail]
+    if kind == "array":
+        return kind, size, (widened(detail[0]), detail[1])
+    return kind, size, detail and widened(detail)
+
+
+def with_unused_bits(
+    datas: Sequence[bytes], members: Sequence[Shape], seed: str
+) -> list[list[bytes]]:
+    """Return good calls with random bits outside of the values of their arguments.
+
+    First each call with such bits in all words that have room for them, also in lists. Then in one word at
+    a time, as the code can refuse them in another.
+    """
+    rng = random.Random(seed)
+    wide = [widened(member) for member in members]
+    everywhere, alone = [], []
+    for at in range(MAX_TOGETHER if datas else 0):
+        data = datas[at % len(datas)]
+        words = [
+            (path, word ^ rng.randrange(1, 1 << len(unused)) << unused.start)
+            for path, kind, word in Arguments(members, data).places
+            if kind not in LONGEST and (unused := _unused_bits(kind))
+        ]
+        everywhere.append(Arguments(wide, data).written(dict(words)))
+        if len(words) > 1:
+            alone.append(Arguments(wide, data).written(dict([words[at % len(words)]])))
+    return [found for group in (everywhere, alone) if (found := [d for d in group if d])]
+
+
 def moved(datas: Sequence[bytes], members: Sequence[Shape]) -> list[bytes]:
     """Return good calls whose texts and lists stand elsewhere, which the ABI allows.
 

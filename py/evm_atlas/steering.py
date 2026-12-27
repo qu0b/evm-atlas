@@ -267,6 +267,14 @@ def _added(value: int, wanted: int, length: int) -> Iterator[int]:
         yield wanted - (value - length)
 
 
+def _within(arguments: Arguments, value: int, new: int) -> Iterator[bytes | None]:
+    """Yield the calldata with `new` in a part of a word, if the `value` is what whole bytes of it hold."""
+    for path, kind, word in arguments.places:
+        if value and kind not in LONGEST:
+            for changed in with_value(word, value, new, None):
+                yield arguments.written({path: changed})
+
+
 def _joined(
     comparisons: Iterable[Sequence[Any]], found: Sequence[tuple[Path, str, int]]
 ) -> dict[Path, int]:
@@ -355,7 +363,11 @@ def _all_moved(comparisons: Iterable[Sequence[Any]], arguments: Arguments) -> by
 
 
 def other_arguments(
-    comparisons: Iterable[Sequence[Any]], members: Sequence[Shape], datas: Sequence[bytes]
+    comparisons: Iterable[Sequence[Any]],
+    members: Sequence[Shape],
+    datas: Sequence[bytes],
+    *,
+    in_parts: bool = False,
 ) -> list[bytes]:
     """Return calldata with other arguments, which give comparisons another answer.
 
@@ -363,6 +375,9 @@ def other_arguments(
     is the first calldata with all that `_joined` finds, and then the best changes for each side of each
     comparison, as nobody knows which one the arguments decide. Any number can be a sum, so what is
     based on that comes last. Data that has bytes of no value stays as it is.
+
+    With `in_parts`, a value can also come from a part of a word. That is worth a try if the words are
+    random, as any number has small ones in it.
     """
     comparisons = list(comparisons)
     found: dict[bytes | None, int] = {}
@@ -376,7 +391,8 @@ def other_arguments(
         found.setdefault(_all_moved(comparisons, arguments), -1)
     better: Counter[tuple[int, int, int, int]] = Counter()
     itself, *guesses = (partial(_written, lengths=way) for way in (_itself, _multiplied, _added))
-    for way, (at, arguments) in product((itself, _moved, *guesses), enumerate(made)):
+    ways = (itself, _within, _moved, *guesses) if in_parts else (itself, _moved, *guesses)
+    for way, (at, arguments) in product(ways, enumerate(made)):
         for pc, name, left, right, time, *_ in comparisons:
             for value, new in other_values(name, int(left, 16), int(right, 16)):
                 for changed in way(arguments, value, new):
