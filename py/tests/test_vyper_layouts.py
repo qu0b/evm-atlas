@@ -507,15 +507,42 @@ def test_the_command_takes_both_compilers(tmp_path, monkeypatch, capsys):
     assert [(c.name, c.version) for c in seen] == [("solc", (0, 8, 20)), ("vyper", (0, 3, 10))]
 
 
+def solidity(*variables):
+    """A layout as solc prints it, from names, slots, offsets, and types."""
+    sizes = {"bool": 1, "address": 20, "uint96": 12, "uint248": 31, "uint256": 32}
+    kinds = {
+        k: {"encoding": "inplace", "label": k, "numberOfBytes": str(n)} for k, n in sizes.items()
+    }
+    entries = [dict(zip(("label", "slot", "offset", "type"), v, strict=True)) for v in variables]
+    return {"storage": entries, "types": kinds}
+
+
+def score(layout, skeleton, slots):
+    slots = [{"slot": hex(n), "is_mapping": False} for n in slots]
+    counts = score_storage_types(layout, skeleton, {"symbolic": {"storage_slots": slots}})
+    return tuple(counts[f"{name}_values"] for name in ("gt", "pred", "correct_same_encoding"))
+
+
 def test_types_are_scored():
     layout = derived("a: bool[3]\nb: uint256", (0, 2, 15))
-    skeleton = {
-        "storage": [{"label": "x", "slot": "0", "offset": 0, "type": "t_bool"}],
-        "types": {"t_bool": {"encoding": "inplace", "label": "bool", "numberOfBytes": "1"}},
-    }
-    slots = [{"slot": hex(n), "is_mapping": False} for n in (0, 3)]
-    counts = score_storage_types(layout, skeleton, {"symbolic": {"storage_slots": slots}})
-    assert (counts["gt_values"], counts["correct_same_encoding_values"]) == (2, 1)
+    assert score(layout, solidity(("x", "0", 0, "bool")), (0, 3)) == (2, 1, 1)
+
+
+def test_a_gap_is_wrong_only_where_a_variable_is():
+    layout = derived("a: bool\nb: bool", (0, 2, 15))
+    gaps = (("__gap_0_1", "0", 1, "uint248"), ("__gap_1_1", "1", 1, "uint248"))
+    both = (("x", "0", 0, "bool"), ("y", "1", 0, "bool"))
+    # Without the gaps solc would put both into slot 0.
+    assert score(layout, solidity(*both, *gaps), (0, 1)) == (2, 2, 2)
+    assert score(layout, solidity(*both, ("pad", "0", 1, "uint248")), (0, 1)) == (2, 3, 2)
+    assert score(layout, solidity(("__gap_0_0", "0", 0, "uint256")), (0, 1)) == (2, 1, 0)
+    # Other variables of solc are in the gaps.
+    packed = solidity(("a", "0", 0, "bool"), ("b", "0", 12, "address"), ("c", "1", 0, "bool"))
+    found = solidity(("__gap_0_0", "0", 0, "uint96"), ("x", "0", 12, "address"))
+    assert score(packed, found, (0, 1)) == (3, 2, 1)
+    behind = solidity(("x", "1", 0, "bool"), ("__gap_1_1", "1", 1, "uint248"))
+    assert score(packed, behind, (0, 1)) == (3, 1, 1)
+    assert score(packed, None, (0, 1)) == (3, 0, 0)
 
 
 @pytest.mark.skipif(shutil.which("vyper") is None, reason="needs vyper")

@@ -27,6 +27,7 @@ GRADES = ("exact", "same_encoding", "same_bytes")
 SAME_KEYS = "same_keys"
 _KIND_GRADES = {"values": GRADES, "mappings": (*GRADES, SAME_KEYS)}
 _LENGTH = re.compile(r"\[(\d+)\]$")
+_SIZE = re.compile(r"(\d+) bytes")
 
 
 @dataclass(frozen=True)
@@ -138,6 +139,31 @@ def typed_variables(layout: Any, grade: str) -> list[Typed] | None:
         return None
 
 
+def _without_empty_gaps(skeleton_layout: Any, truth: Any) -> Any:
+    """Leave out what a skeleton calls a gap if no variable is there.
+
+    Vyper gives each value a slot of its own. In Solidity, only a gap behind a `bool` keeps the next one out of its
+    slot. A gap where a variable is stays, and counts as a wrong one.
+    """
+    taken: list[tuple[Slots, int, int]] = []
+    for variable in typed_variables(truth, "same_bytes") or []:
+        size = _SIZE.fullmatch(variable.type)
+        taken.append((variable.slots, variable.offset, int(size[1]) if size else 32))
+
+    def is_empty_gap(entry: dict[str, Any]) -> bool:
+        if not entry["label"].startswith("__gap_"):
+            return False
+        start, slot = int(entry["offset"]), int(entry["slot"])
+        end = start + int(skeleton_layout["types"][entry["type"]]["numberOfBytes"])
+        return not any(slot in s and at < end and start < at + size for s, at, size in taken)
+
+    try:
+        storage = [entry for entry in skeleton_layout["storage"] if not is_empty_gap(entry)]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return skeleton_layout
+    return skeleton_layout | {"storage": storage}
+
+
 def _judged(
     layout: Any, skeleton_layout: Any, analysis: Any, grade: str, kind: str
 ) -> tuple[list[Typed], list[Typed]] | None:
@@ -172,6 +198,7 @@ def score_storage_types(layout: Any, skeleton_layout: Any, analysis: Any) -> Cou
     Pass None as `skeleton_layout` if the skeleton does not compile: it then declares nothing.
     """
     counts: Counter[str] = Counter()
+    skeleton_layout = _without_empty_gaps(skeleton_layout, layout)
     for kind in KINDS:
         for grade in _KIND_GRADES[kind]:
             judged = _judged(layout, skeleton_layout, analysis, grade, kind)
@@ -195,6 +222,7 @@ def score_storage_types(layout: Any, skeleton_layout: Any, analysis: Any) -> Cou
 def storage_type_differences(layout: Any, skeleton_layout: Any, analysis: Any) -> Counter[str]:
     """Count slots whose encoding is declared wrongly, as `kind: truth -> skeleton`."""
     found: Counter[str] = Counter()
+    skeleton_layout = _without_empty_gaps(skeleton_layout, layout)
     for kind in KINDS:
         truth, declared = _judged(layout, skeleton_layout, analysis, "same_encoding", kind) or (
             [],

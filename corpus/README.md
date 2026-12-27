@@ -62,7 +62,7 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   error from solc 0.5 on, unless the function calls an external library: that takes a `DELEGATECALL`,
   and no bytecode shows that the library only reads.
 - Storage slots are scored against solc's `storageLayout` (printed from solc 0.5.13 on, and made by `refine-layouts` for
-  older releases; generated Vyper contracts have one too). **`without_layout` counts the contracts that this score leaves
+  older releases and for Vyper; generated Vyper contracts have one too). **`without_layout` counts the contracts that this score leaves
   out,** for each compiler. Before it was there, a third of the catalogs was missing without a word. Mappings and all
   other variables are scored separately. A slot of the wrong kind is wrong. Layouts omit slots that inline assembly picks: undeclared hashes, such as EIP-1967
   slots, are therefore counted as `unlisted_slots` and not judged, while an undeclared small slot counts
@@ -75,7 +75,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   changes the catalog, so use a copy if others compare scores on it:
 
 ```bash
-uv run evm-atlas-py refine-layouts --db "$COPY" --solc /path/to/solc-0.4.1[2-9] /path/to/solc-0.4.2* /path/to/solc-0.[5-8].*
+uv run evm-atlas-py refine-layouts --db "$COPY" --solc /path/to/solc-0.4.1[2-9] /path/to/solc-0.4.2* /path/to/solc-0.[5-8].* \
+  --vyper /path/to/vyper-0.2.16 /path/to/vyper-0.3.* /path/to/vyper-0.4.*
 uv run evm-atlas-py eval --fresh --db "$COPY"
 ```
 
@@ -86,7 +87,11 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     those go through a later one of 0.4, which refused 30 of 198 on dev. From 0.4.12 on, 1 of 675 was refused.
   - Such a layout cannot show what a local variable without a data location does: before 0.5 it is a pointer to
     slot 0, and writing to it changes other variables. One dev contract has eight "wrong" slots for this reason.
-
+  - **It makes the layouts of Vyper contracts.** From 0.2.16 on, Vyper prints slots and names of types. What a struct
+    contains is taken from the sources. Older releases print nothing, and their rules are applied to the sources: up to
+    0.2.12 each variable has one slot, and an array, a struct, or a text lies behind its hash; later they lie in a row.
+    The intermediate code of these compilers names the variable next to each slot, and in 124 contracts all 1,738 names and all
+    119 locks are where the rules put them. Sourcify rounds slots from 2**53 on, so those are printed again.
   - It adds the structs that assembly places at a constant slot, as diamonds and ERC-7201 do. solc prints their layouts
     for a small contract that declares them. Then each member counts, and an undeclared slot up to 255 behind the start
     of such a struct is wrong. This is the only score of real contracts that notices a wrong or a missed member.
@@ -145,8 +150,9 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     mappings `same_keys` (the keys and the nesting, whatever the value). Variables that share a slot count
     one by one. `mostly_wrong_contracts` counts, for values and for mappings, the contracts in which most
     types (of at least four) have another encoding. `wrong_storage_types` lists the wrong slots, on dev
-    only. Vyper is not judged: Solidity would pack what Vyper does not, so its types cannot be declared
-    faithfully.
+    only. **Vyper is judged after `refine-layouts`.** Solidity can declare what Vyper stores: with a gap behind a
+    `bool` or an `address` whose neighbour would fit into the same slot, and with a struct of one member as the element
+    of an array. A variable that the skeleton calls `__gap_..` is not counted if nothing is there.
   - `consistency` needs no ground truth: declared events must have the topic count of their `LOG`, and
     recovered slots must hold a variable. Anything below 100% is an emitter error.
 - `activity-eval` compares analyses with what the code was seen doing in traced mainnet blocks, so it
@@ -479,8 +485,8 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
   belongs to the deploying contract, so every event, error, slot, or operation reported from it lowers
   precision.
 - Contracts accept unmatched calls through every kind of `fallback`, `receive`, and `__default__`.
-- Vyper prints its storage layout from 0.2.16 on, so storage is not scored for older versions. Its layout
-  is stored in solc's format, with the lock slots that 0.2.16 and 0.3.0 leave out.
+- The layouts of Vyper are stored in solc's format, see `refine-layouts`, with the lock slots that 0.2.16 and 0.3.0 leave
+  out. Up to 0.2.15 it prints none, and they come from the source.
 - `--rare-settings` also draws revert strings (`debug` or `strip`), single optimizer steps, pipelines for the
   Yul optimizer (`optimizerSteps`, from solc 0.6.7 on: `u`, none, or steps in any order), metadata without a
   hash or with one of Swarm (from solc 0.6.0 on) or no metadata at all (from 0.8.18 on), and from solc 0.8.35
