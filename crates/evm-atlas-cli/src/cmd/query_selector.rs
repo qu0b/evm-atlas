@@ -1,4 +1,4 @@
-use crate::util::{normalize_selector, print};
+use crate::util::{normalize_selector, print, print_err};
 use anyhow::Result;
 use evm_store::AtlasStore;
 use std::path::PathBuf;
@@ -19,11 +19,11 @@ pub fn run(args: Args) -> Result<()> {
     // One more than asked for shows whether the list is complete.
     let rows = store.find_by_selector(&selector, args.limit.saturating_add(1))?;
     if rows.len() > args.limit {
-        eprintln!(
+        print_err(format_args!(
             "warning: more than {} contracts have {selector}, the others are not listed; \
              use a larger --limit",
             args.limit
-        );
+        ));
     }
     let lines = rows.iter().take(args.limit);
     print(
