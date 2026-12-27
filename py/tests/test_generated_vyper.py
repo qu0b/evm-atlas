@@ -19,9 +19,9 @@ from evm_atlas.generated_vyper import (
     checksummed,
     generate_vyper,
     random_settings,
-    storage_layout,
 )
-from evm_atlas.storage_truth import declared_variables
+from evm_atlas.skeleton_storage import typed_variables
+from evm_atlas.storage_truth import UNUSED, declared_variables
 
 VERSIONS = [(0, 2, 4), (0, 2, 16), (0, 3, 1), (0, 3, 4), (0, 3, 10), (0, 4, 0), (0, 4, 3)]
 
@@ -164,59 +164,19 @@ def test_deploy_appends_immutables():
     assert code[2:14] == bytes(12) and code[2:34] != code[34:66]
 
 
-VARIABLES = [
-    Variable("var0", (), 0, False, "address"),
-    Variable("var1", (), 3, False, "uint256"),
-    Variable("var2", ("bool", "address"), 4, True, "Record"),
-    Variable("var3", (), 0, False, "String[40]"),
-    Variable("var4", (), 2, True, "uint256"),
-    Variable("var5", (), 0, False, "Record"),
-]
-
-
 def test_variable_types():
-    assert [v.type for v in VARIABLES[1:5]] == [
+    variables = [
+        Variable("var1", (), 3, False, "uint256"),
+        Variable("var2", ("bool", "address"), 4, True, "Record"),
+        Variable("var3", (), 0, False, "String[40]"),
+        Variable("var4", (), 2, True, "uint256"),
+    ]
+    assert [v.type for v in variables] == [
         "uint256[3]",
         "HashMap[bool, HashMap[address, DynArray[Record, 4]]]",
         "String[40]",
         "DynArray[uint256, 2]",
     ]
-
-
-def length(slots):
-    return 1 + sum((count - 1) * size for count, size in slots.arrays)
-
-
-def translated(locks, version=(0, 3, 10), settings=None, nested=True):
-    first = 4
-    slots = dict(zip((v.name for v in VARIABLES), (4, 5, 8, 9, 12, 15), strict=True))
-    assert min(slots.values()) == first
-    printed = {name: {"type": "ignored", "slot": slot} for name, slot in slots.items()}
-    printed |= {f"nonreentrant.{n}": {"slot": slot} for n, slot in enumerate(locks)}
-    printed = {"storage_layout": printed, "code_layout": {}} if nested else printed
-    variables = declared_variables(storage_layout(VARIABLES, printed, version, settings or {}))
-    # Without the members of array elements, each variable covers one run of slots.
-    return {(v.kind, v.slots.start, v.slots.start + length(v.slots)) for v in variables}
-
-
-def test_storage_layout():
-    variables = {
-        ("values", 4, 5),
-        ("values", 5, 8),
-        ("mappings", 8, 9),
-        ("values", 9, 12),  # a length and two words of text
-        ("values", 12, 15),  # a length and two elements
-        ("values", 15, 16),
-        ("values", 16, 17),
-        ("values", 17, 18),
-    }
-    assert translated([]) == translated([], (0, 3, 0), nested=False) == variables
-    assert translated([2, 3]) == variables | {("values", 2, 3), ("values", 3, 4)}
-    # Each function had its own lock slot, and all but the last one per key are missing.
-    every = variables | {("values", n, n + 1) for n in range(4)}
-    assert translated([3], (0, 3, 0), nested=False) == every
-    # Transient storage holds the lock, but 0.3.10 lists it anyway.
-    assert translated([3], settings={"evmVersion": "cancun"}) == variables
 
 
 def write_vyper(path, output="", error="", version="0.4.3+commit.bff19ea2"):
@@ -254,11 +214,43 @@ def test_rejections(tmp_path, error, reason):
     assert generated.generate_contract(vyper, random.Random(1)) == reason
 
 
-def test_output_of_a_compiler_without_layouts(tmp_path):
+def names(contract):
+    return set(re.findall(r"^(var\d+): ", contract.source, re.M))
+
+
+@pytest.mark.parametrize("release", ["0.2.8", "0.2.12", "0.2.15"])
+def test_a_compiler_that_prints_no_layout(tmp_path, release):
     path = write_vyper(tmp_path / "vyper", output='[{"type": "function"}]\n0x6001')
-    contract = generated.generate_contract(Compiler(path, "0.2.8", "vyper"), random.Random(1))
-    assert contract.abi == [{"type": "function"}]
+    contract = generated.generate_contract(Compiler(path, release, "vyper"), random.Random(1))
+    assert contract.abi == [{"type": "function"}] and contract.code == b"\x60\x01"
+    storage = contract.storage_layout["storage"]
+    assert names(contract) <= {entry["label"] for entry in storage}
+    assert not any(UNUSED in entry for entry in storage)
+    assert typed_variables(contract.storage_layout, "same_encoding")
+
+
+def test_a_release_whose_layout_nobody_knows(tmp_path):
+    path = write_vyper(tmp_path / "vyper", output='[{"type": "function"}]\n0x6001')
+    contract = generated.generate_contract(Compiler(path, "0.2.13", "vyper"), random.Random(1))
     assert contract.code == b"\x60\x01" and contract.storage_layout is None
+
+
+@pytest.mark.parametrize("release", ["0.3.7", "0.4.3"])
+def test_what_the_compiler_prints_is_its_layout(tmp_path, release):
+    """The generated source is the same for each run with the same seed, so the slots can be made up."""
+    version = tuple(map(int, release.split(".")))
+    random_settings(rng := random.Random(1), version)
+    text = Generator(rng, version).source()
+    kinds = dict(re.findall(r"^(var\d+): (?:public\()?(.*?)\)?$", text, re.M))
+    slots = {
+        name: {"type": kind, "slot": 10**12 * n} for n, (name, kind) in enumerate(kinds.items())
+    }
+    printed = json.dumps({"storage_layout": slots})
+    path = write_vyper(tmp_path / "vyper", output=f"[]\n0x6001\n{printed}")
+    contract = generated.generate_contract(Compiler(path, release, "vyper"), random.Random(1))
+    assert contract.source == text and len(names(contract)) == len(slots) > 2
+    entries = contract.storage_layout["storage"]
+    assert {e["label"]: int(e["slot"]) for e in entries} == {k: v["slot"] for k, v in slots.items()}
 
 
 @pytest.mark.skipif(shutil.which("vyper") is None, reason="needs vyper")
@@ -275,3 +267,4 @@ def test_ground_truth_from_a_real_compiler():
     for _, _, code, abi, layout in contracts:
         assert code and json.dumps(abi)
         assert layout is None or declared_variables(layout)
+        assert layout is None or typed_variables(layout, "exact")

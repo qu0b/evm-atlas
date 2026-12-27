@@ -491,7 +491,8 @@ def test_a_catalog_gets_layouts_for_old_releases_only(tmp_path, monkeypatch, spl
     assert given == [("0xa0", None), ("0xa1", None), ("0xa5", {**PLAIN, DERIVED: True})]
     assert layouts(db) == [made, made, None, None, None, made]
     blind = {"blind": True} if split == "holdout" else {}
-    assert report == {"layouts": 3, "derived": 3, "refined": 3, **blind}
+    # Of the Vyper contract nobody has the compiler.
+    assert report == {"layouts": 3, "derived": 3, "no_compiler": 1, "refined": 3, **blind}
     [(text,)] = conn.execute(
         "SELECT sources_json FROM verified_ground_truth WHERE codehash = '0x1'"
     )

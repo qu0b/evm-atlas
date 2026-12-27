@@ -13,7 +13,8 @@ optimizer keeps the access, so what is left can still be impossible to find.
 Only functions that the contract itself can run count: not its constructor, nor those of contracts that it
 deploys. A slot that is not a constant is left out: an element of some array, or an argument from outside.
 
-solc before 0.5.13 prints no layout at all. `older_layouts` makes one from the syntax tree.
+solc before 0.5.13 prints no layout at all. `older_layouts` makes one from the syntax tree. Vyper prints another
+format, or nothing, and `vyper_layouts` makes one of that.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from .older_layouts import (
 from .sourcify import fetch_sourcify_contract
 from .split import is_blind, keccak_hex
 from .storage_truth import KEYED, PLACED, UNUSED
+from .vyper_layouts import FIRST_PRINTED, refine_vyper_layout
 
 _WORD = 1 << 256
 _MAX_DEPTH = 32
@@ -568,10 +570,11 @@ def refine_layouts(
     fetch: Callable[[str], Any] | None = None,
     jobs: int = 4,
 ) -> dict[str, Any]:
-    """Refine all layouts in a catalog that solc made, and make those that it was too old to print.
+    """Refine all layouts in a catalog, and make those that the compiler was too old to print.
 
     Returns totals only, so a holdout is fine.
     """
+    vypers = [c for c in compilers if c.name == "vyper"]
     compilers = [c for c in compilers if c.name == "solc"]
     if not compilers:
         raise ValueError("needs solc")
@@ -589,7 +592,8 @@ def refine_layouts(
             addresses.setdefault(codehash, []).append(address)
     finally:
         conn.close()
-    items, totals = [], Counter[str]()
+    items: list[tuple[str, dict[str, Any], str]] = []
+    totals = Counter[str]()
     for codehash, text, name, version in rows:
         sources = json.loads(text)
         if not isinstance(sources, dict):
@@ -597,12 +601,15 @@ def refine_layouts(
         layout = sources.get("storageLayout")
         release = _release(version) or FIRST_WITH_LAYOUT
         is_older = name == "solc" and release < FIRST_WITH_LAYOUT
-        if is_older and not _line(release, compilers):
+        is_vyper = name == "vyper" and layout is None
+        if (is_older and not _line(release, compilers)) or (
+            is_vyper and release >= FIRST_PRINTED and all(c.version != release for c in vypers)
+        ):
             totals["no_compiler"] += 1  # and nobody has to fetch the sources
             continue
         # Generated contracts list these structs already.
-        if is_older if layout is None else not layout.get("exact"):
-            items.append((codehash, sources))
+        if is_older or is_vyper if layout is None else not layout.get("exact"):
+            items.append((codehash, sources, name))
 
     with (
         httpx.Client(timeout=60.0, follow_redirects=True, **LIMITS) as http,
@@ -616,13 +623,18 @@ def refine_layouts(
             backoff_base=2.0,
         )
 
-        def run(item: tuple[str, dict[str, Any]]) -> tuple[dict[str, Any], Counter[str]] | str:
-            codehash, sources = item
+        def run(
+            item: tuple[str, dict[str, Any], str],
+        ) -> tuple[dict[str, Any], Counter[str]] | str:
+            codehash, sources, name = item
+            refine, known = refine_layout, compilers
+            if name == "vyper":
+                refine, known = refine_vyper_layout, vypers
             outcome: tuple[dict[str, Any], Counter[str]] | str = "no_sources"
             origin = sources.get("sourcesOf")
             for address in [origin] if origin else addresses.get(codehash, [])[:_MAX_ADDRESSES]:
                 try:
-                    outcome = refine_layout(get(address), sources.get("storageLayout"), compilers)
+                    outcome = refine(get(address), sources.get("storageLayout"), known)
                 except httpx.HTTPError:
                     outcome = "not_fetched"
                 if outcome not in ("no_sources", "not_fetched"):
@@ -630,7 +642,7 @@ def refine_layouts(
             return outcome
 
         changed = []
-        for (codehash, sources), outcome in zip(items, pool.map(run, items), strict=True):
+        for (codehash, sources, _), outcome in zip(items, pool.map(run, items), strict=True):
             if isinstance(outcome, str):
                 totals[outcome] += 1
                 continue

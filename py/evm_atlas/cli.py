@@ -364,7 +364,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_refine = sub.add_parser(
         "refine-layouts",
-        help="Complete the storage layouts of a catalog, and make those that solc before 0.5.13 did not print",
+        help="Complete the storage layouts of a catalog, and make those that old compilers did not print",
     )
     p_refine.add_argument("--db", type=Path, required=True)
     p_refine.add_argument(
@@ -373,6 +373,13 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         required=True,
         help="Compilers from 0.4.12 on. Each contract gets its own release, or else the next one of its line",
+    )
+    p_refine.add_argument(
+        "--vyper",
+        dest="vypers",
+        nargs="+",
+        default=[],
+        help="Compilers from 0.2.16 to 0.4.0. Each contract needs its own; others need none",
     )
     p_refine.add_argument("--jobs", type=int, default=4)
 
@@ -717,7 +724,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "refine-layouts":
-        compilers = [load_compiler(path, FIRST_WITH_TREE) for path in args.compilers]
+        paths = [*args.compilers, *args.vypers]
+        compilers = [load_compiler(path, FIRST_WITH_TREE) for path in paths]
         print(json.dumps(refine_layouts(args.db, compilers, jobs=args.jobs), indent=2))
         return 0
 

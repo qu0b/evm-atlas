@@ -17,15 +17,12 @@ from pathlib import Path
 from typing import Any
 
 from .split import keccak_hex
+from .vyper_layouts import FIRST_PRINTED, Unsupported, vyper_layout
 
 Version = tuple[int, int, int]
 
 OLDEST_VYPER: Version = (0, 2, 4)
-_FIRST_LAYOUT: Version = (0, 2, 16)
 _FIRST_IMMUTABLE: Version = (0, 3, 1)
-# Before, each `@nonreentrant` function had a lock slot of its own in front of the variables, and the
-# printed layout listed only the last one per key.
-_FIRST_SHARED_LOCK: Version = (0, 3, 1)
 _FIRST_DYNARRAY: Version = (0, 3, 2)
 _FIRST_OPTIMIZE_MODE: Version = (0, 3, 10)
 _FIRST_VENOM: Version = (0, 4, 1)
@@ -101,34 +98,6 @@ class Variable:
         for key in reversed(self.keys):
             text = f"HashMap[{key}, {text}]"
         return text
-
-    def layout_types(self) -> dict[str, Any]:
-        """Describe the type in the terms of solc's `storageLayout`; the entry is the name.
-
-        Vyper packs nothing, and keeps the elements of a `DynArray` and the bytes of a `String` right
-        behind the length instead of behind a hash.
-        """
-        if self.keys:
-            return {self.name: {"encoding": "mapping", "numberOfBytes": "32"}}
-        word = {"encoding": "inplace", "numberOfBytes": "32"}
-        members = [{"type": "word", "slot": str(n)} for n in range(len(_RECORD))]
-        record = {
-            "encoding": "inplace",
-            "numberOfBytes": str(32 * len(_RECORD)),
-            "members": members,
-        }
-        element, slots = ("Record", len(_RECORD)) if self.value == "Record" else ("word", 1)
-        types = {"word": word, "Record": record}
-        if self.value.startswith("String"):
-            element, slots = "word", 1 + (int(self.value[7:-1]) + 31) // 32
-        elif self.dynamic:
-            element, slots = "word", 1 + self.length * slots
-        elif self.length:
-            slots *= self.length
-        else:
-            return {**types, self.name: types[element]}
-        array = {"encoding": "inplace", "numberOfBytes": str(32 * slots), "base": element}
-        return {**types, self.name: array}
 
 
 class Generator:
@@ -468,27 +437,6 @@ class Generator:
         return "\n\n".join([*declarations, *self.functions]) + "\n"
 
 
-def storage_layout(
-    variables: list[Variable], printed: dict[str, Any], version: Version, settings: dict[str, Any]
-) -> dict[str, Any]:
-    """Translate the layout that Vyper prints into the format of solc's `storageLayout`."""
-    slots = printed.get("storage_layout", printed)  # nested from 0.3.4 on
-    types: dict[str, Any] = {"word": {"encoding": "inplace", "numberOfBytes": "32"}}
-    storage = []
-    for variable in variables:
-        types.update(variable.layout_types())
-        slot = str(slots[variable.name]["slot"])
-        storage.append({"label": variable.name, "type": variable.name, "slot": slot})
-    locks = {entry["slot"] for name, entry in slots.items() if "nonreentrant" in name}
-    if locks and version < _FIRST_SHARED_LOCK:
-        locks = set(range(min(int(entry["slot"]) for entry in storage)))
-    if version < (0, 4, 0) and settings.get("evmVersion") == "cancun":
-        locks = set()  # transient, although 0.3.10 lists them as storage
-    for slot in sorted(locks):
-        storage.append({"label": "lock", "type": "word", "slot": str(slot)})
-    return {"storage": storage, "types": types}
-
-
 def _deploy(runtime: str, immutables: list[tuple[str, str]]) -> bytes:
     """Return runtime code as a constructor would leave it: immutables follow the code.
 
@@ -510,7 +458,7 @@ def generate_vyper(
     settings = random_settings(rng, version)
     generator = Generator(rng, version)
     source = generator.source()
-    outputs = "abi,bytecode_runtime" + ",layout" * (version >= _FIRST_LAYOUT)
+    outputs = "abi,bytecode_runtime" + ",layout" * (version >= FIRST_PRINTED)
     with tempfile.TemporaryDirectory(prefix="evm-atlas-vyper-") as directory:
         file = Path(directory) / "generated.vy"
         file.write_text(source)
@@ -528,7 +476,9 @@ def generate_vyper(
         return reasons[-1].split("vyper.exceptions.")[1] if reasons else "vyper crashed"
     lines = [line for line in result.stdout.splitlines() if line.startswith(("[", "{", "0x"))]
     abi, runtime = json.loads(lines[0]), lines[1]
-    layout = None
-    if version >= _FIRST_LAYOUT:
-        layout = storage_layout(generator.variables, json.loads(lines[2]), version, settings)
+    printed = json.loads(lines[2]) if version >= FIRST_PRINTED else None
+    try:
+        layout = vyper_layout({"": source}, "", version, printed, settings.get("evmVersion", ""))
+    except Unsupported:  # nobody knows the rules of some releases
+        layout = None
     return settings, source, _deploy(runtime, generator.immutables), abi, layout
