@@ -1,13 +1,16 @@
 use super::bounds::{BlockTest, Comparison};
 use super::domain::{
-    AbsState, AbsVal, HashOrder, Layout, OrderEvidence, ResolvedLogTopic, StorageAccess,
-    is_likely_bitmask,
+    AbsState, AbsVal, HashOrder, HashedRange, Layout, MAX_STACK, OrderEvidence, Position, Region,
+    ResolvedLogTopic, StorageAccess, is_likely_bitmask,
 };
-use super::values::{ValueId, Values};
+use super::hash::Seeded;
+use super::hash_end::{Hashed, hash_ends};
+use super::values::{ValueId, Values, return_pcs};
 use super::word::{Word, fold_binary, fold_unary, is_namespace};
 use crate::disasm::Instruction;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
 
 /// What a whole-contract exploration observes along the way.
@@ -19,16 +22,28 @@ pub(super) struct Facts {
     /// Words loaded from the code: literals that solc keeps behind it.
     pub(super) data_words: BTreeSet<Word>,
     pub(super) hash_order: OrderEvidence,
+    /// Where call data behind the selector is read, as far as the place is a constant.
+    pub(super) calldata_offsets: BTreeSet<u64>,
+    /// Constants that are stored where solc keeps the pointer to free memory.
+    pub(super) free_pointers: BTreeSet<u64>,
 }
+
+/// Bytes of call data that are recorded in `Facts`. Heads of arguments are shorter.
+const CALLDATA_ARGUMENTS: RangeInclusive<u64> = 4..=4096;
 
 /// A contract, and what is worked out about its code once because many states need it.
 pub(super) struct Program<'a> {
     insns: &'a [Instruction],
     code: OnceCell<Vec<u8>>,
-    namespaces: OnceCell<BTreeSet<Word>>,
+    /// Words of the code that end with a zero byte and do not begin with one.
+    words_before_zero: OnceCell<HashSet<Word>>,
+    hash_ends: OnceCell<BTreeMap<usize, Hashed>>,
     /// By the index of the first instruction of a block.
-    tests: RefCell<HashMap<usize, Rc<BlockTest>>>,
+    tests: RefCell<HashMap<usize, Rc<BlockTest>, Seeded>>,
     hash_order: HashOrder,
+    return_pcs: OnceCell<Rc<[u64]>>,
+    /// Memory that is assumed to be reached by literal addresses only.
+    private_memory: Range<u64>,
 }
 
 impl<'a> Program<'a> {
@@ -36,10 +51,26 @@ impl<'a> Program<'a> {
         Self {
             insns,
             code: OnceCell::new(),
-            namespaces: OnceCell::new(),
-            tests: RefCell::new(HashMap::new()),
+            words_before_zero: OnceCell::new(),
+            hash_ends: OnceCell::new(),
+            tests: RefCell::default(),
             hash_order,
+            return_pcs: OnceCell::new(),
+            private_memory: 0..0,
         }
+    }
+
+    /// The same contract, if no write to a computed address reaches this memory.
+    pub(super) fn assuming_private(self, private_memory: Range<u64>) -> Self {
+        Self {
+            private_memory,
+            ..self
+        }
+    }
+
+    /// The addresses that can act as return addresses. All explorations of a contract share them.
+    pub(super) fn return_pcs(&self, jumpdests: &BTreeSet<usize>) -> Rc<[u64]> {
+        Rc::clone(self.return_pcs.get_or_init(|| return_pcs(jumpdests)))
     }
 
     fn code(&self) -> &[u8] {
@@ -69,11 +100,35 @@ impl<'a> Program<'a> {
     /// Whether `slot` belongs to a struct at an ERC-7201 namespace that occurs in the code, in a
     /// `PUSH32` or behind it.
     fn is_namespaced(&self, slot: &Word) -> bool {
-        let words = || self.code().array_windows().filter(|w| is_namespace(w));
-        let namespaces = self.namespaces.get_or_init(|| words().copied().collect());
         let mut base = *slot;
         base[31] = 0;
-        namespaces.contains(&base)
+        // Every function is explored with a `Program` of its own, and hostile code has thousands of them. So
+        // look at the code only for a word that can be one, and leave out no more than what is cheap to see.
+        let may_be_one = |w: &&Word| w[31] == 0 && w[0] != 0;
+        let words = || self.code().array_windows().filter(may_be_one);
+        let in_code = || {
+            self.words_before_zero
+                .get_or_init(|| words().copied().collect())
+        };
+        is_namespace(&base) && in_code().contains(&base)
+    }
+
+    /// Whether the two instructions in front of `pc` push literals, which are the operands at `pc`.
+    fn has_literal_operands(&self, pc: usize) -> bool {
+        let at = self.insns.partition_point(|insn| insn.pc < pc);
+        let operands = at
+            .checked_sub(2)
+            .and_then(|start| self.insns.get(start..at));
+        operands.is_some_and(|two| {
+            two.iter()
+                .all(|insn| matches!(insn.opcode.byte, 0x5f..=0x7f))
+        })
+    }
+
+    /// What the block tells about the range hashed at `pc`.
+    fn hashed(&self, pc: usize) -> Option<Hashed> {
+        let ends = self.hash_ends.get_or_init(|| hash_ends(self.insns));
+        ends.get(&pc).copied()
     }
 
     /// The word a `CODECOPY` of one word loads. solc stores long constants it needs repeatedly behind
@@ -84,6 +139,92 @@ impl<'a> Program<'a> {
         let word = self.code().get(at..at.checked_add(32)?)?;
         word.try_into().ok().map(AbsVal::DeployConst)
     }
+}
+
+/// Where solc keeps the pointer to free memory.
+const FREE_POINTER_SLOT: u64 = 0x40;
+/// solc has fixed uses for the memory in front of it, and allocates none of it.
+const FIRST_VARIABLE: u16 = 0x80;
+
+/// Memory of variables for which via-IR found no room on the stack, empty in most contracts.
+///
+/// solc only moves variables there if it knows that inline assembly keeps to memory it allocated
+/// (`memoryguard`), and it addresses them by literals. So no write to an address that was computed
+/// reaches them. The heap begins behind them.
+///
+/// Other code can begin like this and write anywhere. So what follows from it may only add findings, and
+/// must not decide which code runs.
+pub(crate) fn private_memory(insns: &[Instruction]) -> Range<u64> {
+    let start = heap_start(insns).unwrap_or(FIRST_VARIABLE);
+    FIRST_VARIABLE.into()..start.max(FIRST_VARIABLE).into()
+}
+
+/// The constant that solc's dispatcher stores in the free memory pointer.
+///
+/// The contract must begin with this store and then ask whether the call data has room for a
+/// selector, and do nothing else. Without functions there is no such question, and a fallback
+/// function begins right there: solc then merges the pointer's first value with what the function
+/// allocates, and an index may be added to the address of an array in that memory. Vyper uses `0x40`
+/// like any other address, also in its fallback function.
+fn heap_start(insns: &[Instruction]) -> Option<u16> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Item {
+        Literal(Option<u64>),
+        CallDataSize,
+        /// Whether there are four bytes, or whether there are not.
+        HasSelector,
+    }
+    let literal = |n| Item::Literal(Some(n));
+    let mut stack: Vec<Item> = Vec::new();
+    let mut start = None;
+    for insn in insns {
+        let op = insn.opcode.byte;
+        match op {
+            0x5f..=0x7f => stack.push(Item::Literal(insn.imm_as_u64())),
+            0x80..=0x8f => {
+                let copied = stack.len().checked_sub(usize::from(op - 0x7f))?;
+                stack.push(stack[copied]);
+            }
+            0x90..=0x9f => {
+                let top = stack.len().checked_sub(1)?;
+                stack.swap(top, top.checked_sub(usize::from(op - 0x8f))?);
+            }
+            0x36 => stack.push(Item::CallDataSize),
+            0x10 | 0x11 => {
+                let (a, b) = (stack.pop()?, stack.pop()?);
+                let (less, more) = if op == 0x10 { (a, b) } else { (b, a) };
+                let is_short = less == Item::CallDataSize && more == literal(4);
+                let is_long = less == literal(3) && more == Item::CallDataSize;
+                if !is_short && !is_long {
+                    return None;
+                }
+                stack.push(Item::HasSelector);
+            }
+            0x15 if stack.last() == Some(&Item::HasSelector) => {}
+            0x52 if start.is_none() => {
+                let (at, value) = (stack.pop()?, stack.pop()?);
+                let Item::Literal(Some(value)) = value else {
+                    return None;
+                };
+                if at != literal(FREE_POINTER_SLOT) {
+                    return None;
+                }
+                start = Some(u16::try_from(value).ok()?);
+            }
+            0x57 => {
+                stack.pop()?;
+                return start.filter(|_| stack.pop() == Some(Item::HasSelector));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether `RETURNDATASIZE` may change: at calls, and at creations, which return the data of a constructor
+/// that reverted.
+pub(crate) fn returns_data(op: u8) -> bool {
+    matches!(op, 0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 | 0xfa)
 }
 
 /// What a block computed to leave it.
@@ -105,16 +246,20 @@ pub(super) fn step_insn(
 ) {
     let b = insn.opcode.byte;
     match b {
-        // solc emits literals at minimal width, so a `PUSH32` with a leading zero byte is a patched
-        // `immutable` placeholder.
+        // The constructor writes each `immutable` into a `PUSH32`, and a hash or a short text there looks like a literal.
+        // Compilers compute with literals themselves, so a condition that depends on such a word is hardly about one.
+        // Only masks and negative numbers meet other constants everywhere, and those begin with ones.
         0x5f..=0x7f => {
-            let is_immutable = insn.immediate.len() == 32 && insn.immediate[0] == 0;
-            let value = match insn.imm_as_word32() {
-                Some(w) if is_immutable => AbsVal::DeployConst(w),
-                Some(w) => AbsVal::Const(w),
-                None => AbsVal::Top,
-            };
-            state.stack.push(values.id(value));
+            let pushed = Values::of_short_push(&insn.immediate).unwrap_or_else(|| {
+                let may_be_immutable = b == 0x7f && insn.immediate.first() != Some(&0xff);
+                let value = match insn.imm_as_word32() {
+                    Some(w) if may_be_immutable => AbsVal::DeployConst(w),
+                    Some(w) => AbsVal::Const(w),
+                    None => AbsVal::Top,
+                };
+                values.id(value)
+            });
+            state.stack.push(pushed);
         }
         0x80..=0x8f => {
             let depth = usize::from(b - 0x7f);
@@ -136,6 +281,8 @@ pub(super) fn step_insn(
             state.pop();
         }
         0x34 => state.stack.push(ValueId::CALL_VALUE),
+        // Cheaper than `PUSH1 0`, so compilers and hand-written code use it as a zero.
+        0x3d if state.nothing_returned => state.stack.push(ValueId::ZERO),
         0x15 | 0x19 => {
             let result = match values.get(state.pop()) {
                 AbsVal::CallValue if b == 0x15 => AbsVal::CallValueIsZero,
@@ -148,16 +295,25 @@ pub(super) fn step_insn(
             };
             state.stack.push(values.id(result));
         }
-        0x01..=0x04 | 0x06 | 0x0a | 0x10..=0x14 | 0x16..=0x18 | 0x1b..=0x1d => {
-            let a = values.get(state.pop());
-            let c = values.get(state.pop());
+        0x01..=0x04 | 0x06 | 0x0a | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => {
+            let operands = [state.pop(), state.pop()];
+            let [a, c] = operands.map(|v| values.get(v));
             if matches!(b, 0x10 | 0x11) {
                 exit.compared = Some(Comparison {
                     pc: insn.pc,
                     operands: [a, c],
                 });
             }
-            state.stack.push(values.id(fold(b, a, c)));
+            let result = fold_hashes(b, operands, values).unwrap_or_else(|| fold(b, a, c));
+            state.stack.push(values.id(result));
+        }
+        0x35 => {
+            let at = values.get(state.pop()).as_u64();
+            if let Some(facts) = facts {
+                let argument = at.filter(|at| CALLDATA_ARGUMENTS.contains(at));
+                facts.calldata_offsets.extend(argument);
+            }
+            state.stack.push(ValueId::TOP);
         }
         0x58 => state
             .stack
@@ -165,12 +321,17 @@ pub(super) fn step_insn(
         0x52 => {
             let off = values.get(state.pop());
             let val = state.pop();
-            state.store_word(off, val, values);
+            if let Some(facts) = facts
+                && off.as_u64() == Some(FREE_POINTER_SLOT)
+            {
+                facts.free_pointers.extend(values.get(val).as_u64());
+            }
+            state.store_word(off, val, values, &program.private_memory);
         }
         0x53 => {
             let off = values.get(state.pop());
             state.pop();
-            state.clobber_memory(off, AbsVal::from_u64(1));
+            state.clobber_memory(off, AbsVal::from_u64(1), &program.private_memory);
         }
         0x51 => {
             let off = values.get(state.pop());
@@ -181,9 +342,31 @@ pub(super) fn step_insn(
             let off = values.get(state.pop());
             let len = values.get(state.pop());
             let is_namespaced = |slot: &Word| program.is_namespaced(slot);
-            let region = state.hash_region(off, len, program.hash_order, values, is_namespaced);
-            let region = region.map_or(AbsVal::Top, AbsVal::Region);
-            state.stack.push(values.id(region));
+            // Only storage accesses need it, and every function is explored with a `Program` of its own.
+            let known = facts.as_ref().and_then(|_| program.hashed(insn.pc));
+            let known_len = known.and_then(|known| known.len).map(AbsVal::from_u64);
+            let hashed = HashedRange {
+                offset: off,
+                len: known_len.unwrap_or(len),
+                end: known.and_then(|known| known.end),
+                is_literal: &|| program.has_literal_operands(insn.pc),
+            };
+            let constant = state.hash_of_constants(&hashed, values);
+            // Whole words are slots and keys.
+            let is_string =
+                !constant.is_unknown() && hashed.len.as_u64().is_some_and(|n| n % 0x20 != 0);
+            let region = if is_string {
+                None
+            } else {
+                state.hash_region(&hashed, program.hash_order, values, is_namespaced)
+            };
+            let address = region.map_or(constant, |region| {
+                values.id(AbsVal::Region(Region {
+                    position: Position::Start(constant),
+                    ..region
+                }))
+            });
+            state.stack.push(address);
         }
         0x54 | 0x55 => {
             let slot = values.get(state.pop());
@@ -244,11 +427,12 @@ pub(super) fn step_insn(
                             facts.data_words.extend(word.as_word32());
                         }
                         let word = values.id(word);
-                        state.store_word(offset, word, values);
+                        state.store_word(offset, word, values, &program.private_memory);
                     }
-                    None => state.clobber_memory(offset, len),
+                    None => state.clobber_memory(offset, len, &program.private_memory),
                 }
             }
+            state.nothing_returned &= !returns_data(b);
             for _ in 0..insn.opcode.inputs {
                 state.pop();
             }
@@ -257,10 +441,29 @@ pub(super) fn step_insn(
             }
         }
     }
-    if state.stack.len() > 128 {
-        let drop_n = state.stack.len() - 128;
+    if state.stack.len() > MAX_STACK {
+        let drop_n = state.stack.len() - MAX_STACK;
         state.stack.drain(0..drop_n);
     }
+}
+
+/// Whether this is a small negative number. solc subtracts a constant by adding one.
+fn is_negative(value: AbsVal) -> bool {
+    value.as_word32().is_some_and(|word| word[..8] == [0xff; 8])
+}
+
+/// What a formula computes from the hash of constants, such as the slot of a struct with a namespace. A sum is the
+/// address of an element or a member, and so stays one.
+fn fold_hashes(op: u8, operands: [ValueId; 2], values: &Values) -> Option<AbsVal> {
+    let is_hash = |&v: &ValueId| matches!(values.get(v), AbsVal::Region(_));
+    if !operands.iter().any(is_hash) {
+        return None;
+    }
+    let [a, c] = operands.map(|v| values.number(v));
+    if op == 0x01 && !is_negative(a) && !is_negative(c) {
+        return None;
+    }
+    a.as_word32().and(c.as_word32()).map(|_| fold(op, a, c))
 }
 
 /// Result of a two-operand opcode. `a` is the top of the stack and `c` the second item.
@@ -276,14 +479,50 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
         {
             element
         }
+        // `slot + index` with a slot from 2^255 on. Solar subtracts the negated slot, which is shorter.
+        (AbsVal::Range(_), _)
+            if op == 0x03
+                && let Some(negated) = c.as_word32()
+                && let Some(slot) = fold_binary(0x03, &[0; 32], &negated)
+                && let Some(element) = AbsVal::fold_element(a, AbsVal::Const(slot)) =>
+        {
+            element
+        }
         (AbsVal::Region(_), AbsVal::Region(_)) => AbsVal::Top,
         (AbsVal::Region(r), _) | (_, AbsVal::Region(r)) if r.layout == Layout::InPlace => {
             AbsVal::Top
         }
         // A struct member or array element stays within its variable.
-        (AbsVal::Region(r), _) | (_, AbsVal::Region(r)) if op == 0x01 => AbsVal::Region(*r),
+        (AbsVal::Region(r), other) | (other, AbsVal::Region(r)) if op == 0x01 => {
+            // In front of the variable. `a[index - 1]` adds the index first.
+            if is_negative(*other) && matches!(r.position, Position::Start(_)) {
+                return AbsVal::Top;
+            }
+            let position = Position::Anywhere;
+            AbsVal::Region(Region { position, ..*r })
+        }
         (AbsVal::Const(x), AbsVal::Const(y)) => {
             fold_binary(op, x, y).map_or(AbsVal::Top, AbsVal::Const)
+        }
+        _ if op == 0x16
+            && let Some(number) = a.masked(c).or_else(|| c.masked(a)) =>
+        {
+            number
+        }
+        _ if op == 0x1c
+            && let Some(number) = c.upper_bits(a) =>
+        {
+            number
+        }
+        _ if op == 0x1a
+            && let Some(byte) = c.byte_at(a) =>
+        {
+            byte
+        }
+        _ if op == 0x06
+            && let Some(number) = a.remainder(c) =>
+        {
+            number
         }
         _ => match (a.as_word32(), c.as_word32()) {
             (Some(x), Some(y)) => fold_binary(op, &x, &y).map_or(AbsVal::Top, AbsVal::DeployConst),
@@ -293,5 +532,176 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
                 AbsVal::Top
             }),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAX: Word = [0xff; 32];
+
+    fn word(n: u8) -> Word {
+        let mut word = [0; 32];
+        word[31] = n;
+        word
+    }
+
+    #[test]
+    fn every_way_to_push_keeps_the_stack_within_its_limit() {
+        // PUSH0, PUSH1, PUSH4 with a large number, PUSH5, PUSH32, DUP1, ADDRESS
+        let long = format!("7f{}", "11".repeat(32));
+        for push in [
+            "5f",
+            "6001",
+            "63ffffffff",
+            "640102030405",
+            &long,
+            "80",
+            "30",
+        ] {
+            let code = hex::decode(push.repeat(MAX_STACK + 9)).unwrap();
+            let insns = crate::disasm::disassemble(&code);
+            let program = Program::new(&insns, HashOrder::default());
+            let mut values = Values::new(return_pcs(&BTreeSet::new()), BTreeSet::new());
+            let (mut state, mut exit) = (AbsState::new(), Exit::default());
+            for insn in &insns {
+                step_insn(&mut state, insn, &program, &mut values, &mut exit, None);
+            }
+            assert_eq!(state.stack.len(), MAX_STACK, "{push}");
+        }
+    }
+
+    /// The walk of one function collects no facts, but tells its states apart by the addresses they hash.
+    #[test]
+    fn hashed_addresses_are_known_whether_or_not_facts_are_collected() {
+        // mstore(0, caller()) mstore(0x20, 7) keccak256(0, 0x40); keccak256(0x20, 0x20)
+        let code = hex::decode("335f52600760205260405f206020602020").unwrap();
+        let insns = crate::disasm::disassemble(&code);
+        let program = Program::new(&insns, HashOrder::default());
+        for mut facts in [None, Some(Facts::default())] {
+            let mut values = Values::new(return_pcs(&BTreeSet::new()), BTreeSet::new());
+            let (mut state, mut exit) = (AbsState::at_start(), Exit::default());
+            for insn in &insns {
+                let facts = facts.as_mut();
+                step_insn(&mut state, insn, &program, &mut values, &mut exit, facts);
+            }
+            let addresses = [state.pop(), state.pop()].map(|id| match values.get(id) {
+                AbsVal::Region(r) => Some((r.root, r.layout)),
+                _ => None,
+            });
+            let expected =
+                [Layout::Array, Layout::KeyThenSlot].map(|layout| Some((word(7), layout)));
+            assert_eq!(addresses, expected);
+        }
+    }
+
+    /// Words of which some can be ERC-7201 bases and some cannot, in a `PUSH32`, behind the code, and cut off.
+    #[test]
+    fn places_of_structs_are_found_as_a_plain_search_finds_them() {
+        let mut state = 7_u64;
+        let mut random = move |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % below
+        };
+        let (mut found, mut missed) = (0, 0);
+        for _ in 0..400 {
+            let words: [Word; 6] = std::array::from_fn(|kind| {
+                let mut word: Word = std::array::from_fn(|_| match kind {
+                    0..=2 => random(256) as u8,
+                    3 => random(5) as u8,
+                    _ => 0x61 + random(20) as u8,
+                });
+                word[0] *= random(4).min(1) as u8;
+                let last = random(3).saturating_sub(1) as u8;
+                word[if kind == 4 { 20 } else { 31 }..].fill(last);
+                word
+            });
+            let mut code = Vec::new();
+            for word in &words[..5] {
+                code.extend([0x7f, 0x00, 0x7e][random(3) as usize..].first());
+                code.extend(word);
+            }
+            code.truncate(code.len() - random(40) as usize);
+            let insns = crate::disasm::disassemble(&code);
+            let program = Program::new(&insns, HashOrder::default());
+            for mut slot in words {
+                slot[31] = random(3) as u8;
+                let is_base = |w: &Word| is_namespace(w) && w[..31] == slot[..31];
+                let expected = program.code().array_windows().any(is_base);
+                assert_eq!(
+                    program.is_namespaced(&slot),
+                    expected,
+                    "{}",
+                    hex::encode(&code)
+                );
+                *(if expected { &mut found } else { &mut missed }) += 1;
+            }
+        }
+        assert!(found > 200 && missed > 200, "{found} {missed}");
+    }
+
+    /// `fold` for a dividend or index `n & mask` or `first + (n & mask)` must cover each result.
+    #[test]
+    fn remainders_and_bytes_of_words_are_bounded_by_every_result() {
+        let masked = |mask: u8| fold(0x16, AbsVal::Top, AbsVal::from_u64(mask.into()));
+        let covers = |claim: AbsVal, results: &[u64]| {
+            let (low, high) = claim.range().expect("a bounded number");
+            let (min, max) = (results.iter().min(), results.iter().max());
+            assert!(low <= u128::from(*min.unwrap()) && u128::from(*max.unwrap()) <= high);
+            high
+        };
+        for divisor in 1..40u64 {
+            let by = AbsVal::from_u64(divisor);
+            let unknown = covers(fold(0x06, AbsVal::Top, by), &[0, divisor - 1]);
+            assert_eq!(unknown, u128::from(divisor - 1));
+            for mask in [0, 1, 3, 7, 31, 255] {
+                let results: Vec<u64> = (0..=u64::from(mask)).map(|n| n % divisor).collect();
+                covers(fold(0x06, masked(mask), by), &results);
+            }
+            // The other way round, the result may be the known number or anything below it.
+            assert!(fold(0x06, by, AbsVal::Top).is_unknown());
+        }
+        assert!(fold(0x06, AbsVal::Top, AbsVal::from_u64(0)).is_unknown());
+
+        let bytes: Word = std::array::from_fn(|i| (i as u8).wrapping_mul(73) ^ 0x5a);
+        for first in 0..40u64 {
+            for mask in [0, 1, 3, 7] {
+                let index = fold(0x01, AbsVal::from_u64(first), masked(mask));
+                let byte = |n: u64| bytes.get(n as usize).map_or(0, |&b| u64::from(b));
+                let results: Vec<u64> = (first..=first + u64::from(mask)).map(byte).collect();
+                let claim = fold(0x1a, index, AbsVal::Const(bytes));
+                covers(claim, &results);
+                let exact = (
+                    *results.iter().min().unwrap(),
+                    *results.iter().max().unwrap(),
+                );
+                assert_eq!(claim.range(), Some((exact.0.into(), exact.1.into())));
+            }
+        }
+        assert!(fold(0x1a, AbsVal::Top, AbsVal::Const(bytes)).is_unknown());
+        assert!(fold(0x1a, masked(1), AbsVal::Top).is_unknown());
+    }
+
+    #[test]
+    fn powers_are_folded_if_their_exponent_is_a_byte() {
+        let shift = fold_binary(0x0a, &word(2), &word(160)).expect("a mask for addresses");
+        assert_eq!(
+            (shift[11], shift.iter().map(|&b| u32::from(b)).sum()),
+            (1, 1)
+        );
+        assert_eq!(fold_binary(0x0a, &MAX, &word(255)), Some(MAX));
+        let mut exponent = word(0);
+        exponent[30] = 1;
+        assert_eq!(fold_binary(0x0a, &word(2), &exponent), None);
+        assert_eq!(fold_binary(0x0a, &MAX, &MAX), None);
+    }
+
+    #[test]
+    fn other_operations_take_words_of_any_size() {
+        assert_eq!(fold_binary(0x16, &word(7), &MAX), Some(word(7)));
+        assert_eq!(fold_binary(0x03, &word(7), &MAX), Some(word(8)));
     }
 }

@@ -1,17 +1,20 @@
-use super::bounds::assume;
+use super::bounds::{always_reverts, assume};
 use super::domain::{
-    AbsState, AbsVal, CfaResult, EntryConstants, Frontier, HashOrder, OrderEvidence, StorageAccess,
-    is_likely_bitmask,
+    AbsState, AbsVal, CfaResult, EntryConstants, Frontier, HashOrder, OrderEvidence,
+    ResolvedLogTopic, StorageAccess, is_likely_bitmask,
 };
-use super::step::{Exit, Facts, Program, step_insn};
+use super::step::{Exit, Facts, Program, private_memory, step_insn};
 use super::word::Word;
-use crate::cfg::{ControlFlowGraph, EdgeKind};
+use crate::cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use crate::disasm::Instruction;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
 
 const MAX_STATES_TOTAL: usize = 24_000;
 /// Storage accesses and custom errors come from one exploration per contract, so it may be longer.
 const MAX_STATES_FOR_FACTS: usize = 4 * MAX_STATES_TOTAL;
+/// For the first try, which tells external functions apart.
+const MAX_STATES_BY_FUNCTION: usize = MAX_STATES_FOR_FACTS / 4;
 /// Blocks of compiled contracts have about ten instructions. Hostile ones have thousands, so a limit on
 /// states alone would allow seconds.
 const MAX_STEPS_PER_STATE: usize = 64;
@@ -32,6 +35,12 @@ impl Effort {
     fn add_block(&mut self, instructions: usize) {
         self.states += 1;
         self.steps += instructions;
+    }
+
+    /// One of the many blocks that a jump through a table enters. Each may make a state of its own, which
+    /// stays in memory, so it counts as one here already.
+    fn add_successor(&mut self) {
+        self.steps += MAX_STEPS_PER_STATE;
     }
 
     /// In states. One with more instructions than allowed counts as several.
@@ -103,7 +112,7 @@ fn explore_function(
     let mut frontier = Frontier::new(
         max_states,
         precise_visits,
-        &cfg.valid_jumpdests,
+        program.return_pcs(&cfg.valid_jumpdests),
         BTreeSet::new(),
     );
     frontier.push(entry_pc, entry_pc, AbsState::new());
@@ -141,11 +150,16 @@ fn explore_function(
                 {
                     frontier.push(block_pc, target_pc, state);
                 } else if blk.has_dynamic_jump {
+                    // Also behind a table, because the bound of a number may rest on the assumed
+                    // length of an array.
                     out.unresolved_jump = true;
-                } else {
-                    for e in &blk.edges {
-                        frontier.push(block_pc, e.target_pc, state.clone());
+                    let table = exit.target.and_then(|t| t.jump_table());
+                    for &target_pc in table.into_iter().flat_map(|t| cfg.valid_jumpdests.range(t)) {
+                        out.effort.add_successor();
+                        frontier.push(block_pc, target_pc, state.fork());
                     }
+                } else {
+                    frontier.follow(block_pc, &blk.edges, state);
                 }
             }
             0x57 => {
@@ -171,25 +185,26 @@ fn explore_function(
                 }
                 let test = program.block_test(blk.insn_start, blk.insn_end);
                 let compared = exit.compared.as_ref();
+                let reverts = |pc: Option<usize>| pc.is_some_and(|pc| always_reverts(cfg, pc));
                 if const_cond != Some(false)
                     && let Some(tpc) = true_pc
                 {
-                    let mut state = state.clone();
-                    assume(&mut state, &test, compared, true, &mut frontier.values);
+                    let mut state = state.fork();
+                    let (is_required, values) = (|| reverts(false_pc), &mut frontier.values);
+                    assume(&mut state, &test, compared, true, is_required, values);
                     frontier.push(block_pc, tpc, state);
                 }
                 if const_cond != Some(true)
                     && let Some(fpc) = false_pc
                 {
-                    assume(&mut state, &test, compared, false, &mut frontier.values);
+                    let (is_required, values) = (|| reverts(true_pc), &mut frontier.values);
+                    assume(&mut state, &test, compared, false, is_required, values);
                     frontier.push(block_pc, fpc, state);
                 }
             }
             0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
             _ => {
-                for e in &blk.edges {
-                    frontier.push(block_pc, e.target_pc, state.clone());
-                }
+                frontier.follow(block_pc, &blk.edges, state);
             }
         }
     }
@@ -241,6 +256,33 @@ fn close_over_written_targets(
     }
 }
 
+/// The blocks that `next` and the states left in `frontier` can still lead to without a test of `CALLVALUE`,
+/// when there is no budget to follow them.
+fn unguarded_blocks(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    next: (usize, AbsState),
+    frontier: &mut Frontier,
+) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    let mut next = Some(next);
+    while let Some((pc, state)) = next {
+        if !state.callvalue_guarded {
+            found.insert(pc);
+            // The code that wrote these addresses was explored already.
+            let words = state.const_mem.iter().map(|(_, word)| word);
+            let kept = state.stack.iter().copied().chain(words);
+            let kept = kept.filter_map(|v| frontier.values.get(v).as_usize());
+            found.extend(kept.filter(|pc| cfg.valid_jumpdests.contains(pc)));
+        }
+        next = frontier.pop();
+    }
+    let mut blocks = BTreeSet::new();
+    let found = found.into_iter().collect();
+    close_over_written_targets(insns, cfg, &mut blocks, found, usize::MAX);
+    blocks
+}
+
 /// Run bounded Return-Continuation CFA (`RC-CFA`) over the bytecode CFG.
 pub fn run_rc_cfa(
     insns: &[Instruction],
@@ -248,26 +290,70 @@ pub fn run_rc_cfa(
     extra_roots: &[usize],
 ) -> CfaResult {
     let program = Program::new(insns, HashOrder::default());
-    explore(insns, cfg, &program, extra_roots, MAX_STATES_TOTAL).result
+    let facts = Facts::default();
+    explore(
+        insns,
+        cfg,
+        &program,
+        extra_roots,
+        MAX_STATES_TOTAL,
+        false,
+        facts,
+    )
+    .result
+}
+
+/// What is known at the start of each block.
+pub(crate) struct Constants {
+    /// `None` when the exploration was cut short, because a missed path could disagree.
+    pub(crate) at_entry: Option<EntryConstants>,
+    /// Memory that was assumed to be out of reach of computed addresses, see [`private_memory`].
+    pub(crate) private_memory: Range<u64>,
 }
 
 /// What is known about a contract over every path from PC 0.
 pub(crate) struct ContractFacts {
-    /// Empty when the exploration was cut short, because a missed path could disagree.
-    pub(crate) entry_constants: EntryConstants,
+    /// Those that hold for any code, and for a contract with private memory those that rest on it.
+    pub(crate) constants: Vec<Constants>,
     pub(crate) storage: BTreeSet<StorageAccess>,
-    /// Targets of the computed jump at the end of a block, for the blocks that were reached.
-    pub(crate) returns: BTreeMap<usize, BTreeSet<usize>>,
     /// Literals that are not in a `PUSH`.
     pub(crate) data_words: BTreeSet<Word>,
+    /// Like those of [`run_rc_cfa`], which has a lower limit on states and misses events of large contracts.
+    /// Each with the block from which its `LOG` was reached: PC 0, one that no known path leads to, or a caller
+    /// of such a block.
+    pub(crate) log_topics: Vec<(usize, ResolvedLogTopic)>,
+    /// Where call data behind the selector is read, as far as the place is a constant.
+    pub(crate) calldata_offsets: BTreeSet<u64>,
+    /// Constants that are stored where solc keeps the pointer to free memory.
+    pub(crate) free_pointers: BTreeSet<u64>,
+    /// Where jumps to computed addresses lead, by the block that ends with one.
+    pub(crate) jump_targets: BTreeMap<usize, BTreeSet<usize>>,
 }
 
 pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> ContractFacts {
-    let (facts, evidence) = facts_in_order(insns, cfg, HashOrder::default());
+    let explore = |order, private| facts_in_order(insns, cfg, order, private);
+    let (mut facts, evidence) = explore(HashOrder::default(), 0..0);
     // Which order the contract uses is only known after all of it was explored.
-    match evidence.conclusion() {
-        Some(order) => facts_in_order(insns, cfg, order).0,
-        None => facts,
+    let order = evidence.conclusion();
+    if let Some(order) = order {
+        facts = explore(order, 0..0).0;
+    }
+    let private = private_memory(insns);
+    // Without constants, the budget was used up, and hostile code should not get another one.
+    if !private.is_empty() && facts.constants.iter().any(|c| c.at_entry.is_some()) {
+        facts.extend(explore(order.unwrap_or_default(), private).0);
+    }
+    facts
+}
+
+impl ContractFacts {
+    /// Add findings that rest on an assumption. Where jumps lead does not, and data is copied from literal
+    /// addresses, which both explorations know.
+    fn extend(&mut self, assumed: Self) {
+        self.constants.extend(assumed.constants);
+        self.storage.extend(assumed.storage);
+        self.calldata_offsets.extend(assumed.calldata_offsets);
+        self.log_topics.extend(assumed.log_topics);
     }
 }
 
@@ -275,45 +361,105 @@ fn facts_in_order(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     order: HashOrder,
+    private_memory: Range<u64>,
 ) -> (ContractFacts, OrderEvidence) {
-    let program = Program::new(insns, order);
+    let program = Program::new(insns, order).assuming_private(private_memory.clone());
+    // Telling functions apart takes more states. Where they do not suffice, it is better to join
+    // functions than to miss some of them.
+    let explore = |max_states, tell_functions_apart, facts| {
+        explore(
+            insns,
+            cfg,
+            &program,
+            &[],
+            max_states,
+            tell_functions_apart,
+            facts,
+        )
+    };
+    let mut exploration = explore(MAX_STATES_BY_FUNCTION, true, Facts::default());
+    if exploration.result.hit_state_cap {
+        // What was found until then holds, and joined functions may hide it.
+        let mut found = std::mem::take(&mut exploration.facts);
+        found.log_topics = std::mem::take(&mut exploration.result.resolved_log_topics);
+        drop(exploration);
+        exploration = explore(MAX_STATES_FOR_FACTS, false, found);
+    }
     let Exploration {
         result,
         frontier,
         mut facts,
         mut explored,
         unresolved_jump,
-    } = explore(insns, cfg, &program, &[], MAX_STATES_FOR_FACTS);
+    } = exploration;
     // Before the states below, so that only one set of them is in memory.
-    let entry_constants = if result.hit_state_cap {
+    let at_entry = if result.hit_state_cap {
         drop(frontier);
-        EntryConstants::new()
+        None
     } else {
-        frontier.entry_constants()
+        Some(frontier.entry_constants())
     };
+    let mut log_topics: Vec<_> = (result.resolved_log_topics.into_iter())
+        .map(|topic| (0, topic))
+        .collect();
     if unresolved_jump || result.hit_state_cap {
         // Code that was not reached may still be live, so enter it with an unknown state. After a
         // complete exploration it is dead, or creation code of another contract.
+        let callers = callers_without_return(insns, cfg, &explored);
+        let mut enter = |pc, budget: &mut usize| {
+            // Without budget left, every block is still read on its own.
+            let states = (*budget).max(1);
+            let visits = PRECISE_VISITS_PER_FUNCTION_KEY;
+            let found =
+                explore_function(insns, cfg, &program, pc, states, visits, Some(&mut facts));
+            log_topics.extend(facts.log_topics.drain(..).map(|topic| (pc, topic)));
+            *budget = budget.saturating_sub(found.effort.total());
+            found.blocks
+        };
         let mut budget = MAX_STATES_TOTAL;
         for &pc in cfg.blocks.keys() {
             if !explored.contains(&pc) {
-                // Without budget left, every block is still read on its own.
-                let states = budget.max(1);
-                let visits = PRECISE_VISITS_PER_FUNCTION_KEY;
-                let facts = Some(&mut facts);
-                let found = explore_function(insns, cfg, &program, pc, states, visits, facts);
-                explored.extend(found.blocks);
-                budget = budget.saturating_sub(found.effort.total());
+                explored.extend(enter(pc, &mut budget));
             }
+        }
+        // Behind a call, the caller's values are on the stack, for example the topic of an event. After the
+        // blocks themselves, because a caller that loses its way would keep them from being entered.
+        let mut budget = MAX_STATES_TOTAL;
+        for pc in callers {
+            enter(pc, &mut budget);
         }
     }
     let known = ContractFacts {
-        entry_constants,
+        constants: vec![Constants {
+            at_entry,
+            private_memory,
+        }],
         storage: facts.storage,
-        returns: result.resolved_dynamic_edges,
         data_words: facts.data_words,
+        log_topics,
+        calldata_offsets: facts.calldata_offsets,
+        free_pointers: facts.free_pointers,
+        jump_targets: result.resolved_dynamic_edges,
     };
     (known, facts.hash_order)
+}
+
+/// Explored blocks that push the address of a block that was not explored. That is where a call should have
+/// returned to, or the block would have been reached.
+fn callers_without_return(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    explored: &BTreeSet<usize>,
+) -> Vec<usize> {
+    let is_missed = |insn: &Instruction| {
+        let pushed = insn.imm_as_word32().map(AbsVal::Const);
+        let pc = pushed.and_then(|word| word.as_usize());
+        pc.is_some_and(|pc| cfg.valid_jumpdests.contains(&pc) && !explored.contains(&pc))
+    };
+    let callers = cfg.blocks.iter().filter(|(pc, blk)| {
+        explored.contains(pc) && insns[blk.insn_start..blk.insn_end].iter().any(is_missed)
+    });
+    callers.map(|(&pc, _)| pc).collect()
 }
 
 struct Exploration {
@@ -325,12 +471,40 @@ struct Exploration {
     unresolved_jump: bool,
 }
 
+/// What [`explore`] asks about an address of the code. It does so for every state, so there is a table.
+#[derive(Clone, Copy, Default)]
+struct Place<'a> {
+    /// The block that starts here.
+    block: Option<&'a BasicBlock>,
+    is_jumpdest: bool,
+    is_explored: bool,
+    /// Whether every path from PC 0 that got here so far had checked the call value, if there was one.
+    is_guarded: Option<bool>,
+}
+
+impl<'a> Place<'a> {
+    fn all(cfg: &'a ControlFlowGraph) -> Vec<Self> {
+        let last_block = cfg.blocks.last_key_value().map(|(pc, _)| *pc);
+        let last = last_block.max(cfg.valid_jumpdests.last().copied());
+        let mut places = vec![Self::default(); last.map_or(0, |last| last + 1)];
+        for (&pc, block) in &cfg.blocks {
+            places[pc].block = Some(block);
+        }
+        for &pc in &cfg.valid_jumpdests {
+            places[pc].is_jumpdest = true;
+        }
+        places
+    }
+}
+
 fn explore(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     program: &Program<'_>,
     extra_roots: &[usize],
     max_states: usize,
+    tell_functions_apart: bool,
+    mut facts: Facts,
 ) -> Exploration {
     let mut result = CfaResult::default();
     // solc merges the `LOG` of several events into one block, which they enter with different topics.
@@ -344,20 +518,20 @@ fn explore(
     let mut frontier = Frontier::new(
         max_states,
         PRECISE_VISITS_PER_KEY,
-        &cfg.valid_jumpdests,
+        program.return_pcs(&cfg.valid_jumpdests),
         topics,
     );
+    if tell_functions_apart {
+        frontier.tell_functions_apart();
+    }
     let mut effort = Effort::default();
-    let mut facts = Facts::default();
     let mut explored = BTreeSet::new();
+    let mut places = Place::all(cfg);
     let mut unresolved_jump = false;
-
-    // Track per-block guard intersection: `Some(true)` means every path seen so far is guarded,
-    // `Some(false)` means at least one unguarded path reached this block.
-    let mut block_guard_status: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut unguarded_later = BTreeSet::new();
 
     // Seed PC 0 (captures global pre-dispatch CALLVALUE guards & full dispatcher -> body flow).
-    frontier.push(0, 0, AbsState::new());
+    frontier.push(0, 0, AbsState::at_start());
 
     // Also seed recovered external entrypoints with an empty stack so functions behind complex
     // dispatchers still get their internal ABI-decoder dynamic jumps & LOG topics resolved.
@@ -369,22 +543,29 @@ fn explore(
         while let Some((block_pc, mut state)) = frontier.pop() {
             if effort.total() >= max_states {
                 result.hit_state_cap = true;
+                if seeded_from_zero {
+                    let next = (block_pc, state);
+                    unguarded_later = unguarded_blocks(insns, cfg, next, &mut frontier);
+                }
                 break;
             }
-            let Some(blk) = cfg.blocks.get(&block_pc) else {
+            let Some(place) = places.get_mut(block_pc) else {
+                continue;
+            };
+            let Some(blk) = place.block else {
                 continue;
             };
 
             let b_insns = &insns[blk.insn_start..blk.insn_end];
             effort.add_block(b_insns.len());
-            explored.insert(block_pc);
-
-            if seeded_from_zero {
-                block_guard_status
-                    .entry(block_pc)
-                    .and_modify(|g| *g = *g && state.callvalue_guarded)
-                    .or_insert(state.callvalue_guarded);
+            if !std::mem::replace(&mut place.is_explored, true) {
+                explored.insert(block_pc);
             }
+            if seeded_from_zero {
+                let so_far = place.is_guarded.unwrap_or(true);
+                place.is_guarded = Some(so_far && state.callvalue_guarded);
+            }
+            let is_jumpdest = |pc: &usize| places.get(*pc).is_some_and(|to| to.is_jumpdest);
 
             let mut exit = Exit::default();
 
@@ -407,7 +588,7 @@ fn explore(
                         .target
                         .as_ref()
                         .and_then(AbsVal::as_usize)
-                        .filter(|pc| cfg.valid_jumpdests.contains(pc))
+                        .filter(is_jumpdest)
                     {
                         if blk.has_dynamic_jump {
                             result
@@ -417,10 +598,14 @@ fn explore(
                                 .insert(target_pc);
                         }
                         frontier.push(block_pc, target_pc, state);
-                    } else {
-                        for e in &blk.edges {
-                            frontier.push(block_pc, e.target_pc, state.clone());
+                    } else if let Some(table) = exit.target.and_then(|t| t.jump_table()) {
+                        // Still an unknown target, see `explore_function`.
+                        for &target_pc in cfg.valid_jumpdests.range(table) {
+                            effort.add_successor();
+                            frontier.push(block_pc, target_pc, state.fork());
                         }
+                    } else {
+                        frontier.follow(block_pc, &blk.edges, state);
                     }
                 }
                 0x57 => {
@@ -429,7 +614,7 @@ fn explore(
                         .target
                         .as_ref()
                         .and_then(AbsVal::as_usize)
-                        .filter(|pc| cfg.valid_jumpdests.contains(pc))
+                        .filter(is_jumpdest)
                         .or_else(|| {
                             blk.edges
                                 .iter()
@@ -457,13 +642,29 @@ fn explore(
                     let take_true = const_cond != Some(false);
                     let take_false = const_cond != Some(true);
 
-                    let mut true_state = state.clone();
+                    let mut true_state = state.fork();
                     let mut false_state = state;
 
                     let test = program.block_test(blk.insn_start, blk.insn_end);
                     let (compared, values) = (exit.compared.as_ref(), &mut frontier.values);
-                    assume(&mut true_state, &test, compared, true, values);
-                    assume(&mut false_state, &test, compared, false, values);
+                    let reverts = |pc: Option<usize>| pc.is_some_and(|pc| always_reverts(cfg, pc));
+                    let is_required = || reverts(false_pc);
+                    assume(&mut true_state, &test, compared, true, is_required, values);
+                    let is_required = || reverts(true_pc);
+                    assume(
+                        &mut false_state,
+                        &test,
+                        compared,
+                        false,
+                        is_required,
+                        values,
+                    );
+                    let function_side = test.function_side().filter(|_| tell_functions_apart);
+                    match (function_side, true_pc, false_pc) {
+                        (Some(true), Some(pc), _) => true_state.enter_function(pc),
+                        (Some(false), _, Some(pc)) => false_state.enter_function(pc),
+                        _ => {}
+                    }
                     match exit.condition {
                         Some(AbsVal::CallValueIsZero) => {
                             // `CALLVALUE; ISZERO; PUSH <ok>; JUMPI` -> true branch has msg.value == 0!
@@ -485,9 +686,7 @@ fn explore(
                 }
                 0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
                 _ => {
-                    for e in &blk.edges {
-                        frontier.push(block_pc, e.target_pc, state.clone());
-                    }
+                    frontier.follow(block_pc, &blk.edges, state);
                 }
             }
         }
@@ -498,7 +697,8 @@ fn explore(
         }
         let mut pushed_any = false;
         while let Some(root) = pending_extra.pop_front() {
-            if !block_guard_status.contains_key(&root) && cfg.blocks.contains_key(&root) {
+            let is_open = |place: &Place| place.block.is_some() && place.is_guarded.is_none();
+            if places.get(root).is_some_and(is_open) {
                 frontier.push(root, root, AbsState::new());
                 pushed_any = true;
                 break;
@@ -509,11 +709,9 @@ fn explore(
         }
     }
 
-    for (pc, guarded) in block_guard_status {
-        if guarded {
-            result.callvalue_guarded_blocks.insert(pc);
-        }
-    }
+    let guarded = (cfg.blocks.keys()).filter(|&&pc| places[pc].is_guarded == Some(true));
+    let guarded = guarded.filter(|pc| !unguarded_later.contains(pc));
+    result.callvalue_guarded_blocks = guarded.copied().collect();
 
     result.states_explored = effort.states;
     result.resolved_log_topics = std::mem::take(&mut facts.log_topics);

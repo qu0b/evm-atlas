@@ -1,5 +1,7 @@
 //! Integration tests for Return-Continuation CFA (`evm_re::cfa`).
 
+mod timing;
+
 use evm_re::cfa::{CfaResult, ResolvedLogTopic, run_rc_cfa};
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
@@ -1263,9 +1265,7 @@ fn const_mem_clone_bomb_and_interleaved_diamonds_complete_fast() {
     ] {
         let insns = disassemble(&code);
         let cfg = ControlFlowGraph::build(&insns);
-        let start = std::time::Instant::now();
-        let cfa = run_rc_cfa(&insns, &cfg, &[]);
-        let elapsed = start.elapsed();
+        let (cfa, elapsed) = timing::timed(|| run_rc_cfa(&insns, &cfg, &[]));
         eprintln!(
             "{name}: {} ms, states={}",
             elapsed.as_millis(),
