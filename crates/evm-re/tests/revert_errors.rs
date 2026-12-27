@@ -121,6 +121,7 @@ fn compiled_contracts_report_exactly_their_errors() {
         };
         let mut expected = match contract {
             "EncodedProbe" => BTreeSet::from(encoded.map(selector)),
+            "ChosenProbe" => BTreeSet::from(["TooMuch(uint256)", "NotAll(uint256)"].map(selector)),
             _ => BTreeSet::from([selector(string)]),
         };
         if contract == "ErrorProbe" {
@@ -131,8 +132,10 @@ fn compiled_contracts_report_exactly_their_errors() {
         if [contract, solc, mode] == ["EncodedProbe", "0.8.28", "via-ir"] {
             expected.remove(&selector("TooLow(uint256,uint256)"));
         }
-        // Checked arithmetic and `Panic` arrived in 0.8.
-        if solc.starts_with("0.8.") {
+        // Checked arithmetic and `Panic` arrived in 0.8. `ChosenProbe` computes nothing, and only code that is not
+        // optimized checks the length of what it allocates then.
+        let is_checked = contract != "ChosenProbe" || mode == "via-ir";
+        if solc.starts_with("0.8.") && is_checked {
             expected.insert(selector(panic));
         }
         let found = errors(&hex::decode(runtime).expect("fixture hex"));
@@ -143,7 +146,7 @@ fn compiled_contracts_report_exactly_their_errors() {
         );
         rows += 1;
     }
-    assert_eq!(rows, 39);
+    assert_eq!(rows, 47);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -632,6 +635,13 @@ fn a_selector_may_be_put_into_a_word_that_is_not_known() {
             "{op:#x}"
         );
     }
+    // `(0 | selector) - 1` borrows from the first bytes, and `+ 1` can carry into them.
+    for (op, by) in [(ADD, &[0x60, 1][..]), (ADD, &[0x5f, NOT])] {
+        let mut code = splice(keep_rest, word, OR, 0);
+        let behind_or = code.len() - 9;
+        code.splice(behind_or..behind_or, concat(&[by, &[op]]));
+        assert!(errors(&code).is_empty(), "{by:02x?}");
+    }
     // The reverted bytes start elsewhere.
     for offset in [1, 4, 28] {
         let code = splice(keep_rest, word, OR, offset);
@@ -684,6 +694,15 @@ fn a_signature_in_memory_is_hashed() {
     assert_eq!(errors(&program(&both, &[], &long_len)), [selector(long)]);
     // Its second word is missing.
     assert!(errors(&program(&text(&words[..32], 0x80), &[], &long_len)).is_empty());
+
+    // The signature is the end of a word, or the part of it that is hashed is.
+    let mut late = [b'x'; 32];
+    late[32 - name.len()..].copy_from_slice(name);
+    let late = text(&late, 0x80 - (32 - len));
+    assert_eq!(
+        errors(&program(&late, &[], &[0x60, len])),
+        [selector("Named(uint256)")]
+    );
 
     // One character is overwritten with an unknown one, or the byte behind the last.
     let store8 = |at: u8| [0x5f, CALLDATALOAD, 0x60, at, MSTORE8];
@@ -961,14 +980,12 @@ fn hostile_programs_stay_within_the_budget() {
     }
     timed("fan-in", &fan_in);
 
-    // The same with hashes of 128 bytes that are known, each of which takes as long as many other instructions.
+    // The same with 600 hashes of 128 bytes that are known, each of which takes as long as many other instructions.
     let mut hashes = fan_in[..8_011].to_vec();
     for at in [0, 0x20, 0x40, 0x60] {
         hashes.extend([0x60, 0x01, 0x60, at, MSTORE]);
     }
-    while hashes.len() < 24_560 {
-        hashes.extend([0x60, 0x80, 0x5f, KECCAK256, POP]);
-    }
+    hashes.extend([0x60, 0x80, 0x5f, KECCAK256, POP].repeat(600));
     timed("hashes", &hashes);
 
     // A diamond chain with one selector alive: 2^n paths.

@@ -9,7 +9,8 @@
 //! memory accesses. A selector is reported only when the four bytes at the revert offset were last
 //! written by one word, and the length is provably at least four. That word is a constant with nothing but
 //! zeros after them, or it is unknown except for its first four bytes: `abi.encodeWithSelector` of solc's old
-//! code generator writes the arguments first, and then puts the selector into the word before them.
+//! code generator writes the arguments first, and then puts the selector into the word before them. A path that
+//! may only get its selector later is followed after all others.
 //!
 //! A comparison is 0 or 1, and hand-written code computes addresses and selectors from that instead of
 //! branching: `mstore(shl(2, iszero(to)), 0xea553b3401336cea)` puts one of two errors at the offset
@@ -44,10 +45,8 @@ const MAX_LOG: usize = 48;
 const MAX_STACK: usize = 128;
 /// Pointer offsets beyond this are not address arithmetic.
 const MAX_OFFSET: i64 = 1 << 32;
-/// Longest signature that is hashed.
-const MAX_HASHED: u64 = 128;
-/// What a hash takes from the budget, because it takes that much longer than another instruction.
-const HASH_COST: usize = 64;
+/// What a hash takes from the budget for each 128 bytes, because it takes that much longer than another instruction.
+const HASH_COST: u64 = 64;
 const FREE_POINTER_SLOT: u64 = 0x40;
 /// solc reserves `[0, 0x80)` for scratch space, the free pointer, and the zero slot. Before 0.4.22 there was no
 /// zero slot, and the heap began there.
@@ -145,6 +144,7 @@ pub(super) fn recover_revert_selectors(
         private_memory: 0..0,
         heap_start: heap_start(facts),
         budget: MAX_TRACE_INSNS,
+        late_budget: MAX_TRACE_INSNS,
         selectors: BTreeSet::new(),
         entry_memory: BTreeMap::new(),
         jump_targets: &facts.jump_targets,
@@ -153,6 +153,7 @@ pub(super) fn recover_revert_selectors(
     for constants in &facts.constants {
         tracer.private_memory = constants.private_memory.clone();
         tracer.budget = MAX_TRACE_INSNS;
+        tracer.late_budget = MAX_TRACE_INSNS;
         for &pc in cfg.blocks.keys() {
             let known = constants.at_entry.as_ref();
             tracer.trace(
@@ -176,6 +177,17 @@ fn heap_start(facts: &ContractFacts) -> Option<u64> {
     starts.next().map(|&start| start.min(RESERVED_MEMORY))
 }
 
+/// What is known about the blocks of one trace.
+struct Trace {
+    start: usize,
+    visits: BTreeMap<usize, usize>,
+    /// Blocks other than the first one that only run after it did.
+    behind_start: BTreeSet<usize>,
+}
+
+/// The end of a block: its address, the `(target, condition)` that its final jump consumed, and the path to it.
+type BlockEnd = (usize, Option<(Val, Val)>, Path);
+
 struct Tracer<'a> {
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
@@ -188,6 +200,8 @@ struct Tracer<'a> {
     /// Where the memory begins that `mload(0x40)` points to, or `None` if that is a word like any other.
     heap_start: Option<u64>,
     budget: usize,
+    /// The budget for paths that may get a selector later.
+    late_budget: usize,
     selectors: BTreeSet<[u8; 4]>,
     /// Memory at the start of the current trace, for example variables that via-IR moved there.
     entry_memory: BTreeMap<u64, Word>,
@@ -234,18 +248,35 @@ impl<'a> Tracer<'a> {
         for word in entry.stack {
             seeded.push(word.map_or_else(|| self.fresh(), Val::Const));
         }
-        let mut visits: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut work = vec![(
+        let first = Path {
+            stack: seeded,
+            log: Vec::new(),
+            truncated: false,
+            nothing_returned: entry.nothing_returned,
+        };
+        let mut trace = Trace {
             start,
-            Rc::new(Path {
-                stack: seeded,
-                log: Vec::new(),
-                truncated: false,
-                nothing_returned: entry.nothing_returned,
-            }),
-        )];
-        // Blocks other than the first one that only run after it did.
-        let mut behind_start = BTreeSet::new();
+            visits: BTreeMap::new(),
+            behind_start: BTreeSet::new(),
+        };
+        let mut later = Vec::new();
+        self.follow(&mut trace, vec![(start, Rc::new(first))], Some(&mut later));
+        // These have limits of their own, so that they only add errors.
+        let ends = later.into_iter();
+        let work = ends.flat_map(|end| self.next(&mut trace, end)).collect();
+        std::mem::swap(&mut self.budget, &mut self.late_budget);
+        self.follow(&mut trace, work, None);
+        std::mem::swap(&mut self.budget, &mut self.late_budget);
+    }
+
+    /// Follow the paths of `work` as long as they carry a selector. Those that may get one later are added to `later`,
+    /// or followed as well if there is no such list.
+    fn follow(
+        &mut self,
+        trace: &mut Trace,
+        mut work: Vec<(usize, Rc<Path>)>,
+        mut later: Option<&mut Vec<BlockEnd>>,
+    ) {
         for _ in 0..MAX_TRACE_BLOCKS {
             let Some((pc, path)) = work.pop() else {
                 return;
@@ -261,25 +292,35 @@ impl<'a> Tracer<'a> {
             if self.symbols.len() > MAX_TRACE_SYMBOLS {
                 return;
             }
-            *visits.entry(pc).or_default() += 1;
+            *trace.visits.entry(pc).or_default() += 1;
             let mut path = Rc::unwrap_or_clone(path);
             let branch = body.iter().fold(None, |_, insn| self.step(&mut path, insn));
             if self.carries_selector(&path) {
-                let is_behind = |pc, known: &BTreeSet<usize>| pc == start || known.contains(&pc);
-                let is_behind_start = is_behind(pc, &behind_start);
-                let mut next = self.successors(blk, branch, path, is_behind_start);
-                for &(to, _) in &next {
-                    let from = self.only_mention.get(&to).copied().flatten();
-                    if from.is_some_and(|from| is_behind(from, &behind_start)) {
-                        behind_start.insert(to);
-                    }
+                work.extend(self.next(trace, (pc, branch, path)));
+            } else if self.may_get_selector(&path) {
+                match &mut later {
+                    Some(later) => later.push((pc, branch, path)),
+                    None => work.extend(self.next(trace, (pc, branch, path))),
                 }
-                // Least visited first, so that copy loops are left after one round and an encoder
-                // shared by several arguments of one error can be entered again.
-                next.sort_by_key(|(pc, _)| Reverse(visits.get(pc).copied()));
-                work.extend(next);
             }
         }
+    }
+
+    /// Where a path goes on, the least visited block last.
+    fn next(&self, trace: &mut Trace, (pc, branch, path): BlockEnd) -> Vec<(usize, Rc<Path>)> {
+        let is_behind = |pc, known: &BTreeSet<usize>| pc == trace.start || known.contains(&pc);
+        let is_behind_start = is_behind(pc, &trace.behind_start);
+        let mut next = self.successors(&self.cfg.blocks[&pc], branch, path, is_behind_start);
+        for &(to, _) in &next {
+            let from = self.only_mention.get(&to).copied().flatten();
+            if from.is_some_and(|from| is_behind(from, &trace.behind_start)) {
+                trace.behind_start.insert(to);
+            }
+        }
+        // Least visited first, so that copy loops are left after one round and an encoder
+        // shared by several arguments of one error can be entered again.
+        next.sort_by_key(|(pc, _)| Reverse(trace.visits.get(pc).copied()));
+        next
     }
 
     /// `branch` is the `(target, condition)` consumed by the block's final jump. `is_behind_start` tells
@@ -716,9 +757,10 @@ impl<'a> Tracer<'a> {
     /// The hash of memory that is known, such as a signature: solc only computes `keccak256("Name(..)")` itself
     /// when it optimizes.
     fn hash(&mut self, path: &Path, at: Val, len: Val) -> Option<Word> {
-        let len = as_u64(&len).filter(|len| *len <= MAX_HASHED)?;
-        self.budget = self.budget.checked_sub(HASH_COST)?;
-        let mut bytes = Vec::with_capacity(MAX_HASHED as usize);
+        let len = as_u64(&len)?;
+        let cost = usize::try_from(HASH_COST * (1 + len / 128)).ok()?;
+        self.budget = self.budget.checked_sub(cost)?;
+        let mut bytes = Vec::new();
         for start in (0..len).step_by(32) {
             let (at, part) = (self.add(at, constant(start)), 32.min(len - start));
             let (Val::Const(word), offset) = self.lookup(path, at, part)? else {
@@ -813,7 +855,7 @@ impl<'a> Tracer<'a> {
 
     /// Whether any value that could still become an error selector is alive on this path.
     fn carries_selector(&self, path: &Path) -> bool {
-        let mut stored = path.log.iter().filter_map(|e| match e.access {
+        let stored = path.log.iter().filter_map(|e| match e.access {
             Access::Write(value) => value,
             Access::Read(_) => None,
         });
@@ -822,12 +864,19 @@ impl<'a> Tracer<'a> {
         let is_selector = |w: &Word| {
             (w[..4] != [0; 4] && w[4..] == [0; 28]) || (w[24..30] != [0; 6] && w[..24] == [0; 24])
         };
-        let is_alive = |v: Val| match v {
+        path.stack.iter().copied().chain(stored).any(|v| match v {
             Val::Const(w) => is_selector(&w),
-            Val::Sym { .. } => self.head(v).is_some_and(|head| head != [0; 4]),
+            Val::Sym { .. } => false,
             Val::Choice(i) => self.choices[i].words.iter().any(is_selector),
+        })
+    }
+
+    /// Whether a path without a selector may get one later, or has one in a word that holds other data, too.
+    fn may_get_selector(&self, path: &Path) -> bool {
+        let is_joined = |v: Val| {
+            matches!(v, Val::Sym { .. }) && self.head(v).is_some_and(|head| head != [0; 4])
         };
-        // solc before 0.5 keeps all of `bytes4(keccak256(..))` and only masks it where it is stored.
+        // solc keeps all of `bytes4(keccak256(..))` and only masks it where it is stored.
         let is_hash = |v: Val| matches!(v, Val::Const(w) if w[0] != 0 && !is_likely_bitmask(&w));
         // The selector may also come after its arguments, which start four bytes into a word.
         let is_argument = |v: Val| match v {
@@ -837,7 +886,11 @@ impl<'a> Tracer<'a> {
             _ => false,
         };
         let mut stack = path.stack.iter().copied();
-        stack.any(|v| is_alive(v) || is_hash(v) || is_argument(v)) || stored.any(is_alive)
+        stack.any(|v| is_joined(v) || is_hash(v) || is_argument(v))
+            || path.log.iter().any(|entry| match entry.access {
+                Access::Write(Some(value)) => is_joined(value),
+                Access::Write(None) | Access::Read(_) => false,
+            })
     }
 }
 
