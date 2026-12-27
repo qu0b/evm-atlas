@@ -26,6 +26,8 @@ enum Command {
     Fetch(cmd::fetch::Args),
     /// Bulk-ingest a JSONL dump of {"address": "0x...", "bytecode": "0x...", "block_number": 123} rows.
     IngestJsonl(cmd::ingest_jsonl::Args),
+    /// Add function, event, and custom error signatures to a signature database (`sigs.redb`).
+    ImportSignatures(cmd::import_signatures::Args),
     /// Re-run evm-re analysis on all stored bytecodes in the DB (useful after upgrading evm-re).
     Reanalyze(cmd::reanalyze::Args),
     /// Show library statistics (unique bytecodes, addresses, compression ratio, selectors).
@@ -48,6 +50,7 @@ fn main() -> Result<()> {
         Command::Emit(args) => cmd::emit::run(args),
         Command::Fetch(args) => cmd::fetch::run(args),
         Command::IngestJsonl(args) => cmd::ingest_jsonl::run(args),
+        Command::ImportSignatures(args) => cmd::import_signatures::run(args),
         Command::Reanalyze(args) => cmd::reanalyze::run(args),
         Command::Stats(args) => cmd::stats::run(args),
         Command::QuerySelector(args) => cmd::query_selector::run(args),
