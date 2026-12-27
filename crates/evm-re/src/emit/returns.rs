@@ -957,6 +957,10 @@ fn with_texts(
         if number(i) != Some(32 * next) || next == words.len() {
             continue;
         }
+        // Each text has an offset of its own, so if another result is the same number, one of them is a value.
+        if (i + 1..results).any(|other| number(other) == number(i)) {
+            return Returned::Ambiguous(types);
+        }
         let Some(len) = number(next) else {
             return Returned::Ambiguous(types);
         };

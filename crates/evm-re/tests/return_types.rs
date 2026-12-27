@@ -710,6 +710,16 @@ fn an_offset_among_the_results_leads_to_a_text() {
             &["6040", "6080", "600a", &ten_bytes, "600a", &ten_bytes],
             Some("string,string"),
         ),
+        // `(64, text)` or `(text, 64)`: one of these is the offset, and the other one a value.
+        (&["6040", "6040", "600a", &ten_bytes], None),
+        (&["6060", flag, "6060", "600a", &ten_bytes], None),
+        // The first number leads to the second text, as if there were five results.
+        (
+            &[
+                "60a0", "6060", "60a0", "600a", &ten_bytes, "600a", &ten_bytes,
+            ],
+            None,
+        ),
         // The text is longer than its length says.
         (&[flag, "6040", "600a", &eleven_bytes], None),
         // Two bytes or an array of two words, and one byte or an array of one word.
