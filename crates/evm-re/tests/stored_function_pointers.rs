@@ -169,17 +169,16 @@ fn a_stored_word_above_the_return_address_is_no_target() {
     assert_eq!(label(push_and_pop), View);
 }
 
-/// The search for a jump into storage goes on behind another unknown jump, and is tried again with more
-/// work if the function is long.
+/// Another jump comes first that always fails, and the function is long.
 #[test]
 fn a_stored_target_behind_a_lot_of_code_is_found() {
-    let unknown_jump = "6001 35 5f51 57"; // if (calldataload(1)) jump(mload(0))
+    let failing_jump = "6001 35 5f35 57"; // if (calldataload(1)) jump(calldataload(0))
     for (pairs, last, expected) in [
         (10, "5f54 56", Nonpayable),
         (12_000, "5f54 56", Nonpayable),
         (12_000, "5f54 00", View),
     ] {
-        let body = format!("{unknown_jump} {} {last}", "5f50".repeat(pairs));
+        let body = format!("{failing_jump} {} {last}", "5f50".repeat(pairs));
         assert_eq!(label_next_to_a_write(&body), expected, "{pairs} {last}");
     }
 }
@@ -240,15 +239,15 @@ fn a_stored_word_that_is_not_the_target_changes_nothing() {
         "5f35 5f35 6022 57 50 5f54 5b 50 5f35 56",
         "5f54 6001 01 5f35 56",
     ] {
+        // The first word of the calldata begins with the selector, so a jump there always fails.
         assert_eq!(label(body), View, "{body}");
-        // The first word of the calldata begins with the selector, so a jump there always fails. An argument can be
-        // any address, and what is in memory was written by the code.
-        let from_memory = body.replace("5f35 56", "5f51 56");
         assert_eq!(label_next_to_a_write(body), View, "{body}");
-        assert_eq!(label_next_to_a_write(&from_memory), View, "{from_memory}");
-        if from_memory != body {
-            let argument = body.replace("5f35 56", "6004 35 56");
-            assert_eq!(label_next_to_a_write(&argument), Nonpayable, "{argument}");
+        // An argument can be any address, and so can what was stored in memory.
+        for unknown in ["6004 35 56", "5f51 56"] {
+            let other = body.replace("5f35 56", unknown);
+            if other != body {
+                assert_eq!(label_next_to_a_write(&other), Nonpayable, "{other}");
+            }
         }
     }
 }
