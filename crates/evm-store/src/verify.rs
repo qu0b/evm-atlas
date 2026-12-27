@@ -73,7 +73,7 @@ impl Compilers {
         let language = &submission.language;
         let (path, option) = if is_vyper(submission) {
             (&self.vyper, "--vyper")
-        } else if language.eq_ignore_ascii_case("solidity") {
+        } else if is_solidity(submission) {
             (&self.solc, "--solc")
         } else {
             bail!(
@@ -89,6 +89,10 @@ impl Compilers {
 
 fn is_vyper(submission: &SubmissionBundle) -> bool {
     submission.language.eq_ignore_ascii_case("vyper")
+}
+
+fn is_solidity(submission: &SubmissionBundle) -> bool {
+    submission.language.eq_ignore_ascii_case("solidity")
 }
 
 /// Settings that are in copies of a compiler input or metadata file and have no effect on the code.
@@ -254,16 +258,32 @@ impl SubmissionBundle {
         smaller
     }
 
+    /// The name of the compiler that builds it. `compiler` is only what the submitter calls it, and next
+    /// to the version of the one that ran, any other name would look checked.
+    pub fn compiler_name(&self) -> &str {
+        if is_vyper(self) {
+            "vyper"
+        } else if !is_solidity(self) {
+            &self.compiler
+        } else if compiler::solar_version(&self.compiler_version).is_some() {
+            "solar"
+        } else {
+            "solc"
+        }
+    }
+
     /// The JSON that is published if the bundle is accepted: only what a recompilation uses.
     ///
     /// The staged file can hold more, which no check has seen: unknown fields, a source that a second
     /// one with the same name replaces, an `outputSelection`, a `compiled_runtime_hex` that is not even
-    /// hex. The same submission also gets the same digest, however its JSON was written.
+    /// hex, another name for the compiler. The same submission also gets the same digest, however its
+    /// JSON was written.
     ///
     /// What remains can still have text without effect: comments, and nested settings that a compiler
     /// ignores. solc refuses unknown ones, but 0.5.0 and older versions do not.
     pub fn published(&self) -> Result<Vec<u8>> {
         let used = Self {
+            compiler: self.compiler_name().to_string(),
             immutable_ranges: Vec::new(),
             compiled_runtime_hex: String::new(),
             compiler_settings: used_settings(self),

@@ -8,9 +8,9 @@ use crate::progress::{
 };
 use crate::sha256::Sha256;
 use crate::verify::{
-    MAX_RECORD_TEXT_LEN, VerificationTier, is_allowed_submission_license, is_record_text,
+    HostFault, MAX_RECORD_TEXT_LEN, VerificationTier, is_allowed_submission_license, is_record_text,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashSet;
@@ -581,8 +581,9 @@ impl<R: Read> Read for Source<R> {
 /// any size costs its owner nothing, but its copy would fill our disk. The second one reads the
 /// copy, so changing the staged file meanwhile has no effect.
 ///
-/// The inner error is the fault of the segment, the outer one is not. A segment that is refused is
-/// lost to its contributor, so a full disk or a damaged catalog must not look like one.
+/// The inner error is the fault of the segment, unless it is a [`HostFault`]: then the staged file could
+/// not be read. The outer one ends the promotion. A segment that is refused is lost to its contributor,
+/// so a full disk or a damaged catalog must not look like one.
 pub(crate) fn promote_segment(
     staging: &Path,
     staged: &Path,
@@ -604,7 +605,7 @@ pub(crate) fn promote_segment(
     });
     let (mut file, entry) = match checked {
         Ok(checked) => checked,
-        Err(err) => return Ok(Err(err)),
+        Err(err) => return Ok(Err(mark_host_fault(err))),
     };
     file.rewind()?;
     let file = file.take(entry.compressed_bytes);
@@ -621,7 +622,8 @@ pub(crate) fn promote_segment(
     zstd::stream::copy_encode(&mut source, &mut copy, LEVEL)
         .with_context(|| format!("failed to copy {}", staged.display()))?;
     if let Some(err) = source.error {
-        return Ok(Err(err).with_context(|| format!("failed to read {}", staged.display())));
+        let err = anyhow!(err).context(format!("failed to read {}", staged.display()));
+        return Ok(Err(mark_host_fault(err)));
     }
     let dest_dir = Some(dest_dir);
     match finish_segment(temp, true, staged, kind, dest_dir, confirm) {
@@ -676,7 +678,7 @@ pub(crate) fn collect_segment_files(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> 
 
 /// Files that a contributor staged at `path` or below, sorted. Links are listed instead of followed,
 /// because they can form cycles and lead out of the staging directory. Directories that cannot be
-/// read are listed as well. [`open_staged`] refuses both, so each of them is one rejection.
+/// read are listed as well. [`open_staged`] fails for both, and says why.
 pub(crate) fn collect_staged_files(
     path: &Path,
     wanted: impl Fn(&Path) -> bool,
@@ -684,12 +686,28 @@ pub(crate) fn collect_staged_files(
     let mut files = Vec::new();
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => collect_files(path, true, &wanted, &mut files)?,
-        Ok(_) => files.push(path.to_path_buf()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+        _ => files.push(path.to_path_buf()),
     }
     files.sort();
     Ok(files)
+}
+
+/// Mark an error of the operating system as a [`HostFault`]. It says nothing about what is in a staged
+/// file: too many files are open, the disk has a bad sector, or the file is not readable for us. So
+/// the file may be good. The exception is a path that is too long, which no later run can read either.
+pub(crate) fn mark_host_fault(err: anyhow::Error) -> anyhow::Error {
+    let is_ours = err.chain().any(|cause| {
+        // Decoders have errors of the same type, but without a number.
+        cause.downcast_ref::<io::Error>().is_some_and(|err| {
+            err.raw_os_error().is_some() && err.kind() != io::ErrorKind::InvalidFilename
+        })
+    });
+    if is_ours && !err.is::<HostFault>() {
+        err.context(HostFault)
+    } else {
+        err
+    }
 }
 
 /// Open a file below `staging`, unless reading it could block, never end, or show a file from
@@ -699,7 +717,11 @@ pub(crate) fn open_staged(staging: &Path, path: &Path) -> Result<File> {
     // Checked before opening: opening a FIFO would block.
     let file_type = fs::symlink_metadata(path)?.file_type();
     ensure!(!file_type.is_symlink(), "symbolic links cannot be staged");
-    ensure!(!file_type.is_dir(), "the directory cannot be read");
+    if file_type.is_dir() {
+        // It is only listed if it could not be read. If it can be now, another run will find more.
+        fs::read_dir(path)?;
+        return Err(anyhow!("the directory could not be read before").context(HostFault));
+    }
     ensure!(file_type.is_file(), "not a regular file");
     let listed = fs::canonicalize(staging)?.join(path.strip_prefix(staging)?);
     ensure!(
@@ -715,23 +737,28 @@ fn collect_files(
     wanted: &impl Fn(&Path) -> bool,
     out: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    let context = || format!("failed to read directory {}", dir.display());
-    let entries = match fs::read_dir(dir) {
-        Err(_) if staged => {
-            out.push(dir.to_path_buf());
-            return Ok(());
-        }
-        entries => entries.with_context(context)?,
-    };
-    for entry in entries {
-        let entry = entry.with_context(context)?;
-        let path = entry.path();
-        let file_type = entry.file_type().with_context(context)?;
-        let refused = staged && file_type.is_symlink();
-        if file_type.is_dir() || (!refused && path.is_dir()) {
-            collect_files(&path, staged, wanted, out)?;
-        } else if refused || wanted(&path) {
-            out.push(path);
+    // Only one directory is open at a time, however deep they are.
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let mut list = || -> io::Result<()> {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let file_type = entry.file_type()?;
+                let refused = staged && file_type.is_symlink();
+                if file_type.is_dir() || (!refused && path.is_dir()) {
+                    dirs.push(path);
+                } else if refused || wanted(&path) {
+                    out.push(path);
+                }
+            }
+            Ok(())
+        };
+        match list() {
+            Err(_) if staged => out.push(dir),
+            listed => {
+                listed.with_context(|| format!("failed to read directory {}", dir.display()))?;
+            }
         }
     }
     Ok(())

@@ -854,7 +854,8 @@ fn staged_links_and_special_files_are_listed_but_never_opened() {
     assert!(made.unwrap().success());
     let files = collect_staged_files(&deep, is_segment_name).unwrap();
     assert_eq!(files.len(), 2);
-    assert!(open_staged(&deep, &files[0]).is_err());
+    let too_long = open_staged(&deep, &files[0]).unwrap_err();
+    assert!(!mark_host_fault(too_long).is::<HostFault>());
     assert_eq!(files[1], deep.join("good.ndjson"));
     assert!(collect_segment_files(std::slice::from_ref(&deep)).is_err());
 
@@ -994,6 +995,75 @@ fn a_copy_that_cannot_be_kept_is_not_the_fault_of_the_segment() {
     assert!(err.contains("could not check"), "{err}");
     fs::remove_dir_all(&taken).unwrap();
     assert_eq!(promote().unwrap().unwrap().path, taken.to_str().unwrap());
+}
+
+/// Whoever cleans up `staging/` deletes what was refused, so its contributor would lose a good file.
+#[test]
+fn an_error_of_the_system_does_not_refuse_a_staged_file() {
+    let dest = TempDir::new("unread_dest");
+    let refuse = |staging: &Path, name: &str| {
+        let staged = staging.join(name);
+        let promoted = promote_segment(staging, &staged, SegmentKind::Indexed, &dest.0, |_| Ok(()));
+        promoted.unwrap().unwrap_err()
+    };
+    let staging = TempDir::new("unread");
+    let gone = refuse(&staging.0, "gone.ndjson");
+    assert!(gone.is::<HostFault>(), "{gone:#}");
+
+    // A regular file, but nothing is mapped at the start of the memory that it shows.
+    #[cfg(target_os = "linux")]
+    {
+        let err = refuse(Path::new("/proc/self"), "mem");
+        assert!(err.is::<HostFault>(), "{err:#}");
+        assert!(format!("{err:#}").contains("os error 5"), "{err:#}");
+    }
+
+    // Listed because it could not be read, which has changed since then.
+    fs::create_dir(staging.0.join("dir")).unwrap();
+    let err = open_staged(&staging.0, &staging.0.join("dir")).unwrap_err();
+    assert!(err.is::<HostFault>(), "{err:#}");
+    // One entry that cannot be looked at does not hide the others.
+    let below_a_file = staging.file("row.ndjson", b"{}\n").join("a.ndjson");
+    let listed = collect_staged_files(&below_a_file, is_segment_name).unwrap();
+    assert_eq!(listed, [below_a_file]);
+
+    // The decoder's errors have the same type as those of the system.
+    let mut damaged = zstd(&ndjson(3));
+    damaged.truncate(damaged.len() - 4);
+    staging.file("cut.ndjson.zst", &damaged);
+    staging.file("text.ndjson.zst", &ndjson(3));
+    for name in ["cut.ndjson.zst", "text.ndjson.zst", "row.ndjson"] {
+        let err = refuse(&staging.0, name);
+        assert!(!err.is::<HostFault>(), "{name}: {err:#}");
+    }
+    assert_eq!(dest.names(), Vec::<String>::new());
+}
+
+#[test]
+fn only_errors_of_the_system_are_host_faults() {
+    let from = |err: io::Error| mark_host_fault(anyhow::Error::from(err).context("failed to read"));
+    // EIO, EACCES, EMFILE, and ESTALE on Linux; on other systems other errors of theirs.
+    for code in [5, 13, 24, 116] {
+        let err = from(io::Error::from_raw_os_error(code));
+        assert!(err.is::<HostFault>(), "{err:#}");
+        // Marked once, however often it is passed on.
+        let text = format!("{err:#}");
+        assert_eq!(format!("{:#}", mark_host_fault(err)), text);
+    }
+    for err in [
+        io::Error::other("Unknown frame descriptor"),
+        io::ErrorKind::UnexpectedEof.into(),
+        io::ErrorKind::InvalidData.into(),
+    ] {
+        assert!(!from(err).is::<HostFault>());
+    }
+    assert!(!mark_host_fault(anyhow::anyhow!("not a regular file")).is::<HostFault>());
+    // No later run can open such a path either, so it must not wait for one forever.
+    #[cfg(unix)]
+    {
+        let err = fs::symlink_metadata("d".repeat(300)).unwrap_err();
+        assert!(!from(err).is::<HostFault>());
+    }
 }
 
 #[test]
