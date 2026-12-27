@@ -400,9 +400,13 @@ fn functions_that_cannot_be_followed_differ_by_the_code_behind_them() {
         // Followed to the end: the write next to it says nothing.
         "34 @fail 57 6001 50 00".to_string(),
     ];
-    let shared = "lost: 5f35 56 reader: 5f 54 50 00 \
+    let shared = "reader: 5f 54 50 00 \
                   writer: 33 @writer 57 @store 5f 51 56 store: 6001 5f 55 00";
-    let labels = labels(&dispatch_to(&bodies, shared));
-    let labels: Vec<&str> = labels.values().map(String::as_str).collect();
-    assert_eq!(labels, ["nonpayable", "view", "pure"]);
+    let labels = |lost: &str| {
+        let labels = labels(&dispatch_to(&bodies, &format!("lost: {lost} {shared}")));
+        labels.into_values().collect::<Vec<_>>()
+    };
+    // The code wrote what is in memory, and the caller what is in the calldata: that can lead to the writer.
+    assert_eq!(labels("5f51 56"), ["nonpayable", "view", "pure"]);
+    assert_eq!(labels("5f35 56"), ["nonpayable", "nonpayable", "pure"]);
 }

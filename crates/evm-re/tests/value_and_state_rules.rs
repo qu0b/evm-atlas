@@ -569,23 +569,23 @@ fn behind_unknown_jump(before: &[u8], tail: &[u8]) -> Mutability {
     padded_label(0, &[before, &[0x5b], tail].concat())
 }
 
-/// The target of an unresolved jump is one that the code wrote down somewhere, so the label depends
-/// on what the function could find there.
+/// The target of a jump that comes out of memory is one that the code wrote down somewhere, so the label depends
+/// on what the function could find there. For computed ones see `computed_jumps.rs`.
 #[test]
 fn an_unknown_jump_may_land_on_every_address_the_function_wrote() {
     let (store, load) = ([0x60, 0x01, 0x5f, 0x55, 0x00], [0x5f, 0x54, 0x50, 0x00]);
     for (name, before) in [
-        // jump(0x1e * calldataload(0))
-        ("literal", [0x60, 0x1e, 0x5f, 0x35, 0x02, 0x56].as_slice()),
+        // jump(0x1e & mload(0))
+        ("literal", [0x60, 0x1e, 0x5f, 0x51, 0x16, 0x56].as_slice()),
         // The same with solc's pair of creation and runtime address: 0x11 << 32 | 0x25.
         (
             "function pointer",
-            &[0x67, 0, 0, 0, 0x11, 0, 0, 0, 0x25, 0x5f, 0x35, 0x02, 0x56],
+            &[0x67, 0, 0, 0, 0x11, 0, 0, 0, 0x25, 0x5f, 0x51, 0x16, 0x56],
         ),
         // 6 + PC, the way Vyper before 0.3 writes return addresses.
         (
             "relative",
-            &[0x60, 0x06, 0x58, 0x01, 0x5f, 0x35, 0x02, 0x56],
+            &[0x60, 0x06, 0x58, 0x01, 0x5f, 0x51, 0x16, 0x56],
         ),
     ] {
         assert_eq!(behind_unknown_jump(before, &store), Nonpayable, "{name}");
@@ -593,19 +593,19 @@ fn an_unknown_jump_may_land_on_every_address_the_function_wrote() {
     }
     for (name, before) in [
         // mload(0x1f), sload(0x1f): equal to an address by chance.
-        ("memory", [0x60, 0x1f, 0x51, 0x50, 0x5f, 0x35, 0x56]),
-        ("storage", [0x60, 0x1f, 0x54, 0x50, 0x5f, 0x35, 0x56]),
+        ("memory", [0x60, 0x1f, 0x51, 0x50, 0x5f, 0x51, 0x56]),
+        ("storage", [0x60, 0x1f, 0x54, 0x50, 0x5f, 0x51, 0x56]),
         // 0x20 is not a jump target.
-        ("other number", [0x60, 0x20, 0x5f, 0x35, 0x01, 0x56, 0xfe]),
+        ("other number", [0x60, 0x20, 0x5f, 0x51, 0x16, 0x56, 0xfe]),
     ] {
         assert_eq!(behind_unknown_jump(&before, &store), View, "{name}");
     }
     // In code with two-byte addresses, a one-byte literal is data.
     let mut long = store.to_vec();
     long.resize(0x100, 0xfe);
-    let one_byte = [0x60, 0x1e, 0x5f, 0x35, 0x02, 0x56];
+    let one_byte = [0x60, 0x1e, 0x5f, 0x51, 0x16, 0x56];
     assert_eq!(behind_unknown_jump(&one_byte, &long), View);
-    let two_bytes = [0x61, 0x00, 0x1f, 0x5f, 0x35, 0x02, 0x56];
+    let two_bytes = [0x61, 0x00, 0x1f, 0x5f, 0x51, 0x16, 0x56];
     assert_eq!(behind_unknown_jump(&two_bytes, &long), Nonpayable);
     // Without an unknown jump, a number is just a number: mstore(0, 0x1c); stop.
     let stored = [0x60, 0x1c, 0x5f, 0x52, 0x00];
