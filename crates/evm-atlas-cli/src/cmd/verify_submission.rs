@@ -2,7 +2,7 @@ use crate::util::load_bytecode_arg;
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
 use evm_store::progress::VerifiedSubmissionRecord;
-use evm_store::verify::{SubmissionBundle, sha256_hex, verify_submission_with_compiler};
+use evm_store::verify::{Compilers, SubmissionBundle, sha256_hex, verify_submission_with_compiler};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -12,7 +12,8 @@ pub struct Args {
     /// Path to a JSON submission bundle to verify deterministically.
     #[arg(long)]
     pub submission: PathBuf,
-    /// Target runtime bytecode as hex literal or path to a hex file (mutually exclusive with --db).
+    /// Target runtime bytecode: hex (0x...), @path/to/file.hex, or - for stdin (mutually exclusive
+    /// with --db).
     #[arg(long)]
     pub bytecode: Option<String>,
     /// SQLite atlas database used to look up target runtime bytecode by codehash or --address.
@@ -25,6 +26,10 @@ pub struct Args {
     /// `submission.sources` instead of trusting `compiled_runtime_hex`.
     #[arg(long)]
     pub solc: Option<PathBuf>,
+    /// Same as --solc for Vyper submissions (directory as kept by vvm, or with v<version>/vyper
+    /// files).
+    #[arg(long)]
+    pub vyper: Option<PathBuf>,
     /// Optional path to write a VerifiedSubmissionRecord JSON line when accepted.
     #[arg(long)]
     pub record_out: Option<PathBuf>,
@@ -67,12 +72,15 @@ pub fn run(args: Args) -> Result<()> {
         (None, None) => bail!("must specify either --bytecode or --db to resolve target bytecode"),
     };
 
-    let report =
-        verify_submission_with_compiler(&submission, &target_runtime, args.solc.as_deref())?;
+    let compilers = Compilers {
+        solc: args.solc,
+        vyper: args.vyper,
+    };
+    let report = verify_submission_with_compiler(&submission, &target_runtime, &compilers)?;
 
     if report.accepted && report.recompiled_with.is_none() {
         eprintln!(
-            "warning: compared the submitted compiled_runtime_hex only; pass --solc to check that the sources produce it"
+            "warning: compared the submitted compiled_runtime_hex only; pass --solc or --vyper to check that the sources produce it"
         );
     }
 

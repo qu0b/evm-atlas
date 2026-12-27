@@ -1,16 +1,45 @@
 #!/usr/bin/env python3
-"""Stand-in for solc: prints the content of the first source file as its output."""
+"""Stand-in for solc: prints the content of the first source file as its output.
 
+With the content "hang in child:<file>" it behaves like the official Vyper binaries: a child process
+does the work, and only gets the signals that this one can pass on. Its ID is written to the file.
+Some other contents make it use too much of something, see below.
+
+"<digest>" in the content becomes the SHA-256 of the content, like the digest in real metadata.
+
+With --combined-json it prints its input, like a solc before 0.4.11 that reads the source from stdin.
+"""
+
+import hashlib
 import json
 import os
+import signal
+import subprocess
 import sys
 import time
 
-if sys.argv[1:] != ["--standard-json"]:
+if sys.argv[1:] != ["--standard-json"] and sys.argv[1] != "--combined-json":
     sys.exit("unrecognised option")
 if os.listdir("."):
     sys.exit("working directory is not empty")
+if sys.argv[1] == "--combined-json":
+    print(sys.stdin.read())
+    sys.exit()
 content = next(iter(json.load(sys.stdin)["sources"].values()))["content"]
 if content == "hang":
     time.sleep(60)
-print(content)
+if content.startswith("hang in child:"):
+    child = subprocess.Popen(["sleep", "60"])
+    signal.signal(signal.SIGTERM, lambda *_: child.terminate())
+    with open(content.split(":", 1)[1], "w") as f:
+        f.write(f"{child.pid}\n")
+    sys.exit(child.wait())
+if content.startswith("allocate MiB:"):
+    # Not touched, so this takes address space but no memory.
+    content = str(len(bytearray(int(content.split(":", 1)[1]) << 20)))
+if content == "print without end":
+    while True:
+        print("x" * 65536)
+if content.startswith("fail with message of length:"):
+    sys.exit("é" * int(content.split(":", 1)[1]))
+print(content.replace("<digest>", hashlib.sha256(content.encode()).hexdigest()))

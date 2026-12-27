@@ -10,7 +10,7 @@ use crate::progress::{
     SegmentManifestEntry, SourcifyRef, VerifiedSubmissionRecord, rollup_segments,
 };
 use crate::verify::{
-    SubmissionBundle, VerificationTier, is_allowed_submission_license, sha256_hex,
+    Compilers, SubmissionBundle, VerificationTier, is_allowed_submission_license, sha256_hex,
     verify_submission_with_compiler,
 };
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
@@ -48,9 +48,9 @@ pub struct PromoteOptions {
     pub segments_dir: PathBuf,
     pub index_dir: PathBuf,
     pub db_path: Option<PathBuf>,
-    /// Compiler for staged bundles, or a directory of compilers by version. Without it no bundle
-    /// can be accepted, because nothing connects its sources to the bytecode.
-    pub solc_bin: Option<PathBuf>,
+    /// Compilers for staged bundles. A bundle without one for its language is never accepted,
+    /// because nothing connects its sources to the bytecode.
+    pub compilers: Compilers,
     pub chain_id: u64,
 }
 
@@ -441,10 +441,11 @@ fn copy_content_addressed_zst(src: &Path, dest_dir: &Path) -> Result<PathBuf> {
 
 /// Run the full deterministic promoter pipeline:
 /// 1. Verify staged `indexed/` and `sourcify-refs/` segments and promote content-addressed `.ndjson.zst` files.
-/// 2. Recompile every staged `SubmissionBundle` JSON with `--solc` and compare it with `--db`,
+/// 2. Recompile every staged `SubmissionBundle` JSON and compare it with `--db`,
 ///    promoting accepted records into `segments/submissions/<sha256>.ndjson.zst`.
 /// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`.
 pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
+    opts.compilers.check()?;
     let indexed_dest = opts.segments_dir.join("indexed");
     let sourcify_dest = opts.segments_dir.join("sourcify-refs");
     let submissions_dest = opts.segments_dir.join("submissions");
@@ -569,11 +570,11 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
             continue;
         }
 
-        if opts.solc_bin.is_none() {
+        if let Err(option) = opts.compilers.select(&bundle) {
             bundles_rejected += 1;
             rejected_details.push(RejectedBundle {
                 path: bundle_path.to_string_lossy().into_owned(),
-                reason: "no --solc configured to recompile the submitted sources".to_string(),
+                reason: format!("no {option} configured to recompile the submitted sources"),
             });
             continue;
         }
@@ -601,7 +602,7 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
         match verify_submission_with_compiler(
             &bundle,
             &target_contract.raw_bytecode,
-            opts.solc_bin.as_deref(),
+            &opts.compilers,
         ) {
             Ok(report) if report.accepted => {
                 if let Some(tier) = report.tier {
@@ -932,7 +933,10 @@ mod tests {
             segments_dir: root.join("segments"),
             index_dir: root.join("index"),
             db_path: Some(db_path),
-            solc_bin: Some(fake_solc()),
+            compilers: Compilers {
+                solc: Some(fake_solc()),
+                vyper: None,
+            },
             chain_id: 1,
         })
         .unwrap();
@@ -963,6 +967,29 @@ mod tests {
             assert!(!seg.path.contains("/tmp/"));
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_compiler_that_cannot_be_started_is_not_the_fault_of_the_bundles() {
+        let root = temp_dir("promote_no_compiler");
+        let missing = Some(root.join("missing"));
+        for (name, solc, vyper) in [
+            ("solc", missing.clone(), None),
+            ("vyper", None, missing.clone()),
+        ] {
+            let err = promote_staging(&PromoteOptions {
+                staging_dir: root.join("staging"),
+                segments_dir: root.join("segments"),
+                index_dir: root.join("index"),
+                db_path: None,
+                compilers: Compilers { solc, vyper },
+                chain_id: 1,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains(&format!("cannot run {name}")));
+            assert!(!root.join("segments").exists());
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1055,7 +1082,7 @@ mod tests {
             segments_dir: root.join("segments"),
             index_dir: root.join("index"),
             db_path: Some(db_path),
-            solc_bin: None,
+            compilers: Compilers::default(),
             chain_id: 1,
         })
         .unwrap();
@@ -1117,7 +1144,7 @@ mod tests {
             segments_dir: root.join("segments"),
             index_dir: root.join("index"),
             db_path: Some(db_path),
-            solc_bin: None,
+            compilers: Compilers::default(),
             chain_id: 1,
         })
         .unwrap();
