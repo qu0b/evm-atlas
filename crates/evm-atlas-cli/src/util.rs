@@ -1,7 +1,8 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use evm_re::decode_hex_bytecode;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fmt;
 use std::io::{ErrorKind, Read};
 use std::time::{Duration, Instant};
 
@@ -96,9 +97,30 @@ pub fn rpc_call(
     let raw = read_answer(answer).context("failed to read the RPC response")?;
     let response: RpcResponse = serde_json::from_slice(&raw).context("invalid JSON from RPC")?;
     if let Some(err) = response.error {
-        bail!("RPC error for {method}: {err}");
+        let error = anyhow!("RPC error for {method}: {err}");
+        return Err(if is_revert(&err) {
+            error.context(Reverted)
+        } else {
+            error
+        });
     }
     response.result.context("missing JSON-RPC result field")
+}
+
+/// Marks an error of `eth_call` that is the answer of the contract, not a problem of the node.
+#[derive(Debug)]
+pub struct Reverted;
+
+impl fmt::Display for Reverted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the contract reverted the call")
+    }
+}
+
+/// The code is 3 only if there is data, and else one that nodes also use for their own errors. The word
+/// is in the message or, with Nethermind, in the data.
+fn is_revert(error: &Value) -> bool {
+    error["code"] == 3 || error.to_string().to_ascii_lowercase().contains("revert")
 }
 
 /// `url` for a message: without a user, a password, and the query, which signs a private object.

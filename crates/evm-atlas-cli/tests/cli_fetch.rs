@@ -11,6 +11,8 @@ use std::time::Duration;
 
 const EIP1967_IMPL_SLOT: &str =
     "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+const ZEPPELINOS_IMPL_SLOT: &str =
+    "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
 const EIP1967_BEACON_SLOT: &str =
     "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
 const EIP1967_ADMIN_SLOT: &str =
@@ -66,6 +68,7 @@ struct MockState {
     storage: HashMap<(String, String), String>,
     call_results: HashMap<(String, String), String>,
     failing_calls: HashSet<(String, String)>,
+    unreadable_slots: HashSet<String>,
     method_errors: HashMap<String, String>,
     http_errors: HashMap<String, u16>,
     eth_call_requests: Vec<(String, String)>,
@@ -145,6 +148,11 @@ impl MockState {
     fn with_failing_call(mut self, to: &str, data: &str) -> Self {
         self.failing_calls
             .insert((to.to_ascii_lowercase(), data.to_ascii_lowercase()));
+        self
+    }
+
+    fn with_unreadable_slot(mut self, slot: &str) -> Self {
+        self.unreadable_slots.insert(slot.to_ascii_lowercase());
         self
     }
 
@@ -361,6 +369,9 @@ fn dispatch(state: &Arc<Mutex<MockState>>, method: &str, params: &Value) -> Resu
         "eth_getStorageAt" => {
             let addr = param_str(params, 0).to_ascii_lowercase();
             let slot = param_str(params, 1).to_ascii_lowercase();
+            if state.unreadable_slots.contains(&slot) {
+                return Err("state is not available".to_string());
+            }
             let value = state
                 .storage
                 .get(&(addr, slot))
@@ -1343,6 +1354,68 @@ fn fetch_storage_rpc_error_is_nonfatal() {
     assert!(output.status.success(), "fetch failed: {}", stderr(&output));
     let row = persisted_address(&db, &proxy).expect("proxy row");
     assert_eq!(row.proxy_impl_addr, None);
+}
+
+/// The proxy asks the first slot, and the second one only if that is empty. So what is in the second one
+/// can be out of date, and `fetch` must not take it because it could not read the first.
+#[test]
+fn an_unreadable_slot_does_not_lead_to_an_older_implementation() {
+    let (proxy, new, old) = (pad_address("57e2"), pad_address("aa"), pad_address("bb"));
+    let code = [EIP1967_IMPL_SLOT, ZEPPELINOS_IMPL_SLOT]
+        .map(slot_bytecode)
+        .concat();
+    let node = || {
+        MockState::new()
+            .with_code(&proxy, &code.replace("0x", ""))
+            .with_code(&new, "6001")
+            .with_code(&old, "6002")
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, &word(&new[2..]))
+            .with_storage(&proxy, ZEPPELINOS_IMPL_SLOT, &word(&old[2..]))
+    };
+    let dir = TempDir::new("unreadable-slot");
+    let implementation = |db: &Path| persisted_address(db, &proxy).unwrap().proxy_impl_addr;
+
+    let failing = MockRpc::start(node().with_unreadable_slot(EIP1967_IMPL_SLOT));
+    let output = run_fetch(failing.url(), &dir.db(), &[&proxy, "--follow-proxy"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(implementation(&dir.db()), None);
+    assert_eq!(address_count(&dir.db()), 1);
+    let said = stderr(&output);
+    assert!(said.contains("implementation is not known"), "{said}");
+    assert!(said.contains("state is not available"), "{said}");
+
+    // Nor does it replace what the catalog knows.
+    let working = MockRpc::start(node());
+    let output = run_fetch(working.url(), &dir.db(), &[&proxy]);
+    assert_eq!(stderr(&output), "");
+    assert_eq!(implementation(&dir.db()), Some(new.clone()));
+    run_fetch(failing.url(), &dir.db(), &[&proxy]);
+    assert_eq!(implementation(&dir.db()), Some(new));
+}
+
+/// A beacon that reverts or returns nothing names no implementation. One that was not asked may.
+#[test]
+fn a_beacon_that_could_not_be_asked_is_not_the_implementation() {
+    let (proxy, beacon) = (pad_address("b010"), pad_address("beac10"));
+    let stored = |message: &str| {
+        let mock = MockRpc::start(
+            MockState::new()
+                .with_code(&proxy, &slot_bytecode(EIP1967_BEACON_SLOT))
+                .with_storage(&proxy, EIP1967_BEACON_SLOT, &word(&beacon[2..]))
+                .with_method_error("eth_call", message),
+        );
+        let dir = TempDir::new("silent-beacon");
+        let output = run_fetch(mock.url(), &dir.db(), &[&proxy]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let row = persisted_address(&dir.db(), &proxy).unwrap();
+        (row.proxy_impl_addr, stderr(&output).contains("not known"))
+    };
+    for refusal in ["execution reverted", "Execution reverted: no such function"] {
+        assert_eq!(stored(refusal), (Some(beacon.clone()), false), "{refusal}");
+    }
+    for failure in ["header not found", "missing trie node"] {
+        assert_eq!(stored(failure), (None, true), "{failure}");
+    }
 }
 
 #[test]
