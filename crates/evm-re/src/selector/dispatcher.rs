@@ -38,8 +38,9 @@ const MAX_INSTRUCTIONS: usize = 50_000;
 const MAX_BLOCK_VISITS: usize = 4_096;
 /// Largest selector-derived table index that is enumerated.
 const MAX_FANOUT: u128 = 1_024;
-/// Operand stack entries kept per path; deeper entries read as unknown.
-const MAX_STACK: usize = 64;
+/// Operand stack entries kept per path; deeper entries read as unknown. With 64, some functions of verified
+/// contracts lose the return addresses below a long chain of calls. More than 128 gains nothing there.
+const MAX_STACK: usize = 128;
 /// Operations tracked on top of the raw selector (Vyper's densest hash uses three).
 const MAX_HASH_STEPS: usize = 8;
 /// Memory bytes tracked per path; the lowest addresses are kept.
@@ -78,9 +79,6 @@ pub(super) const BODY_WORK_LIMITS: [usize; 3] = [20_000, 100_000, 400_000];
 /// for its state. Of 5,441 deployed contracts, none needs more than 29,000 for value checks.
 const MAX_CONTRACT_VALUE_CHECK_WORK: usize = 200_000;
 const MAX_CONTRACT_BODY_WORK: usize = 4_000_000;
-/// The limit for functions with an unknown jump, which are only searched for a jump into storage. It is
-/// separate, so that they take nothing from functions whose paths can all be followed.
-const MAX_CONTRACT_JUMP_SEARCH_WORK: usize = 400_000;
 
 const SELECTOR_SHIFT: Word = Word::new(224);
 /// `selector << 224`, the value of `msg.sig`.
@@ -357,9 +355,12 @@ enum Value {
     Condition(Rc<Condition>),
     /// The calldata size of a call with a selector: at least four.
     CallSize,
-    /// A word that was read from storage, the call, or the chain, or that was computed. Only told apart from
-    /// `Unknown` inside functions, and not for words in memory.
-    Stored,
+    /// What the call or creation at `pc` returned when it last ran, or whether that `is_zero`. Only told
+    /// apart from `Unknown` inside functions.
+    Returned {
+        pc: usize,
+        is_zero: Option<bool>,
+    },
     Unknown,
 }
 
@@ -419,11 +420,6 @@ impl Value {
 }
 
 impl Value {
-    /// Whether no literal shows where a jump to this word leads.
-    fn is_computed(&self) -> bool {
-        !matches!(self, Self::Const { .. } | Self::Unknown)
-    }
-
     /// Whether a `JUMPI` on this value can be `taken` in a call for which `holds` tells what is known, and if
     /// so, whether that proves the call value to be zero.
     fn outcome(&self, taken: bool, holds: impl Fn(&Predicate) -> Option<bool>) -> Option<bool> {
@@ -615,6 +611,10 @@ fn is_zero(value: &Value) -> Value {
     }
     if *value == Value::CallSize {
         return Value::ZERO;
+    }
+    if let Value::Returned { pc, is_zero } = *value {
+        let is_zero = Some(is_zero != Some(true));
+        return Value::Returned { pc, is_zero };
     }
     value.as_condition().map_or(Value::Unknown, |c| {
         Value::Condition(Rc::new(Condition {
@@ -1004,6 +1004,27 @@ impl Machine {
         self.push(known.map_or(Value::Unknown, Value::constant));
     }
 
+    /// Use in all copies what a jump on `condition` shows about the result of a call.
+    ///
+    /// Legacy solc tests that result twice in a `try`. Without this, a failed call would also run the code for
+    /// one that succeeded, where the returned values lie on top of the return address.
+    fn learn(&mut self, condition: &Value, is_nonzero: bool) {
+        let Value::Returned { pc, is_zero } = *condition else {
+            return;
+        };
+        let failed = (is_zero == Some(true)) == is_nonzero;
+        for value in &mut self.stack {
+            *value = match *value {
+                Value::Returned { pc: at, is_zero } if at == pc => match is_zero {
+                    Some(is_zero) => Value::constant(Word::from_bool(is_zero == failed)),
+                    None if failed => Value::ZERO,
+                    None => continue,
+                },
+                _ => continue,
+            };
+        }
+    }
+
     /// Entry `n` of the operand stack, counted from the top.
     fn peek(&self, n: usize) -> Option<&Value> {
         self.stack.iter().rev().nth(n)
@@ -1096,7 +1117,6 @@ struct Walker<'a> {
 pub(super) struct Limits {
     value_checks: usize,
     bodies: usize,
-    jump_search: usize,
 }
 
 impl Default for Limits {
@@ -1104,7 +1124,6 @@ impl Default for Limits {
         Self {
             value_checks: MAX_CONTRACT_VALUE_CHECK_WORK,
             bodies: MAX_CONTRACT_BODY_WORK,
-            jump_search: MAX_CONTRACT_JUMP_SEARCH_WORK,
         }
     }
 }
@@ -1265,11 +1284,6 @@ fn may_be_immutable(insn: &Instruction) -> bool {
     insn.opcode.byte == 0x7f && insn.immediate.first() != Some(&0xff)
 }
 
-/// From `ADD` to `SAR`.
-const fn computes(opcode: u8) -> bool {
-    matches!(opcode, 0x01..=0x1d)
-}
-
 /// Execute one instruction of a function. Only the operand stack is followed: whatever is read from
 /// memory is unknown. So is what deployment fills in, because results must not depend on the
 /// constructor arguments of this copy.
@@ -1287,20 +1301,21 @@ fn execute_in_body(machine: &mut Machine, insn: &Instruction) -> Step {
         }
         return Step::Next;
     }
-    // A mask only takes the address out of a function pointer. Everything else makes a new word.
-    let op = insn.opcode;
-    let is_stored = if op.byte == 0x16 {
-        (0..2).any(|n| machine.peek(n).is_some_and(Value::is_computed))
-    } else {
-        op.outputs == 1 && !op.is_push() && !op.is_dup() && !op.is_swap()
-    };
     let step = execute(&[], machine, insn);
     if matches!(step, Step::Fork(..)) {
         machine.push(Value::Unknown);
     }
-    if is_stored && machine.peek(0) == Some(&Value::Unknown) {
+    if matches!(insn.opcode.byte, 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa) {
+        let is_older =
+            |value: &Value| matches!(value, Value::Returned { pc, .. } if *pc == insn.pc);
+        for value in machine.stack.iter_mut().filter(|value| is_older(value)) {
+            *value = Value::Unknown;
+        }
         machine.pop();
-        machine.push(Value::Stored);
+        machine.push(Value::Returned {
+            pc: insn.pc,
+            is_zero: None,
+        });
     }
     step
 }
@@ -1322,36 +1337,9 @@ type CallSite = (usize, Vec<(usize, usize)>);
 /// Why some paths of a function were not followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Unfollowed {
-    UnknownJump,
-    /// A jump to an address that no literal shows. In a call of a solc function pointer from storage, another
-    /// function or the constructor wrote it. Code that hides something computes it.
-    StoredJump,
+    /// The first jump with an unknown target is in the block at this address.
+    UnknownJump(usize),
     OutOfWork,
-}
-
-/// The jumps of a function whose target is not known on every path.
-#[derive(Default)]
-struct UnknownJumps {
-    any: bool,
-    /// The target was computed or read from storage on some path.
-    stored: BTreeSet<usize>,
-    /// The target was known on some path. A list, because this is asked only if `stored` is not empty.
-    known_elsewhere: Vec<usize>,
-    /// The target of some jump was computed directly in front of it.
-    calls_stored: bool,
-}
-
-impl UnknownJumps {
-    /// Whether some jump goes to an address that no literal shows.
-    ///
-    /// A return can look like one: both ways through a legacy `try` meet with stacks of different
-    /// heights, and a variable is then taken for the return address. On other paths the same
-    /// instruction has a known target. So may a call, of `flag ? local : stored`, but solc takes the
-    /// address out of the pointer directly in front of the jump. A return finds it on the stack.
-    fn lead_into_storage(&self) -> bool {
-        let known = || self.known_elsewhere.iter().copied().collect();
-        self.calls_stored || !self.stored.is_empty() && !self.stored.is_subset(&known())
-    }
 }
 
 /// Whether each address of the code is a `JUMPDEST`. Every constant on the stack is looked up at every
@@ -1391,8 +1379,6 @@ pub(super) fn follow_all_paths(
     let mut states: HashMap<CallSite, Vec<Value>> = HashMap::new();
     let mut work = vec![(entry_pc, Machine::anywhere())];
     let mut budget = max_work;
-    let mut unknown = UnknownJumps::default();
-    let mut is_cut_off = false;
     while let Some((pc, mut machine)) = work.pop() {
         let Some(block) = cfg.blocks.get(&pc) else {
             continue; // Running off the end of the code is an implicit `STOP`.
@@ -1416,21 +1402,10 @@ pub(super) fn follow_all_paths(
         }
         let insns = &insns[block.insn_start..block.insn_end];
         let cost = insns.len() + machine.stack.len();
-        if unknown.any {
-            if unknown.calls_stored || spend(&mut limits.jump_search, cost).is_none() {
-                break;
-            }
-            if spend(&mut budget, cost).is_none() {
-                // With more work, a jump into storage may still turn up.
-                is_cut_off = true;
-                break;
-            }
-        } else {
-            spend(&mut budget, cost).ok_or(Unfollowed::OutOfWork)?;
-            spend(&mut limits.bodies, cost).ok_or(Unfollowed::OutOfWork)?;
-        }
-        let (mut goes_on, mut jumps_to) = (true, None);
-        for (at, insn) in insns.iter().enumerate() {
+        spend(&mut budget, cost).ok_or(Unfollowed::OutOfWork)?;
+        spend(&mut limits.bodies, cost).ok_or(Unfollowed::OutOfWork)?;
+        let (mut goes_on, mut jumps_to, mut tested) = (true, None, Value::Unknown);
+        for insn in insns {
             if matches!(insn.opcode.byte, 0xf1 | 0xfa) {
                 // A later round knows no more than this one, so one that cannot tell is enough.
                 if calls_builtin(&machine, insn) {
@@ -1459,52 +1434,37 @@ pub(super) fn follow_all_paths(
                 match target {
                     // A known target that is no `JUMPDEST` halts.
                     Value::Const { .. } => {
-                        if let Some(pc) = target.as_usize().filter(|pc| jumpdests.contains(*pc)) {
-                            unknown.known_elsewhere.push(insn.pc);
-                            jumps_to = Some(pc);
-                        }
+                        jumps_to = target.as_usize().filter(|pc| jumpdests.contains(*pc));
                     }
-                    Value::Unknown => unknown.any = true,
                     // The calldata begins with the selector. If that is not zero, no address is as large.
-                    Value::CalldataHead if selector != [0; 4] => unknown.any = true,
-                    _ => {
-                        unknown.any = true;
-                        unknown.stored.insert(insn.pc);
-                        unknown.calls_stored |= at > 0 && computes(insns[at - 1].opcode.byte);
-                    }
+                    Value::CalldataHead if selector != [0; 4] => {}
+                    _ => return Err(Unfollowed::UnknownJump(block.start_pc)),
                 }
             }
+            tested = condition;
         }
         let next = goes_on.then_some(block.end_pc);
         if let Some((next, _)) = next.zip(jumps_to) {
-            work.push((next, machine.clone()));
+            let mut machine = machine.clone();
+            machine.learn(&tested, false);
+            work.push((next, machine));
         }
-        work.extend(jumps_to.or(next).map(|pc| (pc, machine)));
-    }
-    if unknown.lead_into_storage() {
-        return Err(Unfollowed::StoredJump);
-    }
-    if is_cut_off {
-        return Err(Unfollowed::OutOfWork);
-    }
-    if unknown.any {
-        return Err(Unfollowed::UnknownJump);
+        if let Some(pc) = jumps_to.or(next) {
+            machine.learn(&tested, jumps_to.is_some());
+            work.push((pc, machine));
+        }
     }
     body.builtin_calls.retain(|pc| !other_calls.contains(pc));
     Ok(body)
 }
 
-/// Keep what both stacks hold, counted from the top. A word that is computed on one path may be.
+/// Keep what both stacks hold, counted from the top.
 fn merge_stacks(stack: &mut Vec<Value>, other: &[Value]) {
     let len = stack.len().min(other.len());
     stack.drain(..stack.len() - len);
     for (value, other) in stack.iter_mut().zip(&other[other.len() - len..]) {
         if value != other {
-            *value = if value.is_computed() || other.is_computed() {
-                Value::Stored
-            } else {
-                Value::Unknown
-            };
+            *value = Value::Unknown;
         }
     }
 }

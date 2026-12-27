@@ -193,23 +193,12 @@ fn describe_functions(
     } else {
         BTreeMap::new()
     };
-    let anywhere = (cfg.valid_jumpdests.iter())
-        .filter_map(|pc| behind.get(pc).copied())
-        .fold(Effects::default(), Effects::or);
     let max_states = (MAX_CONTRACT_STATES / unfinished.max(1)).min(MAX_FUNCTION_STATES);
 
     (dispatcher.entries.iter().zip(guards).zip(bodies))
         .map(|(((selector, entry), has_nonpayable_guard), body)| {
             let body = body.unwrap_or_else(|unfollowed| {
-                let mut body = explore(insns, cfg, entry, max_states, &behind);
-                // `effects_behind` knows where a return may lead, because compilers write the address of a block
-                // as a literal. A jump to anything else can land at any `JUMPDEST`.
-                if unfollowed == Unfollowed::StoredJump
-                    || unfollowed == Unfollowed::OutOfWork && body.has_unresolved_jumps
-                {
-                    body.effects = body.effects.or(anywhere);
-                }
-                body
+                explore(insns, cfg, entry, unfollowed, max_states, &behind)
             });
             let effects = body.effects.or(entry.before);
             // A library cannot declare `payable`, so solc emits no call-value check for it.
@@ -262,14 +251,25 @@ fn explore(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     entry: &Entry,
+    unfollowed: Unfollowed,
     max_states: usize,
     behind: &BTreeMap<usize, Effects>,
 ) -> Explored {
     let (reachable, unresolved) =
         CfaResult::reachable_from_context_sensitive(insns, cfg, entry.pc, max_states);
-    let mut effects = (reachable.iter())
-        .filter_map(|pc| behind.get(pc).copied())
-        .fold(Effects::default(), Effects::or);
+    let effects_of = |blocks: &BTreeSet<usize>| {
+        (blocks.iter())
+            .filter_map(|pc| behind.get(pc).copied())
+            .fold(Effects::default(), Effects::or)
+    };
+    let mut effects = effects_of(&reachable);
+    // `behind` knows where a return may lead, because compilers write the address of a block as a literal. Other
+    // code does not have to, so a jump that nobody could follow can land at any `JUMPDEST`. This exploration knows
+    // where the jump leads that `follow_all_paths` could not follow, if it got there and has no such jump itself.
+    let is_known = |jump| reachable.contains(&jump) && !unresolved;
+    if !matches!(unfollowed, Unfollowed::UnknownJump(jump) if is_known(jump)) {
+        effects = effects.or(effects_of(&cfg.valid_jumpdests));
+    }
     // Unexplored code may write, so `view` would be a claim without evidence.
     effects.writes |= reachable.len() >= max_states
         || stopped_early(cfg, &reachable)
@@ -284,9 +284,9 @@ fn explore(
 
 /// The effects of each block and of everything that may run after it, whether or not exploration
 /// enters it: the side of a branch or the target of a jump that is dropped when the states run out,
-/// and everything behind a jump with an unknown target.
+/// and what the literals in the code show behind a jump with an unknown target.
 ///
-/// The caller has to handle a pointer that was read from storage.
+/// Where such a jump can go to an address that no literal shows, the caller has to count more.
 fn effects_behind(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,

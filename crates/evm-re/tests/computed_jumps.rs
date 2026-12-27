@@ -32,7 +32,7 @@ fn push(n: u16) -> [u8; 3] {
 
 type Jump = fn(u16, u16) -> Vec<u8>;
 
-const COMPUTED: [(&str, Jump); 9] = [
+const COMPUTED: [(&str, Jump); 14] = [
     ("an argument", |_, _| vec![0x60, 0x04, 0x35, 0x56]),
     ("an argument ^ k", |_, _| {
         vec![0x60, 0x04, 0x35, 0x61, 0x13, 0x57, 0x18, 0x56]
@@ -71,6 +71,41 @@ const COMPUTED: [(&str, Jump); 9] = [
         let k = push(to.saturating_sub(36));
         [&[0x36, 0x42, 0x5f, 0x1a, 0x01][..], &k, &[0x01, 0x56]].concat()
     }),
+    // jump(calldataload(36) ? calldataload(4) : literal), where the literal leads to a `STOP`.
+    ("an argument on one way", |to, _| {
+        let argument = [0x60, 0x04, 0x35, 0x60, 0x24, 0x35];
+        let (join, stop) = (push(to.saturating_sub(4)), push(to.saturating_sub(2)));
+        [
+            &argument[..],
+            &join,
+            &[0x57, 0x50],
+            &stop,
+            &[0x5b, 0x56, 0x5b, 0x00],
+        ]
+        .concat()
+    }),
+    ("an argument, stored in memory", |_, _| {
+        vec![0x60, 0x04, 0x35, 0x60, 0x40, 0x52, 0x60, 0x40, 0x51, 0x56]
+    }),
+    ("an argument, copied to memory", |_, _| {
+        vec![
+            0x60, 0x20, 0x60, 0x04, 0x60, 0x40, 0x37, 0x60, 0x40, 0x51, 0x56,
+        ]
+    }),
+    // mstore(0x40, 7); mstore(calldataload(4), calldataload(36)); jump(mload(0x40))
+    ("memory at a place that an argument chooses", |_, _| {
+        vec![
+            0x60, 0x07, 0x60, 0x40, 0x52, 0x60, 0x24, 0x35, 0x60, 0x04, 0x35, 0x52, 0x60, 0x40,
+            0x51, 0x56,
+        ]
+    }),
+    // The builtin that copies its input puts the argument at 0x40.
+    ("returned data", |_, _| {
+        vec![
+            0x60, 0x04, 0x35, 0x5f, 0x52, 0x60, 0x20, 0x60, 0x40, 0x60, 0x20, 0x5f, 0x60, 0x04,
+            0x5a, 0xfa, 0x50, 0x60, 0x40, 0x51, 0x56,
+        ]
+    }),
 ];
 
 #[test]
@@ -85,6 +120,18 @@ fn a_function_that_jumps_to_a_computed_address_may_write() {
 fn a_computed_jump_in_code_that_only_reads_is_harmless() {
     for (what, jump) in COMPUTED {
         assert_eq!(label(true, jump), View, "{what}");
+    }
+}
+
+/// The code in front of the dispatcher loads the argument, and the function finds it on the stack.
+#[test]
+fn a_function_that_jumps_to_what_the_dispatcher_left_may_write() {
+    let before = "6004355f3560e01c806311223344146015575f5ffd5b3415601e575f5ffd5b5056";
+    for (block, expected) in [("5b335f5500", Nonpayable), ("5b60055450", View)] {
+        let code = hex::decode(format!("{before}{block}")).unwrap();
+        let functions = analyze_bytecode(&code).0.dispatch.functions;
+        let labels: Vec<_> = functions.iter().map(|f| f.mutability).collect();
+        assert_eq!(labels, [expected], "{block}");
     }
 }
 
