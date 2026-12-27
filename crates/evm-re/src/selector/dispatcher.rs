@@ -256,12 +256,17 @@ impl Predicate {
     /// `hash(selector) == constant`. What is added to both sides, or taken from both, is left out: then a test of
     /// the selector itself looks the same however it is written.
     fn equals(mut hash: SelectorHash, mut constant: Word, from_code: bool) -> Self {
-        while let Some((last, before)) = hash.split_last()
+        let mut steps = &hash[..];
+        while let Some((last, before)) = steps.split_last()
             && matches!(last.op, 0x01 | 0x03 | 0x18)
             && let Some(other) = invert(&[*last], constant)
         {
             constant = other;
-            hash = before.iter().copied().collect();
+            steps = before;
+        }
+        // Copying the steps and taking their digest is most of the work here, so it is done once.
+        if steps.len() < hash.len() {
+            hash = steps.iter().copied().collect();
         }
         Self::Selector {
             hash,
@@ -965,6 +970,17 @@ impl Machine {
         if !stateless {
             self.effects.writes |= insn.opcode.is_state_modifying;
             self.effects.reads |= insn.opcode.is_state_reading;
+        }
+    }
+
+    /// The path goes on only if no value was sent. Then what `CALLVALUE` has left on the stack is a zero.
+    fn reject_value(&mut self) {
+        self.value_rejected = true;
+        let call_value = Value::call_value();
+        for value in &mut self.stack {
+            if *value == call_value {
+                *value = Value::ZERO;
+            }
         }
     }
 
@@ -2048,14 +2064,17 @@ impl Walker<'_> {
                     }
                 }
             }
-            paths.extend(next.into_iter().map(|(pc, value_rejected)| CallPath {
-                pc,
-                machine: Machine {
-                    value_rejected,
-                    ..path.machine.clone()
-                },
-                entry: path.entry,
-                differs: path.differs,
+            paths.extend(next.into_iter().map(|(pc, value_rejected)| {
+                let mut machine = path.machine.clone();
+                if value_rejected && !machine.value_rejected {
+                    machine.reject_value();
+                }
+                CallPath {
+                    pc,
+                    machine,
+                    entry: path.entry,
+                    differs: path.differs,
+                }
             }));
         }
         Some(behavior)
@@ -2200,7 +2219,8 @@ impl Walker<'_> {
                 && let Some(holds) = if taken { c.if_nonzero } else { c.if_zero }
             {
                 match &c.predicate {
-                    Predicate::ValueIsZero => machine.value_rejected |= holds,
+                    Predicate::ValueIsZero if holds => machine.reject_value(),
+                    Predicate::ValueIsZero => {}
                     Predicate::Selector {
                         hash,
                         op,
@@ -2314,7 +2334,11 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
             let word = m.pop().as_word().and_then(|w| Word::apply_unary(op, w));
             m.push(word.map_or(Value::Unknown, Value::constant));
         }
-        0x34 => m.push(Value::call_value()),
+        0x34 => m.push(if m.value_rejected {
+            Value::ZERO
+        } else {
+            Value::call_value()
+        }),
         // Solar and code written by hand use it as a zero that costs less than `PUSH1 0`.
         0x3d => m.push(if m.may_have_return_data {
             Value::Unknown
