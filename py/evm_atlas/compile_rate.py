@@ -1,0 +1,160 @@
+"""How often `evm-atlas emit` output compiles with solc, and what the compiled skeletons declare."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import subprocess
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .eval_loop import VIA_IR_SQL, compiler_stratum
+from .skeleton_abi import (
+    score_consistency,
+    score_interface,
+    summarize_consistency,
+    summarize_interface,
+)
+from .split import blind_strata, is_blind
+
+_SOLC_TIMEOUT_SECONDS = 180
+_PRAGMA_MISMATCH = "ParserError 5333"
+
+
+@dataclass(frozen=True)
+class Compiled:
+    # None on success, else `<type> <errorCode>`. Messages can quote the source, so they are dropped.
+    error: str | None
+    abi: Any = None
+    storage_layout: Any = None
+
+
+def compile_skeleton(solc: str, source: str) -> Compiled:
+    """Compile through code generation, which "stack too deep" errors need to show up."""
+    outputs = ["abi", "storageLayout", "evm.bytecode.object"]
+    request = {
+        "language": "Solidity",
+        "sources": {"emitted.sol": {"content": source}},
+        "settings": {"outputSelection": {"*": {"*": outputs}}},
+    }
+    try:
+        result = subprocess.run(
+            [solc, "--standard-json"],
+            input=json.dumps(request),
+            capture_output=True,
+            text=True,
+            timeout=_SOLC_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return Compiled("Timeout")
+    try:
+        output = json.loads(result.stdout)
+    except ValueError:
+        return Compiled("SolcCrash")
+    for error in output.get("errors", []):
+        if error.get("severity") == "error":
+            if "stack too deep" in str(error.get("message", "")).lower():
+                return Compiled("StackTooDeep")
+            return Compiled(f"{error.get('type', 'Error')} {error.get('errorCode', '')}".strip())
+    contracts = output.get("contracts", {}).get("emitted.sol", {})
+    if len(contracts) != 1:
+        raise ValueError(f"expected a skeleton to be one contract, solc reports {len(contracts)}")
+    (contract,) = contracts.values()
+    return Compiled(None, contract.get("abi"), contract.get("storageLayout"))
+
+
+def _emit(cli_bin: Path, db_path: Path, codehash: str, no_sigs: bool) -> str | None:
+    command = [str(cli_bin), "emit", "--codehash", codehash, "--db", str(db_path)]
+    if no_sigs:
+        command.append("--no-sigs")
+    result = subprocess.run(command, capture_output=True, text=True)
+    return result.stdout if result.returncode == 0 else None
+
+
+def measure_compile_rate(
+    db_path: Path, cli_bin: Path, solc: str = "solc", *, no_sigs: bool = False, jobs: int = 4
+) -> dict[str, Any]:
+    """Emit and compile every verified contract, and score what the skeletons declare.
+
+    Blind catalogs report aggregates only.
+    """
+    if not Path(db_path).is_file():
+        raise FileNotFoundError(f"catalog not found: {db_path}")
+    version = subprocess.run([solc, "--version"], capture_output=True, text=True, check=True)
+    conn = sqlite3.connect(db_path)
+    try:
+        blind = is_blind(conn)
+        rows = conn.execute(
+            f"SELECT gt.codehash, gt.compiler_version, gt.compiler, {VIA_IR_SQL}, gt.abi_json, "
+            "b.analysis_json FROM verified_ground_truth gt JOIN bytecodes b USING (codehash) "
+            "ORDER BY gt.codehash"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    strata = [compiler_stratum(*row[1:4]) for row in rows]
+    published = blind_strata(strata) if blind else {stratum: stratum for stratum in strata}
+
+    # `sigs.redb` is exclusively locked and contention silently loses names, so emit serially.
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        pending = []
+        for row in rows:
+            source = _emit(cli_bin, db_path, row[0], no_sigs)
+            pending.append(None if source is None else pool.submit(compile_skeleton, solc, source))
+        skeletons = [Compiled("EmitFailed") if job is None else job.result() for job in pending]
+    outcomes = [skeleton.error for skeleton in skeletons]
+
+    if _PRAGMA_MISMATCH in outcomes:
+        # Otherwise every contract "fails" and the rate silently measures the wrong compiler.
+        raise ValueError(f"{solc} does not satisfy the emitted pragma; pass a matching --solc")
+
+    totals: dict[str, Counter[str]] = {}
+    interfaces: dict[str, Counter[str]] = {}
+    consistency: Counter[str] = Counter()
+    errors: Counter[str] = Counter()
+    for row, stratum, skeleton in zip(rows, strata, skeletons, strict=True):
+        outcome = skeleton.error
+        interfaces.setdefault(published[stratum], Counter()).update(
+            score_interface(json.loads(row[4]), skeleton.abi)
+        )
+        if outcome is None:
+            consistency.update(
+                score_consistency(json.loads(row[5]), skeleton.abi, skeleton.storage_layout)
+            )
+        bucket = totals.setdefault(published[stratum], Counter())
+        bucket["contracts"] += 1
+        bucket["compiled"] += outcome is None
+        if outcome is not None:
+            errors[outcome] += 1
+
+    compiled = outcomes.count(None)
+    report: dict[str, Any] = {
+        "solc": version.stdout.strip().splitlines()[-1],
+        "contracts": len(rows),
+        "compiled": compiled,
+        "rate": round(compiled / len(rows), 4) if rows else 0.0,
+        "errors": dict(errors.most_common()),
+        "interface": summarize_interface(sum(interfaces.values(), Counter())),
+        "consistency": summarize_consistency(consistency),
+        "by_stratum": {
+            stratum: {
+                "contracts": bucket["contracts"],
+                "compiled": bucket["compiled"],
+                "rate": round(bucket["compiled"] / bucket["contracts"], 4),
+                "interface": summarize_interface(interfaces[stratum]),
+            }
+            for stratum, bucket in sorted(totals.items())
+        },
+    }
+    if blind:
+        report["blind"] = True
+    else:
+        report["failures"] = {
+            row[0]: outcome
+            for row, outcome in zip(rows, outcomes, strict=True)
+            if outcome is not None
+        }
+    return report

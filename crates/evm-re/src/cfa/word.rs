@@ -51,13 +51,41 @@ fn mul(a: Halves, b: Halves) -> Halves {
 }
 
 fn pow(mut base: Halves, mut exponent: Halves) -> Halves {
+    if exponent == (0, 0) || base == (0, 1) {
+        return (0, 1);
+    }
+    if base == (0, 0) {
+        return (0, 0);
+    }
+    if base == (u128::MAX, u128::MAX) {
+        return if exponent.1 & 1 == 1 { base } else { (0, 1) };
+    }
+    if base.1 & 1 == 0 {
+        // Any even base has 2^k | base with k >= 1, so base^e == 0 (mod 2^256) whenever e >= 256.
+        let tz = if base.1 != 0 {
+            base.1.trailing_zeros()
+        } else {
+            128 + base.0.trailing_zeros()
+        };
+        if exponent >= (0, 256) {
+            return (0, 0);
+        }
+        let is_pow2 =
+            (base.0 == 0 && base.1.is_power_of_two()) || (base.1 == 0 && base.0.is_power_of_two());
+        if is_pow2 {
+            let shift = (exponent.1 as u32).saturating_mul(tz).min(256);
+            return shl(shift, (0, 1));
+        }
+    }
     let mut out = (0, 1);
     while exponent != (0, 0) {
         if exponent.1 & 1 == 1 {
             out = mul(out, base);
         }
-        base = mul(base, base);
         exponent = shr(1, exponent);
+        if exponent != (0, 0) {
+            base = mul(base, base);
+        }
     }
     out
 }
