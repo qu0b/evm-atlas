@@ -1,7 +1,7 @@
 //! Scoring of `evm-re` predictions against expected ABI ground truth.
 //!
 //! Formulas match `py/evm_atlas/eval_loop.py`: selector and event precision/recall/F1 over
-//! set intersections, plus mutability accuracy over true-positive selectors only.
+//! set intersections, custom errors likewise, plus mutability accuracy over true-positive selectors only.
 //! Empty ground truth and empty predictions score 1.0 for precision/recall; empty mutability
 //! denominators score 0.0 accuracy.
 
@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const SCORE_DECIMALS: f64 = 10_000.0;
+
+/// `Error(string)` and `Panic(uint256)` are built in and never listed in an ABI.
+const BUILTIN_ERRORS: [&str; 2] = ["0x08c379a0", "0x4e487b71"];
 
 /// Round a metric to 4 decimal places, matching Python's round-half-to-even behavior and the
 /// display/baseline precision of the Python evaluation loop.
@@ -60,6 +63,7 @@ pub struct Scores {
     pub contracts_evaluated: usize,
     pub selectors: SetMetrics,
     pub events: SetMetrics,
+    pub errors: SetMetrics,
     pub mutability: MutabilityMetrics,
 }
 
@@ -102,6 +106,8 @@ pub fn prf(tp: usize, pred: usize, gt: usize) -> PrfMetrics {
 pub struct Prediction {
     pub functions: BTreeMap<String, String>,
     pub events: BTreeSet<String>,
+    /// Custom-error selectors, without the built-in `Error(string)` and `Panic(uint256)`.
+    pub errors: BTreeSet<String>,
 }
 
 impl Prediction {
@@ -123,7 +129,18 @@ impl Prediction {
             .iter()
             .map(|e| e.topic0.to_ascii_lowercase())
             .collect();
-        Self { functions, events }
+        let errors = analysis
+            .symbolic
+            .revert_selectors
+            .iter()
+            .map(|selector| selector.to_ascii_lowercase())
+            .filter(|selector| !BUILTIN_ERRORS.contains(&selector.as_str()))
+            .collect();
+        Self {
+            functions,
+            events,
+            errors,
+        }
     }
 }
 
@@ -151,6 +168,11 @@ pub struct ContractEvalResult {
     pub tp_events: usize,
     pub missed_events: Vec<String>,
     pub extra_events: Vec<String>,
+    pub gt_errors: usize,
+    pub pred_errors: usize,
+    pub tp_errors: usize,
+    pub missed_errors: Vec<String>,
+    pub extra_errors: Vec<String>,
     pub mut_checked: usize,
     pub mut_exact: usize,
     pub mutability_mismatches: Vec<String>,
@@ -165,6 +187,7 @@ pub fn evaluate_contract(
 ) -> ContractEvalResult {
     let mut gt_fn_map: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut gt_ev_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut gt_err_map: BTreeMap<String, String> = BTreeMap::new();
 
     for item in expected_abi {
         match item.item_type.as_str() {
@@ -177,6 +200,10 @@ pub fn evaluate_contract(
                 let sig = abi_signature(item);
                 let topic0 = keccak256_hex(&sig);
                 gt_ev_map.insert(topic0, sig);
+            }
+            "error" => {
+                let sig = abi_signature(item);
+                gt_err_map.insert(keccak256_hex(&sig)[..10].to_string(), sig);
             }
             _ => {}
         }
@@ -226,6 +253,13 @@ pub fn evaluate_contract(
         })
         .collect();
     let extra_events = pred_ev_set.difference(&gt_e_set).cloned().collect();
+    let gt_err_set: BTreeSet<String> = gt_err_map.keys().cloned().collect();
+    let pred_err_set = &prediction.errors;
+    let missed_errors = gt_err_map
+        .iter()
+        .filter(|(selector, _)| !pred_err_set.contains(*selector))
+        .map(|(selector, sig)| format!("{selector} ({sig})"))
+        .collect();
 
     ContractEvalResult {
         codehash: analysis.codehash.to_ascii_lowercase(),
@@ -241,63 +275,64 @@ pub fn evaluate_contract(
         tp_events: tp_e.len(),
         missed_events,
         extra_events,
+        gt_errors: gt_err_set.len(),
+        pred_errors: pred_err_set.len(),
+        tp_errors: gt_err_set.intersection(pred_err_set).count(),
+        missed_errors,
+        extra_errors: pred_err_set.difference(&gt_err_set).cloned().collect(),
         mut_checked: tp_s.len(),
         mut_exact,
         mutability_mismatches,
     }
 }
 
+fn set_metrics(tp: usize, pred: usize, gt: usize) -> SetMetrics {
+    let PrfMetrics {
+        precision,
+        recall,
+        f1,
+    } = prf(tp, pred, gt);
+    SetMetrics {
+        tp,
+        pred,
+        gt,
+        precision,
+        recall,
+        f1,
+    }
+}
+
 /// Aggregate per-contract results into corpus-level scores.
 pub fn aggregate_scores(results: &[ContractEvalResult]) -> Scores {
-    let mut tp_selectors = 0usize;
-    let mut pred_selectors = 0usize;
-    let mut gt_selectors = 0usize;
-    let mut tp_events = 0usize;
-    let mut pred_events = 0usize;
-    let mut gt_events = 0usize;
-    let mut mut_exact = 0usize;
-    let mut mut_checked = 0usize;
-
-    for result in results {
-        tp_selectors += result.tp_selectors;
-        pred_selectors += result.pred_selectors;
-        gt_selectors += result.gt_selectors;
-        tp_events += result.tp_events;
-        pred_events += result.pred_events;
-        gt_events += result.gt_events;
-        mut_exact += result.mut_exact;
-        mut_checked += result.mut_checked;
-    }
-
-    let s = prf(tp_selectors, pred_selectors, gt_selectors);
-    let e = prf(tp_events, pred_events, gt_events);
-    let accuracy = if mut_checked > 0 {
-        round4(mut_exact as f64 / mut_checked as f64)
+    let sum = |count: fn(&ContractEvalResult) -> usize| results.iter().map(count).sum::<usize>();
+    let exact = sum(|r| r.mut_exact);
+    let checked = sum(|r| r.mut_checked);
+    let accuracy = if checked > 0 {
+        round4(exact as f64 / checked as f64)
     } else {
         0.0
     };
 
     Scores {
         contracts_evaluated: results.len(),
-        selectors: SetMetrics {
-            tp: tp_selectors,
-            pred: pred_selectors,
-            gt: gt_selectors,
-            precision: s.precision,
-            recall: s.recall,
-            f1: s.f1,
-        },
-        events: SetMetrics {
-            tp: tp_events,
-            pred: pred_events,
-            gt: gt_events,
-            precision: e.precision,
-            recall: e.recall,
-            f1: e.f1,
-        },
+        selectors: set_metrics(
+            sum(|r| r.tp_selectors),
+            sum(|r| r.pred_selectors),
+            sum(|r| r.gt_selectors),
+        ),
+        events: set_metrics(
+            sum(|r| r.tp_events),
+            sum(|r| r.pred_events),
+            sum(|r| r.gt_events),
+        ),
+        errors: set_metrics(
+            sum(|r| r.tp_errors),
+            sum(|r| r.pred_errors),
+            sum(|r| r.gt_errors),
+        ),
         mutability: MutabilityMetrics {
-            exact: mut_exact,
-            checked: mut_checked,
+            exact,
+            checked,
             accuracy,
         },
     }
@@ -551,6 +586,35 @@ mod tests {
         let scores = aggregate_scores(&[result]);
         assert_eq!(scores.events.precision, 0.5);
         assert_eq!(scores.events.recall, 1.0);
+    }
+
+    #[test]
+    fn custom_errors_are_scored_without_builtins() {
+        let error = |name: &str, inputs: Vec<AbiParam>| AbiItem {
+            item_type: "error".to_string(),
+            name: name.to_string(),
+            inputs,
+            ..AbiItem::default()
+        };
+        let abi = [
+            error("Paused", vec![]),
+            error("NotOwner", vec![param("address")]),
+        ];
+        let mut analysis = analysis_with(vec![], vec![]);
+        analysis.symbolic.revert_selectors =
+            ["0x9E87FAC8", "0x08c379a0", "0x4e487b71", "0xdeadbeef"]
+                .map(String::from)
+                .to_vec();
+
+        let result = evaluate_contract(&abi, &analysis, "Errors", "0.8.28");
+        assert_eq!(result.missed_errors, ["0x245aecd3 (NotOwner(address))"]);
+        assert_eq!(result.extra_errors, ["0xdeadbeef"]);
+        let errors = aggregate_scores(&[result]).errors;
+        assert_eq!((errors.tp, errors.pred, errors.gt), (1, 2, 2));
+        assert_eq!(
+            (errors.precision, errors.recall, errors.f1),
+            (0.5, 0.5, 0.5)
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use evm_eval::gate::{Baseline, BaselineMetrics, run_gate};
+use evm_eval::gate::{Baseline, BaselineMetrics, record_baseline, run_gate};
 use evm_eval::{evaluate_corpus, load_corpus};
 use evm_re::proxy::ProxyKind;
 use serde_json::{Value, json};
@@ -82,7 +82,19 @@ fn golden_corpus_meets_coverage_requirements() {
             entry.id
         );
         assert_eq!(entry.license, "MIT", "{} license", entry.id);
-        assert_eq!(entry.provenance, "synthetic", "{} provenance", entry.id);
+        match entry.provenance.as_str() {
+            "synthetic" => {}
+            "compiled" => {
+                let source = dir.join(format!("sources/{}.sol", entry.name));
+                let text = fs::read_to_string(&source).expect("source of compiled fixture");
+                assert!(
+                    text.starts_with("// SPDX-License-Identifier: MIT\n"),
+                    "{} source license",
+                    entry.id
+                );
+            }
+            other => panic!("unexpected provenance {other} for {}", entry.id),
+        }
 
         let contract_path = dir.join(&entry.path);
         let file_bytes = fs::metadata(&contract_path).unwrap().len() as usize;
@@ -207,12 +219,12 @@ fn golden_corpus_passes_current_baseline() {
         "golden corpus regressed against baseline: {:?}",
         outcome.regressions
     );
-    assert_eq!(outcome.report.scores.contracts_evaluated, 24);
-    assert_eq!(outcome.baseline.contracts, 24);
+    assert_eq!(outcome.report.scores.contracts_evaluated, 28);
+    assert_eq!(outcome.baseline.contracts, 28);
     assert_eq!(
         BaselineMetrics::from_scores(&outcome.report.scores),
         outcome.baseline.baseline,
-        "baseline.json recorded scores must match current evm-eval output"
+        "baseline.json is out of date: run `cargo run --release -p evm-eval -- --record`"
     );
 
     let again = run_gate(&dir, &dir.join("baseline.json")).expect("rerun eval gate");
@@ -234,6 +246,9 @@ fn gate_fails_when_any_threshold_is_raised() {
         "event_precision",
         "event_recall",
         "event_f1",
+        "error_precision",
+        "error_recall",
+        "error_f1",
         "mutability_accuracy",
     ] {
         let mut raised = original.clone();
@@ -343,13 +358,61 @@ fn gate_fails_on_actual_missed_selector_event_and_mutability_regressions() {
 }
 
 #[test]
+fn recording_raises_a_stale_baseline_and_never_lowers_one() {
+    let dir = temp_dir("record");
+    let path = dir.join("baseline.json");
+    let golden = golden_dir();
+    let checked_in = fs::read_to_string(golden.join("baseline.json")).unwrap();
+    let write = |baseline: &Value| {
+        let text = serde_json::to_string_pretty(baseline).unwrap();
+        fs::write(&path, text).unwrap();
+    };
+
+    // An older engine with fewer fixtures: everything is raised to exactly the checked-in file.
+    let mut stale: Value = serde_json::from_str(&checked_in).unwrap();
+    stale["contracts"] = json!(27);
+    for part in ["baseline", "thresholds"] {
+        stale[part]["error_recall"] = json!(0.01);
+        stale[part]["event_f1"] = json!(0.5);
+    }
+    write(&stale);
+    assert_eq!(record_baseline(&golden, &path).unwrap(), []);
+    assert_eq!(fs::read_to_string(&path).unwrap(), checked_in);
+
+    // One threshold above its score blocks recording, even if another score has improved.
+    stale["thresholds"]["mutability_accuracy"] = json!(1.0);
+    write(&stale);
+    let before = fs::read_to_string(&path).unwrap();
+    let regressions = record_baseline(&golden, &path).unwrap();
+    assert_eq!(regressions.len(), 1);
+    assert_eq!(regressions[0].metric, "mutability_accuracy");
+    let output = Command::new(env!("CARGO_BIN_EXE_evm-eval"))
+        .arg("--record")
+        .arg("--corpus")
+        .arg(&golden)
+        .arg("--baseline")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("regression: mutability_accuracy"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+    // A missing file is an error, not a fresh start without thresholds.
+    fs::remove_file(&path).unwrap();
+    assert!(record_baseline(&golden, &path).is_err());
+    assert!(!path.exists());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn gate_rejects_baseline_contract_count_mismatch() {
     let dir = temp_dir("count");
     let baseline_path = dir.join("baseline.json");
     let mut baseline: Value =
         serde_json::from_str(&fs::read_to_string(golden_dir().join("baseline.json")).unwrap())
             .unwrap();
-    baseline["contracts"] = json!(23);
+    baseline["contracts"] = json!(27);
     fs::write(
         &baseline_path,
         serde_json::to_string_pretty(&baseline).unwrap(),
@@ -358,7 +421,7 @@ fn gate_rejects_baseline_contract_count_mismatch() {
     let err = run_gate(&golden_dir(), &baseline_path).unwrap_err();
     let message = format!("{err:#}");
     assert!(
-        message.contains("baseline expects 23 contracts but corpus evaluated 24"),
+        message.contains("baseline expects 27 contracts but corpus evaluated 28"),
         "{message}"
     );
     let _ = fs::remove_dir_all(dir);
@@ -387,9 +450,12 @@ fn binary_exit_codes_and_markdown_summary() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("selector_f1=1.0000"));
-    assert!(stdout.contains("event_f1=0.9655"));
-    assert!(stdout.contains("mutability_accuracy=0.9855"));
+    for (metric, value) in Baseline::load(&baseline).unwrap().baseline.entries() {
+        assert!(
+            stdout.contains(&format!("{metric}={value:.4}")),
+            "{metric}={value:.4} is missing in {stdout}"
+        );
+    }
     assert!(stdout.contains("eval-gate: PASS"));
     let markdown = fs::read_to_string(&summary).unwrap();
     assert!(markdown.contains("### Offline golden eval gate"));

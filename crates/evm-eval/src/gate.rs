@@ -17,6 +17,9 @@ pub struct BaselineMetrics {
     pub event_precision: f64,
     pub event_recall: f64,
     pub event_f1: f64,
+    pub error_precision: f64,
+    pub error_recall: f64,
+    pub error_f1: f64,
     pub mutability_accuracy: f64,
 }
 
@@ -29,12 +32,15 @@ impl BaselineMetrics {
             event_precision: scores.events.precision,
             event_recall: scores.events.recall,
             event_f1: scores.events.f1,
+            error_precision: scores.errors.precision,
+            error_recall: scores.errors.recall,
+            error_f1: scores.errors.f1,
             mutability_accuracy: scores.mutability.accuracy,
         }
     }
 
     /// Stable `(name, value)` view in the same order as JSON fields.
-    pub fn entries(&self) -> [(&'static str, f64); 7] {
+    pub fn entries(&self) -> [(&'static str, f64); 10] {
         [
             ("selector_precision", self.selector_precision),
             ("selector_recall", self.selector_recall),
@@ -42,6 +48,9 @@ impl BaselineMetrics {
             ("event_precision", self.event_precision),
             ("event_recall", self.event_recall),
             ("event_f1", self.event_f1),
+            ("error_precision", self.error_precision),
+            ("error_recall", self.error_recall),
+            ("error_f1", self.error_f1),
             ("mutability_accuracy", self.mutability_accuracy),
         ]
     }
@@ -139,6 +148,21 @@ pub struct GateOutcome {
     pub passed: bool,
 }
 
+/// Raise the recorded scores and thresholds in `baseline_path` to the current scores.
+///
+/// Returns the regressions and leaves the file alone if any score is below its threshold, so
+/// recording can never lower one. The contract count may change, because new fixtures need it.
+pub fn record_baseline(corpus_dir: &Path, baseline_path: &Path) -> Result<Vec<Regression>> {
+    let scores = evaluate_corpus(&load_corpus(corpus_dir)?).scores;
+    let regressions = check_regressions(&scores, &Baseline::load(baseline_path)?);
+    if regressions.is_empty() {
+        let text = serde_json::to_string_pretty(&Baseline::from_scores(&scores))?;
+        fs::write(baseline_path, text + "\n")
+            .with_context(|| format!("write baseline {}", baseline_path.display()))?;
+    }
+    Ok(regressions)
+}
+
 /// Load the golden corpus and baseline, evaluate every contract, and enforce thresholds.
 pub fn run_gate(corpus_dir: &Path, baseline_path: &Path) -> Result<GateOutcome> {
     let corpus = load_corpus(corpus_dir)?;
@@ -223,6 +247,14 @@ mod tests {
                 recall: 0.9,
                 f1: 0.9,
             },
+            errors: SetMetrics {
+                tp: 45,
+                pred: 50,
+                gt: 50,
+                precision: 0.9,
+                recall: 0.9,
+                f1: 0.9,
+            },
             mutability: MutabilityMetrics {
                 exact: 80,
                 checked: 90,
@@ -251,6 +283,9 @@ mod tests {
             "event_precision",
             "event_recall",
             "event_f1",
+            "error_precision",
+            "error_recall",
+            "error_f1",
             "mutability_accuracy",
         ] {
             let mut raised = baseline_json.clone();
