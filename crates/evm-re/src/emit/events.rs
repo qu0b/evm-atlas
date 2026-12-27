@@ -1,3 +1,4 @@
+use super::structs::StructRegistry;
 use super::{ParsedSig, SigKind, parse_signature, sanitize_line_comment};
 use crate::ContractAnalysis;
 use crate::selector::EventTopic;
@@ -21,15 +22,54 @@ fn topic_fragment(topic0: &str) -> String {
     }
 }
 
-pub(crate) fn write_events(
-    out: &mut String,
-    analysis: &ContractAnalysis,
-    ev_names: &BTreeMap<String, Vec<String>>,
-) {
-    if analysis.dispatch.events.is_empty() {
-        return;
-    }
+pub(crate) enum EventDecl {
+    /// A resolved event and which of its parameters are declared `indexed`.
+    Declared(ParsedSig, IndexedParams),
+    /// A resolved event whose declaration would clash with an earlier one.
+    Clash(ParsedSig),
+    /// A resolved event that cannot produce a LOG with this many topics.
+    ArityMismatch(ParsedSig),
+    Unresolved,
+}
 
+/// Most `indexed` parameters solc allows in one event.
+const MAX_INDEXED: usize = 3;
+
+pub(crate) struct IndexedParams {
+    flags: Vec<bool>,
+    /// The LOG fixes how many parameters are indexed. This is set when it does not fix which ones.
+    assumed: bool,
+}
+
+impl IndexedParams {
+    /// A LOG carries topic0 plus one topic per indexed parameter. `None` if `sig` cannot match.
+    fn infer(sig: &ParsedSig, log_arity: u8) -> Option<Self> {
+        let count = usize::from(log_arity).saturating_sub(1);
+        let total = sig.params.len();
+        if count > total.min(MAX_INDEXED) {
+            return None;
+        }
+        if sig.indexed.iter().filter(|&&flag| flag).count() == count {
+            return Some(Self {
+                flags: sig.indexed.clone(),
+                assumed: false,
+            });
+        }
+        // By convention the indexed parameters come first.
+        Some(Self {
+            flags: (0..total).map(|idx| idx < count).collect(),
+            assumed: count < total,
+        })
+    }
+}
+
+/// Pick a declaration for each recovered topic0. Names in `taken` (functions and the contract)
+/// cannot be events as well; the names of declared events are added to it.
+pub(crate) fn plan<'a>(
+    analysis: &'a ContractAnalysis,
+    ev_names: &BTreeMap<String, Vec<String>>,
+    taken: &mut BTreeSet<String>,
+) -> Vec<(&'a EventTopic, EventDecl)> {
     let mut rows: Vec<(&EventTopic, Vec<ParsedSig>)> = analysis
         .dispatch
         .events
@@ -63,35 +103,89 @@ pub(crate) fn write_events(
             .then_with(|| a.pc.cmp(&b.pc))
     });
 
-    let _ = writeln!(out, "    // --- Recovered Events ---");
     let mut emitted: BTreeSet<String> = BTreeSet::new();
-    for (ev, candidates) in rows {
+    let mut event_names: BTreeSet<String> = BTreeSet::new();
+    let planned = rows
+        .into_iter()
+        .map(|(ev, candidates)| {
+            let mut fitting = candidates
+                .iter()
+                .filter_map(|sig| Some((sig, IndexedParams::infer(sig, ev.log_arity)?)))
+                .peekable();
+            let any_fits = fitting.peek().is_some();
+            let chosen = fitting
+                .find(|(sig, _)| !emitted.contains(&sig.canonical) && !taken.contains(&sig.name));
+            let decl = if let Some((sig, indexed)) = chosen {
+                emitted.insert(sig.canonical.clone());
+                event_names.insert(sig.name.clone());
+                EventDecl::Declared(sig.clone(), indexed)
+            } else if let Some(sig) = candidates.into_iter().next() {
+                if any_fits {
+                    EventDecl::Clash(sig)
+                } else {
+                    EventDecl::ArityMismatch(sig)
+                }
+            } else {
+                EventDecl::Unresolved
+            };
+            (ev, decl)
+        })
+        .collect();
+    taken.append(&mut event_names);
+    planned
+}
+
+pub(crate) fn write_events(
+    out: &mut String,
+    rows: &[(&EventTopic, EventDecl)],
+    structs: &mut StructRegistry,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "    // --- Recovered Events ---");
+    for (ev, decl) in rows {
         let safe_topic = sanitize_line_comment(&ev.topic0);
-        if let Some(sig) = candidates
-            .iter()
-            .find(|sig| !emitted.contains(&sig.canonical))
-        {
-            emitted.insert(sig.canonical.clone());
-            let _ = writeln!(
-                out,
-                "    event {}; // topic0={safe_topic} log_arity={}",
-                sig.declaration, ev.log_arity
-            );
-        } else if let Some(sig) = candidates.first() {
-            let _ = writeln!(
+        let _ = match decl {
+            EventDecl::Declared(sig, indexed) => {
+                let params: Vec<String> = sig
+                    .params
+                    .iter()
+                    .zip(&indexed.flags)
+                    .map(|(ty, &flag)| structs.render(ty) + if flag { " indexed" } else { "" })
+                    .collect();
+                let note = if indexed.assumed {
+                    " (indexed positions assumed)"
+                } else {
+                    ""
+                };
+                writeln!(
+                    out,
+                    "    event {}({}); // topic0={safe_topic} log_arity={}{note}",
+                    sig.name,
+                    params.join(","),
+                    ev.log_arity
+                )
+            }
+            EventDecl::Clash(sig) => writeln!(
                 out,
                 "    // duplicate event declaration {} (topic0={safe_topic} log_arity={})",
                 sanitize_line_comment(&sig.canonical),
                 ev.log_arity
-            );
-        } else {
-            let _ = writeln!(
+            ),
+            EventDecl::ArityMismatch(sig) => writeln!(
+                out,
+                "    // event {} cannot have {} topics (topic0={safe_topic})",
+                sanitize_line_comment(&sig.canonical),
+                ev.log_arity
+            ),
+            EventDecl::Unresolved => writeln!(
                 out,
                 "    // event UnknownEvent_{} (LOG{}, topic0={safe_topic})",
                 topic_fragment(&ev.topic0),
                 ev.log_arity
-            );
-        }
+            ),
+        };
     }
     let _ = writeln!(out);
 }
