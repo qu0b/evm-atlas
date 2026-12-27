@@ -6,17 +6,35 @@ import argparse
 import asyncio
 import json
 import subprocess
+import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .eval_loop import evaluate_store
+from .compile_rate import measure_compile_rate
+from .eval_loop import evaluate_store, fresh_catalog
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
 from .rpc import ArchiveRpcClient
+from .sampling import (
+    DEFAULT_QUOTAS,
+    DEFAULT_RANGES,
+    SourcifyExport,
+    check_split,
+    sample_catalog,
+)
 from .sourcify import bootstrap_from_sourcify, find_rust_cli
+from .split import SPLITS, BlindCatalogError
 
 MAX_BLOCK_RANGE = 100_000
+GOLDEN_DIR = Path(__file__).resolve().parents[2] / "corpus" / "golden"
+
+
+def parse_quota(raw: str) -> tuple[str, int]:
+    stratum, sep, count = raw.rpartition("=")
+    if not sep or not stratum or not count.isdigit():
+        raise argparse.ArgumentTypeError(f"expected 'STRATUM=COUNT', got {raw!r}")
+    return stratum, int(count)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,6 +77,60 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_eval.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
     p_eval.add_argument("--json", action="store_true")
+
+    p_sample = sub.add_parser(
+        "sample-catalog",
+        help="Randomly sample verified mainnet contracts into a dev or blind holdout catalog",
+    )
+    p_sample.add_argument("--db", type=Path, required=True)
+    p_sample.add_argument("--split", choices=SPLITS, required=True)
+    p_sample.add_argument(
+        "--exclude-db",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="The other split's catalog(s); their contracts and clones are never sampled",
+    )
+    p_sample.add_argument("--golden", type=Path, default=GOLDEN_DIR)
+    p_sample.add_argument(
+        "--quota",
+        type=parse_quota,
+        action="append",
+        metavar="STRATUM=COUNT",
+        help="Total contracts wanted per stratum, e.g. 'solidity 0.8 via-ir=35' (repeatable)",
+    )
+    p_sample.add_argument(
+        "--ranges",
+        type=int,
+        default=DEFAULT_RANGES,
+        help="Random 1M-row ranges of the Sourcify export to draw from",
+    )
+    p_sample.add_argument("--rpc", default=None)
+
+    p_check = sub.add_parser(
+        "check-split", help="Exit 1 if a catalog shares contracts or clones with other catalogs"
+    )
+    p_check.add_argument("--db", type=Path, required=True)
+    p_check.add_argument("--against", type=Path, nargs="+", required=True)
+    p_check.add_argument("--golden", type=Path, default=GOLDEN_DIR)
+    p_check.add_argument("--rpc", default=None)
+    p_check.add_argument(
+        "--no-rpc", action="store_true", help="Skip opcode skeletons, which need bytecode"
+    )
+
+    p_compile = sub.add_parser(
+        "compile-rate", help="Measure how often emitted Solidity compiles with solc"
+    )
+    p_compile.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
+    p_compile.add_argument("--solc", default="solc")
+    p_compile.add_argument("--no-sigs", action="store_true")
+
+    for p_measure in (p_eval, p_compile):
+        p_measure.add_argument(
+            "--fresh",
+            action="store_true",
+            help="Re-analyze a private copy with this checkout's evm-atlas binary first",
+        )
 
     p_llm_status = sub.add_parser(
         "llm-status",
@@ -119,7 +191,17 @@ def format_eval_summary(report: dict[str, Any]) -> str:
         f"(tp={e['tp']} pred={e['pred']} gt={e['gt']})"
     )
     lines.append(f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})")
-    for c in report["per_contract"]:
+    if report.get("blind"):
+        lines.append("  Blind holdout: aggregates only")
+    for stratum, b in report.get("by_stratum", {}).items():
+        s, e, m = b["selectors"], b["events"], b["mutability"]
+        lines.append(
+            f"  {stratum:<20} n={b['contracts']:<4}"
+            f" selectors P={s['precision']:.4f} R={s['recall']:.4f} F1={s['f1']:.4f} |"
+            f" events P={e['precision']:.4f} R={e['recall']:.4f} F1={e['f1']:.4f} |"
+            f" mutability={m['accuracy']:.4f}"
+        )
+    for c in report.get("per_contract", []):
         if c["missed_selectors"] or c["extra_selectors"]:
             lines.append("")
             lines.append(
@@ -138,6 +220,14 @@ def format_eval_summary(report: dict[str, Any]) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        return _run(argv)
+    except BlindCatalogError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run(argv: Sequence[str] | None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -157,6 +247,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.max_cases < 1:
             parser.error("--max-cases must be >= 1")
 
+    if getattr(args, "fresh", False):
+        with fresh_catalog(args.db, find_rust_cli()) as copy:
+            args.db = copy
+            return _dispatch(args)
+    return _dispatch(args)
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "rpc-check":
         with ArchiveRpcClient(url=args.rpc) as rpc:
             chain_id = rpc.chain_id()
@@ -250,6 +348,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(report, indent=2))
             return 0
         print(format_eval_summary(report))
+        return 0
+
+    if args.cmd == "sample-catalog":
+        with ArchiveRpcClient(url=args.rpc) as rpc:
+            result = sample_catalog(
+                args.db,
+                args.split,
+                dict(args.quota) if args.quota else DEFAULT_QUOTAS,
+                args.exclude_db,
+                args.golden,
+                source=SourcifyExport(ranges=args.ranges),
+                rpc=rpc,
+                progress=lambda line: print(line, file=sys.stderr, flush=True),
+            )
+        print(json.dumps(result, indent=2))
+        return 0 if result["complete"] else 1
+
+    if args.cmd == "check-split":
+        if args.no_rpc:
+            result = check_split(args.db, args.against, args.golden, None)
+        else:
+            with ArchiveRpcClient(url=args.rpc) as rpc:
+                result = check_split(args.db, args.against, args.golden, rpc)
+        print(json.dumps(result, indent=2))
+        return 0 if result["disjoint"] else 1
+
+    if args.cmd == "compile-rate":
+        report = measure_compile_rate(args.db, find_rust_cli(), args.solc, no_sigs=args.no_sigs)
+        print(json.dumps(report, indent=2))
         return 0
 
     if args.cmd == "llm-status":

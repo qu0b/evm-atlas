@@ -1,0 +1,58 @@
+# Evaluation corpora and the dev / holdout split
+
+| Set | Where | Who may look at individual contracts |
+|---|---|---|
+| Golden | `corpus/golden/` (in git, CI gate) | everyone |
+| Dev | off-git catalog | everyone: diagnose failures here |
+| Blind holdout | off-git catalog marked `holdout` | nobody: aggregate scores only |
+
+An engine change generalizes when dev **and** holdout improve. If golden or dev improves while the
+holdout stays flat or loses precision, treat the change as overfit.
+
+## Scoring
+
+Run from `py/`:
+
+```bash
+uv run evm-atlas-py eval --fresh --db "$CATALOG"            # P/R/F1, mutability, per stratum
+uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28
+```
+
+- `--fresh` re-analyzes a private copy with this checkout's `evm-atlas` binary. Without it,
+  both commands use whatever analyses are stored, which in a shared catalog may come from another
+  build.
+- Pass `compile-rate` an explicit solc. A `solc-select` shim can resolve to another version inside
+  a virtualenv; a compiler that rejects the emitted pragma is an error, not a 0% rate.
+- Strata are compiler family, minor version, and pipeline (`solidity 0.8` vs `solidity 0.8 via-ir`).
+
+On a holdout both commands omit per-contract output and pool strata smaller than five contracts,
+and `llm-lift` / `llm-diagnose` refuse to run. This prevents accidental leaks. It is not access
+control: `evm-atlas disasm` or `sqlite3` can still open the file, so don't.
+
+## Building a catalog
+
+```bash
+uv run --with duckdb evm-atlas-py sample-catalog --split holdout --db "$HOLDOUT" --exclude-db "$DEV"
+uv run --with duckdb evm-atlas-py sample-catalog --split dev --db "$DEV" --exclude-db "$HOLDOUT"
+uv run evm-atlas-py check-split --db "$HOLDOUT" --against "$DEV"     # exits 1 on any overlap
+```
+
+Contracts come from [Sourcify's Parquet export](https://docs.sourcify.dev/docs/repository/download-dataset/),
+read in place with DuckDB, and their bytecode from the archive RPC. Do not loop over the Sourcify
+API to collect contracts: it is for single lookups, and Sourcify asks bulk users to use the export.
+
+Each run draws random 1M-row ranges of the export (`--ranges`), then takes candidates in random
+order until each stratum's quota is full. Rerunning tops up. Raising a `--quota` adds fresh
+contracts, which is how the holdout is rotated. Totals therefore weight strata by quota, not by
+mainnet frequency; compare strata, or the same catalog across engine versions.
+
+Distinct codehashes do not make two sets independent, because clones differ only in immutables or
+metadata. A candidate is rejected if it matches the other split, the golden corpus, or an already
+sampled contract on any of:
+
+1. codehash;
+2. opcode skeleton (opcodes without PUSH immediates or the metadata trailer);
+3. contract name plus ABI, which catches the same source rebuilt with other compiler settings.
+
+Known limits: the population is Sourcify-verified contracts, not all deployments; a fork that
+renames the contract and changes its opcodes is not recognized as a clone.
