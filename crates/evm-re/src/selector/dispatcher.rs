@@ -256,12 +256,17 @@ impl Predicate {
     /// `hash(selector) == constant`. What is added to both sides, or taken from both, is left out: then a test of
     /// the selector itself looks the same however it is written.
     fn equals(mut hash: SelectorHash, mut constant: Word, from_code: bool) -> Self {
-        while let Some((last, before)) = hash.split_last()
+        let mut steps = &hash[..];
+        while let Some((last, before)) = steps.split_last()
             && matches!(last.op, 0x01 | 0x03 | 0x18)
             && let Some(other) = invert(&[*last], constant)
         {
             constant = other;
-            hash = before.iter().copied().collect();
+            steps = before;
+        }
+        // Copying the steps and taking their digest is most of the work here, so it is done once.
+        if steps.len() < hash.len() {
+            hash = steps.iter().copied().collect();
         }
         Self::Selector {
             hash,
