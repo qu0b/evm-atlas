@@ -216,8 +216,8 @@ impl fmt::Display for Reverted {
     }
 }
 
-/// The code is 3 only if there is data, and else one that nodes also use for their own errors. The word
-/// is in the message or, with Nethermind, in the data.
+/// The code is 3, but with some nodes only if the contract returned data, and else one that they also use
+/// for their own errors. The word is in the message or, with Nethermind, in the data.
 fn is_revert(error: &Value) -> bool {
     error["code"] == 3 || error.to_string().to_ascii_lowercase().contains("revert")
 }
@@ -447,6 +447,31 @@ mod tests {
             .unwrap()
             .port();
         assert!(failure(&format!("http://127.0.0.1:{port}")).temporary);
+    }
+
+    #[test]
+    fn a_revert_is_told_from_a_problem_of_the_node() {
+        let error = |code: i64, message: &str, data: &str| {
+            is_revert(&json!({"code": code, "message": message, "data": data}))
+        };
+        for (code, message, data) in [
+            (3, "execution reverted", "0x"),
+            (3, "failed", "0x08c379a0"),
+            (-32000, "execution reverted", ""),
+            (-32000, "Execution reverted: no such function", ""),
+            (-32015, "VM execution error.", "Reverted 0x"),
+        ] {
+            assert!(error(code, message, data), "{message}");
+        }
+        for (code, message) in [
+            (-32014, "block not found: 68719476735"),
+            (-32000, "header not found"),
+            (-32000, "missing trie node"),
+            (-32005, "limit exceeded"),
+            (-32601, "the method eth_call does not exist"),
+        ] {
+            assert!(!error(code, message, ""), "{message}");
+        }
     }
 
     #[test]
