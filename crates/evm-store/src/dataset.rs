@@ -14,7 +14,7 @@ use crate::segment::{
     promote_segment, read_segment, remove_abandoned, verify_segment, write_segment,
 };
 use crate::verify::{
-    Compilers, VerificationTier, sha256_hex, shorten, verify_submission_with_compiler,
+    Compilers, HostFault, VerificationTier, sha256_hex, shorten, verify_submission_with_compiler,
 };
 use crate::{AtlasStore, normalize_address, normalize_hex_lower};
 use anyhow::{Context, Result, bail};
@@ -89,10 +89,14 @@ pub struct PromotionSummary {
     /// the compiler that they need. They may be good, so they must stay staged.
     #[serde(default)]
     pub bundles_not_checked: u64,
+    /// Bundles, segments, and directories that must stay staged, and why.
     #[serde(default)]
     pub not_checked_details: Vec<RejectedBundle>,
     pub segments_promoted: u64,
     pub segments_rejected: u64,
+    /// Segments that could not be read, which says nothing about them either.
+    #[serde(default)]
+    pub segments_not_checked: u64,
     /// Staged files that are neither a segment nor a bundle, by their directory and name. They are in
     /// `rejected_details` as well.
     #[serde(default)]
@@ -337,7 +341,7 @@ pub fn verify_segment_file(path: &Path, kind: SegmentKind) -> Result<SegmentMani
 ///
 /// A staged file can be in `staging/<kind>/` or `staging/<contributor>/<kind>/`.
 /// Contributors control everything below `staging/`. A link or a special file there is rejected
-/// without opening it.
+/// without opening it. A file or directory that cannot be read is neither accepted nor rejected.
 ///
 /// Step 2 can take hours. It saves its results every few minutes, and the next run does not repeat
 /// what was saved. Promotions into the same `segments/` may overlap; only step 3 waits for others.
@@ -388,13 +392,15 @@ fn promote_staging_saving_every(
 
     let mut segments_promoted = 0u64;
     let mut segments_rejected = 0u64;
+    let mut segments_not_checked = 0u64;
 
     let staged = staging::collect(&opts.staging_dir)?;
-    let mut rejected_details: Vec<_> = staged
-        .unrecognized
-        .iter()
-        .map(|(path, reason)| rejected(path, reason))
-        .collect();
+    let details = |files: &[(PathBuf, String)]| -> Vec<RejectedBundle> {
+        let details = files.iter().map(|(path, reason)| rejected(path, reason));
+        details.collect()
+    };
+    let mut rejected_details = details(&staged.unrecognized);
+    let mut not_checked_details = details(&staged.not_checked);
 
     // 1. Promote verified staged indexed and sourcify-refs segments.
     //    Invalid staged segments are rejected individually so one bad upload cannot DoS promotion.
@@ -416,6 +422,10 @@ fn promote_staging_saving_every(
         };
         match promoted {
             Ok(_) => segments_promoted += 1,
+            Err(err) if err.is::<HostFault>() => {
+                segments_not_checked += 1;
+                not_checked_details.push(rejected(file, format!("{err:#}")));
+            }
             Err(err) => {
                 segments_rejected += 1;
                 rejected_details.push(rejected(file, format!("invalid staged segment: {err:#}")));
@@ -440,6 +450,8 @@ fn promote_staging_saving_every(
     segments_promoted += bundles.segments;
     let bundles_rejected = bundles.rejected.len() as u64;
     rejected_details.extend(bundles.rejected);
+    let bundles_not_checked = bundles.not_checked.len() as u64;
+    not_checked_details.extend(bundles.not_checked);
 
     // 3. Roll up entire segments/ tree into index/manifest.json + index/progress.json. Another
     //    promotion may have added segments, and must not replace this index with an older one.
@@ -470,10 +482,11 @@ fn promote_staging_saving_every(
         bundles_rejected,
         bundles_skipped_duplicate: bundles.skipped_duplicate,
         rejected_details,
-        bundles_not_checked: bundles.not_checked.len() as u64,
-        not_checked_details: bundles.not_checked,
+        bundles_not_checked,
+        not_checked_details,
         segments_promoted,
         segments_rejected,
+        segments_not_checked,
         files_unrecognized: staged.unrecognized.len() as u64,
         contracts_without_bundle: bundles.without_bundle,
         manifest_path: manifest_path.to_string_lossy().into_owned(),

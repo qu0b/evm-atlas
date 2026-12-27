@@ -2,8 +2,8 @@ use crate::util::{print, printable};
 use anyhow::{Result, bail};
 use evm_store::AtlasStore;
 use evm_store::dataset::{
-    ExportIndexedOptions, PromoteOptions, export_indexed_segment, export_sourcify_refs_segment,
-    promote_staging, verify_segment_file,
+    ExportIndexedOptions, PromoteOptions, RejectedBundle, export_indexed_segment,
+    export_sourcify_refs_segment, promote_staging, verify_segment_file,
 };
 use evm_store::progress::{SegmentKind, render_progress_summary};
 use evm_store::verify::Compilers;
@@ -89,6 +89,7 @@ pub struct VerifySegmentArgs {
 pub struct PromoteArgs {
     /// Staging directory containing untrusted submissions/segments: segments below indexed/ or
     /// sourcify-refs/, bundles below bundles/, each at the top or in a directory per contributor.
+    /// What cannot be read is neither accepted nor rejected, and the exit code is 1.
     #[arg(long)]
     pub staging: PathBuf,
     /// Immutable promoted segments directory. Accepted bundles are kept with their sources in its
@@ -214,12 +215,14 @@ pub fn run(args: Args) -> Result<()> {
                 ),
             };
             // Contributors choose the names of their files, so they must not start a line of their own.
+            let in_one_line = |file: &RejectedBundle| {
+                printable(&format!("{}: {}", file.path, file.reason)).replace('\n', " ")
+            };
             let rejected = summary.rejected_details.first().map(|first| {
-                let first = printable(&format!("{}: {}", first.path, first.reason));
                 format!(
                     "  not accepted: {}, all are listed with --json, the first is {}\n",
                     summary.rejected_details.len(),
-                    first.replace('\n', " ")
+                    in_one_line(first)
                 )
             });
             let rejected = rejected.unwrap_or_default();
@@ -227,7 +230,7 @@ pub fn run(args: Args) -> Result<()> {
                 format!("{}\n", serde_json::to_string_pretty(&summary)?)
             } else {
                 format!(
-                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={} not_checked={}\n  segments: promoted={} rejected={}\n  files not recognized: {}\n{rejected}{without_bundle}  manifest: {}\n  progress: {}\n\n{}",
+                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={} not_checked={}\n  segments: promoted={} rejected={} not_checked={}\n  files not recognized: {}\n{rejected}{without_bundle}  manifest: {}\n  progress: {}\n\n{}",
                     summary.staged_bundles_checked,
                     summary.bundles_accepted,
                     summary.bundles_skipped_duplicate,
@@ -235,6 +238,7 @@ pub fn run(args: Args) -> Result<()> {
                     summary.bundles_not_checked,
                     summary.segments_promoted,
                     summary.segments_rejected,
+                    summary.segments_not_checked,
                     summary.files_unrecognized,
                     summary.manifest_path,
                     summary.progress_path,
@@ -246,11 +250,9 @@ pub fn run(args: Args) -> Result<()> {
             // not take these for rejected.
             if let Some(first) = summary.not_checked_details.first() {
                 bail!(
-                    "{} of {} bundles were neither accepted nor rejected; run this again when the cause is gone. The first is {}: {}",
-                    summary.bundles_not_checked,
-                    summary.staged_bundles_checked,
-                    first.path,
-                    first.reason
+                    "{} staged files or directories were neither accepted nor rejected; run this again when the cause is gone. The first is {}",
+                    summary.not_checked_details.len(),
+                    in_one_line(first)
                 );
             }
             Ok(())
