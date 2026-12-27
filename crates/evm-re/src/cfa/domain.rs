@@ -1,7 +1,7 @@
 use super::hash::Seeded;
 use super::hash_end::HashEnd;
-use super::values::{ValueId, Values};
-use super::word::{Word, fold_binary, keccak};
+use super::values::{HASHED_WORDS, ValueId, Values};
+use super::word::{Word, fold_binary};
 use crate::cfg::CfgEdge;
 use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
@@ -23,8 +23,6 @@ pub(super) const MAX_MEM_RETS: usize = 4;
 /// this, and every selector may explore thousands of states on hostile bytecode.
 const MAX_CONST_MEM_ENTRIES: usize = 128;
 const MAX_CONST_MEM_OFFSET: u16 = 0x4000;
-/// Bytes of the longest string whose hash is computed.
-const MAX_CONST_STRING: u64 = 0x80;
 /// Known stack items per state.
 pub(super) const MAX_STACK: usize = 128;
 
@@ -817,35 +815,35 @@ impl AbsState {
     pub(super) fn hash_of_constants(
         &self,
         hashed: &HashedRange<'_>,
-        values: &Values,
-    ) -> Option<AbsVal> {
+        values: &mut Values,
+    ) -> ValueId {
         // Nobody names a variable by the hash of nothing.
-        let len = hashed.len.as_u64();
-        let len = len.filter(|len| (1..=MAX_CONST_STRING).contains(len))?;
-        let word_at = |by: u64| {
-            let offset = hashed.offset.as_u64()?.checked_add(by)?;
+        let len = hashed
+            .len
+            .as_u64()
+            .and_then(|len| usize::try_from(len).ok());
+        let Some(len) = len.filter(|len| (1..=0x20 * HASHED_WORDS).contains(len)) else {
+            return ValueId::TOP;
+        };
+        let word_at = |by: usize| {
+            let offset = hashed.offset.as_u64()?.checked_add(by as u64)?;
             self.const_mem.get(offset)
         };
         // At an unknown offset, a range starts with the last word if it is as long as what follows its
         // start.
         let last_word = || {
-            let end = HashEnd::Behind(len.cast_signed());
+            let end = HashEnd::Behind(len as i64);
             let word = self.last_store.filter(|_| len <= 0x20);
             word.filter(|_| hashed.end == Some(end))
         };
-        let mut bytes = [0; MAX_CONST_STRING as usize];
-        let mut is_deploy_const = false;
-        for (chunk, by) in bytes.chunks_mut(0x20).zip((0..len).step_by(0x20)) {
-            let value = values.number(word_at(by).or_else(last_word)?);
-            is_deploy_const |= matches!(value, AbsVal::DeployConst(_));
-            chunk.copy_from_slice(&value.as_word32()?);
+        let mut words = [ValueId::ZERO; HASHED_WORDS];
+        for (word, by) in words.iter_mut().zip((0..len).step_by(0x20)) {
+            match word_at(by).or_else(last_word) {
+                Some(known) if !known.is_unknown() => *word = known,
+                _ => return ValueId::TOP,
+            }
         }
-        let hash = keccak(&[bytes.get(..usize::try_from(len).ok()?)?]);
-        Some(if is_deploy_const {
-            AbsVal::DeployConst(hash)
-        } else {
-            AbsVal::Const(hash)
-        })
+        values.hash(words, len)
     }
 
     /// A hash as a storage address. An inner region wins over a constant because

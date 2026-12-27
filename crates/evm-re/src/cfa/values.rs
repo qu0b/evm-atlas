@@ -6,7 +6,7 @@
 
 use super::domain::{AbsVal, Position, Region};
 use super::hash::Seeded;
-use super::word::Word;
+use super::word::{Word, keccak};
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -16,6 +16,13 @@ const MAX_VALUES: usize = 1 << 17;
 
 /// Results of joins that are kept. Two states often differ in the same way in many words.
 const RECENT_JOINS: usize = 256;
+
+/// Different hashes of constants one exploration computes. Each takes as long as dozens of instructions, and limits
+/// on instructions count it as one.
+const MAX_HASHES: usize = 1 << 10;
+
+/// Words of constants that are hashed at most.
+pub(super) const HASHED_WORDS: usize = 4;
 
 /// Marks a `ValueId` that is itself the constant.
 const INLINE: u32 = 1 << 31;
@@ -58,6 +65,8 @@ pub(super) struct Values {
     literals: BTreeSet<Word>,
     is_literal: Vec<bool>,
     recent_joins: Vec<Option<Join>>,
+    /// The hashes of the first bytes of some words, by these words and the number of bytes.
+    hashes: HashMap<([ValueId; HASHED_WORDS], usize), ValueId, Seeded>,
 }
 
 /// The operands of `Values::join`, and its result.
@@ -100,6 +109,7 @@ impl Values {
             literals,
             is_literal: vec![false; 4],
             recent_joins: vec![None; RECENT_JOINS],
+            hashes: HashMap::default(),
         }
     }
 
@@ -156,6 +166,35 @@ impl Values {
             }) if !hash.is_unknown() => self.get(hash),
             value => value,
         }
+    }
+
+    /// The hash of the first `len` bytes of `words`, if all of them are constants, and unknown after too many others.
+    /// A loop or a function that many others call hashes the same words again and again.
+    pub(super) fn hash(&mut self, words: [ValueId; HASHED_WORDS], len: usize) -> ValueId {
+        if let Some(&known) = self.hashes.get(&(words, len)) {
+            return known;
+        }
+        let mut bytes = [0; 0x20 * HASHED_WORDS];
+        let mut is_deploy_const = false;
+        for (chunk, word) in bytes.chunks_mut(0x20).zip(words) {
+            let value = self.number(word);
+            let Some(word) = value.as_word32() else {
+                return ValueId::TOP;
+            };
+            is_deploy_const |= matches!(value, AbsVal::DeployConst(_));
+            chunk.copy_from_slice(&word);
+        }
+        if self.hashes.len() >= MAX_HASHES {
+            return ValueId::TOP;
+        }
+        let hash = keccak(&[&bytes[..len]]);
+        let hash = self.id(if is_deploy_const {
+            AbsVal::DeployConst(hash)
+        } else {
+            AbsVal::Const(hash)
+        });
+        self.hashes.insert((words, len), hash);
+        hash
     }
 
     pub(super) fn word(&self, id: ValueId) -> Option<Word> {
@@ -249,6 +288,47 @@ mod tests {
         }
         // Up to four bytes, but not 0x80 and 0xff in front of three others.
         assert_eq!(short, 1 + 4 * bytes.len() - 2);
+    }
+
+    #[test]
+    fn hashes_are_computed_once_and_not_without_end() {
+        let mut values = Values::new(return_pcs(&BTreeSet::new()), BTreeSet::new());
+        let one_word = |id| [id, ValueId::ZERO, ValueId::ZERO, ValueId::ZERO];
+        let numbers: Vec<_> = (0..=MAX_HASHES as u64)
+            .map(|n| values.id(AbsVal::from_u64(n)))
+            .collect();
+        let hashes: Vec<_> = numbers
+            .iter()
+            .map(|&n| values.hash(one_word(n), 0x20))
+            .collect();
+        let (last, known) = hashes.split_last().expect("some hashes");
+        for (n, &hash) in known.iter().enumerate() {
+            let word = AbsVal::from_u64(n as u64).as_word32().unwrap();
+            assert_eq!(values.word(hash), Some(keccak(&[&word])));
+        }
+        assert!(last.is_unknown(), "one too many");
+        // Those that are known stay known.
+        assert_eq!(values.hash(one_word(numbers[7]), 0x20), known[7]);
+
+        let mut values = Values::new(return_pcs(&BTreeSet::new()), BTreeSet::new());
+        let text = values.id(AbsVal::Const(word(0x41)));
+        for len in [1, 5, 0x20, 0x21, 0x80] {
+            let hash = values.hash([text; HASHED_WORDS], len);
+            assert_eq!(
+                values.get(hash),
+                AbsVal::Const(keccak(&[&[0x41; 0x80][..len]]))
+            );
+        }
+        // An immutable makes the hash one that only this deployment has.
+        let immutable = values.id(AbsVal::DeployConst(word(0x41)));
+        let hash = values.hash([text, immutable, text, text], 0x40);
+        assert_eq!(
+            values.get(hash),
+            AbsVal::DeployConst(keccak(&[&[0x41; 0x40]]))
+        );
+        for unknown in [ValueId::TOP, ValueId::VARYING, ValueId::CALL_VALUE] {
+            assert!(values.hash(one_word(unknown), 0x20).is_unknown());
+        }
     }
 
     #[test]

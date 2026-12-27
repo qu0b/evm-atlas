@@ -352,7 +352,6 @@ pub(super) fn step_insn(
                 is_literal: &|| program.has_literal_operands(insn.pc),
             };
             let constant = state.hash_of_constants(&hashed, values);
-            let constant = constant.map_or(ValueId::TOP, |hash| values.id(hash));
             // Whole words are slots and keys.
             let is_string =
                 !constant.is_unknown() && hashed.len.as_u64().is_some_and(|n| n % 0x20 != 0);
