@@ -1,8 +1,10 @@
 use crate::util::load_bytecode_arg;
 use anyhow::{Context, Result, bail};
-use evm_re::{analyze_bytecode, emit::emit_solidity_skeleton};
-use evm_store::{AtlasStore, sigs::SigLookup};
-use std::collections::BTreeMap;
+use evm_re::{ContractAnalysis, analyze_bytecode, emit::emit_solidity_skeleton};
+use evm_store::{
+    AtlasStore,
+    sigs::{SigLookup, SigMap, SigsError},
+};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -43,26 +45,9 @@ pub fn run(args: Args) -> Result<()> {
         stored.context("contract not found in store")?.analysis
     };
 
-    let (fn_names, ev_names) = if args.no_sigs {
-        (BTreeMap::new(), BTreeMap::new())
-    } else {
-        let sigs = SigLookup::open_optional(args.sigs_db.as_deref());
-        let sel_list: Vec<String> = analysis
-            .dispatch
-            .functions
-            .iter()
-            .map(|f| f.selector.clone())
-            .collect();
-        let ev_list: Vec<String> = analysis
-            .dispatch
-            .events
-            .iter()
-            .map(|e| e.topic0.clone())
-            .collect();
-        (
-            sigs.lookup_functions(&sel_list),
-            sigs.lookup_events(&ev_list),
-        )
+    let (fn_names, ev_names) = match args.sigs_db {
+        Some(path) if !args.no_sigs => resolve_names(&analysis, &path)?,
+        _ => Default::default(),
     };
 
     let skeleton = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
@@ -72,6 +57,36 @@ pub fn run(args: Args) -> Result<()> {
         write_stdout(&skeleton)?;
     }
     Ok(())
+}
+
+/// Look up the names of everything the skeleton declares, as `(functions and errors, events)`.
+///
+/// An unusable database only costs the names, so it is a warning. A locked one is an error: the
+/// same command would name everything a moment later, and its output must not depend on timing.
+fn resolve_names(analysis: &ContractAnalysis, sigs_db: &Path) -> Result<(SigMap, SigMap)> {
+    let (selectors, topics) = signature_keys(analysis);
+    let names = SigLookup::open(sigs_db).and_then(|sigs| {
+        Ok((
+            sigs.try_lookup_functions(&selectors)?,
+            sigs.try_lookup_events(&topics)?,
+        ))
+    });
+    match names {
+        Ok(names) => Ok(names),
+        Err(err @ SigsError::Locked { .. }) => Err(err.into()),
+        Err(err) => {
+            eprintln!("warning: {err}; emitting without signature names");
+            Ok(Default::default())
+        }
+    }
+}
+
+/// The 4-byte selectors (functions, then custom errors) and event topics to look up.
+fn signature_keys(analysis: &ContractAnalysis) -> (Vec<String>, Vec<String>) {
+    let functions = analysis.dispatch.functions.iter().map(|f| &f.selector);
+    let selectors = functions.chain(&analysis.symbolic.revert_selectors);
+    let topics = analysis.dispatch.events.iter().map(|e| &e.topic0);
+    (selectors.cloned().collect(), topics.cloned().collect())
 }
 
 fn write_output_file(path: &Path, content: &str) -> Result<()> {
@@ -98,4 +113,24 @@ fn write_stdout(content: &str) -> Result<()> {
         return Err(err.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_errors_are_looked_up_with_the_functions() {
+        // Reverts with the 4-byte payload 0x12345678 and has no function dispatcher.
+        let code = [
+            0x63, 0x12, 0x34, 0x56, 0x78, // PUSH4 selector
+            0x60, 0xe0, 0x1b, // PUSH1 224, SHL
+            0x5f, 0x52, // PUSH0, MSTORE
+            0x60, 0x04, 0x5f, 0xfd, // PUSH1 4, PUSH0, REVERT
+        ];
+        let analysis = analyze_bytecode(&code).0;
+        let (selectors, topics) = signature_keys(&analysis);
+        assert_eq!(selectors, ["0x12345678"]);
+        assert!(topics.is_empty());
+    }
 }

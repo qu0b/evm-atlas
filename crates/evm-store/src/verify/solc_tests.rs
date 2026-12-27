@@ -1,0 +1,352 @@
+//! `tests/fixtures/solc/*.json` are unmodified outputs of real compilers for the source they
+//! contain, so these tests need no compiler.
+
+use super::*;
+use crate::verify::{
+    VerificationTier, keccak256_hex, verify_recompiled, verify_submission_with_compiler,
+};
+use std::collections::BTreeMap;
+
+const FIXTURES: &[&str] = &[
+    include_str!("../../tests/fixtures/solc/legacy-0.4.26.json"),
+    include_str!("../../tests/fixtures/solc/legacy-0.6.12.json"),
+    include_str!("../../tests/fixtures/solc/legacy-0.8.28.json"),
+    include_str!("../../tests/fixtures/solc/viair-0.8.28.json"),
+];
+const FILE: &str = "src/Vault.sol";
+
+fn fixtures() -> impl Iterator<Item = Value> {
+    FIXTURES.iter().map(|f| serde_json::from_str(f).unwrap())
+}
+
+fn bundle(fixture: &Value, contract: &str) -> SubmissionBundle {
+    SubmissionBundle {
+        schema_version: 1,
+        codehash: String::new(),
+        submitter: "alice".into(),
+        license: "MIT".into(),
+        language: "solidity".into(),
+        compiler: "solc".into(),
+        compiler_version: fixture["compiler_version"].as_str().unwrap().into(),
+        evm_version: None,
+        optimizer_runs: None,
+        via_ir: false,
+        sources: BTreeMap::from([(FILE.into(), fixture["source"].as_str().unwrap().into())]),
+        contract_name: Some(contract.into()),
+        compiler_settings: fixture["settings"].as_object().cloned(),
+        immutable_ranges: vec![],
+        compiled_runtime_hex: String::new(),
+        pass_name: None,
+        model: None,
+    }
+}
+
+fn compiled(fixture: &Value, contract: &str) -> CompiledRuntime {
+    read_solc_output(&bundle(fixture, contract), &fixture["output"]).unwrap()
+}
+
+/// What deployment does: write one value per name into every position left open.
+fn deploy(compiled: &CompiledRuntime) -> (Vec<u8>, BTreeMap<String, String>) {
+    let mut runtime = compiled.runtime.clone();
+    let mut values = BTreeMap::new();
+    for r in &compiled.open_ranges {
+        let label = r.label.clone().unwrap();
+        let next = 0x11 * (values.len() as u8 + 1);
+        let value = values
+            .entry(label)
+            .or_insert_with(|| format!("0x{}", hex::encode(vec![next; r.len])));
+        runtime[r.offset..r.offset + r.len].copy_from_slice(&hex::decode(&value[2..]).unwrap());
+    }
+    (runtime, values)
+}
+
+#[test]
+fn deployed_contracts_match_and_their_values_are_reported() {
+    for fixture in fixtures() {
+        let version = fixture["compiler_version"].as_str().unwrap();
+        let via_ir = fixture["settings"]["viaIR"] == true;
+        for (contract, names) in [
+            ("Vault", if version == "0.4.26" { 1 } else { 3 }),
+            // The IR pipeline adds the guard only to libraries that need it.
+            ("Doubler", if via_ir { 0 } else { 1 }),
+            ("Factory", 0),
+            ("Child", 0),
+        ] {
+            let compiled = compiled(&fixture, contract);
+            assert!(compiled.compiler_version.starts_with(version));
+            let (target, values) = deploy(&compiled);
+            assert_eq!(values.len(), names, "{version} {contract}");
+
+            let report = verify_recompiled(&target, &compiled);
+            let expected = if names == 0 {
+                VerificationTier::BytecodeExact
+            } else {
+                VerificationTier::BytecodeExecMatch
+            };
+            assert_eq!(report.tier, Some(expected), "{version} {contract}");
+            assert_eq!(report.immutable_values, values);
+            assert_eq!(
+                report.recompiled_with.as_deref(),
+                Some(compiled.compiler_version.as_str())
+            );
+        }
+    }
+}
+
+#[test]
+fn every_byte_the_compiler_fixes_must_match() {
+    for fixture in fixtures() {
+        let compiled = compiled(&fixture, "Vault");
+        let (target, _) = deploy(&compiled);
+        let exec_len = evm_re::metadata::parse_metadata(&target).unwrap().offset;
+        let open = |i: usize| {
+            compiled
+                .open_ranges
+                .iter()
+                .any(|r| (r.offset..r.offset + r.len).contains(&i))
+        };
+        for i in (0..exec_len).filter(|i| !open(*i)) {
+            let mut other = target.clone();
+            other[i] ^= 1;
+            let tier = verify_recompiled(&other, &compiled).tier;
+            assert!(
+                !matches!(
+                    tier,
+                    Some(VerificationTier::BytecodeExact | VerificationTier::BytecodeExecMatch)
+                ),
+                "byte {i}: {tier:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_immutable_has_one_value() {
+    for fixture in fixtures().skip(1) {
+        let compiled = compiled(&fixture, "Vault");
+        let (mut target, _) = deploy(&compiled);
+        let last = compiled
+            .open_ranges
+            .iter()
+            .rfind(|r| r.label.as_deref().unwrap().starts_with("immutable"))
+            .unwrap();
+        target[last.offset + last.len - 1] ^= 1;
+        let report = verify_recompiled(&target, &compiled);
+        assert_ne!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+        assert!(
+            report.reason.contains("conflicting values"),
+            "{}",
+            report.reason
+        );
+        assert!(report.immutable_values.is_empty());
+    }
+}
+
+#[test]
+fn a_factory_matches_despite_the_source_digest_of_its_child() {
+    for fixture in fixtures() {
+        let compiled = compiled(&fixture, "Factory");
+        let target = hex::decode(fixture["other_comment_factory"].as_str().unwrap()).unwrap();
+        let report = verify_recompiled(&target, &compiled);
+        assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+        assert!(report.masked_bytes > 0 && report.masked_bytes <= 34);
+        assert!(report.reason.contains("embedded metadata digest bytes"));
+
+        // Only the digest is free, not the rest of the child or of its metadata.
+        let child = &evm_re::metadata::find_all_metadata(&target)[0];
+        for i in [child.offset - 1, child.offset, child.offset + 1] {
+            let mut other = target.clone();
+            other[i] ^= 1;
+            let report = verify_recompiled(&other, &compiled);
+            assert_ne!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+        }
+    }
+}
+
+#[test]
+fn bundle_settings_reach_the_compiler_or_are_refused() {
+    let fixture = fixtures().last().unwrap();
+    let input = build_solc_standard_json(&bundle(&fixture, "Vault")).unwrap();
+    assert_eq!(input["settings"]["viaIR"], true);
+    assert_eq!(input["settings"]["optimizer"]["runs"], 200);
+
+    let with = |settings: Value| {
+        let mut b = bundle(&fixture, "Vault");
+        b.compiler_settings = settings.as_object().cloned();
+        build_solc_standard_json(&b)
+    };
+    let input = with(json!({
+        "remappings": ["@lib/=lib/"],
+        "libraries": {"A.sol": {"L": "0x00"}},
+        "outputSelection": {"*": {"*": ["ir"]}},
+        "compilationTarget": {"A.sol": "A"},
+    }))
+    .unwrap();
+    assert_eq!(input["settings"]["remappings"][0], "@lib/=lib/");
+    assert!(input["settings"].get("compilationTarget").is_none());
+    let selected = input["settings"]["outputSelection"]["*"]["*"]
+        .as_array()
+        .unwrap();
+    assert!(!selected.contains(&json!("ir")));
+
+    let err = with(json!({"modelChecker": {"engine": "all"}})).unwrap_err();
+    assert!(err.to_string().contains("modelChecker"));
+
+    let mut both = bundle(&fixture, "Vault");
+    both.optimizer_runs = Some(200);
+    assert!(build_solc_standard_json(&both).is_err());
+}
+
+#[test]
+fn output_that_does_not_belong_to_the_bundle_is_refused() {
+    let fixture = fixtures().last().unwrap();
+    let read = |change: &dyn Fn(&mut SubmissionBundle, &mut Value)| {
+        let (mut b, mut output) = (bundle(&fixture, "Vault"), fixture["output"].clone());
+        change(&mut b, &mut output);
+        read_solc_output(&b, &output).map_err(|e| e.to_string())
+    };
+    assert!(read(&|_, _| {}).is_ok());
+    assert!(read(&|b, _| b.contract_name = Some(format!("{FILE}:Vault"))).is_ok());
+    assert!(read(&|b, _| b.contract_name = Some("Other.sol:Vault".into())).is_err());
+    assert!(
+        read(&|b, _| b.contract_name = None)
+            .unwrap_err()
+            .contains("src/Vault.sol:Child")
+    );
+    let err = read(&|_, out| out["sources"]["Hidden.sol"] = json!({"id": 9})).unwrap_err();
+    assert!(err.contains("Hidden.sol"), "{err}");
+    assert!(read(&|_, out| out["errors"] = json!([{"severity": "warning"}])).is_ok());
+    assert!(read(&|_, out| out["errors"] = json!([{"severity": "error"}])).is_err());
+
+    for (claimed, ok) in [
+        ("v0.8.28", true),
+        ("0.8.28+commit.7893614a.Linux.g++", true),
+        ("0.8.27", false),
+        ("0.8.2", false),
+        ("0.8.28-nightly.2024.10.9", false),
+        ("", false),
+    ] {
+        let result = read(&|b, _| b.compiler_version = claimed.into());
+        assert_eq!(result.is_ok(), ok, "{claimed:?}");
+    }
+    let nightly = json!({"compiler": {"version": "0.8.28-nightly.2024.10.9+commit.00000000"}});
+    assert!(
+        read(&|_, out| {
+            out["contracts"][FILE]["Vault"]["metadata"] = json!(nightly.to_string());
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn malformed_output_is_an_error_and_never_a_panic() {
+    let fixture = fixtures().last().unwrap();
+    let b = bundle(&fixture, "Vault");
+    for output in [json!(null), json!([]), json!({"contracts": 1})] {
+        assert!(read_solc_output(&b, &output).is_err());
+    }
+    let junk = [
+        json!(null),
+        json!(-1),
+        json!("0xzz"),
+        json!([{}]),
+        json!({"a": [{"start": u64::MAX, "length": u64::MAX}]}),
+        json!({"a": {"b": [{"start": u64::MAX / 2, "length": 1}]}}),
+    ];
+    for field in ["object", "linkReferences", "immutableReferences"] {
+        for value in &junk {
+            let mut output = fixture["output"].clone();
+            output["contracts"][FILE]["Vault"]["evm"]["deployedBytecode"][field] = value.clone();
+            if let Ok(compiled) = read_solc_output(&b, &output) {
+                let _ = verify_recompiled(&[0x60, 0x80, 0x00], &compiled);
+                let _ = verify_recompiled(&compiled.runtime.clone(), &compiled);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_directory_provides_the_compiler_for_each_version() {
+    let root = std::env::temp_dir().join(format!("evm_atlas_solc_dir_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for file in [
+        "solc-0.8.1/solc-0.8.1",
+        "0.8.2/solc-0.8.2",
+        "solc-0.8.3",
+        "solc-..",
+    ] {
+        fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        fs::write(root.join(file), "").unwrap();
+    }
+    for (version, file) in [
+        ("v0.8.1+commit.df193b15", "solc-0.8.1/solc-0.8.1"),
+        ("0.8.2", "0.8.2/solc-0.8.2"),
+        ("0.8.3", "solc-0.8.3"),
+    ] {
+        assert_eq!(resolve_solc(&root, version).unwrap(), root.join(file));
+    }
+    for version in ["0.8.4", "..", "", "0.8", "0.8.3/../../x", "0.8.x"] {
+        assert!(resolve_solc(&root, version).is_err(), "{version:?}");
+    }
+    assert_eq!(
+        resolve_solc(Path::new("solc"), "").unwrap(),
+        Path::new("solc")
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+mod with_fake_compiler {
+    use super::*;
+
+    fn fake_solc() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py")
+    }
+
+    #[test]
+    fn solc_runs_in_an_empty_directory_and_cannot_hang() {
+        let input = |content: &str| {
+            serde_json::to_vec(&json!({"sources": {"a": {"content": content}}})).unwrap()
+        };
+        let long = "x".repeat(1 << 20);
+        let output = run_solc(&fake_solc(), input(&long), SOLC_TIMEOUT).unwrap();
+        assert_eq!(output.len(), long.len() + 1);
+
+        let err = run_solc(&fake_solc(), input("hang"), Duration::from_secs(1)).unwrap_err();
+        assert!(err.to_string().contains("did not finish"), "{err}");
+
+        // A compiler that stops without reading its input: the message is its own.
+        let err = run_solc(Path::new("false"), input(&long), SOLC_TIMEOUT).unwrap_err();
+        assert!(err.to_string().contains("solc exited with"), "{err}");
+    }
+
+    #[test]
+    fn a_submitter_cannot_unlock_bytes_the_source_fixes() {
+        let fixture = fixtures().last().unwrap();
+        let compiled = compiled(&fixture, "Vault");
+        let (target, _) = deploy(&compiled);
+        let mut b = bundle(&fixture, "Vault");
+        b.sources = BTreeMap::from([(FILE.into(), fixture["output"].to_string())]);
+        b.codehash = keccak256_hex(&target);
+        // Copying the target must not matter once the sources are compiled.
+        b.compiled_runtime_hex = hex::encode(&target);
+
+        b.immutable_ranges = vec![compiled.open_ranges[0].clone()];
+        let report = verify_submission_with_compiler(&b, &target, Some(&fake_solc())).unwrap();
+        assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+
+        for (offset, len) in [
+            (0, 20),
+            (compiled.open_ranges[0].offset, 33),
+            (usize::MAX, 1),
+        ] {
+            b.immutable_ranges = vec![ImmutableRange {
+                offset,
+                len,
+                label: None,
+            }];
+            let err = verify_submission_with_compiler(&b, &target, Some(&fake_solc())).unwrap_err();
+            assert!(err.to_string().contains("not an immutable"), "{err}");
+        }
+    }
+}

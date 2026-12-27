@@ -3,6 +3,8 @@
 Scores `evm-re` predictions stored in SQLite against verified Sourcify ABIs:
 - 4-byte function selector precision, recall, and F1
 - 32-byte event topic0 precision, recall, and F1
+- 4-byte custom-error selector precision, recall, and F1
+- Attainable recall for events and errors, since ABIs also list ones the bytecode never uses
 - Function state-mutability accuracy and confusion matrix
 - Per-contract and per-compiler failure diagnostics to guide the next `evm-re` pass
 """
@@ -14,15 +16,17 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import zstandard
 from Crypto.Hash import keccak
 
-from .split import blind_strata, is_blind
+from .split import blind_strata, is_blind, push_constants, strip_trailing_zero_bits
 
 _ABI_TYPE_RE = re.compile(r"^(?P<base>[A-Za-z0-9_]+)(?P<suffix>(?:\[\d*\])*)$")
 _SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
@@ -32,6 +36,10 @@ _LEGACY_TYPE_ALIASES = {
     "ufixed": "ufixed128x18",
     "fixed": "fixed128x18",
 }
+# `Error(string)` and `Panic(uint256)` are built in and never listed in an ABI.
+_BUILTIN_ERRORS = {"0x08c379a0", "0x4e487b71"}
+# Far above the 24,576 bytes of EIP-170, for older contracts and later limits.
+_MAX_CODE_LEN = 1 << 20
 _COMPILER_FAMILY_TOKENS = (
     ("vyper", "vyper"),
     ("solc", "solidity"),
@@ -115,6 +123,14 @@ class ContractEvalResult:
     gt_events: int = 0
     pred_events: int = 0
     tp_events: int = 0
+    gt_errors: int = 0
+    pred_errors: int = 0
+    tp_errors: int = 0
+    missed_errors: list[str] = field(default_factory=list)
+    extra_errors: list[str] = field(default_factory=list)
+    # Declared events/errors whose constant occurs in the code; None without bytecode.
+    attainable_events: int | None = None
+    attainable_errors: int | None = None
     mut_checked: int = 0
     mut_exact: int = 0
 
@@ -199,6 +215,33 @@ def _load_json(raw: Any, default: Any) -> Any:
         return default
 
 
+def _attainable(declared: set[str], found: set[str], code: bytes | None) -> int | None:
+    """Count declared hashes that analysis could recover: already found, or a constant in `code`.
+
+    The raw search finds constants that solc moves to a data section and loads with CODECOPY.
+    """
+    if code is None:
+        return None
+    constants = push_constants(code)
+    present = {
+        h
+        for h in declared
+        if strip_trailing_zero_bits(int(h, 16)) in constants or bytes.fromhex(h[2:]) in code
+    }
+    return len(present | found)
+
+
+def _decompress(blob: bytes | None) -> bytes | None:
+    """Decode stored runtime bytecode, refusing a small blob that expands to more than any code."""
+    if blob is None:
+        return None
+    with zstandard.ZstdDecompressor().stream_reader(blob) as reader:
+        code = reader.read(_MAX_CODE_LEN + 1)
+    if len(code) > _MAX_CODE_LEN:
+        raise ValueError(f"stored bytecode is longer than {_MAX_CODE_LEN} bytes")
+    return code
+
+
 def evaluate_contract(
     abi: list[dict[str, Any]],
     analysis: dict[str, Any],
@@ -206,14 +249,18 @@ def evaluate_contract(
     codehash: str = "",
     contract_name: str = "Unknown",
     compiler_version: str = "unknown",
+    code: bytes | None = None,
 ) -> tuple[ContractEvalResult, dict[str, dict[str, int]]]:
     """Score one contract offline without touching SQLite.
+
+    Runtime bytecode is only needed for the attainable counts.
 
     Returns the per-contract result and a mutability confusion matrix mapping
     `expected_mutability -> {predicted_mutability: count}` over matched selectors.
     """
     gt_fn_map: dict[str, tuple[str, str]] = {}
     gt_ev_map: dict[str, str] = {}
+    gt_err_map: dict[str, str] = {}
 
     if isinstance(abi, list):
         for item in abi:
@@ -236,6 +283,13 @@ def evaluate_contract(
                 sig = abi_signature(item)
                 topic0 = keccak256_hex(sig)
                 gt_ev_map[topic0] = sig
+            elif kind == "error":
+                name = item.get("name")
+                inputs = item.get("inputs", [])
+                if not isinstance(name, str) or not name or not isinstance(inputs, list):
+                    continue
+                sig = abi_signature(item)
+                gt_err_map[keccak256_hex(sig)[:10]] = sig
 
     dispatch: Any = analysis.get("dispatch") if isinstance(analysis, dict) else None
     if not isinstance(dispatch, dict):
@@ -269,12 +323,22 @@ def evaluate_contract(
         if isinstance(topic0, str) and topic0.strip():
             pred_ev_set.add(topic0.strip().lower())
 
+    symbolic: Any = analysis.get("symbolic") if isinstance(analysis, dict) else None
+    raw_errors = symbolic.get("revert_selectors") if isinstance(symbolic, dict) else None
+    pred_err_set = {
+        entry.strip().lower()
+        for entry in (raw_errors if isinstance(raw_errors, list) else [])
+        if isinstance(entry, str) and entry.strip()
+    } - _BUILTIN_ERRORS
+
     gt_s_set = set(gt_fn_map)
     pred_s_set = set(pred_fn_map)
     tp_s = gt_s_set & pred_s_set
 
     gt_e_set = set(gt_ev_map)
     tp_e = gt_e_set & pred_ev_set
+    gt_err_set = set(gt_err_map)
+    tp_err = gt_err_set & pred_err_set
 
     mut_confusion: dict[str, dict[str, int]] = {}
     mut_exact = 0
@@ -300,10 +364,20 @@ def evaluate_contract(
         gt_events=len(gt_e_set),
         pred_events=len(pred_ev_set),
         tp_events=len(tp_e),
+        gt_errors=len(gt_err_set),
+        pred_errors=len(pred_err_set),
+        tp_errors=len(tp_err),
+        missed_errors=[f"{sel} ({gt_err_map[sel]})" for sel in sorted(gt_err_set - tp_err)],
+        extra_errors=sorted(pred_err_set - gt_err_set),
+        attainable_events=_attainable(gt_e_set, tp_e, code),
+        attainable_errors=_attainable(gt_err_set, tp_err, code),
         mut_checked=len(tp_s),
         mut_exact=mut_exact,
     )
     return result, mut_confusion
+
+
+_COUNTERS = ("selectors", "events", "errors")
 
 
 def _add_to_group(
@@ -312,61 +386,47 @@ def _add_to_group(
     result: ContractEvalResult,
     confusion: dict[str, dict[str, int]],
 ) -> None:
-    bucket = totals.setdefault(
-        group,
-        {
-            "contracts": 0,
-            "tp_s": 0,
-            "pred_s": 0,
-            "gt_s": 0,
-            "tp_e": 0,
-            "pred_e": 0,
-            "gt_e": 0,
-            "mut_checked": 0,
-            "mut_exact": 0,
-            "confusion": {},
-        },
-    )
-    bucket["contracts"] += 1
-    bucket["tp_s"] += result.tp_selectors
-    bucket["pred_s"] += result.pred_selectors
-    bucket["gt_s"] += result.gt_selectors
-    bucket["tp_e"] += result.tp_events
-    bucket["pred_e"] += result.pred_events
-    bucket["gt_e"] += result.gt_events
-    bucket["mut_checked"] += result.mut_checked
-    bucket["mut_exact"] += result.mut_exact
+    bucket = totals.setdefault(group, {"counts": Counter(), "confusion": {}})
+    counts = bucket["counts"]
+    counts["contracts"] += 1
+    counts["mut_checked"] += result.mut_checked
+    counts["mut_exact"] += result.mut_exact
+    for kind in _COUNTERS:
+        for count in ("tp", "pred", "gt"):
+            counts[f"{count}_{kind}"] += getattr(result, f"{count}_{kind}")
+        attainable = getattr(result, f"attainable_{kind}", None)
+        if attainable is not None:
+            counts[f"attainable_{kind}"] += attainable
+            counts[f"with_code_{kind}"] += 1
     _merge_confusion(bucket["confusion"], confusion)
 
 
-def _summarize_groups(totals: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    summary: dict[str, dict[str, Any]] = {}
-    for group in sorted(totals):
-        bucket = totals[group]
-        checked = bucket["mut_checked"]
-        exact = bucket["mut_exact"]
-        summary[group] = {
-            "contracts": bucket["contracts"],
-            "selectors": {
-                "tp": bucket["tp_s"],
-                "pred": bucket["pred_s"],
-                "gt": bucket["gt_s"],
-                **_prf(bucket["tp_s"], bucket["pred_s"], bucket["gt_s"]),
-            },
-            "events": {
-                "tp": bucket["tp_e"],
-                "pred": bucket["pred_e"],
-                "gt": bucket["gt_e"],
-                **_prf(bucket["tp_e"], bucket["pred_e"], bucket["gt_e"]),
-            },
-            "mutability": {
-                "exact": exact,
-                "checked": checked,
-                "accuracy": round(exact / checked, 4) if checked else 0.0,
-            },
-            "mutability_confusion": _sorted_confusion(bucket["confusion"]),
-        }
+def _summarize(bucket: dict[str, Any]) -> dict[str, Any]:
+    counts = bucket["counts"]
+    summary: dict[str, Any] = {}
+    for kind in _COUNTERS:
+        tp, pred, gt = (counts[f"{count}_{kind}"] for count in ("tp", "pred", "gt"))
+        summary[kind] = {"tp": tp, "pred": pred, "gt": gt, **_prf(tp, pred, gt)}
+        # A partial ceiling would be misleading, so report it only if every contract had code.
+        if counts["contracts"] and counts[f"with_code_{kind}"] == counts["contracts"]:
+            attainable = counts[f"attainable_{kind}"]
+            summary[kind]["attainable"] = attainable
+            summary[kind]["attainable_recall"] = round(tp / attainable, 4) if attainable else 0.0
+    exact, checked = counts["mut_exact"], counts["mut_checked"]
+    summary["mutability"] = {
+        "exact": exact,
+        "checked": checked,
+        "accuracy": round(exact / checked, 4) if checked else 0.0,
+    }
+    summary["mutability_confusion"] = _sorted_confusion(bucket["confusion"])
     return summary
+
+
+def _summarize_groups(totals: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        group: {"contracts": totals[group]["counts"]["contracts"], **_summarize(totals[group])}
+        for group in sorted(totals)
+    }
 
 
 @contextmanager
@@ -410,10 +470,13 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
         }
         compiler_expr = "gt.compiler" if "compiler" in gt_columns else "NULL AS compiler"
         via_ir_expr = VIA_IR_SQL if "sources_json" in gt_columns else "NULL"
+        bytecode_columns = {row["name"] for row in conn.execute("PRAGMA table_info(bytecodes)")}
+        code_expr = "b.bytecode_zstd" if "bytecode_zstd" in bytecode_columns else "NULL"
         rows = conn.execute(
             f"""
             SELECT gt.codehash, gt.contract_name, {compiler_expr}, {via_ir_expr} AS via_ir,
-                   gt.compiler_version, gt.abi_json, b.analysis_json
+                   gt.compiler_version, gt.abi_json, b.analysis_json,
+                   {code_expr} AS bytecode_zstd
             FROM verified_ground_truth gt
             JOIN bytecodes b ON b.codehash = gt.codehash
             ORDER BY gt.codehash
@@ -423,10 +486,7 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
         conn.close()
 
     results: list[ContractEvalResult] = []
-    tot_tp_s = tot_gt_s = tot_pred_s = 0
-    tot_tp_e = tot_gt_e = tot_pred_e = 0
-    tot_mut_checked = tot_mut_exact = 0
-    mutability_confusion: dict[str, dict[str, int]] = {}
+    overall: dict[str, dict[str, Any]] = {"all": {"counts": Counter(), "confusion": {}}}
     compiler_totals: dict[str, dict[str, Any]] = {}
     stratum_totals: dict[str, dict[str, Any]] = {}
     strata = [compiler_stratum(r["compiler_version"], r["compiler"], r["via_ir"]) for r in rows]
@@ -446,19 +506,11 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
             codehash=codehash,
             contract_name=contract_name,
             compiler_version=compiler_version,
+            code=_decompress(row["bytecode_zstd"]),
         )
         results.append(result)
 
-        tot_tp_s += result.tp_selectors
-        tot_gt_s += result.gt_selectors
-        tot_pred_s += result.pred_selectors
-        tot_tp_e += result.tp_events
-        tot_gt_e += result.gt_events
-        tot_pred_e += result.pred_events
-        tot_mut_checked += result.mut_checked
-        tot_mut_exact += result.mut_exact
-        _merge_confusion(mutability_confusion, contract_confusion)
-
+        _add_to_group(overall, "all", result, contract_confusion)
         _add_to_group(
             compiler_totals,
             _compiler_group(compiler_version, compiler),
@@ -469,24 +521,7 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
 
     report: dict[str, Any] = {
         "contracts_evaluated": len(results),
-        "selectors": {
-            "tp": tot_tp_s,
-            "pred": tot_pred_s,
-            "gt": tot_gt_s,
-            **_prf(tot_tp_s, tot_pred_s, tot_gt_s),
-        },
-        "events": {
-            "tp": tot_tp_e,
-            "pred": tot_pred_e,
-            "gt": tot_gt_e,
-            **_prf(tot_tp_e, tot_pred_e, tot_gt_e),
-        },
-        "mutability": {
-            "exact": tot_mut_exact,
-            "checked": tot_mut_checked,
-            "accuracy": round(tot_mut_exact / tot_mut_checked, 4) if tot_mut_checked else 0.0,
-        },
-        "mutability_confusion": _sorted_confusion(mutability_confusion),
+        **_summarize(overall["all"]),
         "by_stratum": _summarize_groups(stratum_totals),
     }
     if blind:
