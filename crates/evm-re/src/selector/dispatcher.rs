@@ -357,7 +357,8 @@ enum Value {
     Condition(Rc<Condition>),
     /// The calldata size of a call with a selector: at least four.
     CallSize,
-    /// Computed from a word in storage. Only told apart from `Unknown` inside functions.
+    /// A word that was read from storage, the call, or the chain, or that was computed. Only told apart from
+    /// `Unknown` inside functions, and not for words in memory.
     Stored,
     Unknown,
 }
@@ -418,6 +419,11 @@ impl Value {
 }
 
 impl Value {
+    /// Whether no literal shows where a jump to this word leads.
+    fn is_computed(&self) -> bool {
+        !matches!(self, Self::Const { .. } | Self::Unknown)
+    }
+
     /// Whether a `JUMPI` on this value can be `taken` in a call for which `holds` tells what is known, and if
     /// so, whether that proves the call value to be zero.
     fn outcome(&self, taken: bool, holds: impl Fn(&Predicate) -> Option<bool>) -> Option<bool> {
@@ -1281,10 +1287,13 @@ fn execute_in_body(machine: &mut Machine, insn: &Instruction) -> Step {
         }
         return Step::Next;
     }
-    // What is computed from a stored word depends on storage.
-    let is_stored = matches!(insn.opcode.byte, 0x54 | 0x5c)
-        || computes(insn.opcode.byte)
-            && (0..insn.opcode.inputs.into()).any(|n| machine.peek(n) == Some(&Value::Stored));
+    // A mask only takes the address out of a function pointer. Everything else makes a new word.
+    let op = insn.opcode;
+    let is_stored = if op.byte == 0x16 {
+        (0..2).any(|n| machine.peek(n).is_some_and(Value::is_computed))
+    } else {
+        op.outputs == 1 && !op.is_push() && !op.is_dup() && !op.is_swap()
+    };
     let step = execute(&[], machine, insn);
     if matches!(step, Step::Fork(..)) {
         machine.push(Value::Unknown);
@@ -1314,8 +1323,8 @@ type CallSite = (usize, Vec<(usize, usize)>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Unfollowed {
     UnknownJump,
-    /// A jump to an address from storage, as in a call of a solc function pointer. Another function
-    /// or the constructor wrote it, so nothing here shows where it goes.
+    /// A jump to an address that no literal shows. In a call of a solc function pointer from storage, another
+    /// function or the constructor wrote it. Code that hides something computes it.
     StoredJump,
     OutOfWork,
 }
@@ -1324,16 +1333,16 @@ pub(super) enum Unfollowed {
 #[derive(Default)]
 struct UnknownJumps {
     any: bool,
-    /// The target was computed from a stored word on some path.
+    /// The target was computed or read from storage on some path.
     stored: BTreeSet<usize>,
     /// The target was known on some path. A list, because this is asked only if `stored` is not empty.
     known_elsewhere: Vec<usize>,
-    /// The target of some jump was computed from a stored word directly in front of it.
+    /// The target of some jump was computed directly in front of it.
     calls_stored: bool,
 }
 
 impl UnknownJumps {
-    /// Whether some jump goes to an address from storage.
+    /// Whether some jump goes to an address that no literal shows.
     ///
     /// A return can look like one: both ways through a legacy `try` meet with stacks of different
     /// heights, and a variable is then taken for the return address. On other paths the same
@@ -1455,12 +1464,12 @@ pub(super) fn follow_all_paths(
                             jumps_to = Some(pc);
                         }
                     }
-                    Value::Stored => {
+                    Value::Unknown => unknown.any = true,
+                    _ => {
                         unknown.any = true;
                         unknown.stored.insert(insn.pc);
                         unknown.calls_stored |= at > 0 && computes(insns[at - 1].opcode.byte);
                     }
-                    _ => unknown.any = true,
                 }
             }
         }
@@ -1483,13 +1492,13 @@ pub(super) fn follow_all_paths(
     Ok(body)
 }
 
-/// Keep what both stacks hold, counted from the top. A word that is stored on one path may be stored.
+/// Keep what both stacks hold, counted from the top. A word that is computed on one path may be.
 fn merge_stacks(stack: &mut Vec<Value>, other: &[Value]) {
     let len = stack.len().min(other.len());
     stack.drain(..stack.len() - len);
     for (value, other) in stack.iter_mut().zip(&other[other.len() - len..]) {
         if value != other {
-            *value = if [&*value, other].contains(&&Value::Stored) {
+            *value = if value.is_computed() || other.is_computed() {
                 Value::Stored
             } else {
                 Value::Unknown

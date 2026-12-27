@@ -173,14 +173,14 @@ fn a_stored_word_above_the_return_address_is_no_target() {
 /// work if the function is long.
 #[test]
 fn a_stored_target_behind_a_lot_of_code_is_found() {
-    let unknown_jump = "6001 35 5f35 57"; // if (calldataload(1)) jump(calldataload(0))
+    let unknown_jump = "6001 35 5f51 57"; // if (calldataload(1)) jump(mload(0))
     for (pairs, last, expected) in [
         (10, "5f54 56", Nonpayable),
         (12_000, "5f54 56", Nonpayable),
         (12_000, "5f54 00", View),
     ] {
         let body = format!("{unknown_jump} {} {last}", "5f50".repeat(pairs));
-        assert_eq!(label(&body), expected, "{pairs} {last}");
+        assert_eq!(label_next_to_a_write(&body), expected, "{pairs} {last}");
     }
 }
 
@@ -193,6 +193,11 @@ fn label(body: &str) -> Mutability {
     found["0xaabbccdd"]
 }
 
+/// The same with a block behind it that stores the caller. No literal points there.
+fn label_next_to_a_write(body: &str) -> Mutability {
+    label(&format!("{body} fe 5b 33 5f 55 00"))
+}
+
 #[test]
 fn what_is_computed_from_storage_is_a_stored_target() {
     for body in [
@@ -203,20 +208,22 @@ fn what_is_computed_from_storage_is_a_stored_target() {
         "5f54 5f35 01 56",               // jump(sload(0) + calldataload(0))
         "5f54 80 5f35 6021 57 50 5b 56", // the pointer waits on the stack behind a branch
         "5f35 5f54 57 00",               // if (calldataload(0)) jump(sload(0))
-        // Another unknown jump comes first: if (calldataload(1)) jump(calldataload(0)).
-        "6001 35 5f35 57 5f54 56",
-        "5f54 5f35 6001 35 57 56",
-        // jump(calldataload(0) != 0 ? stored : given), and the other way round: whichever way is
+        // Another unknown jump comes first: if (calldataload(1)) jump(mload(0)).
+        "6001 35 5f51 57 5f54 56",
+        "5f54 5f51 6001 35 57 56",
+        // jump(calldataload(0) != 0 ? stored : mload(0)), and the other way round: whichever way is
         // followed first.
-        "5f35 5f35 6022 57 50 5f54 5b 56",
-        "5f54 5f35 6022 57 50 5f35 5b 56",
+        "5f51 5f35 6022 57 50 5f54 5b 56",
+        "5f54 5f35 6022 57 50 5f51 5b 56",
         // The same with a constant that is no address.
         "6001 5f35 6022 57 50 5f54 5b 56",
         "5f54 5f35 6022 57 50 60ff 5b 56",
         // jump(calldataload(0) != 0 ? 0x27 : stored & 0xff), masked in front of the jump.
         "6027 5f35 6022 57 50 5f54 5b 60ff 16 56 5b 00",
     ] {
-        assert_eq!(label(body), Nonpayable, "{body}");
+        assert_eq!(label_next_to_a_write(body), Nonpayable, "{body}");
+        // Wherever that lands, nothing writes.
+        assert_eq!(label(body), View, "{body}");
     }
 }
 
@@ -234,6 +241,12 @@ fn a_stored_word_that_is_not_the_target_changes_nothing() {
         "5f54 6001 01 5f35 56",
     ] {
         assert_eq!(label(body), View, "{body}");
+        // A target from the calldata can be anything, one from memory was written by the code.
+        let from_memory = body.replace("5f35 56", "5f51 56");
+        assert_eq!(label_next_to_a_write(&from_memory), View, "{from_memory}");
+        if from_memory != body {
+            assert_eq!(label_next_to_a_write(body), Nonpayable, "{body}");
+        }
     }
 }
 

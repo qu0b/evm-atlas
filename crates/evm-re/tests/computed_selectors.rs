@@ -67,7 +67,7 @@ fn a_function_is_found_whatever_is_computed_from_the_selector_first() {
         ),
         (
             "even product, shifted",
-            format!("6006 {SIG} 02 6008 1b 65{:012x} 14", product * 2 << 8),
+            format!("6006 {SIG} 02 6008 1b 65{:012x} 14", (product * 2) << 8),
         ),
         (
             "product and a sum",
@@ -139,7 +139,7 @@ fn a_test_that_many_selectors_pass_counts_as_other_calls() {
             "a mask with a hole",
             format!(
                 "6480ffffffff {SIG} 6008 1b 16 64{:010x} 14",
-                0x80bb_ccdd_00u64
+                0x0080_bbcc_dd00_u64
             ),
         ),
         // Only `X` passes both halves of these, but neither of them can be solved alone.
