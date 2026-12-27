@@ -36,6 +36,14 @@ pub struct ProxyInfo {
     pub slots_to_probe: Vec<String>,
     /// True if bytecode contains at least one DELEGATECALL instruction.
     pub has_delegatecall: bool,
+    /// Every place whose code an unmatched call can run on this contract's storage: an address, `slot 0x..`,
+    /// `answer of ..` for a beacon, or a description. `kind` says how the call gets to one of them. Another one can
+    /// be a back door for a single caller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
+    /// Some way of an unmatched call could not be followed to its end, so `targets` may lack one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub targets_incomplete: bool,
 }
 
 /// Facts about the bytecode shared by all idioms.
@@ -53,7 +61,7 @@ impl Evidence {
         let pushes = |byte| insns.iter().filter(move |i| i.opcode.byte == byte);
         Self {
             has_delegatecall,
-            forwarding: if has_delegatecall {
+            forwarding: if insns.iter().any(|i| matches!(i.opcode.byte, 0xf2 | 0xf4)) {
                 forward::walk(code, insns)
             } else {
                 forward::Forwarding::default()
@@ -76,9 +84,11 @@ impl Evidence {
 
     fn is_target_slot(&self, slot: &str) -> bool {
         self.forwarding.origins.iter().any(|origin| match origin {
-            forward::Origin::Slot(s) | forward::Origin::Answer { slot: Some(s), .. } => {
-                slot.strip_prefix("0x") == Some(hex::encode(s).as_str())
-            }
+            forward::Origin::Slot(s)
+            | forward::Origin::Answer {
+                from: forward::Place::Slot(s),
+                ..
+            } => slot.strip_prefix("0x") == Some(hex::encode(s).as_str()),
             _ => false,
         })
     }
@@ -142,11 +152,21 @@ pub fn detect_proxy(raw_bytecode: &[u8], insns: &[Instruction]) -> ProxyInfo {
         });
     }
 
+    let forwarding = &evidence.forwarding;
+    let targets: BTreeSet<String> = (forwarding.origins.iter())
+        .chain(&forwarding.others)
+        .filter(|&origin| *origin != forward::Origin::Nowhere)
+        .map(ToString::to_string)
+        .chain(static_target.clone())
+        .collect();
+
     ProxyInfo {
         kind,
         static_target,
         slots_to_probe,
         has_delegatecall,
+        targets: targets.into_iter().collect(),
+        targets_incomplete: forwarding.is_partial,
     }
 }
 
@@ -203,11 +223,16 @@ mod tests {
             static_target: Some("0x11".repeat(20)),
             slots_to_probe: Vec::new(),
             has_delegatecall: true,
+            targets: Vec::new(),
+            targets_incomplete: false,
         };
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["kind"], "eip1167_minimal_proxy");
         assert!(json.get("static_target").is_some());
         assert!(json.get("slots_to_probe").is_some());
         assert!(json.get("has_delegatecall").is_some());
+        // Reports that were stored before these fields existed look like this.
+        assert!(json.get("targets").is_none() && json.get("targets_incomplete").is_none());
+        assert_eq!(serde_json::from_value::<ProxyInfo>(json).unwrap(), info);
     }
 }

@@ -3,7 +3,7 @@
 use super::{Context, Entry, Evaluation};
 use crate::proxy::slots::{EIP1967_BEACON_SLOT, EIP1967_IMPL_SLOT};
 use crate::proxy::ProxyKind;
-use crate::proxy::forward::Origin;
+use crate::proxy::forward::{Origin, Place};
 
 pub(crate) const ENTRY: Entry = Entry {
     id: "eip1967_beacon",
@@ -15,8 +15,9 @@ fn evaluate(ctx: &Context<'_>) -> Evaluation {
     // The beacon is usually read from its slot. OpenZeppelin 5 embeds it as an immutable instead and
     // only its constructor writes the slot, so asking any contract for `implementation()` counts.
     let asks_beacon = ctx.evidence.forwarding.origins.iter().any(|origin| {
-        matches!(origin, Origin::Answer { slot, implementation }
-            if *implementation || slot.is_some_and(|s| hex::encode(s) == EIP1967_BEACON_SLOT))
+        matches!(origin, Origin::Answer { from, implementation }
+            if *implementation
+                || matches!(from, Place::Slot(s) if hex::encode(s) == EIP1967_BEACON_SLOT))
     });
     let mut ev = Evaluation::empty();
     if asks_beacon || ctx.has_slot(EIP1967_BEACON_SLOT) {

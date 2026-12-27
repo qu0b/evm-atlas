@@ -15,6 +15,7 @@
 use super::word::Word;
 use crate::disasm::Instruction;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
 use tiny_keccak::{Hasher, Keccak};
 
 /// Instruction budget. Copying or scanning a state is charged by its size.
@@ -30,8 +31,6 @@ const MAX_CODE_WORDS: usize = 4;
 /// Longest constant preimage hashed exactly.
 const MAX_HASHED_BYTES: usize = 256;
 
-const LOW_160: Word = Word::from_halves(0xffff_ffff, u128::MAX);
-
 /// Where the address of a forwarding `DELEGATECALL` comes from.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Origin {
@@ -41,20 +40,48 @@ pub(crate) enum Origin {
     Slot([u8; 32]),
     /// Chosen by the function selector, as in an EIP-2535 facet table.
     Selector,
-    /// Returned by another contract. `slot` is where that contract's address is stored, and
-    /// `implementation` says that it was asked for `implementation()`.
-    Answer {
-        slot: Option<[u8; 32]>,
-        implementation: bool,
-    },
+    /// Returned by another contract, which was asked for `implementation()` or something else.
+    Answer { from: Place, implementation: bool },
+    /// Zero or a precompile. No contract can be there.
+    Nowhere,
     /// Anything else, such as a packed slot, a mapping entry, or an unmodeled value.
     Unresolved,
+}
+
+/// Where the address of a contract that is asked for the target comes from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Place {
+    Constant([u8; 20]),
+    Slot([u8; 32]),
+    Unknown,
+}
+
+impl fmt::Display for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Constant(address) => write!(f, "0x{}", hex::encode(address)),
+            Self::Slot(slot) => write!(f, "slot 0x{}", hex::encode(slot)),
+            Self::Selector => f.write_str("chosen by the selector"),
+            Self::Answer { from, .. } => match from {
+                Place::Constant(address) => write!(f, "answer of 0x{}", hex::encode(address)),
+                Place::Slot(slot) => write!(f, "answer of slot 0x{}", hex::encode(slot)),
+                Place::Unknown => f.write_str("answer of an unknown contract"),
+            },
+            Self::Nowhere => f.write_str("no contract"),
+            Self::Unresolved => f.write_str("unknown"),
+        }
+    }
 }
 
 /// What a call with an unknown selector can do.
 #[derive(Debug, Default)]
 pub(crate) struct Forwarding {
+    /// Targets that get the caller's calldata.
     pub origins: BTreeSet<Origin>,
+    /// Targets of the other `DELEGATECALL`s and `CALLCODE`s on the way. Their code runs on the same storage.
+    pub others: BTreeSet<Origin>,
+    /// Some way was not followed to its end: the budget ran out, or a jump target is unknown.
+    pub is_partial: bool,
     /// Fixed storage slots read on the way.
     pub slots_read: BTreeSet<[u8; 32]>,
 }
@@ -89,6 +116,21 @@ enum Expr {
     Opaque(usize),
 }
 
+/// How a value differs between all selectors that the code does not name. The walked one stands for them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// It is the same for each of them, or does not depend on the selector.
+    Same,
+    /// The whole selector, from this bit on.
+    Selector(u32),
+    /// Zero for one selector at most, which the code names.
+    Difference,
+    /// Read from a table in the code.
+    LookedUp,
+    /// A range of them, or a part of the four bytes, can make a difference.
+    Varies,
+}
+
 struct Node {
     expr: Expr,
     /// Value in the walked call, if it depends only on the code and the first calldata word.
@@ -97,6 +139,7 @@ struct Node {
     from_head: bool,
     /// Can have another value when it is computed again: storage, answers, and unmodeled values.
     varies: bool,
+    scope: Scope,
 }
 
 #[derive(Default)]
@@ -157,12 +200,14 @@ impl Arena {
                 false
             }
         };
+        let scope = self.scope(&expr);
         self.ids.insert(expr.clone(), id);
         self.nodes.push(Node {
             expr,
             value,
             from_head,
             varies,
+            scope,
         });
         id
     }
@@ -266,30 +311,79 @@ impl Arena {
                 .any(|&(t, c)| c == Word::ONE && self.node(t).expr == Expr::CalldataSize)
     }
 
+    /// How `expr` differs between the calls that the walked one stands for.
+    fn scope(&self, expr: &Expr) -> Scope {
+        use Scope::{Difference, LookedUp, Same, Selector, Varies};
+        let small = |n: Word| n.as_usize().and_then(|n| u32::try_from(n).ok());
+        let power = |w: Word| w.is_power_of_two().then(|| w.trailing_zeros());
+        let lower = |at: u32, by: Option<u32>| by.and_then(|by| at.checked_sub(by));
+        let masked = |at: u32, mask: Word| keeps(mask, at, 32).then_some(at);
+        let (op, a, b) = match expr {
+            Expr::Head => return Selector(224),
+            Expr::Op(op, a, b) => (*op, *a, *b),
+            Expr::Sum(terms, _) if terms.iter().all(|&(t, _)| self.node(t).scope == Same) => {
+                return Same;
+            }
+            Expr::Sum(terms, _) => {
+                return match terms[..] {
+                    [(term, factor)] if factor == Word::ONE || factor == Word::MAX => {
+                        match self.node(term).scope {
+                            Selector(_) => Difference,
+                            _ => Varies,
+                        }
+                    }
+                    _ => Varies,
+                };
+            }
+            _ => return Same,
+        };
+        let moved = match (op, self.node(a).scope, self.node(b).scope) {
+            (0x39, ..) => return LookedUp,
+            (_, Same, Same) => return Same,
+            (0x15, Selector(_) | Difference, _) => return Same,
+            (0x14, Selector(_), Same | LookedUp) | (0x14, Same | LookedUp, Selector(_)) => {
+                return Same;
+            }
+            (0x18, Selector(_), Same | LookedUp) | (0x18, Same | LookedUp, Selector(_)) => {
+                return Difference;
+            }
+            (0x1c, _, Selector(at)) => lower(at, self.constant(a).and_then(small)),
+            (0x04, Selector(at), _) => lower(at, self.constant(b).and_then(power)),
+            (0x16, _, Selector(at)) => self.constant(a).and_then(|mask| masked(at, mask)),
+            (0x16, Selector(at), _) => self.constant(b).and_then(|mask| masked(at, mask)),
+            _ => None,
+        };
+        moved.map_or(Varies, Selector)
+    }
+
     fn origin(&self, target: Id) -> Origin {
         if self.node(target).from_head {
             return Origin::Selector;
         }
-        if let Some(word) = self.constant(target) {
-            let address = low_address(word);
-            return if address == [0; 20] {
-                Origin::Unresolved
-            } else {
-                Origin::Constant(address)
-            };
-        }
-        match &self.node(self.address_source(target)).expr {
-            Expr::Load(slot) => self
-                .constant(*slot)
-                .map_or(Origin::Unresolved, |s| Origin::Slot(s.to_be_bytes())),
-            Expr::Answer(callee, selector) => Origin::Answer {
-                slot: match self.origin(*callee) {
-                    Origin::Slot(slot) => Some(slot),
-                    _ => None,
+        match self.place(target) {
+            // The range of the precompiles.
+            Place::Constant(address) if address[..18] == [0; 18] => Origin::Nowhere,
+            Place::Constant(address) => Origin::Constant(address),
+            Place::Slot(slot) => Origin::Slot(slot),
+            Place::Unknown => match self.node(self.address_source(target)).expr {
+                Expr::Answer(callee, selector) => Origin::Answer {
+                    from: self.place(callee),
+                    implementation: selector == Some(0x5c60_da1b),
                 },
-                implementation: *selector == Some(0x5c60_da1b),
+                _ => Origin::Unresolved,
             },
-            _ => Origin::Unresolved,
+        }
+    }
+
+    fn place(&self, target: Id) -> Place {
+        if let Some(word) = self.constant(target) {
+            return Place::Constant(low_address(word));
+        }
+        match self.node(self.address_source(target)).expr {
+            Expr::Load(slot) => {
+                (self.constant(slot)).map_or(Place::Unknown, |slot| Place::Slot(slot.to_be_bytes()))
+            }
+            _ => Place::Unknown,
         }
     }
 
@@ -298,16 +392,21 @@ impl Arena {
     fn address_source(&self, id: Id) -> Id {
         /// Highest position at which 160 bits still fit in a word.
         const HIGHEST: u32 = 96;
+        /// Compilers need a handful. Each call looks at all of them again.
+        const MAX_STRIPPED: usize = 32;
         let mut source = id;
         // The address is bits `at..at + 160` of `source`.
         let mut at = 0u32;
-        while let Expr::Op(op, a, b) = self.node(source).expr {
+        for _ in 0..MAX_STRIPPED {
+            let Expr::Op(op, a, b) = self.node(source).expr else {
+                return if at == 0 { source } else { id };
+            };
             let (x, y) = (self.constant(a), self.constant(b));
             let distance = |n: Word| n.as_usize().and_then(|n| u32::try_from(n).ok());
             let power = |w: Word| w.is_power_of_two().then(|| w.trailing_zeros());
             let (next, moved) = match (op, x, y) {
-                (0x16, Some(mask), _) if covers(mask, at) => (b, Some(at)),
-                (0x16, _, Some(mask)) if covers(mask, at) => (a, Some(at)),
+                (0x16, Some(mask), _) if keeps(mask, at, 160) => (b, Some(at)),
+                (0x16, _, Some(mask)) if keeps(mask, at, 160) => (a, Some(at)),
                 (0x1c, Some(n), _) => (b, distance(n).and_then(|n| at.checked_add(n))),
                 (0x1b, Some(n), _) => (b, distance(n).and_then(|n| at.checked_sub(n))),
                 // Before Constantinople, solc shifted with DIV and MUL.
@@ -321,14 +420,16 @@ impl Arena {
                 _ => return id,
             }
         }
-        if at == 0 { source } else { id }
+        id
     }
 }
 
-/// Whether `mask` keeps all of the bits `at..at + 160`.
-fn covers(mask: Word, at: u32) -> bool {
-    Word::apply(0x1c, Word::new(at.into()), mask).and_then(|mask| Word::apply(0x16, mask, LOW_160))
-        == Some(LOW_160)
+/// Whether `mask` keeps all of the bits `at..at + len`.
+fn keeps(mask: Word, at: u32, len: u32) -> bool {
+    let shifted = |word, by: u32| Word::apply(0x1c, Word::new(by.into()), word);
+    let ones = shifted(Word::MAX, 256 - len);
+    let kept = shifted(mask, at).zip(ones);
+    ones.is_some() && kept.and_then(|(mask, ones)| Word::apply(0x16, mask, ones)) == ones
 }
 
 fn low_address(word: Word) -> [u8; 20] {
@@ -408,6 +509,7 @@ impl<'a> Walker<'a> {
         while let Some(mut state) = self.queue.pop_front() {
             while self.step(&mut state).is_some() {
                 if self.steps >= MAX_STEPS {
+                    self.found.is_partial = true;
                     return;
                 }
             }
@@ -517,7 +619,14 @@ impl<'a> Walker<'a> {
             }
             0x57 => {
                 let (target, condition) = (state.pop()?, state.pop()?);
-                let taken = self.arena.value(condition).map(|c| c != Word::ZERO);
+                let taken = (self.arena.value(condition))
+                    .filter(|_| {
+                        !matches!(
+                            self.arena.node(condition).scope,
+                            Scope::Varies | Scope::LookedUp
+                        )
+                    })
+                    .map(|c| c != Word::ZERO);
                 if taken != Some(true) {
                     self.enqueue(state.clone());
                 }
@@ -541,9 +650,12 @@ impl<'a> Walker<'a> {
         (state.stack.len() <= MAX_STACK).then_some(())
     }
 
-    fn destination(&self, target: Id) -> Option<usize> {
-        let pc = self.arena.value(target)?.as_usize()?;
-        self.destinations.get(&pc).copied()
+    fn destination(&mut self, target: Id) -> Option<usize> {
+        let Some(pc) = self.arena.value(target) else {
+            self.found.is_partial = true;
+            return None;
+        };
+        self.destinations.get(&pc.as_usize()?).copied()
     }
 
     fn call(&mut self, state: &mut State, op: u8, pc: usize) -> Option<()> {
@@ -556,14 +668,16 @@ impl<'a> Walker<'a> {
         let (output, output_len) = (state.pop()?, state.pop()?);
 
         let head = self.arena.add(Expr::Head);
-        if op == 0xf4
-            && state.memory.get(&input) == Some(&head)
-            && self.arena.covers_calldata(input_len)
+        if matches!(op, 0xf2 | 0xf4)
             && self.arena.node(self.arena.address_source(callee)).expr != Expr::This
         {
             let origin = self.arena.origin(callee);
-            self.found.origins.insert(origin);
-            return None;
+            let forwards = op == 0xf4 && state.memory.get(&input) == Some(&head);
+            if forwards && self.arena.covers_calldata(input_len) {
+                self.found.origins.insert(origin);
+                return None;
+            }
+            self.found.others.insert(origin);
         }
 
         let selector = self.outgoing_selector(state, input);

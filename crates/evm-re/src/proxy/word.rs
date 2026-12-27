@@ -10,6 +10,7 @@ pub(super) struct Word {
 impl Word {
     pub(super) const ZERO: Self = Self::new(0);
     pub(super) const ONE: Self = Self::new(1);
+    pub(super) const MAX: Self = Self::from_halves(u128::MAX, u128::MAX);
 
     pub(super) const fn new(lo: u128) -> Self {
         Self { hi: 0, lo }

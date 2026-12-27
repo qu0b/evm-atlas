@@ -178,6 +178,203 @@ fn one_of_several_targets_is_not_reported_as_the_target() {
     let info = detect(&code);
     assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
     assert!(info.static_target.is_none());
+    assert_eq!(
+        info.targets,
+        ["11", "22"].map(|byte| format!("0x{}", byte.repeat(20)))
+    );
+}
+
+const SECOND_WAYS: &str = include_str!("fixtures/proxy_forwarding/second_ways.txt");
+
+/// A proxy like any other, except that some calls run the code of another contract on its storage: those of one
+/// caller, of a range of selectors, or with a flag in storage.
+#[test]
+fn a_second_way_to_another_contract_is_reported() {
+    let slot = |hex: &str| format!("slot 0x{hex:0>64}");
+    let hidden = format!("0x{}", "deadbeef".repeat(5));
+    let standard = slot("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc");
+    let unknown = "unknown".to_owned();
+    let mut runtimes = 0;
+    for line in SECOND_WAYS.lines().filter(|line| !line.starts_with('#')) {
+        let mut fields = line.split('|');
+        let (name, _body) = (fields.next().unwrap(), fields.next().unwrap());
+        let is_endless = name == "behind a long loop";
+        let expected = match name {
+            "behind a long loop" => vec![standard.clone()],
+            "by arithmetic" => vec![unknown.clone()],
+            "from the call" => vec![standard.clone(), unknown.clone()],
+            "other slot" => vec![slot("2"), standard.clone()],
+            _ => vec![hidden.clone(), standard.clone()],
+        };
+        for runtime in fields {
+            let info = detect(&hex::decode(runtime).expect("hex runtime"));
+            assert_eq!(info.kind, ProxyKind::Eip1967TransparentOrUups, "{name}");
+            assert_eq!(info.targets, expected, "{name}");
+            assert_eq!(info.targets_incomplete, is_endless, "{name}");
+            runtimes += 1;
+        }
+    }
+    assert_eq!(runtimes, 44);
+}
+
+/// `impl = sload(7); if (!skip) impl = 0x2222..;`, then a forward to `impl`.
+fn targets_unless(skip: &str) -> Vec<String> {
+    let skip = ops(skip);
+    let end = u8::try_from(3 + skip.len() + 3 + 1 + 21).expect("short test");
+    let mut code = ops("6007 54");
+    code.extend(skip);
+    code.extend([0x60, end, 0x57, 0x50, 0x73]);
+    code.extend([0x22; 20]);
+    assert_eq!(code.len(), usize::from(end));
+    code.push(0x5b);
+    code.extend(forwarder(""));
+    let info = detect(&code);
+    assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
+    assert!(!info.targets_incomplete);
+    info.targets
+}
+
+/// A test that names one selector leads to a function, which the report lists on its own. Every other test of the
+/// selector divides the calls that no function takes.
+#[test]
+fn only_tests_that_name_a_selector_decide_where_unmatched_calls_go() {
+    let (one, other) = (
+        format!("slot 0x{:064x}", 7),
+        format!("0x{}", "22".repeat(20)),
+    );
+    let selector = "5f3560e01c";
+    let old = format!("7c01{} 5f35 04 63ffffffff 16", "00".repeat(28));
+    let zeros = "00".repeat(28);
+    for skip in [
+        format!("{selector} 63aabbccdd 14 15"),
+        format!("{selector} 63aabbccdd 18"),
+        format!("{selector} 63aabbccdd 03"),
+        format!("63aabbccdd {selector} 03"),
+        // DIV instead of SHR, and a mask, as in solc 0.4.
+        format!("{old} 63aabbccdd 14 15"),
+        // The first word with everything but the selector masked away.
+        format!("5f35 7fffffffff{zeros} 16 7faabbccdd{zeros} 18"),
+        format!("63ffffffff {selector} 16 63aabbccdd 18"),
+        // Two functions with one target.
+        format!("{selector} 80 63aabbccdd 14 90 6311223344 14 17 15"),
+        // The selector 0, and results that are turned into a flag first.
+        selector.to_owned(),
+        format!("{selector} 15 15"),
+        format!("{selector} 63aabbccdd 18 15 15"),
+        format!("{selector} 63aabbccdd 03 15 15"),
+        format!("{selector} 63aabbccdd 14 6001 01 6002 18"),
+        // Vyper's jump tables: codecopy(0, 0 + (selector & 0), 32) at an offset that depends on the selector.
+        format!("6020 {selector} 5f 16 5f 01 5f 39 5f51 {selector} 18"),
+        format!("6020 {selector} 5f 16 5f 01 5f 39 5f51 {selector} 14 15"),
+    ] {
+        assert_eq!(targets_unless(&skip), [one.as_str()], "{skip}");
+    }
+    for skip in [
+        // Larger, smaller, and signed.
+        format!("{selector} 63f0000000 11"),
+        format!("{selector} 6310000000 10"),
+        "5f35 5f 12".to_owned(),
+        // One byte, one bit, a remainder, and a range by subtraction.
+        format!("{selector} 60ff 16 6012 18"),
+        "5f35 5f 1a 6012 18".to_owned(),
+        format!("{selector} 6004 16"),
+        format!("6007 {selector} 06"),
+        format!("610100 6312340000 {selector} 03 10 15"),
+        // Twice the first word is zero for the selectors 0 and 0x80000000.
+        "5f35 80 01".to_owned(),
+        // The table entry itself differs between the parts of a table.
+        format!("6020 {selector} 5f 16 5f 01 5f 39 5f51"),
+        format!("6020 {selector} 5f 16 60ff 01 5f 39 5f51 60ff 14 15"),
+        // A mask that lacks one bit of the selector, and a shift that loses one.
+        format!("{selector} 63fffffffe 16 63aabbccdc 18"),
+        "5f35 60e11c 6355555555 18".to_owned(),
+        // Named, but only for one half of the selectors.
+        format!("{selector} 80 63aabbccdd 14 90 6380000000 10 17"),
+        // Computed first. That names one selector too, but nobody lists it as a function.
+        format!("{selector} 635a5a5a5a 18 63aabbccdd 18"),
+        // Not a test of the selector at all.
+        "610bad 33 18".to_owned(),
+    ] {
+        assert_eq!(targets_unless(&skip), [other.as_str(), &one], "{skip}");
+    }
+}
+
+/// Whoever runs code with `DELEGATECALL` or `CALLCODE` can change everything in the contract, whatever it is sent.
+#[test]
+fn code_that_runs_with_other_calldata_is_a_target_but_no_proxy() {
+    let target = format!("0x{}", "11".repeat(20));
+    let push = format!("73{}", "11".repeat(20));
+    for (name, rest) in [
+        ("no input", "5f5f5f5f 84 5a f4 00"),
+        ("fixed input", "365f5f37 5f5f60245f 84 5a f4 00"),
+        ("CALLCODE", "365f5f37 5f5f365f 5f 85 5a f2 00"),
+    ] {
+        let info = detect(&ops(&format!("{push} {rest}")));
+        assert_eq!(info.kind, ProxyKind::None, "{name}");
+        assert_eq!(info.targets, [target.as_str()], "{name}");
+        assert_eq!(info.has_delegatecall, name != "CALLCODE");
+    }
+    for (name, code) in [
+        ("CALL", format!("{push} 365f5f37 5f5f365f 5f 85 5a f1 00")),
+        (
+            "STATICCALL",
+            format!("{push} 365f5f37 5f5f365f 84 5a fa 00"),
+        ),
+        ("itself", "30 5f5f5f5f 84 5a f4 00".to_owned()),
+        ("unreachable", format!("00 5b {push} 5f5f5f5f 84 5a f4 00")),
+    ] {
+        assert!(detect(&ops(&code)).targets.is_empty(), "{name}");
+    }
+}
+
+/// `targets_incomplete` says that the list may lack a target.
+#[test]
+fn ways_that_cannot_be_followed_are_admitted() {
+    // jump(5 * (caller == 0xbad) + 0x20): nothing is known about what is there.
+    let computed = "33 610bad 14 6005 02 6020 01 56";
+    let info = detect(&ops(&format!("{computed} f4")));
+    assert_eq!(
+        (info.kind, info.targets_incomplete),
+        (ProxyKind::None, true)
+    );
+    // A jump to a number that is no `JUMPDEST` always fails, as `throw` does in old Solidity code.
+    let info = detect(&ops("6020 56 f4"));
+    assert!(!info.targets_incomplete);
+    // There is nothing to miss without an instruction that runs foreign code.
+    let info = detect(&ops(computed));
+    assert!(!info.targets_incomplete);
+}
+
+/// Most proxies have one target, which is the slot or address that the report names anyway.
+#[test]
+fn ordinary_proxies_have_one_known_target() {
+    let (mut proxies, mut others) = (0, 0);
+    for row in rows() {
+        let info = detect(&row.runtime);
+        if row.kind == "none" {
+            // Only this one runs foreign code in its fallback, with a call of its own making.
+            assert_eq!(
+                !info.targets.is_empty(),
+                row.label.starts_with("ReencodingFallback")
+            );
+            others += 1;
+            continue;
+        }
+        proxies += 1;
+        let [target] = &info.targets[..] else {
+            panic!("{}: {:?}", row.label, info.targets);
+        };
+        assert_eq!(
+            target == "unknown",
+            row.label.starts_with("PackedProxy"),
+            "{}",
+            row.label
+        );
+        // Only these two builds copy the calldata in a loop, which has no end for the walk.
+        let copies = row.label.starts_with("AppendingProxy") && !row.label.contains("0.8.28");
+        assert!(!info.targets_incomplete || copies, "{}", row.label);
+    }
+    assert!(proxies > 90 && others > 50, "{proxies} {others}");
 }
 
 #[test]
@@ -189,6 +386,48 @@ fn unbounded_loops_and_forks_stay_within_budget() {
     assert_eq!(detect(&code).kind, ProxyKind::None);
     let code = ops("5b 5a 5a5a52 5a 5f 57 f4");
     assert_eq!(detect(&code).kind, ProxyKind::None);
+}
+
+/// The target of code that is a proxy by its bytes alone, and a proxy whose address is zero on one way.
+#[test]
+fn a_static_target_is_the_only_target() {
+    let implementation = "11".repeat(20);
+    let expected = Some(format!("0x{implementation}"));
+    let unset = format!("73{implementation} 36 601c 57 50 5f 5b");
+    assert_eq!(ops(&unset)[0x1c - 2..], [0x5f, 0x5b]);
+    let unset = unset.replace("601c", "601b");
+    for code in [
+        format!("ef0100{implementation}"),
+        format!("363d3d373d3d3d363d73{implementation}5af43d82803e903d91602b57fd5bf3"),
+        format!("{unset} 365f5f37 5f5f365f 84 5a f4 00"),
+    ] {
+        let info = detect(&ops(&code));
+        assert_eq!(info.static_target, expected, "{code}");
+        assert_eq!(info.targets, Vec::from_iter(expected.clone()), "{code}");
+    }
+}
+
+/// Every value here depends on all before it, so a walk back through the operands would never end or overflow the
+/// native stack.
+#[test]
+fn long_chains_of_values_are_cheap() {
+    // mstore(0, call(mload(0))): each contract is named by the one before.
+    let answers = "6020 5f 5f 5f 5f 5f51 5a f1 50".repeat(2_200);
+    // The selector is ANDed and compared with itself again and again, and then decides a branch.
+    let tests = format!("5f35 {} 5f 57", "80 16 80 14".repeat(5_000));
+    // An address behind 8,000 masks, passed to one `DELEGATECALL` after another.
+    let mask = format!("73{}", "ff".repeat(20));
+    let masked = format!("5f54 {mask} {}", "90 81 16".repeat(100));
+    let looped = format!(
+        "{masked} 5b {} 5f5f5f5f 85 5a f4 50 6101{:02x} 56",
+        "90 81 16".repeat(20),
+        0x42
+    );
+    for code in [&answers, &tests, &masked, &looped] {
+        let mut code = ops(code);
+        code.extend(forwarder("5f51"));
+        detect(&code);
+    }
 }
 
 /// `PC` at address 0 is a one-byte zero in some hand-written clones. Elsewhere it is not zero.
@@ -218,8 +457,12 @@ fn untraced_target_is_named_after_the_slot_that_was_read() {
 }
 
 #[test]
-fn zero_is_not_a_target() {
-    let info = detect(&forwarder("5f"));
-    assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
-    assert!(info.static_target.is_none());
+fn zero_and_precompiles_are_not_targets() {
+    // PUSH0, the identity precompile, and P256VERIFY.
+    for target in ["5f", "6004", "610100"] {
+        let info = detect(&forwarder(target));
+        assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy, "{target}");
+        assert!(info.static_target.is_none(), "{target}");
+        assert!(info.targets.is_empty(), "{target}");
+    }
 }

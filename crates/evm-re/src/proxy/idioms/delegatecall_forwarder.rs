@@ -23,7 +23,8 @@ fn evaluate(ctx: &Context<'_>) -> Evaluation {
         }
     }
     // One of several possible targets is not *the* target.
-    if let [Origin::Constant(address)] = origins.iter().collect::<Vec<_>>()[..] {
+    let places = origins.iter().filter(|&origin| *origin != Origin::Nowhere);
+    if let [Origin::Constant(address)] = places.collect::<Vec<_>>()[..] {
         ev.static_target = Some(format!("0x{}", hex::encode(address)));
     }
     ev
