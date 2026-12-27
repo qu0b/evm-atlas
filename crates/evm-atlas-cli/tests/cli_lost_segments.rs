@@ -149,6 +149,47 @@ fn a_report_of_another_chain_is_not_replaced() {
     }
 }
 
+/// What cannot be read can be the report of another chain. It is also noticed before any work.
+#[test]
+fn a_report_that_cannot_be_read_is_not_replaced() {
+    let rollup = format!("{ROLLUP} --sourcify segments/sourcify-refs/");
+    for (n, command) in [PROMOTE, &rollup].into_iter().enumerate() {
+        let bucket = Bucket::new(&format!("unreadable-{n}"));
+        bucket.succeeds(&format!("{PROMOTE} --chain-id 10"));
+        let report = bucket.0.join("index/progress.json");
+        // A directory cannot be read as a file, by nobody and on no system.
+        let content = fs::read(&report).unwrap();
+        fs::remove_file(&report).unwrap();
+        fs::create_dir(&report).unwrap();
+        let row = fs::read(bucket.0.join("staging/indexed/a.ndjson")).unwrap();
+        fs::write(
+            bucket.0.join("staging/indexed/b.ndjson"),
+            [&row[..], &row].concat(),
+        )
+        .unwrap();
+        let output = bucket.run(command);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot tell which chain"), "{stderr}");
+        let segments = fs::read_dir(bucket.0.join("segments/indexed")).unwrap();
+        assert_eq!(segments.count(), 1, "noticed too late");
+        fs::remove_dir(&report).unwrap();
+        fs::write(&report, &content).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let allow = |mode| fs::set_permissions(&report, fs::Permissions::from_mode(mode));
+            allow(0o000).unwrap();
+            // Root can read it all the same.
+            if fs::read(&report).is_err() {
+                assert_eq!(bucket.run(command).status.code(), Some(1), "{command}");
+            }
+            allow(0o644).unwrap();
+            assert_eq!(fs::read(&report).unwrap(), content, "{command}");
+        }
+    }
+}
+
 /// The first promotion of another chain can end while this one compiles or waits.
 #[test]
 fn a_report_of_another_chain_is_noticed_after_waiting() {

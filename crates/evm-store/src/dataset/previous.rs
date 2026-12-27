@@ -25,14 +25,19 @@ pub fn check_replaces(path: &Path, new: &SegmentManifest, withdrawn: &[String]) 
 
 /// Refuse to replace the report at `path` by one of another chain. The commands assume mainnet, so
 /// this is what happens if somebody forgets the option. A file that is no report is not one of
-/// another chain, and can be written again from the segments.
+/// another chain, and can be written again from the segments. One that cannot be read may be.
 pub fn check_chain(path: &Path, chain_id: u64) -> Result<()> {
     #[derive(Deserialize)]
     struct Report {
         chain_id: u64,
     }
-    let previous = fs::read(path).ok();
-    let previous = previous.and_then(|json| serde_json::from_slice::<Report>(&json).ok());
+    let previous = match fs::read(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        json => {
+            json.with_context(|| format!("cannot tell which chain {} is about", path.display()))?
+        }
+    };
+    let previous = serde_json::from_slice::<Report>(&previous);
     let known = previous.map_or(chain_id, |report| report.chain_id);
     ensure!(
         known == chain_id,
