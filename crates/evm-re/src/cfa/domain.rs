@@ -595,10 +595,8 @@ impl AbsVal {
 
     /// The same number when it was compared with the one at `slot`, which is assumed not to exceed `limit`.
     pub(super) fn at_most_stored(self, limit: u128, slot: ValueId) -> Self {
-        match (self, self.range()) {
-            // The other number is assumed to be small as well, and to know which one this is says more.
-            (AbsVal::Loaded(_), _) => self,
-            (_, Some((_, high))) if high <= limit => self.at_most(limit).trusting(self.trusts()),
+        match self.range() {
+            Some((_, high)) if high <= limit => self.at_most(limit).trusting(self.trusts()),
             _ => self.at_most(limit).trusting(slot),
         }
     }

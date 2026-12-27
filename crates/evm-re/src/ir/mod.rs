@@ -20,6 +20,9 @@ pub struct SymbolicSummary {
     pub storage_slots: Vec<StorageSlotSummary>,
     /// How many `SSTORE`s may write to a slot that is not known, for example because the caller chooses it. If there is
     /// one, any slot above may be written, also if its access is only `read`.
+    ///
+    /// A list whose length only the constructor stored is taken for an honest one. No runtime code can tell whether that is
+    /// a length, but the slot on chain shows it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unresolved_storage_writes: usize,
     /// Static calldata byte offsets loaded via `CALLDATALOAD` (excluding 0x0 selector read).

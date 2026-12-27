@@ -216,8 +216,12 @@ impl Contract {
                 self.store(list);
             }
             6..=9 => {
-                // list[k] = v
-                self.argument(0);
+                // list[k] = v or list[cursor] = v
+                if rng.below(4) == 0 {
+                    self.load(Place::Slot(LIMIT));
+                } else {
+                    self.argument(0);
+                }
                 if rng.below(2) == 0 {
                     self.push(&[DUP1]);
                     self.load(bound);
@@ -311,7 +315,7 @@ type Statements = fn(&mut Contract);
 fn a_length_stays_small_only_if_every_store_keeps_it_small() {
     const LIST: Place = Place::Slot(1);
     const OTHER: Place = Place::Slot(2);
-    let cases: [(&str, bool, Statements); 23] = [
+    let cases: [(&str, bool, Statements); 24] = [
         ("nothing", true, |_| {}),
         ("one more", true, |c| {
             c.load(LIST);
@@ -414,6 +418,17 @@ fn a_length_stays_small_only_if_every_store_keeps_it_small() {
         ("one that is 2^40 times as far away", false, |c| {
             c.load(LIST);
             c.push(&[PUSH1, 20, SHL, PUSH1, 20, SHL]);
+            c.store_element(LIST, false);
+        }),
+        // Anybody can set it, but it is compared with the length.
+        ("an index that is stored", true, |c| {
+            c.argument(0);
+            c.store(Place::Slot(LIMIT));
+            c.load(Place::Slot(LIMIT));
+            c.push(&[DUP1]);
+            c.load(LIST);
+            c.push(&[GT]);
+            c.require(true);
             c.store_element(LIST, false);
         }),
         // The slot of a list is computed from an index that `limit` bounds.
