@@ -328,7 +328,11 @@ pub(super) fn step_insn(
         0x50 => {
             state.pop();
         }
-        0x34 => state.stack.push(ValueId::CALL_VALUE),
+        0x34 => state.stack.push(if state.callvalue_guarded {
+            ValueId::ZERO
+        } else {
+            ValueId::CALL_VALUE
+        }),
         // Cheaper than `PUSH1 0`, so compilers and hand-written code use it as a zero.
         0x3d if state.nothing_returned => state.stack.push(ValueId::ZERO),
         0x15 | 0x19 => {

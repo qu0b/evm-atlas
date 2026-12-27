@@ -791,6 +791,16 @@ impl AbsState {
         }
     }
 
+    /// The path goes on only if no value was sent. Then what `CALLVALUE` has left on the stack is a zero.
+    pub(super) fn reject_call_value(&mut self) {
+        self.callvalue_guarded = true;
+        for value in &mut self.stack {
+            if *value == ValueId::CALL_VALUE {
+                *value = ValueId::ZERO;
+            }
+        }
+    }
+
     /// The state in which the contract starts to run.
     pub(super) fn at_start() -> Self {
         Self {
@@ -873,6 +883,7 @@ impl AbsState {
             word.is_some() && (a == b || word == values.word(b))
         };
         self.nothing_returned &= other.nothing_returned;
+        self.callvalue_guarded &= other.callvalue_guarded;
         let extra = self.stack.len().saturating_sub(other.stack.len());
         self.stack.drain(..extra);
         for (mine, theirs) in self.stack.iter_mut().rev().zip(other.stack.iter().rev()) {
@@ -1181,6 +1192,8 @@ pub(crate) struct EntryState {
     pub(crate) memory: BTreeMap<u64, Word>,
     /// Whether nothing was called or created before, so that `RETURNDATASIZE` is 0.
     pub(crate) nothing_returned: bool,
+    /// Whether no value was sent, so that `CALLVALUE` is 0.
+    pub(crate) callvalue_guarded: bool,
 }
 
 /// `EntryState` by block PC. There can be 24,000 blocks, each with a full stack, so the words are only written
@@ -1204,6 +1217,7 @@ impl EntryConstants {
                 .filter_map(|(at, v)| Some((u64::from(at), word(v)?)))
                 .collect(),
             nothing_returned: state.nothing_returned,
+            callvalue_guarded: state.callvalue_guarded,
         }
     }
 }
@@ -1891,6 +1905,25 @@ mod tests {
             assert_eq!(entry.stack, [Some(word(1)), Some(word(2)), None, None]);
             let memory = [(0, word(1)), (0x20, word(2))];
             assert_eq!(entry.memory, BTreeMap::from(memory));
+        }
+    }
+
+    #[test]
+    fn a_block_is_entered_without_a_value_only_if_every_context_says_so() {
+        let known = |guarded: &[bool]| {
+            let return_pcs = super::super::values::return_pcs(&BTreeSet::new());
+            let mut frontier = Frontier::new(100, 3, return_pcs, BTreeSet::new());
+            for &guarded in guarded {
+                let mut state = AbsState::at_start();
+                state.callvalue_guarded = guarded;
+                frontier.push(0, 1, state);
+            }
+            frontier.entry_constants().at(1).callvalue_guarded
+        };
+        assert!(known(&[true]));
+        assert!(known(&[true, true]));
+        for guarded in [[true, false], [false, true], [false, false]] {
+            assert!(!known(&guarded), "{guarded:?}");
         }
     }
 

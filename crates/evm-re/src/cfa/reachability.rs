@@ -694,11 +694,11 @@ fn explore(
                     match exit.condition {
                         Some(AbsVal::CallValueIsZero) => {
                             // `CALLVALUE; ISZERO; PUSH <ok>; JUMPI` -> true branch has msg.value == 0!
-                            true_state.callvalue_guarded = true;
+                            true_state.reject_call_value();
                         }
                         Some(AbsVal::CallValue) => {
                             // `CALLVALUE; PUSH <revert>; JUMPI` (Vyper style!) -> false (fallthrough) has msg.value == 0!
-                            false_state.callvalue_guarded = true;
+                            false_state.reject_call_value();
                         }
                         _ => {}
                     }

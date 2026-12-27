@@ -118,6 +118,8 @@ struct Path {
     truncated: bool,
     /// Whether nothing was called or created before, so that `RETURNDATASIZE` is 0.
     nothing_returned: bool,
+    /// Whether no value was sent, so that `CALLVALUE` is 0.
+    callvalue_guarded: bool,
 }
 
 /// Recover the selectors of all errors whose encoding can be followed to a `REVERT`.
@@ -232,6 +234,7 @@ impl<'a> Tracer<'a> {
                 log: Vec::new(),
                 truncated: false,
                 nothing_returned: entry.nothing_returned,
+                callvalue_guarded: entry.callvalue_guarded,
             }),
         )];
         // Blocks other than the first one that only run after it did.
@@ -340,6 +343,7 @@ impl<'a> Tracer<'a> {
                 path.push(word);
             }
             0x3d if path.nothing_returned => path.push(constant(0)),
+            0x34 if path.callvalue_guarded => path.push(constant(0)),
             0x80..=0x8f => {
                 let top = self.require(path, usize::from(op - 0x80) + 1);
                 path.push(path.stack[top - usize::from(op - 0x80)]);
