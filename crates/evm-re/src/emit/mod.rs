@@ -3,10 +3,12 @@
 //! The public entrypoint [`emit_solidity_skeleton`] is split across focused submodules:
 //! - [`header`]: SPDX + NatSpec metadata/proxy header and contract name
 //! - [`storage`]: storage declarations laid out at the recovered slots
+//! - [`storage_types`]: types of the storage variables, read from how the code accesses them
 //! - [`structs`]: structs synthesized for ABI tuples
 //! - [`events`]: resolved and unresolved event topic declarations
 //! - [`errors`]: resolved and unresolved custom error declarations
 //! - [`functions`]: resolved and unresolved external function stubs + fallback
+//! - [`returns`]: return types, read from how the code encodes its results
 //! - [`types`] and [`abicoder`]: the ABI type tree and the parameter decoding plan
 //!
 //! The output is meant to compile. Solidity puts functions, events, errors, structs, and state
@@ -18,14 +20,21 @@ mod errors;
 mod events;
 mod functions;
 mod header;
+mod immutables;
+mod returns;
+mod solar;
 mod storage;
+mod storage_types;
 mod structs;
 mod types;
 
 use crate::ContractAnalysis;
+use crate::selector::{dispatcher::UnmatchedCalls, unmatched_calls};
 use abicoder::AbiCoder;
+pub use returns::return_types;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use storage_types::{StorageTypes, storage_types};
 use structs::StructRegistry;
 use types::{AbiType, TypeBase, canonical_list};
 
@@ -36,8 +45,38 @@ use types::{AbiType, TypeBase, canonical_list};
 ///
 /// Candidate signatures may come from untrusted external 4-byte/event databases, so they are
 /// parsed and re-rendered as canonical Solidity declarations instead of being interpolated raw.
+///
+/// Functions are declared without return types, and storage variables as whole words: the analysis
+/// does not hold these types. Use [`emit_solidity_skeleton_with_code`] if the bytecode is at hand.
 pub fn emit_solidity_skeleton(
     analysis: &ContractAnalysis,
+    fn_names: &BTreeMap<String, Vec<String>>,
+    ev_names: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let (returns, storage) = (BTreeMap::new(), StorageTypes::default());
+    emit(analysis, &returns, &storage, None, fn_names, ev_names)
+}
+
+/// Like [`emit_solidity_skeleton`], with the types of results and storage variables that the bytecode
+/// shows. `code` is the runtime that `analysis` describes.
+pub fn emit_solidity_skeleton_with_code(
+    code: &[u8],
+    analysis: &ContractAnalysis,
+    fn_names: &BTreeMap<String, Vec<String>>,
+    ev_names: &BTreeMap<String, Vec<String>>,
+) -> String {
+    let returns = return_types(code, analysis);
+    let storage = storage_types(code, analysis);
+    let runtime = code.get(..analysis.exec_len).unwrap_or(code);
+    let unmatched = unmatched_calls(runtime, &analysis.dispatch.functions);
+    emit(analysis, &returns, &storage, unmatched, fn_names, ev_names)
+}
+
+fn emit(
+    analysis: &ContractAnalysis,
+    returns: &BTreeMap<String, Vec<String>>,
+    storage: &StorageTypes,
+    unmatched: Option<UnmatchedCalls>,
     fn_names: &BTreeMap<String, Vec<String>>,
     ev_names: &BTreeMap<String, Vec<String>>,
 ) -> String {
@@ -72,7 +111,8 @@ pub fn emit_solidity_skeleton(
     let mut body = String::new();
     events::write_events(&mut body, &events, &mut structs);
     errors::write_errors(&mut body, &errors, &mut structs);
-    functions::write_functions(&mut body, analysis, &functions, coder, &mut structs);
+    functions::write_functions(&mut body, &functions, returns, coder, &mut structs);
+    functions::write_fallbacks(&mut body, analysis, unmatched);
 
     let mut out = String::new();
     let _ = writeln!(out, "// SPDX-License-Identifier: UNLICENSED");
@@ -94,7 +134,7 @@ pub fn emit_solidity_skeleton(
     let _ = writeln!(out);
     header::write_header(&mut out, analysis);
     let _ = writeln!(out, "contract {contract_name} {{");
-    storage::write_storage(&mut out, analysis, &taken);
+    storage::write_storage(&mut out, analysis, storage, &taken);
     structs.write(&mut out);
     out.push_str(&body);
     let _ = writeln!(out, "}}");
