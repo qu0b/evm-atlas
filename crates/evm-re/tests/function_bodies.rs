@@ -406,7 +406,9 @@ fn functions_that_cannot_be_followed_differ_by_the_code_behind_them() {
         let labels = labels(&dispatch_to(&bodies, &format!("lost: {lost} {shared}")));
         labels.into_values().collect::<Vec<_>>()
     };
-    // The code wrote what is in memory, and the caller what is in the calldata: that can lead to the writer.
+    // The code wrote what is in memory. The first word of the calldata begins with the selector, so a jump there
+    // always fails, but an argument can lead to the writer.
     assert_eq!(labels("5f51 56"), ["nonpayable", "view", "pure"]);
-    assert_eq!(labels("5f35 56"), ["nonpayable", "nonpayable", "pure"]);
+    assert_eq!(labels("5f35 56"), ["nonpayable", "view", "pure"]);
+    assert_eq!(labels("6004 35 56"), ["nonpayable", "nonpayable", "pure"]);
 }

@@ -197,3 +197,37 @@ fn a_function_behind_more_than_can_be_followed_is_not_denied() {
     }
     assert!(hidden >= 3, "{hidden}: the work is no longer too much");
 }
+
+/// The same work in front of a test of how large the selector is. The walk ends before it gets there, so it does not
+/// know that a call with a small selector does not stand for one with a large selector.
+#[test]
+fn a_range_of_selectors_behind_more_than_can_be_followed_is_not_denied() {
+    // Only the lowest and the highest selectors pass, or those in the middle.
+    let ranges = [
+        ("low", format!("6310000000 {SIG} 10")),
+        ("high", format!("63f0000000 {SIG} 11")),
+        (
+            "one",
+            format!("63{:08x} {SIG} 11 63{:08x} {SIG} 10 16", X - 1, X + 1),
+        ),
+        ("none", format!("63{X:08x} {SIG} 11 63{X:08x} {SIG} 10 16")),
+    ];
+    for blocks in [0, 100, 4_000, 5_000, 20_000] {
+        for (name, test) in &ranges {
+            let mut code = vec![0x5b; blocks];
+            code.extend(hex::decode(test.replace(' ', "")).expect("hex"));
+            let hit = u16::try_from(code.len() + 7).expect("short code");
+            let [high, low] = hit.to_be_bytes();
+            code.extend([0x61, high, low, 0x57, 0x5f, 0x5f, 0xfd]);
+            code.extend([0x5b, 0x33, 0x5f, 0x55, 0x00]);
+            let dispatch = analyze_bytecode(&code).0.dispatch;
+            let is_reported = !dispatch.functions.is_empty() || dispatch.has_fallback_or_receive;
+            // Two bounds that no selector passes: a contract that accepts nothing, if all of it was followed.
+            assert!(is_reported || *name == "none", "{name}, {blocks}");
+            assert!(
+                !is_reported || *name != "none" || blocks > 4_000,
+                "{name}, {blocks}"
+            );
+        }
+    }
+}
