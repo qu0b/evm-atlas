@@ -46,6 +46,8 @@ pub struct Machine<'a> {
     pub stack: Vec<U256>,
     pub memory: Vec<u8>,
     storage: HashMap<(bool, U256), U256>,
+    /// Whether slots that nobody has written are 0. Otherwise they are drawn, like everything from outside.
+    starts_empty: bool,
     returndata: Vec<u8>,
     /// Number of external calls so far, so that repeated calls may differ.
     calls: u64,
@@ -98,10 +100,27 @@ impl<'a> Machine<'a> {
             stack: Vec::new(),
             memory: Vec::new(),
             storage: HashMap::new(),
+            starts_empty: false,
             returndata: Vec::new(),
             calls: 0,
             preimages: BTreeMap::new(),
         }
+    }
+
+    /// The next call of a contract that was deployed with empty storage, which has `storage` now.
+    #[allow(dead_code, reason = "only `list_lengths` makes several calls")]
+    pub fn with_storage(self, storage: HashMap<(bool, U256), U256>) -> Self {
+        Self {
+            storage,
+            starts_empty: true,
+            ..self
+        }
+    }
+
+    /// What is in storage now, by whether it is transient, and by slot.
+    #[allow(dead_code, reason = "only `list_lengths` makes several calls")]
+    pub fn into_storage(self) -> HashMap<(bool, U256), U256> {
+        self.storage
     }
 
     /// The opcode about to execute; running off the end is `STOP`.
@@ -246,7 +265,7 @@ impl<'a> Machine<'a> {
                 let transient = op == 0x5c;
                 let stored = self.storage.get(&(transient, slot)).copied();
                 let initial = || {
-                    if transient {
+                    if transient || self.starts_empty {
                         U256::ZERO
                     } else {
                         self.draw(op, slot)

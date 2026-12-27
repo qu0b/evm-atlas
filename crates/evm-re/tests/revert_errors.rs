@@ -4,17 +4,24 @@
 //! Hand-assembled programs isolate one memory or control-flow rule each. Every rejection is paired
 //! with a near-identical accepted program, so a test cannot pass by recovering nothing.
 
+mod timing;
+
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::analyze_symbolic;
 use evm_re::keccak256_hex;
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const SEL: &str = "0xaabbccdd";
 
 const ADD: u8 = 0x01;
 const SUB: u8 = 0x03;
+const LT: u8 = 0x10;
+const GT: u8 = 0x11;
+const ISZERO: u8 = 0x15;
+const NOT: u8 = 0x19;
+const CALLER: u8 = 0x33;
 const CALLDATALOAD: u8 = 0x35;
 const CALLDATASIZE: u8 = 0x36;
 const CALLDATACOPY: u8 = 0x37;
@@ -30,6 +37,7 @@ const JUMPDEST: u8 = 0x5b;
 const MCOPY: u8 = 0x5e;
 const DUP1: u8 = 0x80;
 const DUP2: u8 = 0x81;
+const DUP3: u8 = 0x82;
 const SWAP1: u8 = 0x90;
 const CALL: u8 = 0xf1;
 const RETURN: u8 = 0xf3;
@@ -57,9 +65,16 @@ fn left_aligned() -> Vec<u8> {
     code
 }
 
-/// `ptr = mload(0x40); mstore(ptr, SEL << 224)`, leaving `ptr` on the stack.
+/// `ptr = mload(0x40); mstore(ptr, SEL << 224)`, leaving `ptr` on the stack. A block before that stores the start of
+/// the heap, as in solc's contracts.
 fn build_error() -> Vec<u8> {
-    concat(&[&[0x60, 0x40, MLOAD], &left_aligned(), &[DUP2, MSTORE]])
+    let heap = [0x60, 0x80, 0x60, 0x40, MSTORE, JUMPDEST];
+    concat(&[
+        &heap,
+        &[0x60, 0x40, MLOAD],
+        &left_aligned(),
+        &[DUP2, MSTORE],
+    ])
 }
 
 /// solc's tail: `[end] -> revert(mload(0x40), end - mload(0x40))`.
@@ -183,8 +198,11 @@ fn selector_may_be_right_aligned_or_shifted_by_any_amount() {
     // mstore(0, 0xaabbccdd); revert(28, 4)
     let right = [0x63, 0xaa, 0xbb, 0xcc, 0xdd, 0x5f, MSTORE, 0x60, 4];
     assert_eq!(errors(&concat(&[&right, &[0x60, 28, REVERT]])), [SEL]);
-    // Any other offset returns bytes that are not the selector.
-    for offset in [0, 24, 27, 29, 32] {
+    // One byte further in front, the caller gets other four bytes.
+    let code = concat(&[&right, &[0x60, 27, REVERT]]);
+    assert_eq!(errors(&code), ["0x00aabbcc"]);
+    // Any other offset returns only zeros, or bytes that nobody stored.
+    for offset in [0, 24, 29, 32] {
         let code = concat(&[&right, &[0x60, offset, REVERT]]);
         assert!(errors(&code).is_empty(), "offset {offset}");
     }
@@ -205,8 +223,17 @@ fn a_word_may_hold_the_selectors_of_a_call_and_of_an_error() {
         concat(&[&start, &store, &[JUMPDEST, 0x60, 4, 0x60, at, REVERT]])
     };
     assert_eq!(errors(&program(0x24)), [SEL]);
-    // The call's selector, and ranges that hold neither of the two.
-    for at in [0x1c, 0x20, 0x22, 0x23, 0x25, 0x28, 0x48] {
+    // The caller gets four bytes, whatever lies behind them.
+    let returned = [
+        (0x20, "0x11223344"),
+        (0x22, "0x3344aabb"),
+        (0x23, "0x44aabbcc"),
+    ];
+    for (at, bytes) in returned {
+        assert_eq!(errors(&program(at)), [bytes], "offset {at:#x}");
+    }
+    // Zeros, and ranges that are only written in part.
+    for at in [0x1c, 0x25, 0x28, 0x48] {
         assert!(errors(&program(at)).is_empty(), "offset {at:#x}");
     }
 }
@@ -232,6 +259,268 @@ fn a_pointer_that_was_moved_to_memory_is_known_in_later_blocks() {
     let unknown = [0x5f, CALLDATALOAD];
     for at in [&[0x61, 1, 0x40][..], &[0x61, 1, 0x21], &unknown] {
         assert!(errors(&program(&store(4, at))).is_empty(), "{at:x?}");
+    }
+}
+
+#[test]
+fn only_a_contract_with_a_heap_has_a_pointer_to_it() {
+    // An error in scratch memory, mstore(mload(0x40), calldatasize()), revert(0, 4).
+    let program = |prologue: &[u8]| {
+        let build = [&[JUMPDEST][..], &left_aligned(), &[0x5f, MSTORE]].concat();
+        let write = [CALLDATASIZE, 0x60, 0x40, MLOAD, MSTORE];
+        concat(&[prologue, &build, &write, &[0x60, 4, 0x5f, REVERT]])
+    };
+    let store = |push: &[u8]| concat(&[push, &[0x60, 0x40, MSTORE]]);
+    // solc before and since 0.4.22, and via-IR with variables in memory.
+    for start in [&[0x60, 0x60][..], &[0x60, 0x80], &[0x61, 1, 0x40]] {
+        assert_eq!(errors(&program(&store(start))), [SEL], "{start:x?}");
+    }
+    // Whoever has a pointer may borrow its place for something else, as long as it is put back.
+    let heap = store(&[0x60, 0x80]);
+    let borrowed = concat(&[&heap, &store(&[0x5f]), &heap]);
+    assert_eq!(errors(&program(&borrowed)), [SEL]);
+
+    // Nothing is stored there, so the address is zero, and the write replaces the error.
+    assert!(errors(&program(&[])).is_empty());
+    assert!(errors(&program(&[0x60, 0x80, 0x60, 0x20, MSTORE])).is_empty());
+    // The same for a variable that is zero, also if it was a constant before that is no start of a heap: one that
+    // is too low, or a limit of old Vyper, 2**127 - 1.
+    let variable = store(&[0x5f, CALLDATALOAD]);
+    assert!(errors(&program(&variable)).is_empty());
+    let limit = [&[0x6f, 0x7f][..], &[0xff; 15]].concat();
+    for constant in [&[0x5f][..], &[0x60, 0x5f], &[0x62, 1, 0, 0], &limit] {
+        let code = program(&concat(&[&store(constant), &variable]));
+        assert!(errors(&code).is_empty(), "{constant:x?}");
+    }
+
+    // The heap began at 0x60 once, and what is there is not out of its reach then. A constant above 0x80 may be
+    // stored after something was allocated, so it does not say that all memory in front of it is out of reach.
+    let error_at = |at: u8, start: u8| {
+        let build = [&[JUMPDEST][..], &left_aligned(), &[0x60, at, MSTORE]].concat();
+        let write = [CALLDATASIZE, 0x60, 0x40, MLOAD, MSTORE];
+        let revert = [0x60, 4, 0x60, at, REVERT];
+        concat(&[&store(&[0x60, start]), &build, &write, &revert])
+    };
+    assert_eq!(errors(&error_at(0x60, 0x80)), [SEL]);
+    assert!(errors(&error_at(0x60, 0x60)).is_empty());
+    assert_eq!(errors(&error_at(0x60, 0xe0)), [SEL]);
+    assert!(errors(&error_at(0x80, 0xe0)).is_empty());
+}
+
+#[test]
+fn a_word_is_no_pointer_without_a_heap() {
+    // at = mload(0x40); next = at + 4 + calldataload(0); an error at `at`; mstore(next, 0); revert(at, 4).
+    // An unknown length leads further up from a pointer, but the sum of two words can be anything.
+    let program = |prologue: &[u8]| {
+        let next = [
+            0x60,
+            0x40,
+            MLOAD,
+            DUP1,
+            0x60,
+            4,
+            ADD,
+            0x5f,
+            CALLDATALOAD,
+            ADD,
+        ];
+        let build = concat(&[&left_aligned(), &[DUP3, MSTORE]]);
+        let end = [0x5f, SWAP1, MSTORE, 0x60, 4, SWAP1, REVERT];
+        concat(&[prologue, &[JUMPDEST], &next, &build, &end])
+    };
+    assert_eq!(errors(&program(&[0x60, 0x80, 0x60, 0x40, MSTORE])), [SEL]);
+    assert!(errors(&program(&[])).is_empty());
+}
+
+#[test]
+fn variables_in_memory_are_out_of_reach_of_computed_addresses() {
+    // mstore(0x40, heap); mstore(0x140, 0); a write; then, in another block, build the error at
+    // mload(0x140) and revert(0, 0x24). A second write is in between if `late`.
+    let program = |prologue: &[u8], write: &[u8], late: bool| {
+        let early: &[u8] = if late { &[] } else { write };
+        let mut code = concat(&[prologue, &[0x5f, 0x61, 1, 0x40, MSTORE], early]);
+        let next = code.len() + 5;
+        code.extend([CALLDATASIZE, 0x60, next as u8, JUMPI, 0, JUMPDEST]);
+        code.extend(left_aligned());
+        code.extend([0x61, 1, 0x40, MLOAD, MSTORE]);
+        code.extend([CALLDATASIZE, 0x60, 4, MSTORE]);
+        code.extend_from_slice(if late { write } else { &[] });
+        code.extend([0x60, 0x24, 0x61, 1, 0x40, MLOAD, REVERT]);
+        code
+    };
+    // if (calldatasize() < 4), where both ways lead to the next instruction.
+    let check = |at: u8| [0x60, 4, CALLDATASIZE, LT, 0x60, at + 7, JUMPI, JUMPDEST];
+    let store_heap = |low: u8| [0x61, 1, low, 0x60, 0x40, MSTORE];
+    let heap_at = |low: u8| concat(&[&store_heap(low), &check(6)]);
+    let unknown = [0x5f, CALLDATALOAD];
+    let store = concat(&[&[CALLDATASIZE], &unknown, &[MSTORE]]);
+    let copy = concat(&[&[CALLDATASIZE, 0x5f], &unknown, &[CALLDATACOPY]]);
+    for write in [&store, &copy] {
+        assert_eq!(errors(&program(&heap_at(0x60), write, false)), [SEL]);
+        // The heap begins inside or in front of the variable, or there is no heap as in Vyper.
+        for low in [0x5f, 0x40, 0x20] {
+            let code = program(&heap_at(low), write, false);
+            assert!(errors(&code).is_empty(), "heap at 0x1{low:02x}");
+        }
+        assert!(errors(&program(&[], write, false)).is_empty());
+        // The selector itself is in scratch memory, which the write may reach.
+        assert!(errors(&program(&heap_at(0x60), write, true)).is_empty());
+    }
+    // The same with everything in one block: the write is behind the variable and in front of the error.
+    let one_block = |prologue: &[u8]| {
+        let mut code = concat(&[prologue, &[0x5f, 0x61, 1, 0x40, MSTORE], &store]);
+        code.extend(left_aligned());
+        code.extend([0x61, 1, 0x40, MLOAD, MSTORE]);
+        code.extend([0x60, 4, 0x61, 1, 0x40, MLOAD, REVERT]);
+        code
+    };
+    assert_eq!(errors(&one_block(&heap_at(0x60))), [SEL]);
+    assert!(errors(&one_block(&heap_at(0x5f))).is_empty());
+    // Old Vyper stores limits at the same address, which are too large for one.
+    let limit = concat(&[
+        &[0x6f, 0x7f],
+        &[0xff; 15],
+        &[0x60, 0x40, MSTORE],
+        &check(20),
+    ]);
+    assert!(errors(&program(&limit, &store, false)).is_empty());
+    // A function may have stored the pointer behind an array of its own, unless the contract does nothing
+    // but ask for a selector then.
+    let accepted: [&[u8]; 3] = [
+        &[CALLDATASIZE, 0x60, 4, GT, ISZERO, 0x60, 14, JUMPI, JUMPDEST],
+        &[0x60, 3, CALLDATASIZE, GT, 0x60, 13, JUMPI, JUMPDEST],
+        &[CALLDATASIZE, 0x60, 3, LT, 0x60, 13, JUMPI, JUMPDEST],
+    ];
+    for question in accepted {
+        let prologue = concat(&[&store_heap(0x60), question]);
+        let found = errors(&program(&prologue, &store, false));
+        assert_eq!(found, [SEL], "{question:02x?}");
+    }
+    let array = [CALLDATASIZE, 0x60, 0x80, MSTORE];
+    let mut other_limit = heap_at(0x60);
+    other_limit[7] = 5;
+    let mut longer_than = heap_at(0x60);
+    longer_than[9] = GT;
+    let mut shorter_than = heap_at(0x60);
+    shorter_than[7] = 3;
+    let mut other_word = heap_at(0x60);
+    other_word[8] = 0x5f;
+    let mut other_slot = heap_at(0x60);
+    other_slot[4] = 0x60;
+    let rejected = [
+        store_heap(0x60).to_vec(),
+        concat(&[&store_heap(0x60), &array, &check(10)]),
+        concat(&[&array, &store_heap(0x60), &check(10)]),
+        concat(&[
+            &[0x60, 0x80, 0x60, 0x40, MSTORE],
+            &store_heap(0x60),
+            &check(11),
+        ]),
+        concat(&[
+            &store_heap(0x60),
+            &[CALLDATASIZE, 0x60, 10, JUMPI, JUMPDEST],
+        ]),
+        concat(&[
+            &store_heap(0x60),
+            &[CALLDATASIZE, ISZERO, 0x60, 11, JUMPI, JUMPDEST],
+        ]),
+        other_limit,
+        longer_than,
+        shorter_than,
+        other_word,
+        other_slot,
+    ];
+    for prologue in rejected {
+        let found = errors(&program(&prologue, &store, false));
+        assert!(found.is_empty(), "{prologue:02x?}");
+    }
+    // Literal addresses reach it: a word next to it, one that overlaps, and a copy without a known end.
+    let word = |low: u8| [CALLDATASIZE, 0x61, 1, low, MSTORE];
+    assert_eq!(errors(&program(&heap_at(0x60), &word(0x20), false)), [SEL]);
+    assert!(errors(&program(&heap_at(0x60), &word(0x21), false)).is_empty());
+    let open = [CALLDATASIZE, 0x5f, 0x60, 0x80, CALLDATACOPY];
+    assert!(errors(&program(&heap_at(0x60), &open, false)).is_empty());
+}
+
+#[test]
+fn an_address_may_depend_on_a_comparison() {
+    const TIMES: u8 = 0x02;
+    const XOR: u8 = 0x18;
+    const SHL: u8 = 0x1b;
+    // mstore(address, 0x11223344aabbccdd); revert(0x1c, len)
+    let program = |address: &[u8], len: u8| {
+        let packed = [0x67, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd];
+        concat(&[&packed, address, &[MSTORE, 0x60, len, 0x60, 0x1c, REVERT]])
+    };
+    let both = ["0x11223344", SEL];
+    let shifted = [CALLDATASIZE, ISZERO, 0x60, 2, SHL];
+    assert_eq!(errors(&program(&shifted, 4)), both);
+    let compared = [CALLDATASIZE, 0x5f, CALLDATALOAD, LT, 0x60, 4, TIMES];
+    assert_eq!(errors(&program(&compared, 4)), both);
+    let negated = [CALLDATASIZE, ISZERO, ISZERO, 0x60, 2, SHL];
+    assert_eq!(errors(&program(&negated, 4)), both);
+    // The other store puts no selector there, but zeros or parts of both.
+    for shift in [1, 3, 5, 6] {
+        let address = [CALLDATASIZE, ISZERO, 0x60, shift, SHL];
+        let found = errors(&program(&address, 4));
+        assert!(!found.contains(&both[0].to_string()), "shift by {shift}");
+        assert!(found.contains(&SEL.to_string()), "shift by {shift}");
+    }
+    // Any number, and one that depends on two comparisons, of which the tracer follows one.
+    let number = [CALLDATASIZE, 0x60, 2, SHL];
+    assert!(errors(&program(&number, 4)).is_empty());
+    let two = [&shifted[..], &shifted, &[XOR]].concat();
+    assert!(errors(&program(&two, 4)).is_empty());
+    // More than the selector is returned, and it is no argument of whole words.
+    assert_eq!(errors(&program(&shifted, 0x24)), [SEL]);
+
+    // revert(shl(2, iszero(calldatasize())), 4) with the word at 0.
+    let mut chosen = vec![0x7f, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd];
+    chosen.extend([0; 24]);
+    chosen.extend([0x5f, MSTORE, 0x60, 4]);
+    chosen.extend(shifted);
+    chosen.push(REVERT);
+    assert_eq!(errors(&chosen), both);
+    // The selector itself is chosen: mul(iszero(calldatasize()), 0xaabbccdd), else empty.
+    let value = [0x63, 0xaa, 0xbb, 0xcc, 0xdd, CALLDATASIZE, ISZERO, TIMES];
+    let value = concat(&[&value, &[0x5f, MSTORE, 0x60, 4, 0x60, 0x1c, REVERT]]);
+    assert_eq!(errors(&value), [SEL]);
+}
+
+#[test]
+fn a_comparison_keeps_its_result_after_a_branch() {
+    const SHL: u8 = 0x1b;
+    // let errors := 0x11223344aabbccdd; let z := iszero(calldatasize()); if (condition) { return }
+    // mstore(shl(2, z), errors); revert(0x1c, 4)
+    let program = |condition: &[u8]| {
+        let packed = [0x67, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd];
+        let store = [0x60, 2, SHL, MSTORE];
+        let fails = concat(&[&store, &[0x60, 4, 0x60, 0x1c, REVERT]]);
+        let start = concat(&[&packed, &[CALLDATASIZE, ISZERO, DUP1], condition]);
+        let end = (start.len() + 3 + fails.len()) as u8;
+        concat(&[&start, &[0x60, end, JUMPI], &fails, &[JUMPDEST, 0]])
+    };
+    // Goes on if `z` is 1, or if it is 0.
+    assert_eq!(errors(&program(&[ISZERO])), ["0x11223344"]);
+    assert_eq!(errors(&program(&[])), [SEL]);
+    // The condition is another one, so `z` is open.
+    let other = [POP, 0x5f, CALLDATALOAD];
+    assert_eq!(errors(&program(&other)), ["0x11223344", SEL]);
+}
+
+#[test]
+fn a_branch_that_is_never_taken_reverts_with_nothing() {
+    // The error is reverted behind the jump, or in front of its target.
+    for condition in [0, 1] {
+        let revert = [&[0x60, 4, SWAP1, REVERT][..], &[JUMPDEST]].concat();
+        let error = concat(&[&build_error(), &[0x60, condition]]);
+        let target = (error.len() + 3 + revert.len() - 1) as u8;
+        let behind = concat(&[&error, &[0x60, target, JUMPI], &revert]);
+        assert_eq!(errors(&behind).len(), usize::from(condition == 0));
+
+        let target = (error.len() + 4) as u8;
+        let at_target = concat(&[&error, &[0x60, target, JUMPI, 0x00, JUMPDEST], &revert]);
+        assert_eq!(errors(&at_target).len(), usize::from(condition == 1));
     }
 }
 
@@ -312,6 +601,61 @@ fn overlapping_writes_drop_the_selector_and_adjacent_ones_do_not() {
         assert!(errors(&copy(0, &[CALLDATASIZE])).is_empty(), "{op:#x}");
         assert_eq!(errors(&copy(0, &[0x5f])), [SEL], "{op:#x} of nothing");
         assert!(errors(&copy(0, &[0x60, 1])).is_empty(), "{op:#x}");
+    }
+}
+
+/// An error at `ptr`, `mstore(ptr + distance + f(calldataload(4)), caller())`, and `revert(ptr, 4)`. The error survives in
+/// every run if `f` cannot be less than `4 - distance`.
+#[test]
+fn an_index_may_be_negative() {
+    let reported = |distance: u8, f: &[u8]| {
+        let write = [
+            &[CALLER, 0x60, 0x04, CALLDATALOAD],
+            f,
+            &[DUP3, ADD, 0x60, distance, ADD, MSTORE],
+        ];
+        let code = concat(&[
+            &build_error(),
+            &concat(&write),
+            &[0x60, 0x04, SWAP1, REVERT],
+        ]);
+        errors(&code) == [SEL]
+    };
+    let minus_32 = [0x60, 0x20, SWAP1, SUB];
+    let plus_word = concat(&[&minus_32, &[0x60, 0x24, CALLDATALOAD, ADD]]);
+    // `(ptr + index) - ptr`
+    let there_and_back = [DUP3, ADD, DUP3, SWAP1, SUB];
+
+    assert!(reported(0x04, &[]));
+    assert!(!reported(0x03, &[]));
+    assert!(reported(0x04, &there_and_back));
+    for f in [
+        minus_32.to_vec(),
+        plus_word,
+        concat(&[&minus_32, &there_and_back]),
+        concat(&[&there_and_back, &minus_32]),
+    ] {
+        assert!(reported(0x24, &f), "{f:02x?}");
+        assert!(!reported(0x23, &f), "{f:02x?}");
+    }
+    // `0 - index` and `not(index)` have no lower bound, but `64 - index` is what is left of 64 bytes.
+    assert!(!reported(0x7f, &[0x5f, SUB]));
+    assert!(!reported(0x7f, &[NOT]));
+    assert!(reported(0x04, &[0x60, 0x40, SUB]));
+}
+
+/// The same error is returned with a length that can be paid for, and with one that always runs out of gas.
+#[test]
+fn nobody_pays_for_an_endless_error() {
+    let revert = |len: &[u8]| concat(&[&build_error(), len, &[SWAP1, REVERT]]);
+    assert_eq!(errors(&revert(&[0x61, 0x10, 0x00])), [SEL]);
+    let long: [&[u8]; 3] = [
+        &[0x65, 0x01, 0, 0, 0, 0, 0],
+        &[0x5f, NOT],
+        &[0x60, 0x01, 0x5f, SUB],
+    ];
+    for len in long {
+        assert!(errors(&revert(len)).is_empty(), "{len:02x?}");
     }
 }
 
@@ -431,9 +775,7 @@ fn hostile_programs_stay_within_the_budget() {
     let limit = Duration::from_secs(4);
     let timed = |name: &str, code: &[u8]| {
         assert!(code.len() <= 24_576, "{name}");
-        let started = Instant::now();
-        let _ = errors(code);
-        let elapsed = started.elapsed();
+        let (_, elapsed) = timing::timed(|| errors(code));
         assert!(elapsed < limit, "{name} took {elapsed:?}");
     };
 
