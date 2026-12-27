@@ -266,6 +266,8 @@ enum Use {
     /// Moved to a fixed place in memory, from where it may be read again to be cleaned. What is hashed, logged,
     /// returned, or passed on from there was not, see [`Machine::use_memory`].
     Spill,
+    /// The amount of a shift, or a factor. See [`Evidence::counted`].
+    Count,
 }
 
 /// What the accesses to one variable show besides its place.
@@ -336,6 +338,9 @@ struct Evidence {
     /// Bytes of one value that were written to this very word, not to one of several, while those behind them
     /// were cleared: a variable, or the lower bytes of one.
     parts: Places,
+    /// Used as the amount of a shift or as a factor. A variable is a number then, but this does not show that
+    /// there is one: bytes of packed elements are moved like this, too.
+    counted: Places,
 }
 
 impl Evidence {
@@ -348,6 +353,7 @@ impl Evidence {
             (&mut self.packed, &other.packed),
             (&mut self.widened, &other.widened),
             (&mut self.parts, &other.parts),
+            (&mut self.counted, &other.counted),
         ] {
             for (place, traits) in others {
                 places.entry(*place).or_default().merge(*traits);
@@ -495,7 +501,7 @@ impl Evidence {
         }
         for (&(at, size), traits) in &mut chosen {
             traits.number |= size == 1 && self.literal_bits[usize::from(at)] > 1;
-            for places in [&self.widened, &self.parts] {
+            for places in [&self.widened, &self.parts, &self.counted] {
                 if let Some(alone) = places.get(&(at, size)) {
                     traits.truth |= alone.truth;
                     traits.number |= alone.number;
@@ -1038,11 +1044,19 @@ impl Terms {
         for run in &runs {
             let traits = Traits {
                 truth: usage == Use::Truth && runs.len() == 1,
-                number: usage == Use::Number,
+                number: matches!(usage, Use::Number | Use::Count),
                 signed: false,
                 left: run.at > run.from && run.at + run.len == 32,
             };
             match self.sources[run.source as usize].source {
+                Source::Load(location) if usage == Use::Count => {
+                    let counted = &mut self.evidence(location).counted;
+                    counted
+                        .entry((run.from, run.len))
+                        .or_default()
+                        .merge(traits);
+                }
+                _ if usage == Use::Count => {}
                 Source::Load(location) if run.len == 32 => {
                     if usage != Use::Spill {
                         self.evidence(location).read_whole = true;
@@ -1081,7 +1095,7 @@ impl Terms {
             0x04 => (a, b),
             _ => return None,
         };
-        let is_power = matches!(self.whole(by), Some(Source::Operation(0x0a | 0x1b, ..)));
+        let is_power = self.is_power(by);
         match self.whole(word)? {
             Source::Load(at) if self.word(by).is_none() && (op == 0x1c || is_power) => Some(at),
             _ => None,
@@ -1405,8 +1419,20 @@ impl Terms {
         } else if op == 0x04 && y.is_none() {
             // Bytes are moved by powers of 256, which are literals or come from `EXP`, and never by a variable.
             self.record_use(b, Use::Number);
+        } else if matches!(op, 0x1b | 0x1c) {
+            // How far, not what.
+            self.record_use(a, Use::Count);
+        } else if op == 0x02 && ![a, b].iter().any(|&factor| self.is_power(factor)) {
+            for operand in [a, b] {
+                self.record_use(operand, Use::Count);
+            }
         }
         self.source(Source::Operation(op, a, b), 32)
+    }
+
+    /// Whether this can be the factor that moves a value to its place in a slot: `256 ** n`, or `1 << 8 * n`.
+    fn is_power(&self, term: Term) -> bool {
+        matches!(self.whole(term), Some(Source::Operation(0x0a | 0x1b, ..)))
     }
 
     /// `AND` or `OR` of bytes of which one is a literal that decides it. `None` if there are others.

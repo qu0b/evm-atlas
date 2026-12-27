@@ -384,6 +384,38 @@ fn a_divisor_is_a_number() {
     assert_eq!(moved, "bool internal slot_0;");
 }
 
+/// The same for `a << n` and `a * n` behind `if (n == 0)`: nobody shifts or multiplies by a flag.
+#[test]
+fn a_shift_amount_and_a_factor_are_numbers() {
+    let level = "5f54 60ff 16";
+    let argument = "6004 35";
+    let used = |body: &str| storage(&format!("{level} 15 @f2 57 {body} 5f 52 00 f2: 00"));
+    for (what, body) in [
+        ("argument << level", format!("{argument} {level} 1b")),
+        ("argument >> level", format!("{argument} {level} 1c")),
+        ("argument * level", format!("{level} {argument} 02")),
+        ("level * argument", format!("{argument} {level} 02")),
+    ] {
+        assert_eq!(used(&body), "uint8 internal slot_0;", "{what}");
+    }
+    // Here the variable is moved to a place that depends on an index, which says nothing about it.
+    for (what, body) in [
+        ("level << argument", format!("{level} {argument} 1b")),
+        (
+            "level * 256 ** argument",
+            format!("{argument} 610100 0a {level} 02"),
+        ),
+        (
+            "level * (1 << argument)",
+            format!("6001 {argument} 1b {level} 02"),
+        ),
+        ("level << 16", format!("{level} 6010 1b")),
+        ("level * 65536", format!("{level} 62010000 02")),
+    ] {
+        assert_eq!(used(&body), "bool internal slot_0;", "{what}");
+    }
+}
+
 /// An immutable that fills its word looks like a literal here, but another deployment has another value and may
 /// take the other path, so what that one does with the variable counts too.
 #[test]
