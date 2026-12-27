@@ -1335,6 +1335,34 @@ fn preanalyzed_reupsert_refreshes_analysis_and_index_rows() {
     assert_analysis_eq(&stored.analysis, &updated);
 }
 
+/// ERC-404 tokens log `Transfer` with three topics, as ERC-20 does, and with four, as ERC-721 does.
+#[test]
+fn an_event_with_two_numbers_of_topics_can_be_stored() {
+    let raw = build_dispatcher(
+        &[SELECTOR_TRANSFER],
+        Some(topic_from_hex(TRANSFER_TOPIC_HEX)),
+    );
+    let (mut analysis, _, _) = evm_re::analyze_bytecode(&raw);
+    let first = analysis.dispatch.events[0].clone();
+    analysis.dispatch.events.push(EventTopic {
+        log_arity: first.log_arity + 1,
+        pc: first.pc + 1,
+        ..first
+    });
+    let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+
+    let mut store = AtlasStore::open_in_memory().unwrap();
+    // A second time as well, since the rows of the first one are replaced.
+    for _ in 0..2 {
+        store
+            .upsert_preanalyzed(&analysis, &compressed, None, None, "", None)
+            .unwrap();
+        assert_eq!(store.stats().unwrap().total_event_rows, 1);
+        let stored = store.get_by_codehash(&analysis.codehash).unwrap().unwrap();
+        assert_analysis_eq(&stored.analysis, &analysis);
+    }
+}
+
 /// All rows of a table except its times, in a fixed order.
 fn rows_of(db_path: &Path, table: &str) -> Vec<String> {
     let conn = rusqlite::Connection::open(db_path).unwrap();

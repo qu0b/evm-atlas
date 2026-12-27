@@ -858,9 +858,10 @@ fn compare_runtime(
     // Two contracts without recovered selectors agree on nothing: without a shared, recognized
     // proxy structure there is no evidence that they are related.
     let (target_proxy, compiled_proxy) = (&target_analysis.proxy, &compiled_analysis.proxy);
-    let same_proxy = target_proxy.kind != evm_re::proxy::ProxyKind::None
-        && target_proxy.kind == compiled_proxy.kind
-        && target_proxy.static_target == compiled_proxy.static_target;
+    // This is all the evidence that there is, so the whole report about them has to be the same, for
+    // example every slot.
+    let same_proxy =
+        target_proxy.kind != evm_re::proxy::ProxyKind::None && target_proxy == compiled_proxy;
     let abi_aligned = if gt_sels.is_empty() {
         pred_sels.is_empty() && same_proxy
     } else {
@@ -1480,6 +1481,15 @@ mod tests {
         let kind = |code: &[u8]| evm_re::analyze_bytecode(code).0.proxy.kind;
         assert_eq!(kind(&other_kind), evm_re::proxy::ProxyKind::Eip1822Uups);
         let report = verify_compiled_bytecode(&target, &other_kind, &[]);
+        assert_eq!((report.accepted, report.tier), (false, None));
+
+        // The same kind, but this one reads the slot of an admin as well.
+        let mut with_admin =
+            hex::decode("7fb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d61035450")
+                .unwrap();
+        with_admin.extend(proxy(with_admin.len() as u8, eip1967, &[]));
+        assert_eq!(kind(&with_admin), kind(&target));
+        let report = verify_compiled_bytecode(&target, &with_admin, &[]);
         assert_eq!((report.accepted, report.tier), (false, None));
 
         // A proxy with a function of its own, against one without any.
