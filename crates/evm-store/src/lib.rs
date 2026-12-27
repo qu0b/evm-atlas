@@ -739,8 +739,13 @@ fn write_bytecode(tx: &rusqlite::Transaction, row: &BytecodeRow) -> Result<()> {
     }
     tx.prepare_cached("DELETE FROM events WHERE codehash = ?1")?
         .execute([&analysis.codehash])?;
-    let mut insert_event =
-        tx.prepare_cached("INSERT INTO events (codehash, topic0, log_arity) VALUES (?1, ?2, ?3)")?;
+    // One contract can log an event with different numbers of topics: ERC-404 tokens have the
+    // `Transfer` of ERC-20 and of ERC-721. The table finds contracts by topic, so the first row is
+    // enough. The analysis has all of them.
+    let mut insert_event = tx.prepare_cached(
+        "INSERT INTO events (codehash, topic0, log_arity) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (codehash, topic0) DO NOTHING",
+    )?;
     for ev in &analysis.dispatch.events {
         insert_event.execute(params![analysis.codehash, ev.topic0, ev.log_arity as i64])?;
     }
