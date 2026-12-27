@@ -1,59 +1,117 @@
 use anyhow::{Context, Result, bail};
-use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use redb::{
+    Database, ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata,
+    TableDefinition, TableError,
+};
+use std::collections::{BTreeMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
-const FN_TABLE: TableDefinition<&str, &str> = TableDefinition::new("fn_sigs_v1");
-const EV_TABLE: TableDefinition<&str, &str> = TableDefinition::new("ev_sigs_v1");
+mod read_only;
+
+type SigTable = TableDefinition<'static, &'static str, &'static str>;
+
+const FN_TABLE: SigTable = TableDefinition::new("fn_sigs_v1");
+const EV_TABLE: SigTable = TableDefinition::new("ev_sigs_v1");
 const FN_KEY_HEX_LEN: usize = 8;
 const EV_KEY_HEX_LEN: usize = 64;
 
-/// Read-only wrapper around an optional local 4-byte / event topic0 signature database (`sigs.redb`).
-///
-/// Multiple `SigLookup` instances opened for the same path within one process share a single
-/// underlying `redb` database handle, because `redb` takes an exclusive file lock per handle.
-pub struct SigLookup {
-    db: Option<Arc<Database>>,
+/// How long [`SigLookup::open`] waits for another process that is writing to the database.
+pub const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Why a signature database could not be used.
+#[derive(Debug)]
+pub enum SigsError {
+    /// Another process kept the database open for writing. Trying again later can succeed.
+    Locked { path: PathBuf, waited: Duration },
+    /// The file is missing, empty, corrupt, or cannot be read.
+    Unreadable { path: PathBuf, reason: String },
 }
 
-fn database_cache() -> &'static Mutex<HashMap<PathBuf, Weak<Database>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Weak<Database>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+impl SigsError {
+    fn unreadable(path: &Path, reason: String) -> Self {
+        Self::Unreadable {
+            path: path.to_path_buf(),
+            reason,
+        }
+    }
+}
+
+impl std::fmt::Display for SigsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Locked { path, waited } => write!(
+                f,
+                "signature db {} is locked by a writer (waited {:.1}s)",
+                path.display(),
+                waited.as_secs_f64()
+            ),
+            Self::Unreadable { path, reason } => {
+                write!(f, "cannot read signature db {}: {reason}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for SigsError {}
+
+/// Run a `redb` operation, turning its errors and its panics on corrupt files into [`SigsError`].
+fn guarded<T>(path: &Path, operation: impl FnOnce() -> Result<T>) -> Result<T, SigsError> {
+    match catch_unwind(AssertUnwindSafe(operation)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(SigsError::unreadable(path, format!("{err:#}"))),
+        Err(_) => Err(SigsError::unreadable(path, "file is corrupt".to_string())),
+    }
+}
+
+/// Unwrap `result`, reporting a failure on stderr so that names never go missing silently.
+fn or_warn<T: Default>(result: Result<T, SigsError>) -> T {
+    result.unwrap_or_else(|err| {
+        eprintln!("warning: {err}");
+        T::default()
+    })
+}
+
+/// Candidate signatures per looked-up key.
+pub type SigMap = BTreeMap<String, Vec<String>>;
+
+#[derive(Clone, Copy)]
+enum KeyKind {
+    Function,
+    Event,
+}
+
+/// Read-only wrapper around an optional local 4-byte / event topic0 signature database (`sigs.redb`).
+///
+/// Any number of processes can read one database at the same time, and reading never modifies the
+/// file. Readers and a writer (such as [`write_signatures`]) exclude each other.
+#[derive(Default)]
+pub struct SigLookup {
+    db: Option<(PathBuf, Database)>,
 }
 
 impl SigLookup {
-    /// Open `path` (or `EVM_ATLAS_SIGS_DB` env var) if present; opens read-only transactions only.
+    /// Open the database at `path`, waiting up to [`DEFAULT_LOCK_WAIT`] for a writer to finish.
+    pub fn open(path: &Path) -> Result<Self, SigsError> {
+        Self::open_with_wait(path, DEFAULT_LOCK_WAIT)
+    }
+
+    /// Like [`Self::open`], waiting up to `lock_wait` for a writer to finish.
+    pub fn open_with_wait(path: &Path, lock_wait: Duration) -> Result<Self, SigsError> {
+        let db = read_only::open(path, lock_wait)?;
+        Ok(Self {
+            db: Some((path.to_path_buf(), db)),
+        })
+    }
+
+    /// Open `path` (or `EVM_ATLAS_SIGS_DB` env var) if set. A database that cannot be opened is
+    /// reported on stderr and treated as absent; use [`Self::open`] to handle the error instead.
     pub fn open_optional(path: Option<&Path>) -> Self {
-        let candidate = path
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("EVM_ATLAS_SIGS_DB").map(PathBuf::from));
-        let Some(candidate) = candidate else {
-            return Self { db: None };
-        };
-        let Ok(metadata) = std::fs::metadata(&candidate) else {
-            return Self { db: None };
-        };
-        if !metadata.is_file() || metadata.len() == 0 {
-            return Self { db: None };
-        }
-        let cache_key = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-        let mut cache = database_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(db) = cache.get(&cache_key).and_then(|weak| weak.upgrade()) {
-            return Self { db: Some(db) };
-        }
-        let db =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Database::open(&candidate)))
-                .ok()
-                .and_then(|result| result.ok())
-                .map(Arc::new);
-        if let Some(db) = &db {
-            cache.insert(cache_key, Arc::downgrade(db));
-        }
-        Self { db }
+        path.map(PathBuf::from)
+            .or_else(|| std::env::var_os("EVM_ATLAS_SIGS_DB").map(PathBuf::from))
+            .map(|path| or_warn(Self::open(&path)))
+            .unwrap_or_default()
     }
 
     pub fn is_available(&self) -> bool {
@@ -62,65 +120,140 @@ impl SigLookup {
 
     /// Number of entries in the function and event signature tables.
     pub fn counts(&self) -> (usize, usize) {
-        let Some(db) = &self.db else {
+        let Some((path, db)) = &self.db else {
             return (0, 0);
         };
-        let Ok(rtxn) = db.begin_read() else {
-            return (0, 0);
-        };
-        let fn_count = rtxn
-            .open_table(FN_TABLE)
-            .ok()
-            .and_then(|table| table.len().ok())
-            .unwrap_or(0) as usize;
-        let ev_count = rtxn
-            .open_table(EV_TABLE)
-            .ok()
-            .and_then(|table| table.len().ok())
-            .unwrap_or(0) as usize;
-        (fn_count, ev_count)
+        or_warn(guarded(path, || {
+            let rtxn = db.begin_read()?;
+            Ok((entry_count(&rtxn, FN_TABLE)?, entry_count(&rtxn, EV_TABLE)?))
+        }))
     }
 
-    /// Look up 4-byte selectors (`0x12345678`) -> candidate signatures.
+    /// Look up 4-byte selectors (`0x12345678`) -> candidate signatures. A selector is the same hash
+    /// prefix for functions and custom errors, so this resolves both.
     ///
     /// Returned map keys are the trimmed, ASCII-lowercased inputs (prefix preserved). Empty,
-    /// wrong-length, or non-hex selectors are ignored.
-    pub fn lookup_functions(&self, selectors: &[String]) -> BTreeMap<String, Vec<String>> {
-        lookup_signatures(&self.db, FN_TABLE, FN_KEY_HEX_LEN, selectors, None)
+    /// wrong-length, or non-hex selectors are ignored. Read failures are reported on stderr.
+    pub fn lookup_functions(&self, selectors: &[String]) -> SigMap {
+        or_warn(self.try_lookup_functions(selectors))
     }
 
     /// Look up 32-byte event topics (`0x<64 hex>`) -> candidate event signatures.
     ///
+    /// Topics are also searched among the 4-byte signatures: the first 4 bytes of topic0 are the
+    /// "selector" of the event's text. Such a candidate only counts if it hashes to the whole topic.
+    ///
     /// Returned map keys are the trimmed, ASCII-lowercased inputs (prefix preserved). Empty,
-    /// wrong-length, or non-hex topics are ignored.
-    pub fn lookup_events(&self, topics: &[String]) -> BTreeMap<String, Vec<String>> {
-        lookup_signatures(&self.db, EV_TABLE, EV_KEY_HEX_LEN, topics, None)
+    /// wrong-length, or non-hex topics are ignored. Read failures are reported on stderr.
+    pub fn lookup_events(&self, topics: &[String]) -> SigMap {
+        or_warn(self.try_lookup_events(topics))
+    }
+
+    /// Like [`Self::lookup_functions`], returning read failures.
+    pub fn try_lookup_functions(&self, selectors: &[String]) -> Result<SigMap, SigsError> {
+        self.lookup(KeyKind::Function, selectors)
+    }
+
+    /// Like [`Self::lookup_events`], returning read failures.
+    pub fn try_lookup_events(&self, topics: &[String]) -> Result<SigMap, SigsError> {
+        self.lookup(KeyKind::Event, topics)
     }
 
     /// Like [`Self::lookup_functions`], with canonical builtin signatures as fallback.
-    pub fn lookup_functions_with_builtins(
-        &self,
-        selectors: &[String],
-    ) -> BTreeMap<String, Vec<String>> {
-        lookup_signatures(
-            &self.db,
-            FN_TABLE,
-            FN_KEY_HEX_LEN,
-            selectors,
-            Some(builtin_function_sig),
-        )
+    pub fn lookup_functions_with_builtins(&self, selectors: &[String]) -> SigMap {
+        let found = self.lookup_functions(selectors);
+        with_builtins(found, selectors, builtin_function_sig)
     }
 
     /// Like [`Self::lookup_events`], with canonical builtin event signatures as fallback.
-    pub fn lookup_events_with_builtins(&self, topics: &[String]) -> BTreeMap<String, Vec<String>> {
-        lookup_signatures(
-            &self.db,
-            EV_TABLE,
-            EV_KEY_HEX_LEN,
-            topics,
-            Some(builtin_event_sig),
-        )
+    pub fn lookup_events_with_builtins(&self, topics: &[String]) -> SigMap {
+        let found = self.lookup_events(topics);
+        with_builtins(found, topics, builtin_event_sig)
     }
+
+    fn lookup(&self, kind: KeyKind, keys: &[String]) -> Result<SigMap, SigsError> {
+        let Some((path, db)) = &self.db else {
+            return Ok(SigMap::new());
+        };
+        guarded(path, || {
+            let rtxn = db.begin_read()?;
+            let functions = open_if_present(&rtxn, FN_TABLE)?;
+            let events = open_if_present(&rtxn, EV_TABLE)?;
+            let mut out = SigMap::new();
+            for key in keys {
+                let norm = normalize_key(key);
+                let sigs = match kind {
+                    KeyKind::Function if is_valid_hex_key(&norm, FN_KEY_HEX_LEN) => {
+                        read_if_present(&functions, &norm)?
+                    }
+                    KeyKind::Event if is_valid_hex_key(&norm, EV_KEY_HEX_LEN) => {
+                        let mut sigs = read_if_present(&events, &norm)?;
+                        for sig in read_if_present(&functions, &norm[..FN_KEY_HEX_LEN])? {
+                            if normalize_key(&evm_re::keccak256_hex(sig.as_bytes())) == norm
+                                && !sigs.contains(&sig)
+                            {
+                                sigs.push(sig);
+                            }
+                        }
+                        sigs
+                    }
+                    _ => continue,
+                };
+                if !sigs.is_empty() {
+                    out.insert(output_key(key), sigs);
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
+fn open_if_present(
+    rtxn: &ReadTransaction,
+    table: SigTable,
+) -> Result<Option<ReadOnlyTable<&'static str, &'static str>>> {
+    match rtxn.open_table(table) {
+        Ok(table) => Ok(Some(table)),
+        Err(TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn read_if_present(
+    table: &Option<ReadOnlyTable<&'static str, &'static str>>,
+    norm: &str,
+) -> Result<Vec<String>> {
+    match table {
+        Some(table) => read_table_values(table, norm),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn entry_count(rtxn: &ReadTransaction, table: SigTable) -> Result<usize> {
+    match open_if_present(rtxn, table)? {
+        Some(table) => Ok(table.len()? as usize),
+        None => Ok(0),
+    }
+}
+
+fn with_builtins(
+    mut found: SigMap,
+    keys: &[String],
+    builtin: fn(&str) -> Option<&'static str>,
+) -> SigMap {
+    for key in keys {
+        if let Some(sig) = builtin(key) {
+            let sigs = found.entry(output_key(key)).or_default();
+            if !sigs.iter().any(|existing| existing == sig) {
+                sigs.push(sig.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn output_key(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
 }
 
 /// Create or update a local `sigs.redb` database in a single atomic write transaction.
@@ -164,10 +297,8 @@ pub fn write_signatures(
     write_txn
         .commit()
         .context("failed to commit signature db write transaction")?;
-    let lookup = SigLookup {
-        db: Some(Arc::new(db)),
-    };
-    Ok(lookup.counts())
+    let rtxn = db.begin_read().context("failed to read signature db")?;
+    Ok((entry_count(&rtxn, FN_TABLE)?, entry_count(&rtxn, EV_TABLE)?))
 }
 
 /// Canonical 4-byte selector -> signature lookup for standard Ethereum interfaces.
@@ -294,48 +425,14 @@ fn table_key_candidates(norm: &str) -> Vec<String> {
     candidates
 }
 
-fn lookup_signatures(
-    db: &Option<Arc<Database>>,
-    table_def: TableDefinition<'static, &'static str, &'static str>,
-    expected_hex_len: usize,
-    keys: &[String],
-    builtin: Option<fn(&str) -> Option<&'static str>>,
-) -> BTreeMap<String, Vec<String>> {
-    let mut out = BTreeMap::new();
-    let rtxn = db.as_ref().and_then(|db| db.begin_read().ok());
-    let table = rtxn
-        .as_ref()
-        .and_then(|rtxn| rtxn.open_table(table_def).ok());
-    for key in keys {
-        let norm = normalize_key(key);
-        if !is_valid_hex_key(&norm, expected_hex_len) {
-            continue;
-        }
-        let mut sigs = table
-            .as_ref()
-            .map(|table| read_table_values(table, &norm))
-            .unwrap_or_default();
-        if let Some(builtin) = builtin
-            && let Some(sig) = builtin(&norm)
-            && !sigs.iter().any(|existing| existing == sig)
-        {
-            sigs.push(sig.to_string());
-        }
-        if !sigs.is_empty() {
-            out.insert(key.trim().to_ascii_lowercase(), sigs);
-        }
-    }
-    out
-}
-
 fn read_table_values<T: ReadableTable<&'static str, &'static str>>(
     table: &T,
     norm: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for candidate in table_key_candidates(norm) {
-        if let Ok(Some(guard)) = table.get(candidate.as_str()) {
+        if let Some(guard) = table.get(candidate.as_str())? {
             for sig in parse_sig_value(guard.value()) {
                 if seen.insert(sig.clone()) {
                     out.push(sig);
@@ -343,7 +440,7 @@ fn read_table_values<T: ReadableTable<&'static str, &'static str>>(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn upsert_entries(
@@ -352,7 +449,7 @@ fn upsert_entries(
 ) -> Result<()> {
     for (raw_key, new_sigs) in entries {
         let norm = normalize_key(raw_key);
-        let mut merged = read_table_values(table, &norm);
+        let mut merged = read_table_values(table, &norm)?;
         let mut seen: HashSet<String> = merged.iter().cloned().collect();
         for sig in *new_sigs {
             let trimmed = sig.trim();

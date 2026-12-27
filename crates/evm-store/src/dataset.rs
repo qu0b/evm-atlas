@@ -48,6 +48,8 @@ pub struct PromoteOptions {
     pub segments_dir: PathBuf,
     pub index_dir: PathBuf,
     pub db_path: Option<PathBuf>,
+    /// Compiler for staged bundles, or a directory of compilers by version. Without it no bundle
+    /// can be accepted, because nothing connects its sources to the bytecode.
     pub solc_bin: Option<PathBuf>,
     pub chain_id: u64,
 }
@@ -439,7 +441,7 @@ fn copy_content_addressed_zst(src: &Path, dest_dir: &Path) -> Result<PathBuf> {
 
 /// Run the full deterministic promoter pipeline:
 /// 1. Verify staged `indexed/` and `sourcify-refs/` segments and promote content-addressed `.ndjson.zst` files.
-/// 2. Deterministically verify every staged `SubmissionBundle` JSON (against `--db` and optional `--solc`),
+/// 2. Recompile every staged `SubmissionBundle` JSON with `--solc` and compare it with `--db`,
 ///    promoting accepted records into `segments/submissions/<sha256>.ndjson.zst`.
 /// 3. Roll up all `segments/` into atomic `index/manifest.json` and `index/progress.json`.
 pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
@@ -455,8 +457,10 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
     let mut segments_rejected = 0u64;
     let mut rejected_details = Vec::new();
 
-    // 1. Promote verified staged indexed, sourcify-refs, and submissions segments.
+    // 1. Promote verified staged indexed and sourcify-refs segments.
     //    Invalid staged segments are rejected individually so one bad upload cannot DoS promotion.
+    //    A staged submissions segment is always rejected: its rows state their own tier, and only
+    //    step 2 may assign one.
     for (sub_dir, kind, dest_dir) in [
         ("indexed", SegmentKind::Indexed, &indexed_dest),
         ("sourcify-refs", SegmentKind::SourcifyRefs, &sourcify_dest),
@@ -473,7 +477,14 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
             {
                 continue;
             }
-            match verify_segment_file(&file, kind) {
+            let verified = if kind == SegmentKind::Submissions {
+                Err(anyhow::anyhow!(
+                    "submission records cannot be staged; stage the SubmissionBundle under bundles/"
+                ))
+            } else {
+                verify_segment_file(&file, kind)
+            };
+            match verified {
                 Ok(_) => {
                     copy_content_addressed_zst(&file, dest_dir)?;
                     segments_promoted += 1;
@@ -549,6 +560,24 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
             continue;
         };
 
+        // Nothing a bundle can achieve beats these, so do not spend a compilation on it.
+        if best_tier_seen
+            .get(&normalize_hex_lower(&bundle.codehash))
+            .is_some_and(|t| t.rank() >= VerificationTier::BytecodeExact.rank())
+        {
+            bundles_skipped_duplicate += 1;
+            continue;
+        }
+
+        if opts.solc_bin.is_none() {
+            bundles_rejected += 1;
+            rejected_details.push(RejectedBundle {
+                path: bundle_path.to_string_lossy().into_owned(),
+                reason: "no --solc configured to recompile the submitted sources".to_string(),
+            });
+            continue;
+        }
+
         let target_contract = match st.get_by_codehash(&bundle.codehash) {
             Ok(Some(c)) => c,
             Ok(None) => {
@@ -593,7 +622,7 @@ pub fn promote_staging(opts: &PromoteOptions) -> Result<PromotionSummary> {
                         submitter: bundle.submitter,
                         license: bundle.license,
                         compiler: Some(bundle.compiler),
-                        compiler_version: Some(bundle.compiler_version),
+                        compiler_version: report.recompiled_with,
                         pass_name: bundle.pass_name,
                         model: bundle.model,
                         selector_f1: Some(report.selector_f1),
@@ -777,6 +806,21 @@ mod tests {
         dir
     }
 
+    fn fake_solc() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-solc.py")
+    }
+
+    /// Source for [`fake_solc`] that "compiles" to `runtime`.
+    fn solc_output(name: &str, runtime: &[u8]) -> String {
+        let metadata = r#"{"compiler":{"version":"0.8.26+commit.8a97fa7a"}}"#;
+        serde_json::json!({"contracts": {"B.sol": {name: {
+            "metadata": metadata,
+            "evm": {"deployedBytecode": {"object": hex::encode(runtime)}},
+        }}}})
+        .to_string()
+    }
+
+    #[cfg(unix)]
     #[test]
     fn export_verify_and_promote_end_to_end() {
         let root = temp_dir("promote");
@@ -861,10 +905,11 @@ mod tests {
             evm_version: Some("cancun".into()),
             optimizer_runs: Some(200),
             via_ir: false,
-            sources: BTreeMap::from([("B.sol".into(), "contract B {}".into())]),
+            sources: BTreeMap::from([("B.sol".into(), solc_output("B", &code_b))]),
             contract_name: Some("B".into()),
+            compiler_settings: None,
             immutable_ranges: vec![],
-            compiled_runtime_hex: format!("0x{}", hex::encode(code_b)),
+            compiled_runtime_hex: String::new(),
             pass_name: Some("recompile".into()),
             model: Some("model-1".into()),
         };
@@ -887,7 +932,7 @@ mod tests {
             segments_dir: root.join("segments"),
             index_dir: root.join("index"),
             db_path: Some(db_path),
-            solc_bin: None,
+            solc_bin: Some(fake_solc()),
             chain_id: 1,
         })
         .unwrap();
@@ -993,6 +1038,7 @@ mod tests {
             via_ir: false,
             sources: BTreeMap::from([("A.sol".into(), "contract A {}".into())]),
             contract_name: Some("A".into()),
+            compiler_settings: None,
             immutable_ranges: vec![],
             compiled_runtime_hex: format!("0x{}", hex::encode(code_sourcify)),
             pass_name: None,
@@ -1028,6 +1074,65 @@ mod tests {
         );
         assert_eq!(summary.progress.totals.unique_codehashes, 2);
         assert_eq!(summary.progress.tiers.sourcify_ref.unique_codehashes, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tier_is_never_taken_from_the_submitter() {
+        let root = temp_dir("promote_untrusted");
+        let db_path = root.join("atlas.db");
+        let code = [0x60, 0x0c, 0x00];
+        let codehash = {
+            let mut store = AtlasStore::open(&db_path).unwrap();
+            let address = Some("0x3333333333333333333333333333333333333333");
+            let contract = store
+                .upsert_bytecode(&code, address, Some(7), "xatu", None)
+                .unwrap();
+            let indexed = root.join("staging/indexed/i.ndjson");
+            export_indexed_segment(&store, &indexed, &ExportIndexedOptions::default()).unwrap();
+            contract.codehash
+        };
+        // A well-formed record that claims the highest tier.
+        let record = serde_json::json!({
+            "codehash": codehash, "tier": "bytecode_exact", "submitter": "mallory", "license": "MIT",
+        });
+        fs::create_dir_all(root.join("staging/submissions")).unwrap();
+        fs::write(
+            root.join("staging/submissions/claim.ndjson"),
+            format!("{record}\n"),
+        )
+        .unwrap();
+        // A bundle whose "compiled" bytecode is a copy of the target, with unrelated source.
+        let copy = serde_json::json!({
+            "schema_version": 1, "codehash": codehash, "submitter": "mallory", "license": "MIT",
+            "language": "solidity", "compiler": "solc", "compiler_version": "0.8.26",
+            "sources": {"A.sol": "contract A {}"}, "compiled_runtime_hex": hex::encode(code),
+        });
+        fs::create_dir_all(root.join("staging/bundles")).unwrap();
+        fs::write(root.join("staging/bundles/copy.json"), copy.to_string()).unwrap();
+
+        let summary = promote_staging(&PromoteOptions {
+            staging_dir: root.join("staging"),
+            segments_dir: root.join("segments"),
+            index_dir: root.join("index"),
+            db_path: Some(db_path),
+            solc_bin: None,
+            chain_id: 1,
+        })
+        .unwrap();
+        assert_eq!(summary.segments_promoted, 1);
+        assert_eq!(summary.segments_rejected, 1);
+        assert_eq!(summary.bundles_accepted, 0);
+        assert_eq!(summary.bundles_rejected, 1);
+        let reasons: Vec<&str> = summary
+            .rejected_details
+            .iter()
+            .map(|r| r.reason.as_str())
+            .collect();
+        assert!(reasons[0].contains("cannot be staged"), "{reasons:?}");
+        assert!(reasons[1].contains("--solc"), "{reasons:?}");
+        assert_eq!(summary.progress.totals.covered_unique_codehashes, 0);
 
         let _ = fs::remove_dir_all(&root);
     }
