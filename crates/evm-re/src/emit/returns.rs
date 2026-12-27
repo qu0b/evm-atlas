@@ -992,7 +992,7 @@ fn with_texts(
 
 /// What the compiler that built the code is known to do.
 #[derive(Debug, Clone, Copy)]
-struct Compiler {
+pub(super) struct Compiler {
     /// The code that encodes a result cleans it, whatever happened to the value before.
     ///
     /// solc 0.8.2 got an inliner, which can move a value into the block that encodes it, and then the
@@ -1001,12 +1001,27 @@ struct Compiler {
     /// Elements of arrays are cleaned one by one, as ABI coder v2 does. It is the default since 0.8.0;
     /// v1 copies them as they are.
     cleans_elements: bool,
-    is_solar: bool,
+    pub(super) is_solar: bool,
 }
 
 impl Compiler {
+    /// The compiler of `code`, which `analysis` describes. `None` if this is neither solc nor Solar.
+    pub(super) fn of(code: &[u8], analysis: &ContractAnalysis) -> Option<Self> {
+        let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
+        let cfg = ControlFlowGraph::build(&insns);
+        let program = Program {
+            code,
+            insns: &insns,
+            cfg: &cfg,
+            is_solar: false,
+            filled: RefCell::default(),
+        };
+        Self::detect(analysis, &program)
+    }
+
     /// `None` if this is neither solc nor Solar, which compiles Solidity too. Others return words as
-    /// they are, which says nothing about types.
+    /// they are, which says nothing about types. In code of solx, LLVM has dropped or moved the cleanups,
+    /// so a `uint8` can look like a `bool`.
     fn detect(analysis: &ContractAnalysis, program: &Program) -> Option<Self> {
         let metadata = analysis.metadata.as_ref();
         let name = metadata.and_then(|m| m.compiler.as_deref());
@@ -1247,7 +1262,10 @@ impl Program<'_> {
                     }
                 }
             }
+            // The last of them gets the state itself, because copying a deep stack is most of the work.
+            let last = next.pop();
             work.extend(next.into_iter().map(|pc| (pc, machine.clone())));
+            work.extend(last.map(|pc| (pc, machine)));
         }
         *budget -= limit - left;
         observed
@@ -1820,34 +1838,6 @@ mod tests {
         assert!(limits.contains(&spent), "{spent}");
     }
 
-    /// Words stored at 200 unknown addresses are part of the state that each block starts with.
-    #[test]
-    fn vague_stores_cost_extra_at_every_block() {
-        let spent = |stores: u8| {
-            let code = contract(1, |_| {
-                // JUMPDEST, PUSH1 0x40, MLOAD, PUSH0, SLOAD, DUP2, ADD: a pointer to somewhere behind
-                // the free memory pointer. DUP2, DUP2, SUB: the distance.
-                let mut body = vec![
-                    0x5b, 0x60, 0x40, 0x51, 0x5f, 0x54, 0x81, 0x01, 0x81, 0x81, 0x03,
-                ];
-                for i in 0..stores {
-                    // DUP1, DUP3, PUSH2 32 * i, ADD, MSTORE
-                    body.extend([0x80, 0x82, 0x61, i >> 3, i << 5, 0x01, 0x52]);
-                }
-                body.extend([0x5b; 500]);
-                body.extend(RETURN_WORD);
-                body
-            });
-            let analysis = analyze_bytecode(&code).0;
-            assert_eq!(analysis.dispatch.functions.len(), 1);
-            let mut budget = MAX_CONTRACT_WORK;
-            return_types_within(&code, &analysis, &mut budget);
-            MAX_CONTRACT_WORK - budget
-        };
-        let (few, many) = (spent(1), spent(200));
-        assert!(many > 10 * few, "{few}, {many}");
-    }
-
     /// `JUMPDEST`, a word, `copies` more of it, `body`, and [`RETURN_WORD`].
     fn on_a_deep_stack(copies: usize, body: &[u8]) -> Vec<u8> {
         contract(1, |_| {
@@ -1884,5 +1874,33 @@ mod tests {
             let (shallow, deep) = (spent(10), spent(1_000));
             assert!(deep > 3 * shallow, "{shallow}, {deep}");
         }
+    }
+
+    /// Words stored at 200 unknown addresses are part of the state that each block starts with.
+    #[test]
+    fn vague_stores_cost_extra_at_every_block() {
+        let spent = |stores: u8| {
+            let code = contract(1, |_| {
+                // JUMPDEST, PUSH1 0x40, MLOAD, PUSH0, SLOAD, DUP2, ADD: a pointer to somewhere behind
+                // the free memory pointer. DUP2, DUP2, SUB: the distance.
+                let mut body = vec![
+                    0x5b, 0x60, 0x40, 0x51, 0x5f, 0x54, 0x81, 0x01, 0x81, 0x81, 0x03,
+                ];
+                for i in 0..stores {
+                    // DUP1, DUP3, PUSH2 32 * i, ADD, MSTORE
+                    body.extend([0x80, 0x82, 0x61, i >> 3, i << 5, 0x01, 0x52]);
+                }
+                body.extend([0x5b; 500]);
+                body.extend(RETURN_WORD);
+                body
+            });
+            let analysis = analyze_bytecode(&code).0;
+            assert_eq!(analysis.dispatch.functions.len(), 1);
+            let mut budget = MAX_CONTRACT_WORK;
+            return_types_within(&code, &analysis, &mut budget);
+            MAX_CONTRACT_WORK - budget
+        };
+        let (few, many) = (spent(1), spent(200));
+        assert!(many > 10 * few, "{few}, {many}");
     }
 }

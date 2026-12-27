@@ -26,7 +26,7 @@ use super::Effects;
 use super::word::Word;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, hash_map};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::RangeInclusive;
 use std::rc::Rc;
@@ -1667,6 +1667,67 @@ fn is_library_check(first_block: &[Instruction], at: usize) -> bool {
             || at > 0 && is(at - 1, &patched) && is(at + 1, &[0x14]))
 }
 
+/// What a contract does with calls that match none of its functions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UnmatchedCalls {
+    /// Calls without data may send value, and the contract tells them from calls with one to three
+    /// bytes, or no other unmatched call may. A `fallback` alone does not: compilers only test whether there
+    /// are four.
+    pub(crate) receive: bool,
+    /// Any other unmatched call succeeds: one with an unknown selector, one with too few bytes for a
+    /// selector, or one without data that is not for `receive`.
+    pub(crate) fallback: bool,
+    /// One of the calls for `fallback` may send value.
+    pub(crate) fallback_payable: bool,
+}
+
+/// Run calls with zero to three bytes, and one with a selector that is not in `functions`. `None` if the
+/// budget does not cover them.
+pub(super) fn unmatched_calls(
+    code: &[u8],
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+    functions: &BTreeSet<u32>,
+) -> Option<UnmatchedCalls> {
+    let walker = Walker {
+        cfg,
+        insns,
+        code,
+        queue: VecDeque::new(),
+        late: VecDeque::new(),
+        found: Dispatcher::default(),
+        checked_steps: 0,
+        candidates: BTreeSet::new(),
+    };
+    // Whatever the code compares with is somewhere in it.
+    let in_code: HashSet<&[u8]> = code.windows(4).collect();
+    let unknown = (0x9e37_79b9u32..)
+        .find(|s| !functions.contains(s) && !in_code.contains(s.to_be_bytes().as_slice()))?;
+    let mut budget = MAX_CALL_INSTRUCTIONS;
+    let mut follow = |call| walker.follow_call(call, None, None, &mut budget);
+    let data = follow(Call::Selector(unknown))?;
+    let empty = follow(Call::Zeros(0))?;
+    let mut short = vec![follow(Call::Zeros(1))?];
+    // Few contracts tell two or three bytes from one. With a budget of their own, these calls fit where one byte does.
+    for len in 2..4 {
+        let budget = &mut { MAX_CALL_INSTRUCTIONS };
+        short.push(walker.follow_call(Call::Zeros(len), None, None, budget)?);
+    }
+    let is_separate = !(short.iter()).any(|call| empty.blocks.is_subset(&call.blocks))
+        || !(short.iter().chain([&data])).any(|call| call.accepts_value);
+    // `receive` is always payable.
+    let receive = empty.accepts_value && is_separate;
+    let others = || {
+        let empty = (!receive).then_some(&empty);
+        short.iter().chain([&data]).chain(empty)
+    };
+    Some(UnmatchedCalls {
+        receive,
+        fallback: others().any(|call| call.succeeds),
+        fallback_payable: others().any(|call| call.accepts_value),
+    })
+}
+
 /// Evaluate the dispatcher of a runtime from PC 0.
 pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -> Dispatcher {
     let mut walker = Walker {
@@ -1716,6 +1777,8 @@ struct Behavior {
     /// PCs of state changes, calls, and successful ends.
     effects: BTreeSet<usize>,
     succeeds: bool,
+    /// Some path succeeds without proving that no value was sent.
+    accepts_value: bool,
     /// Where the first path to succeed in a new way left the blocks of the unmatched call.
     entry: Option<Entry>,
     /// What any path has done that got to where it was told to stop, or that succeeded in another new way.
@@ -1744,6 +1807,7 @@ impl Behavior {
     fn succeed(&mut self, pc: usize, path: &mut CallPath, baseline: Option<&Self>) -> bool {
         self.observe(pc, path, baseline);
         self.succeeds = true;
+        self.accepts_value |= !path.machine.value_rejected;
         self.entry = path.entry.filter(|_| path.differs);
         if self.entry.is_some() {
             self.join(&path.machine);

@@ -4,7 +4,7 @@ use crate::disasm::Instruction;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-mod dispatcher;
+pub(crate) mod dispatcher;
 mod events;
 pub(crate) mod word;
 
@@ -110,6 +110,19 @@ pub fn analyze_dispatch_and_events(
         resolved_dynamic_jump_blocks: cfa.resolved_dynamic_edges.len(),
         cfa_states_explored: cfa.states_explored,
     }
+}
+
+/// How the contract accepts calls that match none of `functions`. `None` if that cannot be followed.
+pub(crate) fn unmatched_calls(
+    code: &[u8],
+    functions: &[FunctionEntry],
+) -> Option<dispatcher::UnmatchedCalls> {
+    let insns = crate::disasm::disassemble(code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let selectors = (functions.iter())
+        .filter_map(|f| u32::from_str_radix(f.selector.trim_start_matches("0x"), 16).ok())
+        .collect();
+    dispatcher::unmatched_calls(code, &insns, &cfg, &selectors)
 }
 
 /// Infer the mutability of every function from the call-value check seen while dispatching (decisive

@@ -722,3 +722,62 @@ fn contract_metadata_json_backward_compatible() {
         serde_json::from_str(&json).expect("deserialize metadata");
     assert_eq!(roundtrip, meta);
 }
+
+/// The end of a contract from solx 0.1.8, with the `INVALID` in front of its metadata. The version is a text of 22
+/// bytes, and its length has a byte of its own: `78 16`, where `76` is the shortest form.
+const SOLX_TAIL: &str = "fea2646970667358221220a106c8aa512addff8979da52a9dc94e4dfd0a27308b0daea5728ff724e225f3e64736f6c637816736f6c783a302e312e383b736f6c633a302e382e33340047";
+
+#[test]
+fn version_of_solx_has_a_longer_length_than_it_needs() {
+    let tail = hex::decode(SOLX_TAIL).expect("hex");
+    let (code, meta) = strip_metadata(&tail);
+    let meta = meta.expect("metadata of solx");
+    assert_eq!(code, [0xfe]);
+    assert_eq!(meta.compiler.as_deref(), Some("solx"));
+    assert_eq!(
+        meta.compiler_version.as_deref(),
+        Some("solx:0.1.8;solc:0.8.34")
+    );
+    assert!(
+        meta.ipfs_hex
+            .is_some_and(|hash| hash.starts_with("0x1220a106"))
+    );
+    assert_eq!(meta.keys, ["ipfs", "solc"]);
+
+    for end in 0..tail.len() {
+        assert!(parse_metadata(&tail[..end]).is_none(), "{end} bytes");
+    }
+}
+
+/// Only the version may be written like that, and it has to end where the metadata ends.
+#[test]
+fn other_lengths_have_to_be_the_shortest() {
+    let version = "solx:0.1.8;solc:0.8.34";
+    let long_text = |text: &str, len: u8| [&[0x78, len][..], text.as_bytes()].concat();
+    let entry = |key: Vec<u8>, value: Vec<u8>| [vec![0xa1], key, value].concat();
+    let is_metadata = |cbor: &[u8]| parse_metadata(&with_code(&[0xfe], cbor)).is_some();
+    assert!(is_metadata(&entry(
+        cbor_text("solc"),
+        long_text(version, 22)
+    )));
+    for (name, cbor) in [
+        (
+            "one byte less",
+            entry(cbor_text("solc"), long_text(version, 21)),
+        ),
+        (
+            "one byte more",
+            entry(cbor_text("solc"), long_text(version, 23)),
+        ),
+        ("a key", entry(long_text("solc", 4), cbor_text(version))),
+        (
+            "two bytes of length",
+            entry(
+                cbor_text("solc"),
+                [&[0x79, 0, 22], version.as_bytes()].concat(),
+            ),
+        ),
+    ] {
+        assert!(!is_metadata(&cbor), "{name}");
+    }
+}
