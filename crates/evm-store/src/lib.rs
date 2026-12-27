@@ -310,8 +310,13 @@ impl AtlasStore {
             [&analysis.codehash],
         )?;
         {
-            let mut stmt =
-                tx.prepare("INSERT INTO events (codehash, topic0, log_arity) VALUES (?1, ?2, ?3)")?;
+            // One contract can log an event with different numbers of topics: ERC-404 tokens have the
+            // `Transfer` of ERC-20 and of ERC-721. The table finds contracts by topic, so the first
+            // row is enough. The analysis has all of them.
+            let mut stmt = tx.prepare(
+                "INSERT INTO events (codehash, topic0, log_arity) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (codehash, topic0) DO NOTHING",
+            )?;
             for ev in &analysis.dispatch.events {
                 stmt.execute(params![analysis.codehash, ev.topic0, ev.log_arity as i64])?;
             }
