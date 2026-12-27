@@ -917,6 +917,31 @@ fn fetch_stores_everything_when_nobody_reads_the_output() {
     }
 }
 
+/// As after `evm-atlas fetch .. 2>&1 | head -n 1`: there is a note about the first address.
+#[test]
+fn fetch_goes_on_when_nobody_reads_its_notes() {
+    let [empty, contract] = ["ab01", "ab02"].map(pad_address);
+    let state = MockState::new()
+        .with_code(&empty, "0x")
+        .with_code(&contract, STANDARD_CODE);
+    let mock = MockRpc::start(state);
+    let dir = TempDir::new("closed-stderr");
+    let closed = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    let status = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+        .args(["fetch", &empty, &contract, "--rpc", mock.url(), "--db"])
+        .arg(dir.db())
+        .stdout(closed())
+        .stderr(closed())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(address_count(&dir.db()), 1);
+}
+
 #[test]
 fn fetch_of_an_older_block_keeps_the_newer_code_and_says_so() {
     let contract = pad_address("01de5");

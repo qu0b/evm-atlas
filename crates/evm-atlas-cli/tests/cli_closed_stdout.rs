@@ -84,6 +84,52 @@ fn a_closed_pipe_is_no_error() {
     }
 }
 
+/// `evm-atlas .. 2>&1 | head`: a note that nobody can read must not end the work.
+#[test]
+fn closed_pipes_for_both_outputs_are_no_error() {
+    let dir = TempDir::new("both");
+    let (db, rows) = (dir.catalog(2), dir.rows());
+    let db = db.to_str().unwrap();
+    let with_metadata = format!("{CODE}a164736f6c634300081c000a");
+    let mut all = commands(Path::new(db), &rows);
+    // These have something to say on stderr.
+    let query = vec!["query-selector", SELECTOR, "--limit", "1", "--db", db];
+    let disasm = vec!["disasm", &with_metadata];
+    for args in [&query, &disasm] {
+        let output = run(args, Stdio::piped());
+        assert!(!output.stderr.is_empty(), "{args:?}");
+        all.push(args.clone());
+    }
+    let closed = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_evm-atlas"));
+        let command = command.args(args).stdout(closed()).stderr(closed());
+        command.status().unwrap().code()
+    };
+    for args in &all {
+        assert_eq!(run(args), Some(0), "{args:?}");
+    }
+    assert_eq!(run(&["analyze", "0x0"]), Some(1));
+
+    // The record comes after a warning.
+    let (bundle, record) = (dir.0.join("bundle.json"), dir.0.join("record.jsonl"));
+    let codehash = evm_re::keccak256_hex(&evm_re::decode_hex_bytecode(CODE).unwrap());
+    let json = format!(
+        r#"{{"schema_version":1,"codehash":"{codehash}","submitter":"s","license":"MIT","language":"solidity","compiler":"solc","compiler_version":"0.8.28","compiled_runtime_hex":"{CODE}","sources":{{"C.sol":"// SPDX-License-Identifier: MIT"}}}}"#
+    );
+    std::fs::write(&bundle, json).unwrap();
+    let [bundle, out] = [&bundle, &record].map(|path| path.to_str().unwrap());
+    let args = ["verify-submission", "--submission", bundle, "--bytecode"];
+    let args = [&args[..], &[CODE, "--record-out", out]].concat();
+    assert_eq!(run(&args), Some(0));
+    let record = std::fs::read_to_string(record).unwrap();
+    assert!(record.contains(&codehash), "{record}");
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn a_full_disk_is_an_error_but_no_panic() {
