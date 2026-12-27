@@ -1,4 +1,4 @@
-use crate::util::{http_client, parse_block_num, print_err, printable, rpc_call};
+use crate::util::{Reverted, http_client, parse_block_num, print_err, printable, rpc_call};
 use anyhow::{Context, Result, bail};
 use evm_re::proxy::ProxyInfo;
 use evm_re::{analyze_bytecode, decode_hex_bytecode};
@@ -112,24 +112,33 @@ fn parse_abi_address(value: &str) -> Option<String> {
     Some(format!("0x{}", low.to_ascii_lowercase()))
 }
 
+/// The implementation that a beacon names, or the beacon itself if it was asked and names none.
 fn resolve_beacon_impl(
     client: &reqwest::blocking::Client,
     rpc: &str,
     beacon_addr: &str,
     block_tag: &str,
-) -> String {
-    let Ok(value) = rpc_call(
+) -> Result<String> {
+    let answer = rpc_call(
         client,
         rpc,
         "eth_call",
         json!([{"to": beacon_addr, "data": IMPLEMENTATION_SELECTOR}, block_tag]),
-    ) else {
-        return beacon_addr.to_string();
+    );
+    let named = match answer {
+        Err(err) if err.is::<Reverted>() => None,
+        answer => answer?.as_str().and_then(parse_abi_address),
     };
-    value
-        .as_str()
-        .and_then(parse_abi_address)
-        .unwrap_or_else(|| beacon_addr.to_string())
+    Ok(named.unwrap_or_else(|| beacon_addr.to_string()))
+}
+
+/// An address that may be wrong is worse than none: it would replace the right one in the catalog.
+fn implementation_not_known(addr: &str, err: &anyhow::Error) -> Option<String> {
+    let err = printable(&format!("{err:#}"));
+    print_err(format_args!(
+        "warning: {addr}: its implementation is not known, because a request failed: {err}"
+    ));
+    None
 }
 
 /// The number of the block that `tag` stands for now. `None` if it has none that lasts: `pending`
@@ -205,24 +214,22 @@ impl Fetcher<'_> {
             if is_admin_slot(slot) {
                 continue;
             }
-            let Ok(value) = rpc_call(
+            let value = match rpc_call(
                 self.client,
                 self.rpc,
                 "eth_getStorageAt",
                 json!([addr, slot, self.block_tag]),
-            ) else {
-                continue;
+            ) {
+                Ok(value) => value,
+                // The later slots only count if this one is empty.
+                Err(err) => return implementation_not_known(addr, &err),
             };
             let Some(probed) = value.as_str().and_then(parse_storage_address) else {
                 continue;
             };
             if slot.eq_ignore_ascii_case(EIP1967_BEACON_SLOT) {
-                return Some(resolve_beacon_impl(
-                    self.client,
-                    self.rpc,
-                    &probed,
-                    &self.block_tag,
-                ));
+                return resolve_beacon_impl(self.client, self.rpc, &probed, &self.block_tag)
+                    .map_or_else(|err| implementation_not_known(addr, &err), Some);
             }
             return Some(probed);
         }
