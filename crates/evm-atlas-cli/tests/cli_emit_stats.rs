@@ -5,10 +5,10 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Minimal dispatcher exposing `0x18160ddd` (`totalSupply()`) plus a `LOG1` block whose
-/// topic0 is `Transfer(address,address,uint256)`.
+/// Minimal dispatcher exposing `0x18160ddd` (`totalSupply()`). Calls with less than 4 bytes of
+/// calldata reach a `LOG1` whose topic0 is `Transfer(address,address,uint256)`.
 const SAMPLE_BYTECODE_HEX: &str = concat!(
-    "0x366004106026575f3560e01c806318160ddd146019576026565b34156022575f5ffd",
+    "0x60043610602a575f3560e01c806318160ddd146019576026565b34156022575f5ffd",
     "5b5f54005b5f5ffd5b7fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523",
     "b3ef5f5fa100"
 );
@@ -90,6 +90,15 @@ fn assert_failure(output: &Output, context: &str) -> String {
         stderr_str(output)
     );
     stderr_str(output)
+}
+
+/// Output without names must say why the names are missing.
+fn assert_sigs_warning(output: &Output) {
+    let stderr = stderr_str(output);
+    assert!(
+        stderr.contains("warning: cannot read signature db"),
+        "missing warning in stderr: {stderr}"
+    );
 }
 
 fn sample_bytes() -> Vec<u8> {
@@ -373,7 +382,7 @@ fn emit_no_sigs_and_sigs_db_fallback() {
     let missing = dir.path().join("missing.redb");
     let missing_arg = missing.to_str().expect("utf-8 missing path");
 
-    // A missing or unreadable signature DB degrades gracefully to unsigned output.
+    // A missing or unreadable signature DB degrades to unsigned output with a warning.
     let missing_run = run_in(
         dir.path(),
         &[
@@ -387,6 +396,7 @@ fn emit_no_sigs_and_sigs_db_fallback() {
     );
     assert_success(&missing_run, "emit --sigs-db missing");
     assert_eq!(stdout_str(&missing_run), baseline);
+    assert_sigs_warning(&missing_run);
 
     let corrupt_run = run_in(
         dir.path(),
@@ -401,6 +411,7 @@ fn emit_no_sigs_and_sigs_db_fallback() {
     );
     assert_success(&corrupt_run, "emit --sigs-db corrupt");
     assert_eq!(stdout_str(&corrupt_run), baseline);
+    assert_sigs_warning(&corrupt_run);
 
     let env_run = run_in(
         dir.path(),
@@ -409,6 +420,7 @@ fn emit_no_sigs_and_sigs_db_fallback() {
     );
     assert_success(&env_run, "emit EVM_ATLAS_SIGS_DB corrupt");
     assert_eq!(stdout_str(&env_run), baseline);
+    assert_sigs_warning(&env_run);
 
     let env_missing_run = run_in(
         dir.path(),
@@ -417,6 +429,7 @@ fn emit_no_sigs_and_sigs_db_fallback() {
     );
     assert_success(&env_missing_run, "emit EVM_ATLAS_SIGS_DB missing");
     assert_eq!(stdout_str(&env_missing_run), baseline);
+    assert_sigs_warning(&env_missing_run);
 
     // --no-sigs ignores both --sigs-db and EVM_ATLAS_SIGS_DB.
     let no_sigs_run = run_in(
