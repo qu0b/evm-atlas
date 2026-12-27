@@ -650,25 +650,26 @@ def replay_steered(
     return pairs
 
 
-def _telling(pairs: Pairs) -> list[Execution]:
-    """Return calls that the original code accepted. All of them see the same storage."""
-    accepted = [(c, p[0]) for c, p in pairs if p and p[0].succeeded and not c.value]
-    if not accepted:
+def _telling(pairs: Pairs, *, refused: bool = False) -> list[Execution]:
+    """Return calls that the original code accepted, or refused. All of them see the same storage."""
+    found = [(c, p[0]) for c, p in pairs if p and p[0].succeeded != refused and not c.value]
+    if not found:
         return []
     # Best one where the result shows something.
-    best = min(accepted, key=lambda found: found[1].is_idle)[0]
-    return [call for call, _ in accepted if call[5:] == best[5:]]
+    best = min(found, key=lambda item: item[1].is_idle)[0]
+    return [call for call, _ in found if call[5:] == best[5:]]
 
 
 def replay_moved(
     rpc: ArchiveRpcClient, pairs: Pairs, members: Sequence[Shape], code: Code, other: Code
 ) -> Pairs:
-    """Repeat calls that the original code accepted with their texts and lists in other places.
+    """Repeat calls with their texts and lists in other places.
 
     The arguments are the same to anybody who reads them as the ABI says. Whoever hides something can ask
-    where they stand, as the caller chooses that, and no test with ordinary calls shows it.
+    where they stand, as the caller chooses that, and no test with ordinary calls shows it. A function
+    that refused all of them may only want another place.
     """
-    calls = _telling(pairs)
+    calls = _telling(pairs) or _telling(pairs, refused=True)
     # Those that `replay_steered` has moved already stand anywhere.
     datas = moved([call.data for call in calls if is_plain(members, call.data)], members)
     found: Pairs = []

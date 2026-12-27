@@ -204,7 +204,10 @@ class Places(Node):
         made = run_driver(bytes.fromhex(overrides[params[0]["to"]]["code"][2:]), 1, 1)
         self.requests += [data for *_, data in made]
         code = self.codes[code_at(overrides, A)]
-        return together(*((f"0x{int(code(data)):064x}", {}) for *_, data in made))
+        found = [code(data) for *_, data in made]
+        return together(
+            *(("0x", {"error": "no"}) if v is None else (f"0x{int(v):064x}", {}) for v in found)
+        )
 
 
 def offset_of(data):
@@ -242,6 +245,30 @@ def test_a_body_that_does_not_ask_for_the_place_is_noticed(condition, verdict):
     # Calls that stand elsewhere already are no start.
     away = good._replace(data=Arguments(names, good.data).moved({(0,): 99}))
     assert replay_moved(node, [(away, [answer(7)] * 2)], names, b"\x01", b"\x02") == []
+
+
+def test_a_function_that_refuses_all_usual_calls_may_want_another_place():
+    names = members("bytes")
+    good = Execution(9, A, OWNER, 0, SELECTOR + encode(names, [b"abc"]))
+    codes = {"0x01": lambda data: 7 if offset_of(data) < 32 else None, "0x02": lambda data: None}
+    pairs = [(good, [answer(0, False)] * 2)]
+    found = replay_moved(Places(codes), pairs, names, b"\x01", b"\x02")
+    assert judge(pair for _, pair in found) == "wrong"
+    # If some are accepted, only those are a start.
+    other = good._replace(data=SELECTOR + encode(names, [b"defg"]))
+    found = replay_moved(Places(codes), [*pairs, (other, [answer(7)] * 2)], names, b"\x02", b"\x02")
+    assert {Arguments(names, call.data).values[0] for call, _ in found} <= {b"defg", b""}
+
+
+def test_every_moved_call_is_made():
+    names = members(*["bytes"] * 5)
+    good = Execution(9, A, OWNER, 0, SELECTOR + encode(names, [b"abc"] * 5))
+    datas = moved([good.data], names)
+    assert len(datas) > MAX_TOGETHER, "they do not fit into one transaction"
+    node = Places({"0x01": lambda data: 7, "0x02": lambda data: 7 + (data == datas[-1])})
+    found = replay_moved(node, [(good, [answer(7)] * 2)], names, b"\x01", b"\x02")
+    assert [call.data for call, _ in found] == datas
+    assert [pair[0] == pair[1] for _, pair in found] == [True] * (len(datas) - 1) + [False]
 
 
 TEXTS = {name: keccak256_hex(f"{name}(bytes)")[:10] for name in ("right", "wrong")}
