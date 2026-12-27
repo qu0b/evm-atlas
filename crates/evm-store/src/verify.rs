@@ -4,30 +4,145 @@
 //! - [`VerificationTier::BytecodeExact`] (`T0`): bit-for-bit `keccak256` match including metadata.
 //! - [`VerificationTier::BytecodeExecMatch`] (`T1`): bit-for-bit executable bytecode match after
 //!   stripping trailing Solidity/Vyper CBOR auxdata and masking bounded immutable/library ranges.
+//!   After a recompilation the auxdata is not stripped: only the digests of the source are free.
+//!   Inline assembly could read them or jump into them, so only T0 says something about these 32
+//!   bytes.
 //! - [`VerificationTier::RevmEquivalent`] (`T2`): reserved for differential `revm` execution proofs.
 //! - [`VerificationTier::CandidateCompiled`] (`T3`): compiles to valid runtime bytecode matching
-//!   recovered `evm-re` ABI selectors/proxy structure.
+//!   recovered `evm-re` ABI selectors/proxy structure. What the functions do is not compared: a
+//!   source that lists the selectors and does nothing gets this tier.
 //!
 //! Only a recompilation proves that the submitted *sources* belong to the bytecode. Without a
 //! compiler, `compiled_runtime_hex` is the submitter's claim (copying the on-chain code gives an
 //! exact match), so such a report has no [`VerificationReport::recompiled_with`] and
 //! `dataset promote` does not accept it.
+//!
+//! No tier says anything about the constructor. The target is the code that it returned, and one
+//! `codehash` can be the result of many: two tokens that share it can have given everything to two
+//! different owners. And a tier is about the code: names and comments change nothing in it, so only a
+//! digest of the source in the code can confirm them, if there is one.
+//! [`VerificationReport::not_checked`] says so in each report.
 
+pub use crate::sha256::{sha256_bytes, sha256_hex};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tiny_keccak::{Hasher, Keccak};
 
+mod compiler;
+mod json_values;
 mod solc;
+mod solc_before_json;
+mod vyper;
 
-pub use solc::{CompiledRuntime, build_solc_standard_json, compile_submission_with_solc};
+pub use compiler::CompiledRuntime;
+pub(crate) use compiler::{HostFault, shorten};
+pub(crate) use json_values::{MAX_JSON_VALUES, charge_json_values};
+pub use solc::{build_solc_standard_json, compile_submission_with_solc};
+pub use vyper::{build_vyper_standard_json, compile_submission_with_vyper};
+
+/// The compilers that rebuild submissions. Each is a binary, or a directory with one per version.
+#[derive(Debug, Clone, Default)]
+pub struct Compilers {
+    pub solc: Option<PathBuf>,
+    pub vyper: Option<PathBuf>,
+}
+
+impl Compilers {
+    /// Fail if one of them cannot be started, so that it does not count against the submissions.
+    pub fn check(&self) -> Result<()> {
+        for (name, path) in [("solc", &self.solc), ("vyper", &self.vyper)] {
+            if let Some(path) = path {
+                compiler::check_compiler(name, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The compiler for the language of `submission`. That one is not given is not the fault of the
+    /// submission, but no option provides one for a language other than these two.
+    pub(crate) fn select(&self, submission: &SubmissionBundle) -> Result<&Path> {
+        let language = &submission.language;
+        let (path, option) = if is_vyper(submission) {
+            (&self.vyper, "--vyper")
+        } else if is_solidity(submission) {
+            (&self.solc, "--solc")
+        } else {
+            bail!(
+                "submission language {:?} is not supported, only \"solidity\" and \"vyper\"",
+                shorten(language)
+            );
+        };
+        path.as_deref()
+            .with_context(|| format!("no {option} configured, but language {language:?} needs {option} to recompile the sources"))
+            .context(HostFault)
+    }
+}
+
+fn is_vyper(submission: &SubmissionBundle) -> bool {
+    submission.language.eq_ignore_ascii_case("vyper")
+}
+
+fn is_solidity(submission: &SubmissionBundle) -> bool {
+    submission.language.eq_ignore_ascii_case("solidity")
+}
+
+/// Settings that are in copies of a compiler input or metadata file and have no effect on the code.
+/// They are neither given to the compiler nor published. Vyper has no libraries to link.
+fn unused_settings(submission: &SubmissionBundle) -> &'static [&'static str] {
+    if is_vyper(submission) {
+        &["outputSelection", "compilationTarget", "libraries"]
+    } else {
+        &["outputSelection", "compilationTarget"]
+    }
+}
+
+/// The `compiler_settings` without [`unused_settings`].
+fn used_settings(
+    submission: &SubmissionBundle,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let mut settings = submission.compiler_settings.clone()?;
+    for key in unused_settings(submission) {
+        settings.remove(*key);
+    }
+    Some(settings)
+}
 
 /// Maximum length in bytes of a single immutable or linked-library mask range (one EVM word).
 pub const MAX_SINGLE_IMMUTABLE_RANGE_LEN: usize = 32;
 
 /// Maximum fraction of executable bytecode bytes that may be masked as immutables/libraries (25%).
 pub const MAX_IMMUTABLE_MASK_PCT: usize = 25;
+
+/// Most bytes that the names of unused files can have together. A result waits in memory for those of
+/// earlier bundles, and a bundle has room for 16 MiB of names. All files of the largest dev contract
+/// have 20 KB.
+const MAX_UNUSED_NAMES_LEN: usize = 64 << 10;
+
+/// Most files that are left out one at a time to see whether the contract needs them. Each one takes a
+/// compilation. Vyper contracts of the dev set have up to 22.
+const MAX_FILES_TRIED: usize = 32;
+
+/// When to stop that, for submissions that take long to compile.
+const TIME_FOR_FILES: Duration = Duration::from_secs(600);
+
+/// Longest text in a published row, in bytes.
+pub(crate) const MAX_RECORD_TEXT_LEN: usize = 256;
+
+/// Whether a text can be published. A segment takes no row above a certain size, and a terminal
+/// would obey control characters.
+pub(crate) fn is_record_text(text: &str) -> bool {
+    text.len() <= MAX_RECORD_TEXT_LEN && !text.contains(char::is_control)
+}
+
+/// Largest code whose ABI is recovered to compare it with a target of ordinary size, in bytes.
+/// Contracts on chain have at most 24,576 (EIP-170), but compilers do not enforce that, and the
+/// analysis takes about 550 times the size of the code in memory. This leaves room for candidates
+/// that were compiled without the optimizer.
+const MAX_ANALYZED_LEN: usize = 128 << 10;
 
 /// Permissive SPDX license expressions accepted for decompiled source submissions.
 pub const ALLOWED_SUBMISSION_LICENSES: &[&str] = &[
@@ -112,20 +227,119 @@ pub struct SubmissionBundle {
     /// Optional target contract when `sources` declares several: `Name` or `path/File.sol:Name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_name: Option<String>,
-    /// Complete solc Standard JSON `settings`, for what the fields above cannot express
-    /// (remappings, libraries, optimizer details, metadata options). Replaces `evm_version`,
+    /// Complete Standard JSON `settings` for solc or Vyper, for what the fields above cannot express
+    /// (remappings, libraries, optimizer details, search paths). Replaces `evm_version`,
     /// `optimizer_runs` and `via_ir`, which must then be left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compiler_settings: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     pub immutable_ranges: Vec<ImmutableRange>,
-    /// Hex-encoded compiled runtime bytecode (`0x...` or bare hex; optional when verifying with `--solc`).
+    /// Hex-encoded compiled runtime bytecode (`0x...` or bare hex; optional when verifying with a compiler).
     #[serde(default)]
     pub compiled_runtime_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pass_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+}
+
+impl SubmissionBundle {
+    /// The same submission without some of its files.
+    pub fn without(&self, files: &[String]) -> Self {
+        let mut smaller = self.clone();
+        for file in files {
+            smaller.sources.remove(file);
+        }
+        smaller
+    }
+
+    /// The name of the compiler that builds it. `compiler` is only what the submitter calls it, and next
+    /// to the version of the one that ran, any other name would look checked.
+    pub fn compiler_name(&self) -> &str {
+        if is_vyper(self) {
+            "vyper"
+        } else if !is_solidity(self) {
+            &self.compiler
+        } else if compiler::solar_version(&self.compiler_version).is_some() {
+            "solar"
+        } else {
+            "solc"
+        }
+    }
+
+    /// The JSON that is published if the bundle is accepted: only what a recompilation uses.
+    ///
+    /// The staged file can hold more, which no check has seen: unknown fields, a source that a second
+    /// one with the same name replaces, an `outputSelection`, a `compiled_runtime_hex` that is not even
+    /// hex, another name for the compiler. The same submission also gets the same digest, however its
+    /// JSON was written.
+    ///
+    /// What remains can still have text without effect: comments, and nested settings that a compiler
+    /// ignores. solc refuses unknown ones, but 0.5.0 and older versions do not.
+    pub fn published(&self) -> Result<Vec<u8>> {
+        let used = Self {
+            compiler: self.compiler_name().to_string(),
+            immutable_ranges: Vec::new(),
+            compiled_runtime_hex: String::new(),
+            compiler_settings: used_settings(self),
+            ..self.clone()
+        };
+        Ok(serde_json::to_vec(&used)?)
+    }
+}
+
+/// A part of a submission that its tier says nothing about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotChecked {
+    /// No compiler ran, so nothing connects the sources with the bytecode.
+    Sources,
+    /// What it stored when the contract was created: who owns it, or who has the first balance.
+    Constructor,
+    /// What the functions do. Only their selectors were compared.
+    Functions,
+    /// What has no effect on the code: names, comments, and imported files that nothing uses. They are
+    /// those of the original if the digest that its compiler wrote into the code is the same. Vyper and
+    /// solc up to 0.4.6 write none, and solc can be told not to.
+    NamesAndComments,
+    /// Whether all files belong to the contract. The compiler says that it does not use some, but the
+    /// code is another one without them. Or there are too many to try each one.
+    Files,
+}
+
+impl NotChecked {
+    pub fn explain(self) -> &'static str {
+        match self {
+            Self::Sources => "the sources, because no compiler ran",
+            Self::Constructor => {
+                "the constructor, because the runtime code does not show what it did"
+            }
+            Self::Functions => "what the functions do, because only their selectors were compared",
+            Self::NamesAndComments => {
+                "names, comments, and imports without effect on the code, because no digest in the code \
+                 confirms them"
+            }
+            Self::Files => {
+                "whether all files belong to the contract, because the code is another one without some"
+            }
+        }
+    }
+
+    /// For an accepted submission. If the sources are not checked, neither is anything in them.
+    fn by(tier: VerificationTier, was_recompiled: bool, has_same_digest: bool) -> Vec<Self> {
+        let mut parts = vec![if was_recompiled {
+            Self::Constructor
+        } else {
+            Self::Sources
+        }];
+        if tier.rank() < VerificationTier::RevmEquivalent.rank() {
+            parts.push(Self::Functions);
+        }
+        if was_recompiled && !has_same_digest {
+            parts.push(Self::NamesAndComments);
+        }
+        parts
+    }
 }
 
 /// Detailed deterministic verification report for a submission.
@@ -152,6 +366,25 @@ pub struct VerificationReport {
     /// Values found in the target at the positions the compiler left open, by immutable or library.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub immutable_values: BTreeMap<String, String>,
+    /// Digests of the source in the target that differ from those of the submission, by offset. They
+    /// need not match, but the code could read them, for example as an address.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_digests: BTreeMap<usize, String>,
+    /// Files that have nothing to do with the contract: the code is the same without them. They can
+    /// say anything about it, so a submission is published without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unused_files: Vec<String>,
+    /// What the tier says nothing about. Empty if the submission is rejected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_checked: Vec<NotChecked>,
+}
+
+impl VerificationReport {
+    /// How much the sources are worth, to compare results for the same target.
+    fn proves(&self) -> (Option<VerificationTier>, bool) {
+        let text = !self.not_checked.contains(&NotChecked::NamesAndComments);
+        (self.tier, text)
+    }
 }
 
 /// Compute lowercase `0x`-prefixed Keccak-256 hex digest.
@@ -163,98 +396,96 @@ pub fn keccak256_hex(bytes: &[u8]) -> String {
     format!("0x{}", hex::encode(out))
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 digest (zero external dependencies).
-pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
-/// Compute lowercase hex SHA-256 digest (without `0x` prefix, matching manifest convention).
-pub fn sha256_hex(data: &[u8]) -> String {
-    hex::encode(sha256_bytes(data))
-}
-
 /// Check whether `license` is in the explicit permissive SPDX allowlist for submissions.
 pub fn is_allowed_submission_license(license: &str) -> bool {
     let trimmed = license.trim();
     ALLOWED_SUBMISSION_LICENSES.contains(&trimmed)
+}
+
+/// Whether an SPDX expression allows using the text under one of [`ALLOWED_SUBMISSION_LICENSES`]:
+/// all parts of an `AND`, or one side of an `OR`, which binds less.
+fn is_permissive_expression(expression: &str) -> bool {
+    let mut text = expression.trim();
+    if let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')'))
+        && !inner.contains(['(', ')'])
+    {
+        text = inner;
+    }
+    text.split(" OR ").any(|alternative| {
+        alternative.split(" AND ").all(|id| {
+            let id = id.trim();
+            ALLOWED_SUBMISSION_LICENSES
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(id))
+        })
+    })
+}
+
+const SPDX_LINE: &str = "SPDX-License-Identifier:";
+/// Vyper's documentation tag. Most Vyper contracts state their license here and have no SPDX line.
+const LICENSE_TAG: &str = "@license";
+/// Licenses that files without either usually name in a notice of several lines.
+const NOTICES: &[&str] = &[
+    "GNU General Public License",
+    "GNU Affero General Public License",
+    "GNU Lesser General Public License",
+    "Business Source License",
+];
+
+/// The words of `text` in lower case with one space between them, without comment signs.
+fn plain_words(text: &str) -> String {
+    let words = text.split(|c: char| !c.is_alphanumeric());
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ").to_lowercase()
+}
+
+/// Whether the text after an [`SPDX_LINE`] or a [`LICENSE_TAG`] names a permissive license: as an SPDX
+/// expression, or as people write it, such as `Apache 2.0` or `The MIT License`. solc does not check
+/// what follows its mark either.
+fn is_permissive_name(text: &str) -> bool {
+    let name = |text: &str| -> String {
+        let words = plain_words(text);
+        let words = words.split(' ');
+        words
+            .filter(|word| !matches!(*word, "the" | "license" | "version"))
+            .collect()
+    };
+    is_permissive_expression(text)
+        || ALLOWED_SUBMISSION_LICENSES
+            .iter()
+            .any(|allowed| name(allowed) == name(text))
+}
+
+/// The license that a source file states about itself, if it is not a permissive one, after the mark
+/// that introduces it.
+///
+/// This finds mistakes, such as a verified contract of somebody else among the sources. Whoever wants
+/// to hide a license can delete it.
+fn contradicting_license(source: &str) -> Option<(&'static str, &str)> {
+    let after = |mark: &'static str| {
+        source.split(mark).skip(1).map(|rest| {
+            // Not `lines()`: for the compilers, a line can also end with `\r` alone.
+            let line = rest.split(['\n', '\r']).next().unwrap_or_default();
+            line.split("*/").next().unwrap_or_default()
+        })
+    };
+    let mut spdx = after(SPDX_LINE).map(str::trim).peekable();
+    let mut tags = after(LICENSE_TAG)
+        .filter(|rest| rest.is_empty() || rest.starts_with([' ', '\t', ':']))
+        .map(|rest| rest.trim_start_matches([' ', '\t', ':']).trim_end())
+        .peekable();
+    if spdx.peek().is_none() && tags.peek().is_none() {
+        let words = plain_words(source);
+        let mut notices = NOTICES.iter();
+        return notices
+            .find(|notice| words.contains(&notice.to_lowercase()))
+            .map(|notice| ("", *notice));
+    }
+    if let Some(license) = spdx.find(|text| !is_permissive_name(text)) {
+        return Some((SPDX_LINE, license));
+    }
+    tags.find(|text| !is_permissive_name(text))
+        .map(|license| (LICENSE_TAG, license))
 }
 
 /// Decode `0x`-prefixed or bare hex bytecode string.
@@ -334,22 +565,14 @@ fn executable_slice(bytecode: &[u8]) -> &[u8] {
     }
 }
 
+/// Precision, recall, and F1. The last one is not computed from the other two: their rounding errors
+/// would put it below a limit that it reaches exactly.
 fn prf(tp: usize, pred: usize, gt: usize) -> (f64, f64, f64) {
-    if pred == 0 && gt == 0 {
+    if pred + gt == 0 {
         return (1.0, 1.0, 1.0);
     }
-    let p = if pred == 0 {
-        0.0
-    } else {
-        tp as f64 / pred as f64
-    };
-    let r = if gt == 0 { 0.0 } else { tp as f64 / gt as f64 };
-    let f1 = if p + r == 0.0 {
-        0.0
-    } else {
-        (2.0 * p * r) / (p + r)
-    };
-    (p, r, f1)
+    let share = |part: usize, whole: usize| part as f64 / whole.max(1) as f64;
+    (share(tp, pred), share(tp, gt), share(2 * tp, pred + gt))
 }
 
 /// Mask the bytes the compiler itself left open. Unlike [`validate_immutable_ranges`] there is no
@@ -393,44 +616,19 @@ fn read_open_values(
     Ok(values)
 }
 
-/// Mask source digests in metadata of *embedded* contracts (a factory carries its children's
-/// creation code). Like the trailing metadata, they change with comments and file paths. Only the
-/// digest bytes are masked, and only where both sides have metadata at the same position; compiler
-/// version and everything else in it still has to match.
-fn mask_embedded_digests(target_exec: &[u8], compiled_exec: &[u8], mask: &mut [bool]) {
-    let ours: BTreeMap<usize, _> = evm_re::metadata::find_all_metadata(compiled_exec)
-        .into_iter()
-        .map(|m| (m.offset, m))
-        .collect();
-    for theirs in evm_re::metadata::find_all_metadata(target_exec) {
-        let Some(own) = ours.get(&theirs.offset) else {
-            continue;
-        };
-        if own.tail_len != theirs.tail_len {
-            continue;
-        }
-        let region = theirs.offset..theirs.offset + theirs.tail_len;
-        for (a, b) in [
-            (&theirs.ipfs_hex, &own.ipfs_hex),
-            (&theirs.swarm_hex, &own.swarm_hex),
-        ] {
-            let at = digest_position(&target_exec[region.clone()], a);
-            if let Some((start, len)) = at
-                && at == digest_position(&compiled_exec[region.clone()], b)
-            {
-                mask[region.start + start..region.start + start + len].fill(true);
-            }
-        }
-    }
-}
-
-fn digest_position(region: &[u8], digest_hex: &Option<String>) -> Option<(usize, usize)> {
-    let digest = hex::decode(digest_hex.as_deref()?.strip_prefix("0x")?).ok()?;
-    if digest.is_empty() {
-        return None;
-    }
-    let start = region.windows(digest.len()).position(|w| w == digest)?;
-    Some((start, digest.len()))
+/// Read those of the `digests` in the target that are not the ones of `compiled`.
+fn read_other_digests(
+    target: &[u8],
+    compiled: &[u8],
+    digests: impl Iterator<Item = Range<usize>>,
+) -> BTreeMap<usize, String> {
+    digests
+        .filter(|digest| target[digest.clone()] != compiled[digest.clone()])
+        .map(|digest| {
+            let value = format!("0x{}", hex::encode(&target[digest.clone()]));
+            (digest.start, value)
+        })
+        .collect()
 }
 
 /// Verify `compiled_runtime` against `target_runtime`, trusting neither the bytecode nor the
@@ -446,11 +644,32 @@ pub fn verify_compiled_bytecode(
 
 /// Verify bytecode that was just recompiled from source against `target_runtime`.
 pub fn verify_recompiled(target_runtime: &[u8], compiled: &CompiledRuntime) -> VerificationReport {
-    let mask = compiler_mask(
-        &compiled.open_ranges,
-        executable_slice(&compiled.runtime).len(),
-    );
+    let mask = compiler_mask(&compiled.open_ranges, compiled.runtime.len());
     compare_runtime(target_runtime, &compiled.runtime, mask, Some(compiled))
+}
+
+/// Whether every byte the compiler fixes is the same in the target.
+fn matches_bytecode(target_runtime: &[u8], compiled: &CompiledRuntime) -> bool {
+    verify_recompiled(target_runtime, compiled)
+        .tier
+        .is_some_and(|tier| tier.rank() >= VerificationTier::BytecodeExecMatch.rank())
+}
+
+/// The compiler in the metadata of the target, if it is not the one that made `compiled`. Anything
+/// can be in a target, so only a plain version number is repeated.
+fn other_compiler(target_runtime: &[u8], compiled: &CompiledRuntime) -> Option<String> {
+    let metadata = evm_re::metadata::parse_metadata(target_runtime)?;
+    let (name, version) = (metadata.compiler?, metadata.compiler_version?);
+    let is_number = |b: u8| b == b'.' || b.is_ascii_digit();
+    let mut used = compiler::release(&compiled.compiler_version);
+    // A prerelease of Vyper only writes the numbers of its version.
+    if name == "vyper"
+        && let Some(end) = used.bytes().position(|b| !is_number(b))
+    {
+        used = &used[..end];
+    }
+    (version.len() <= 11 && version.bytes().all(is_number) && version != used)
+        .then(|| format!("{name} {version}"))
 }
 
 fn compare_runtime(
@@ -461,6 +680,12 @@ fn compare_runtime(
 ) -> VerificationReport {
     let target_exec = executable_slice(target_runtime);
     let compiled_exec = executable_slice(compiled_runtime);
+    // What has to match. Code that was just recompiled has no byte at its end that is free, except
+    // the digest of the source: solc writes the rest of the metadata from the version and settings.
+    let (target_part, compiled_part) = match recompiled {
+        Some(_) => (target_runtime, compiled_runtime),
+        None => (target_exec, compiled_exec),
+    };
     let rejected = VerificationReport {
         accepted: false,
         tier: None,
@@ -478,7 +703,12 @@ fn compare_runtime(
         reason: String::new(),
         recompiled_with: recompiled.map(|c| c.compiler_version.clone()),
         immutable_values: BTreeMap::new(),
+        source_digests: BTreeMap::new(),
+        unused_files: Vec::new(),
+        not_checked: Vec::new(),
     };
+    let not_checked = |tier, same_digest| NotChecked::by(tier, recompiled.is_some(), same_digest);
+    let digest_at_end = recompiled.and_then(solc::digest_at_end);
 
     // Tier 0: Exact bit-for-bit bytecode match (including metadata).
     if target_runtime == compiled_runtime && !target_runtime.is_empty() {
@@ -489,6 +719,7 @@ fn compare_runtime(
             selector_recall: 1.0,
             selector_f1: 1.0,
             reason: "exact runtime bytecode match (T0)".to_string(),
+            not_checked: not_checked(VerificationTier::BytecodeExact, digest_at_end.is_some()),
             ..rejected
         };
     }
@@ -509,35 +740,77 @@ fn compare_runtime(
         }
     };
     let masked_bytes = mask.iter().filter(|&&b| b).count();
+    if let Some(digest) = digest_at_end.clone() {
+        mask[digest].fill(true);
+    }
+    let free_bytes = mask.iter().filter(|&&b| b).count();
 
     // Tier 1: Executable bytecode match after CBOR stripping and bounded immutable masks.
     let mismatch = |mask: &[bool]| {
         let differs =
-            |i: usize| !mask.get(i).copied().unwrap_or(false) && target_exec[i] != compiled_exec[i];
-        let common = target_exec.len().min(compiled_exec.len());
+            |i: usize| !mask.get(i).copied().unwrap_or(false) && target_part[i] != compiled_part[i];
+        let common = target_part.len().min(compiled_part.len());
         (0..common)
             .find(|&i| differs(i))
-            .or((target_exec.len() != compiled_exec.len()).then_some(common))
+            .or((target_part.len() != compiled_part.len()).then_some(common))
     };
     let mut first_mismatch = mismatch(&mask);
     let mut digest_bytes = 0;
-    if first_mismatch.is_some() && target_exec.len() == compiled_exec.len() {
-        mask_embedded_digests(target_exec, compiled_exec, &mut mask);
-        digest_bytes = mask.iter().filter(|&&b| b).count() - masked_bytes;
+    if let Some(compiled) = recompiled
+        && first_mismatch.is_some()
+    {
+        for slot in compiled.embedded_digests.iter().cloned().flatten() {
+            if let Some(slot) = mask.get_mut(slot) {
+                *slot = true;
+            }
+        }
+        digest_bytes = mask.iter().filter(|&&b| b).count() - free_bytes;
         first_mismatch = mismatch(&mask);
     }
     let mut conflict = String::new();
-    if first_mismatch.is_none() && !target_exec.is_empty() {
+    if first_mismatch.is_some()
+        && recompiled.is_some_and(|c| solc::has_same_metadata(target_runtime, c))
+    {
+        conflict = "; the metadata is the same, digest of the source included, so a file that no \
+                    other one imports may be missing: the code can depend on those whose name sorts \
+                    before the others, even if they only declare a constant"
+            .to_string();
+    } else if let (Some(at), Some(compiled)) = (first_mismatch, recompiled) {
+        // The target can also have more code in front of its metadata, if that can be read.
+        let ends = [compiled_exec.len(), target_runtime.len()];
+        let same_code = at >= compiled_exec.len() && ends.contains(&target_exec.len());
+        if same_code && !compiled.without_digest {
+            conflict += "; the code matches up to its metadata, which depends on the exact compiler \
+                         version and settings";
+        }
+        if let Some(named) = other_compiler(target_runtime, compiled) {
+            conflict += &format!("; the target names {named}");
+        }
+    }
+    if first_mismatch.is_none() && !target_part.is_empty() {
         let ranges = recompiled.map_or(&[][..], |c| &c.open_ranges);
-        match read_open_values(target_exec, ranges) {
+        match read_open_values(target_part, ranges) {
             Ok(immutable_values) => {
-                let mut reason = "executable bytecode match after CBOR metadata strip".to_string();
+                let same = |digest: &Range<usize>| {
+                    target_part[digest.clone()] == compiled_part[digest.clone()]
+                };
+                let same_digest = digest_at_end.as_ref().map(same);
+                let mut reason = match (recompiled, same_digest) {
+                    (None, _) => "executable bytecode match after CBOR metadata strip",
+                    (_, Some(false)) => {
+                        "bytecode match except for the source digest in the metadata"
+                    }
+                    (_, None | Some(true)) => "bytecode match",
+                }
+                .to_string();
                 if masked_bytes > 0 {
                     reason += &format!(", {masked_bytes} masked immutable bytes");
                 }
                 if digest_bytes > 0 {
                     reason += &format!(", {digest_bytes} embedded metadata digest bytes");
                 }
+                let embedded = recompiled.map_or(&[][..], |c| &c.embedded_digests);
+                let digests = embedded.iter().cloned().chain(digest_at_end);
                 return VerificationReport {
                     accepted: true,
                     tier: Some(VerificationTier::BytecodeExecMatch),
@@ -547,6 +820,11 @@ fn compare_runtime(
                     selector_f1: 1.0,
                     reason: reason + " (T1)",
                     immutable_values,
+                    source_digests: read_other_digests(target_part, compiled_part, digests),
+                    not_checked: not_checked(
+                        VerificationTier::BytecodeExecMatch,
+                        same_digest == Some(true),
+                    ),
                     ..rejected
                 };
             }
@@ -555,6 +833,17 @@ fn compare_runtime(
     }
 
     // Tier 3: Compiled candidate with verified ABI selector / proxy structural alignment.
+    if compiled_runtime.len() > MAX_ANALYZED_LEN.max(target_runtime.len()) {
+        return VerificationReport {
+            masked_bytes: masked_bytes + digest_bytes,
+            first_mismatch_offset: first_mismatch,
+            reason: format!(
+                "bytecode mismatch, and {} bytes of compiled code are too many to compare its ABI",
+                compiled_runtime.len()
+            ),
+            ..rejected
+        };
+    }
     let (target_analysis, _, _) = evm_re::analyze_bytecode(target_runtime);
     let (compiled_analysis, _, _) = evm_re::analyze_bytecode(compiled_runtime);
     let selectors = |functions: &[evm_re::selector::FunctionEntry]| -> BTreeSet<String> {
@@ -569,9 +858,10 @@ fn compare_runtime(
     // Two contracts without recovered selectors agree on nothing: without a shared, recognized
     // proxy structure there is no evidence that they are related.
     let (target_proxy, compiled_proxy) = (&target_analysis.proxy, &compiled_analysis.proxy);
-    let same_proxy = target_proxy.kind != evm_re::proxy::ProxyKind::None
-        && target_proxy.kind == compiled_proxy.kind
-        && target_proxy.static_target == compiled_proxy.static_target;
+    // This is all the evidence that there is, so the whole report about them has to be the same, for
+    // example every slot.
+    let same_proxy =
+        target_proxy.kind != evm_re::proxy::ProxyKind::None && target_proxy == compiled_proxy;
     let abi_aligned = if gt_sels.is_empty() {
         pred_sels.is_empty() && same_proxy
     } else {
@@ -581,6 +871,12 @@ fn compare_runtime(
     VerificationReport {
         accepted: abi_aligned,
         tier: abi_aligned.then_some(VerificationTier::CandidateCompiled),
+        not_checked: if abi_aligned {
+            // The digest can be the same, but anybody can copy one into other code.
+            not_checked(VerificationTier::CandidateCompiled, false)
+        } else {
+            Vec::new()
+        },
         masked_bytes: masked_bytes + digest_bytes,
         first_mismatch_offset: first_mismatch,
         selector_precision,
@@ -614,6 +910,20 @@ fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Re
     if submission.submitter.trim().is_empty() {
         bail!("submission submitter must not be empty");
     }
+    for (name, text) in [
+        ("submitter", Some(&submission.submitter)),
+        ("license", Some(&submission.license)),
+        ("compiler", Some(&submission.compiler)),
+        ("compiler_version", Some(&submission.compiler_version)),
+        ("pass_name", submission.pass_name.as_ref()),
+        ("model", submission.model.as_ref()),
+    ] {
+        if text.is_some_and(|text| !is_record_text(text)) {
+            bail!(
+                "submission {name} has control characters or more than {MAX_RECORD_TEXT_LEN} bytes"
+            );
+        }
+    }
     if !is_allowed_submission_license(&submission.license) {
         bail!(
             "submission license {:?} is not in permissive allowlist {:?}",
@@ -621,11 +931,22 @@ fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Re
             ALLOWED_SUBMISSION_LICENSES
         );
     }
+    // Accepted sources are published, which the license of the bundle has to allow for each file.
+    for (name, source) in &submission.sources {
+        if let Some((mark, license)) = contradicting_license(source) {
+            bail!(
+                "source {name:?} says \"{}\", but the submission says {:?}; \
+                 if you may license it that way, correct the line in the source",
+                compiler::shorten(&format!("{mark} {license}")),
+                submission.license
+            );
+        }
+    }
     let expected_codehash = keccak256_hex(target_runtime);
     let claimed_codehash = crate::normalize_hex_lower(&submission.codehash);
     if claimed_codehash != expected_codehash {
         bail!(
-            "submission codehash {claimed_codehash} does not match target bytecode codehash {expected_codehash}"
+            "submission codehash {claimed_codehash:?} does not match target bytecode codehash {expected_codehash}"
         );
     }
     Ok(())
@@ -646,31 +967,18 @@ pub fn verify_submission_bundle(
     ))
 }
 
-/// Validate a [`SubmissionBundle`] and verify it either by recompiling its sources (when `solc` is
-/// a compiler, or a directory of compilers by version) or via its embedded `compiled_runtime_hex`.
-pub fn verify_submission_with_compiler(
-    submission: &SubmissionBundle,
-    target_runtime: &[u8],
-    solc: Option<&Path>,
-) -> Result<VerificationReport> {
-    let Some(solc) = solc else {
-        return verify_submission_bundle(submission, target_runtime);
-    };
-    validate_envelope(submission, target_runtime)?;
-    let compiled = compile_submission_with_solc(submission, solc)?;
-
-    // The compiler knows where its immutables are. Declared ranges are only documentation, and
-    // must not claim freedom for bytes that the source fixes.
-    for r in &submission.immutable_ranges {
-        let covered = |i| {
-            compiled
-                .open_ranges
-                .iter()
-                .any(|c| (c.offset..c.offset + c.len).contains(&i))
-        };
+/// The compiler knows where its immutables are. Declared ranges are only documentation, and must not
+/// claim freedom for bytes that the source fixes.
+///
+/// A bundle has room for 700,000 of them, and a contract for thousands of references, so looking up
+/// each range must not depend on the number of references.
+fn check_declared_ranges(declared: &[ImmutableRange], compiled: &CompiledRuntime) -> Result<()> {
+    let free = compiler_mask(&compiled.open_ranges, compiled.runtime.len())?;
+    for r in declared {
         let end = r.offset.checked_add(r.len);
+        let bytes = end.and_then(|end| free.get(r.offset..end));
         if !(1..=MAX_SINGLE_IMMUTABLE_RANGE_LEN).contains(&r.len)
-            || !end.is_some_and(|end| (r.offset..end).all(covered))
+            || !bytes.is_some_and(|bytes| bytes.iter().all(|&free| free))
         {
             bail!(
                 "immutable range at offset {} (length {}) is not an immutable or library reference of the compiled contract",
@@ -679,7 +987,136 @@ pub fn verify_submission_with_compiler(
             );
         }
     }
-    Ok(verify_recompiled(target_runtime, &compiled))
+    Ok(())
+}
+
+/// Validate a [`SubmissionBundle`] and verify it by recompiling its sources, or, if no compiler is
+/// given at all, via its embedded `compiled_runtime_hex`.
+pub fn verify_submission_with_compiler(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+) -> Result<VerificationReport> {
+    if compilers.solc.is_none() && compilers.vyper.is_none() {
+        return verify_submission_bundle(submission, target_runtime);
+    }
+    let (_, report) = compile_and_compare(submission, target_runtime, compilers)?;
+    Ok(report)
+}
+
+/// Compile the sources, compare the code with the target, and find files that have nothing to do with
+/// it. The digest in the metadata only covers what the contract uses, so an exact match says nothing
+/// about the others, and whoever reads the published bundle could take one for the source. If there are
+/// some, the result is that of the submission without them, because that one is published.
+fn compile_and_compare(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+) -> Result<(CompiledRuntime, VerificationReport)> {
+    let compiled = recompile(submission, target_runtime, compilers)?;
+    let report = verify_recompiled(target_runtime, &compiled);
+    let is_match = Some(VerificationTier::BytecodeExecMatch) <= report.tier;
+    if !is_match || compiled.maybe_unused.is_empty() {
+        return Ok((compiled, report));
+    }
+    let recompile = |submission: &_| recompile(submission, target_runtime, compilers);
+    let all = (compiled, report);
+    leave_out_unused_files(submission, target_runtime, all, recompile, TIME_FOR_FILES)
+}
+
+/// `all` is the result with all files, and `time` ends the search for those that are not needed.
+fn leave_out_unused_files(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    all: (CompiledRuntime, VerificationReport),
+    recompile: impl Fn(&SubmissionBundle) -> Result<CompiledRuntime>,
+    time: Duration,
+) -> Result<(CompiledRuntime, VerificationReport)> {
+    let started = Instant::now();
+    let files = all.0.maybe_unused.clone();
+    let names_used_files = all.0.names_used_files;
+    // Nothing if the contract imports one of them.
+    let without = |files: &[String]| match recompile(&submission.without(files)) {
+        Ok(compiled) => {
+            let report = verify_recompiled(target_runtime, &compiled);
+            Ok(Some((compiled, report)))
+        }
+        Err(err) if err.is::<HostFault>() => Err(err),
+        Err(_) => Ok(None),
+    };
+    // As good as the best result so far. It can be better: until solc 0.4.13, the digest covers all
+    // files. So the text can also lose its proof without one that nothing uses.
+    let is_as_good = |smaller: &(_, VerificationReport), best: &(_, VerificationReport)| {
+        smaller.1.proves() >= best.1.proves()
+    };
+
+    let (mut result, mut unused, mut is_known) = (all, files.clone(), true);
+    if let Some(smaller) = without(&files)?.filter(|smaller| is_as_good(smaller, &result)) {
+        result = smaller;
+    } else {
+        unused.clear();
+        // A compiler that names the files it used has named all others, so one of these has another
+        // effect: `viaIR` calls functions after numbers that count all declarations. Another file with as
+        // many would do as well, so it does not help to know that one is needed.
+        is_known = !names_used_files && files.len() <= MAX_FILES_TRIED;
+        // One at a time, and again if that found some: they can have been all that needed another one.
+        let mut found = is_known;
+        while std::mem::take(&mut found) {
+            is_known = true;
+            for file in &files {
+                if unused.contains(file) {
+                    continue;
+                }
+                if started.elapsed() >= time {
+                    is_known = false;
+                    break;
+                }
+                let more = [&unused[..], std::slice::from_ref(file)].concat();
+                match without(&more)? {
+                    None => {}
+                    Some(smaller) if is_as_good(&smaller, &result) => {
+                        (result, unused, found) = (smaller, more, true);
+                    }
+                    // It is not imported, and still the code is another one: some releases of Vyper do
+                    // not always give the same. But a digest that covers it proves that it belongs.
+                    Some(_) => is_known &= result.1.proves().1,
+                }
+            }
+        }
+    }
+    if unused.iter().map(String::len).sum::<usize>() > MAX_UNUSED_NAMES_LEN {
+        bail!(
+            "the contract does not use {} files of the submission; leave them out",
+            unused.len()
+        );
+    }
+    unused.sort();
+    result.1.unused_files = unused;
+    if !is_known {
+        result.1.not_checked.push(NotChecked::Files);
+    }
+    Ok(result)
+}
+
+/// The runtime code of the sources, if nothing else is wrong with the submission.
+fn recompile(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+) -> Result<CompiledRuntime> {
+    validate_envelope(submission, target_runtime)?;
+    let compiler = compilers.select(submission)?;
+    let compiled = if is_vyper(submission) {
+        compile_submission_with_vyper(submission, compiler, |compiled| {
+            target_runtime.len() == compiled.runtime.len()
+                && matches_bytecode(target_runtime, compiled)
+        })?
+    } else {
+        compile_submission_with_solc(submission, compiler, target_runtime)?
+    };
+
+    check_declared_ranges(&submission.immutable_ranges, &compiled)?;
+    Ok(compiled)
 }
 
 #[cfg(test)]
@@ -735,6 +1172,10 @@ mod tests {
         assert!(r1.accepted);
         assert_eq!(r1.tier, Some(VerificationTier::BytecodeExecMatch));
         assert_eq!(r1.masked_bytes, 0);
+        assert_eq!(
+            r1.reason,
+            "executable bytecode match after CBOR metadata strip (T1)"
+        );
 
         // T1 different immutable address with bounded mask
         let mut compiled_diff_imm = exec.clone();
@@ -754,6 +1195,47 @@ mod tests {
         assert!(r1_imm.accepted);
         assert_eq!(r1_imm.tier, Some(VerificationTier::BytecodeExecMatch));
         assert_eq!(r1_imm.masked_bytes, 20);
+    }
+
+    /// Settings that the compiler does not get could hold anything, and nobody would have seen it.
+    #[test]
+    fn a_published_bundle_has_the_settings_that_the_compiler_gets() {
+        let check = |language: &str, file: &str, settings: serde_json::Value, kept: &[&str]| {
+            let bundle: SubmissionBundle = serde_json::from_value(serde_json::json!({
+                "schema_version": 1, "codehash": "0x00", "submitter": "a", "license": "MIT",
+                "language": language, "compiler": language, "compiler_version": "0.4.0",
+                "sources": {file: ""}, "compiler_settings": settings,
+            }))
+            .unwrap();
+            let published: SubmissionBundle =
+                serde_json::from_slice(&bundle.published().unwrap()).unwrap();
+            let left = published.compiler_settings.clone().unwrap();
+            assert_eq!(left.keys().collect::<Vec<_>>(), kept, "{language}");
+            let input = |bundle: &SubmissionBundle| {
+                if is_vyper(bundle) {
+                    build_vyper_standard_json(bundle).unwrap()
+                } else {
+                    build_solc_standard_json(bundle).unwrap()
+                }
+            };
+            assert_eq!(input(&published), input(&bundle), "{language}");
+            assert_eq!(published.published().unwrap(), bundle.published().unwrap());
+        };
+        let copied = |more: serde_json::Value| {
+            let mut settings = serde_json::json!({
+                "outputSelection": {"*": {"*": ["*"]}}, "compilationTarget": {"A": "A"},
+                "libraries": {"A.sol": {"L": "0x1111111111111111111111111111111111111111"}},
+            });
+            let more = more.as_object().unwrap().clone();
+            settings.as_object_mut().unwrap().extend(more);
+            settings
+        };
+        // Libraries change the code of a Solidity contract.
+        let solc = copied(serde_json::json!({"viaIR": true}));
+        check("Solidity", "A.sol", solc, &["libraries", "viaIR"]);
+        let vyper = copied(serde_json::json!({"optimize": "gas"}));
+        check("Vyper", "A.vy", vyper, &["optimize"]);
+        check("solidity", "A.sol", serde_json::json!({}), &[]);
     }
 
     #[test]
@@ -791,6 +1273,175 @@ mod tests {
     }
 
     #[test]
+    fn ranges_of_a_submitter_are_limited() {
+        let check = |ranges: &[(usize, usize)], exec_len| {
+            let ranges = ranges.iter().map(|&(offset, len)| ImmutableRange {
+                offset,
+                len,
+                label: None,
+            });
+            validate_immutable_ranges(&Vec::from_iter(ranges), exec_len)
+                .map(|mask| mask.iter().filter(|&&masked| masked).count())
+                .map_err(|err| err.to_string())
+        };
+        for (ranges, exec_len, masked) in [
+            (&[][..], 0, 0),
+            // One word, up to the last byte, and a quarter of the code.
+            (&[(96, 32)], 128, 32),
+            (&[(0, 32), (32, 32)], 256, 64),
+            // The address in a minimal proxy is more than a quarter.
+            (&[(10, 20)], 45, 20),
+            (&[(0, 9)], 10, 9),
+        ] {
+            assert_eq!(check(ranges, exec_len), Ok(masked), "{ranges:?}");
+        }
+        for (ranges, exec_len, reason) in [
+            (&[(0, 1)][..], 0, "empty"),
+            (&[(0, 0)], 128, "invalid length 0"),
+            (&[(0, 33)], 1024, "invalid length 33"),
+            (&[(97, 32)], 128, "exceeds executable"),
+            (&[(usize::MAX, 1)], 128, "overflow"),
+            (&[(0, 32), (31, 1)], 256, "overlapping"),
+            (&[(0, 32), (32, 1)], 128, "maximum allowed (32)"),
+            (&[(10, 21)], 45, "maximum allowed (20)"),
+            (&[(0, 10)], 10, "maximum allowed (9)"),
+        ] {
+            let err = check(ranges, exec_len).unwrap_err();
+            assert!(err.contains(reason), "{ranges:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_submission_needs_a_known_version_and_a_submitter() {
+        let target = [0x60, 0x01, 0x00];
+        let check = |version: u32, submitter: &str| {
+            let bundle = serde_json::from_value(serde_json::json!({
+                "schema_version": version, "codehash": keccak256_hex(&target), "license": "MIT",
+                "submitter": submitter, "language": "solidity", "compiler": "solc",
+                "compiler_version": "0.8.28", "compiled_runtime_hex": hex::encode(target),
+            }));
+            verify_submission_bundle(&bundle.unwrap(), &target)
+                .map(|report| report.tier)
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(check(1, "alice"), Ok(Some(VerificationTier::BytecodeExact)));
+        for version in [0, 2] {
+            let err = check(version, "alice").unwrap_err();
+            assert!(err.contains("schema_version"), "{err}");
+        }
+        for submitter in ["", " "] {
+            let err = check(1, submitter).unwrap_err();
+            assert!(err.contains("submitter must not be empty"), "{err}");
+        }
+    }
+
+    /// A contract with functions `selectors`, and a constant that the source fixes.
+    fn functions(selectors: std::ops::Range<u8>, value: u8) -> Vec<u8> {
+        let mut code = hex::decode("5f3560e01c").unwrap();
+        let body = code.len() + 10 * selectors.len() + 1;
+        for selector in selectors {
+            code.extend([0x80, 0x63, 0xaa, 0xbb, 0xcc, selector, 0x14, 0x60]);
+            code.extend([body as u8, 0x57]);
+        }
+        code.extend([0x00, 0x5b, 0x60, value, 0x00]);
+        code
+    }
+
+    #[test]
+    fn a_candidate_needs_an_f1_of_exactly_four_fifths() {
+        // As many common functions as possible without exceeding it, which reaches it or does not.
+        for (pred, gt) in (1..=100).flat_map(|pred| (1..=100).map(move |gt| (pred, gt))) {
+            let tp = 2 * (pred + gt) / 5;
+            let f1 = prf(tp, pred, gt).2;
+            assert_eq!(
+                f1 >= 0.80,
+                2 * (pred + gt) % 5 == 0,
+                "{tp} {pred} {gt}: {f1}"
+            );
+        }
+        assert_eq!(prf(3, 4, 6), (0.75, 0.5, 0.6));
+        assert_eq!(prf(0, 0, 5), (0.0, 0.0, 0.0));
+        assert_eq!(prf(0, 0, 0), (1.0, 1.0, 1.0));
+
+        let compare = |compiled, target| {
+            verify_compiled_bytecode(&functions(target, 1), &functions(compiled, 2), &[])
+        };
+        // 6 common functions of 7 and 8, then 5 of 7 and 8.
+        let report = compare(1..8, 2..10);
+        assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+        assert_eq!(report.selector_precision, 6.0 / 7.0);
+        assert_eq!(report.selector_recall, 6.0 / 8.0);
+        // Nobody compiled anything here, and the functions differ in what they do.
+        let not_checked = [NotChecked::Sources, NotChecked::Functions];
+        assert_eq!(report.not_checked, not_checked);
+        assert!(
+            report.reason.contains("(selector_f1=0.8000, T3)"),
+            "{}",
+            report.reason
+        );
+        let report = compare(0..7, 2..10);
+        assert_eq!((report.accepted, report.tier), (false, None));
+        assert_eq!(report.not_checked, []);
+        assert!(report.reason.contains("insufficient"), "{}", report.reason);
+        // Functions on one side alone.
+        for report in [compare(0..0, 1..2), compare(1..2, 0..0)] {
+            assert!(!report.accepted);
+            assert!(report.reason.contains("insufficient"), "{}", report.reason);
+        }
+    }
+
+    #[test]
+    fn a_report_counts_the_bytes_that_were_not_compared() {
+        let word = |value: u8| [&[0x7f][..], &[value; 32], &[0x00; 95]].concat();
+        let range = ImmutableRange {
+            offset: 1,
+            len: 32,
+            label: None,
+        };
+        let report = verify_compiled_bytecode(&word(1), &word(2), &[range]);
+        assert_eq!(report.tier, Some(VerificationTier::BytecodeExecMatch));
+        assert_eq!(report.masked_bytes, 32);
+        assert!(
+            report.reason.contains(", 32 masked immutable bytes (T1)"),
+            "{}",
+            report.reason
+        );
+        // Without code there is nothing to match, on either side.
+        for (target, compiled) in [(&[][..], &[][..]), (&[0x00], &[]), (&[], &[0x00])] {
+            assert_eq!(verify_compiled_bytecode(target, compiled, &[]).tier, None);
+        }
+    }
+
+    #[test]
+    fn only_code_of_a_plausible_size_is_analyzed() {
+        // One function, followed by data that is not reached.
+        let dispatcher = |value: u8, len: usize| {
+            let mut code = hex::decode("5f3560e01c63aabbccdd14600f57005b600000").unwrap();
+            code[17] = value;
+            code.resize(len, 0x5b);
+            code
+        };
+        let tier = |target: &[u8], compiled: &[u8]| {
+            let report = verify_compiled_bytecode(target, compiled, &[]);
+            assert_eq!(report.accepted, report.tier.is_some());
+            assert_eq!(report.accepted, !report.reason.contains("too many"));
+            report.tier
+        };
+        let small = dispatcher(1, 19);
+        let candidate = Some(VerificationTier::CandidateCompiled);
+        assert_eq!(tier(&small, &dispatcher(2, MAX_ANALYZED_LEN)), candidate);
+        assert_eq!(tier(&small, &dispatcher(2, MAX_ANALYZED_LEN + 1)), None);
+
+        // A target of that size was analyzed before, and equal code needs no analysis.
+        let large = dispatcher(1, MAX_ANALYZED_LEN + 1);
+        let same_size = dispatcher(2, MAX_ANALYZED_LEN + 1);
+        assert_eq!(tier(&large, &same_size), candidate);
+        assert_eq!(tier(&large, &dispatcher(2, MAX_ANALYZED_LEN + 2)), None);
+        let exact = Some(VerificationTier::BytecodeExact);
+        assert_eq!(tier(&large, &large), exact);
+    }
+
+    #[test]
     fn contracts_without_selectors_need_a_common_proxy_structure() {
         // `CALLDATASIZE; ISZERO; ...` against an unrelated contract: no selectors on either side.
         let target = [0x36, 0x15, 0x60, 0x05, 0x57, 0x5b, 0x00];
@@ -809,18 +1460,212 @@ mod tests {
         let report = verify_compiled_bytecode(&clone(0x11), &clone(0x22), &[]);
         assert_eq!(report.tier, None);
 
-        // Two EIP-1967 proxies that differ only after the forwarding code.
-        let proxy = |tail: &[u8]| {
+        // Two EIP-1967 proxies that differ only after the forwarding code. `start` is where it begins.
+        let eip1967 = "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+        let eip1822 = "c5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876cf622bcf7";
+        let proxy = |start: u8, slot: &str, tail: &[u8]| {
             let mut code = hex::decode("363d3d373d3d363d7f").unwrap();
-            let slot = "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
             code.extend_from_slice(&hex::decode(slot).unwrap());
-            code.extend_from_slice(
-                &hex::decode("545af43d6000803e6038573d6000fd5b3d6000f3").unwrap(),
-            );
+            code.extend_from_slice(&hex::decode("545af43d6000803e60").unwrap());
+            code.push(start + 0x38);
+            code.extend_from_slice(&hex::decode("573d6000fd5b3d6000f3").unwrap());
             code.extend_from_slice(tail);
             code
         };
-        let report = verify_compiled_bytecode(&proxy(&[]), &proxy(&[0x00]), &[]);
+        let target = proxy(0, eip1967, &[]);
+        let report = verify_compiled_bytecode(&target, &proxy(0, eip1967, &[0x00]), &[]);
         assert_eq!(report.tier, Some(VerificationTier::CandidateCompiled));
+
+        // The same code for the slot of another standard is another kind of proxy.
+        let other_kind = proxy(0, eip1822, &[]);
+        let kind = |code: &[u8]| evm_re::analyze_bytecode(code).0.proxy.kind;
+        assert_eq!(kind(&other_kind), evm_re::proxy::ProxyKind::Eip1822Uups);
+        let report = verify_compiled_bytecode(&target, &other_kind, &[]);
+        assert_eq!((report.accepted, report.tier), (false, None));
+
+        // The same kind, but this one reads the slot of an admin as well.
+        let mut with_admin =
+            hex::decode("7fb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d61035450")
+                .unwrap();
+        with_admin.extend(proxy(with_admin.len() as u8, eip1967, &[]));
+        assert_eq!(kind(&with_admin), kind(&target));
+        let report = verify_compiled_bytecode(&target, &with_admin, &[]);
+        assert_eq!((report.accepted, report.tier), (false, None));
+
+        // A proxy with a function of its own, against one without any.
+        let mut with_function = hex::decode("5f3560e01c63aabbccdd14600057").unwrap();
+        let start = with_function.len() as u8;
+        with_function.extend(proxy(start, eip1967, &[0x5b, 0x00]));
+        with_function[12] = with_function.len() as u8 - 2;
+        assert_eq!(kind(&with_function), kind(&target));
+        let report = verify_compiled_bytecode(&target, &with_function, &[]);
+        assert_eq!((report.accepted, report.tier), (false, None));
+        assert!(report.reason.contains("insufficient"), "{}", report.reason);
+    }
+
+    #[test]
+    fn contracts_that_are_only_metadata_have_no_code_in_common() {
+        // `{"solc": <version>}` and its length.
+        let metadata = |patch: u8| {
+            let mut code = hex::decode("a164736f6c6343000800000a").unwrap();
+            code[9] = patch;
+            code
+        };
+        let (target, compiled) = (metadata(28), metadata(30));
+        assert!(executable_slice(&target).is_empty());
+        let report = verify_compiled_bytecode(&target, &compiled, &[]);
+        assert_eq!((report.accepted, report.tier), (false, None));
+        let report = verify_compiled_bytecode(&target, &target, &[]);
+        assert_eq!(report.tier, Some(VerificationTier::BytecodeExact));
+    }
+
+    #[test]
+    fn a_source_must_not_contradict_the_license_of_the_submission() {
+        let refused = |source: &str| contradicting_license(source).map(|(_, l)| l.to_string());
+        for good in [
+            "contract A {}",
+            "// SPDX-License-Identifier: MIT\ncontract A {}",
+            "// SPDX-License-Identifier: MIT\r\ncontract A {}",
+            // For solc and Vyper, a line can also end with this character alone.
+            "// SPDX-License-Identifier: MIT\r\r/* pragma */\rcontract A {}",
+            "/* SPDX-License-Identifier: Apache-2.0 */ contract A {}",
+            "/*SPDX-License-Identifier:mit*/",
+            "# SPDX-License-Identifier: Unlicense",
+            "// SPDX-License-Identifier: (MIT OR Apache-2.0)",
+            "// SPDX-License-Identifier: GPL-2.0-or-later OR MIT",
+            "// SPDX-License-Identifier: BUSL-1.1 AND MIT OR CC0-1.0",
+            "// SPDX-License-Identifier: MIT AND BSD-3-Clause",
+            "// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: CC0-1.0",
+            "// SPDX-License-Identifier: Apache License, Version 2.0",
+            "// SPDX-License-Identifier: Apache 2.0",
+            "/* SPDX-License-Identifier: MIT LICENSE */",
+        ] {
+            assert_eq!(refused(good), None, "{good}");
+        }
+        for (bad, license) in [
+            ("// SPDX-License-Identifier: UNLICENSED\n", "UNLICENSED"),
+            ("// SPDX-License-Identifier: BUSL-1.1", "BUSL-1.1"),
+            ("/* SPDX-License-Identifier: GPL-3.0 */ x", "GPL-3.0"),
+            (
+                "// SPDX-License-Identifier: MIT AND GPL-3.0",
+                "MIT AND GPL-3.0",
+            ),
+            ("// SPDX-License-Identifier: MITX", "MITX"),
+            ("// SPDX-License-Identifier:", ""),
+            ("// SPDX-License-Identifier: No License", "No License"),
+            ("// SPDX-License-Identifier: LICENSE", "LICENSE"),
+            ("// SPDX-License-Identifier: Unlicensed", "Unlicensed"),
+            ("// SPDX-License-Identifier: BSD-4-Clause", "BSD-4-Clause"),
+            ("// SPDX-License-Identifier: BSL 1.1", "BSL 1.1"),
+            (
+                "// SPDX-License-Identifier: BSD-3-Clause-Clear",
+                "BSD-3-Clause-Clear",
+            ),
+            (
+                "// SPDX-License-Identifier: MIT License AND GPL-3.0",
+                "MIT License AND GPL-3.0",
+            ),
+            // Nested groups are not taken apart, so they do not count as permissive.
+            (
+                "// SPDX-License-Identifier: (MIT OR X) AND (Y)",
+                "(MIT OR X) AND (Y)",
+            ),
+            (
+                "// SPDX-License-Identifier: MIT\n// SPDX-License-Identifier: NONE",
+                "NONE",
+            ),
+            (
+                "// SPDX-License-Identifier: MIT\r// SPDX-License-Identifier: GPL-3.0\rcontract A {}",
+                "GPL-3.0",
+            ),
+            // No compiler ends a line here.
+            (
+                "// SPDX-License-Identifier: MIT\u{2028}with an exception",
+                "MIT\u{2028}with an exception",
+            ),
+        ] {
+            assert_eq!(refused(bad).as_deref(), Some(license), "{bad}");
+        }
+    }
+
+    /// The forms are those of real contracts on mainnet.
+    #[test]
+    fn a_license_without_an_spdx_line_counts_as_well() {
+        for good in [
+            "\"\"\"\n@title A\n@license MIT\n\"\"\"",
+            "# @license: MIT",
+            "\"\"\"@license MIT\"\"\"\nx: uint256",
+            "@license Apache 2.0\r\n@author B",
+            "@license Apache License, Version 2.0",
+            "@license The MIT License",
+            "@license BSD 3-Clause",
+            "@license GPL-3.0 OR MIT",
+            "/* @license Unlicense */",
+            // No tag.
+            "# write to legal@license.example or @licensee",
+            // The line for machines decides, not the text that explains it.
+            "// SPDX-License-Identifier: GPL-3.0 OR MIT\n// GNU General Public License",
+            "# @license MIT\n# not the GNU General Public License",
+            "// a public license of the GNU project in general",
+            "contract BusinessSource { string license; }",
+        ] {
+            assert_eq!(contradicting_license(good), None, "{good}");
+        }
+        for (bad, mark, license) in [
+            ("@license GNU AGPLv3\n", "@license", "GNU AGPLv3"),
+            (
+                "\"\"\"\n@license Copyright (c) A, 2020-2023 - all rights reserved\n\"\"\"",
+                "@license",
+                "Copyright (c) A, 2020-2023 - all rights reserved",
+            ),
+            ("# @license:\tUNLICENSED", "@license", "UNLICENSED"),
+            ("# @license", "@license", ""),
+            ("# @license not MIT", "@license", "not MIT"),
+            ("# @license MIT-0", "@license", "MIT-0"),
+            ("# @license MIT\n# @license GPL", "@license", "GPL"),
+            (
+                "# SPDX-License-Identifier: MIT\n# @license GPL",
+                "@license",
+                "GPL",
+            ),
+            (
+                "# @license MIT\n# SPDX-License-Identifier: GPL-3.0",
+                "SPDX-License-Identifier:",
+                "GPL-3.0",
+            ),
+            (
+                "/*\n * under the terms of the GNU General\n * Public License as published",
+                "",
+                "GNU General Public License",
+            ),
+            (
+                "// the GNU Affero General Public License,\n",
+                "",
+                "GNU Affero General Public License",
+            ),
+            (
+                "// gnu lesser general public license",
+                "",
+                "GNU Lesser General Public License",
+            ),
+            (
+                "// Business Source License 1.1",
+                "",
+                "Business Source License",
+            ),
+        ] {
+            assert_eq!(contradicting_license(bad), Some((mark, license)), "{bad}");
+        }
+    }
+
+    /// Cutting a source anywhere, also inside of the marks, must not panic.
+    #[test]
+    fn a_license_statement_can_be_cut_off_anywhere() {
+        let source =
+            "/* \u{e9} @license: \u{e9} */ // SPDX-License-Identifier: \u{e9}\n\"\"\"@license";
+        for (at, _) in source.char_indices() {
+            contradicting_license(&source[..at]);
+            contradicting_license(&source[at..]);
+        }
     }
 }
