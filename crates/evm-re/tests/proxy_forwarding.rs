@@ -374,12 +374,21 @@ fn ways_that_cannot_be_followed_are_admitted() {
 #[test]
 fn a_write_to_an_unknown_place_can_replace_the_target() {
     let slot_7 = format!("slot 0x{:0>64}", "7");
-    let targets = |code: &str| {
+    let report = |code: &str| {
         let mut code = ops(code);
         code.extend(forwarder("6040 51"));
-        detect(&code).targets
+        detect(&code)
     };
     let target = "6007 54 6040 52";
+    let plain = report(target);
+    let targets = |code: &str| {
+        let info = report(code);
+        // What may be there instead is one more target, and nothing else in the report depends on it.
+        assert_eq!(info.kind, plain.kind);
+        assert_eq!(info.static_target, plain.static_target);
+        assert_eq!(info.slots_to_probe, plain.slots_to_probe);
+        info.targets
+    };
     let both = vec![slot_7.clone(), "unknown".to_owned()];
     assert_eq!(targets(&format!("{target} 33 600435 52")), both);
     assert_eq!(targets(&format!("{target} 6020 6024 600435 37")), both);
@@ -387,6 +396,52 @@ fn a_write_to_an_unknown_place_can_replace_the_target() {
     assert_eq!(targets(&format!("{target} 33 59 52")), [slot_7.as_str()]);
     // But the end can have moved since `MSIZE` was read: mstore(0x20, 1), msize(), the target, a write to the old end.
     assert_eq!(targets(&format!("6001 6020 52 59 {target} 33 90 52")), both);
+
+    // An address that is one of two would not be the target any more.
+    let address = "11".repeat(20);
+    let constant = format!("73{address} 6040 52");
+    let info = report(&format!("{constant} 33 600435 52"));
+    let expected = format!("0x{address}");
+    assert_eq!(info.targets, [expected.as_str(), "unknown"]);
+    assert_eq!(info.static_target.as_deref(), Some(expected.as_str()));
+    assert_eq!(info.kind, report(&constant).kind);
+}
+
+/// solc writes to memory first, so there is always a way on which a copy was empty, and it leads past the forward as well.
+/// This code writes nothing, and only the way behind the forward leads to the second call.
+#[test]
+fn a_second_call_is_reported_if_only_the_forward_leads_to_it() {
+    let (first, hidden) = ("6007 54", "deadbeef".repeat(5));
+    let forward = "365f5f37 5f5f365f 84 5a f4";
+    let info = detect(&ops(&format!(
+        "{first} {forward} 5f5f365f 73{hidden} 5a f4 00"
+    )));
+    let slot_7 = format!("slot 0x{:0>64}", "7");
+    assert_eq!(info.targets, [format!("0x{hidden}"), slot_7]);
+    assert!(!info.targets_incomplete);
+    let plain = detect(&ops(&format!("{first} {forward} 00")));
+    assert_eq!(info.kind, plain.kind);
+    assert_eq!(info.static_target, plain.static_target);
+    assert_eq!(info.slots_to_probe, plain.slots_to_probe);
+}
+
+/// If nobody can tell where the target comes from, a standard slot that is read on the way names the proxy. One that is
+/// read behind the forward does not.
+#[test]
+fn a_slot_that_is_read_behind_the_forward_does_not_name_the_proxy() {
+    // sload(slot - 1 + 1), so the slot itself is nowhere in the code
+    let read = "7f 360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbb 6001 01 54 50";
+    let report = |before: &str, behind: &str| {
+        // delegatecall(gas(), caller(), 0, calldatasize(), 0, 0)
+        detect(&ops(&format!(
+            "{before} 33 365f5f37 5f5f365f 84 5a f4 {behind} 00"
+        )))
+    };
+    assert_eq!(report(read, "").kind, ProxyKind::Eip1967TransparentOrUups);
+    let (plain, behind) = (report("", ""), report("", read));
+    assert_eq!(plain.kind, ProxyKind::CustomDelegatecallProxy);
+    assert_eq!(behind.kind, plain.kind);
+    assert_eq!(behind.slots_to_probe, plain.slots_to_probe);
 }
 
 /// Most proxies have one target, which is the slot or address that the report names anyway.
