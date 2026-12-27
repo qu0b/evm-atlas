@@ -1070,6 +1070,11 @@ pub(super) fn rejects_value(
                 return false;
             };
             budget = left;
+            // `if (IMMUTABLE) require(msg.value == 0)`: another deployment takes a value.
+            if may_be_immutable(insn) {
+                machine.push(Value::Unknown);
+                continue;
+            }
             let (target, condition) = match execute(code, &mut machine, insn) {
                 Step::Next => continue,
                 Step::Accept if insn.opcode.is_terminator => return false,

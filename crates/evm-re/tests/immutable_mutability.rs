@@ -50,7 +50,7 @@
 //! ```
 
 use evm_re::decode_hex_bytecode;
-use evm_re::selector::Mutability::{self, Pure, View};
+use evm_re::selector::Mutability::{self, Nonpayable, Payable, Pure, View};
 use evm_re::{analyze_bytecode, disasm::disassemble};
 use std::collections::BTreeMap;
 
@@ -228,6 +228,28 @@ fn what_another_deployment_would_read_counts() {
         let found = mutabilities(&bytes(runtime));
         assert_eq!(found.len(), 6, "{compiler}: {found:?}");
         assert_eq!(found["0x06fdde03"], View, "{compiler}");
+    }
+}
+
+/// `if (token != WETH) require(msg.value == 0)`, where `token` is an immutable: a `payable` function whose copy
+/// here may refuse ether. Its label must not depend on what the constructor got.
+#[test]
+fn a_value_check_that_only_some_deployments_make_leaves_a_function_payable() {
+    let matrix = include_str!("fixtures/value_checks_behind_immutables/matrix.txt");
+    let builds: Vec<_> = (matrix.lines().filter(|row| !row.starts_with('#')))
+        .map(|row| row.rsplit_once(' ').expect("compiler and runtime"))
+        .collect();
+    assert_eq!(builds.len(), 24);
+    let expected = [
+        ("0x0aa0afe7", Nonpayable), // never()
+        ("0x59748c98", Nonpayable), // plain()
+        ("0x5eb101c3", Payable),    // capped()
+        ("0x9b3117e6", Payable),    // flagged()
+        ("0xb6b55f25", Payable),    // deposit(uint256)
+    ];
+    let expected = BTreeMap::from(expected.map(|(s, m)| (s.to_string(), m)));
+    for (compiler, runtime) in builds {
+        assert_eq!(mutabilities(&bytes(runtime)), expected, "{compiler}");
     }
 }
 
