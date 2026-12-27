@@ -1422,6 +1422,9 @@ mod tests {
             (start(one), unknown, unknown),
             (start(one), Position::Anywhere, Position::Anywhere),
             (unknown, Position::Anywhere, Position::Anywhere),
+            // On one of the ways, the address need not be in the variable.
+            (start(one), Position::Unbounded, Position::Unbounded),
+            (Position::Anywhere, Position::Unbounded, Position::Unbounded),
         ] {
             let region = |position| {
                 AbsVal::Region(Region {

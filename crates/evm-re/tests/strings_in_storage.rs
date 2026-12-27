@@ -4,6 +4,7 @@
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::{StorageAccessKind, analyze_symbolic};
+use evm_re::keccak256_hex;
 
 const MATRIX: &str = include_str!("fixtures/strings_in_storage/matrix.txt");
 
@@ -41,6 +42,8 @@ fn only_a_mapping_without_a_word_at_its_slot_takes_the_hash_of_it() {
     let mapping = "33 5f52 6007 6020 52 60405f20 54 50";
     let hash_of_slot = "6007 5f52 6001 60205f20 55";
     let of = |name: &str, access| (name.to_string(), access);
+    let seven: [u8; 32] = std::array::from_fn(|at| if at == 31 { 7 } else { 0 });
+    let literal = format!("6001 7f{} 55", &keccak256_hex(&seven)[2..]);
     let cases = [
         // The write to the element with the empty key belongs to the mapping.
         (
@@ -50,6 +53,11 @@ fn only_a_mapping_without_a_word_at_its_slot_takes_the_hash_of_it() {
         // In the other order, and with the write on another path.
         (
             format!("{hash_of_slot} {mapping}"),
+            vec![of("map:0x7", ReadWrite)],
+        ),
+        // An optimizer computed the hash in one of two places.
+        (
+            format!("{mapping} {hash_of_slot} {literal}"),
             vec![of("map:0x7", ReadWrite)],
         ),
         // Without a mapping, it is a list.

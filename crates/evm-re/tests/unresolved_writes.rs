@@ -75,6 +75,7 @@ fn a_write_to_a_known_slot_is_not() {
     use StorageAccessKind::{Read, ReadWrite};
     for (what, write, access) in [
         ("a variable", "6007 6009 55", ReadWrite),
+        ("only a load from anywhere", "600435 54 50", Read),
         ("a sum of constants", "6007 6005 6004 01 55", ReadWrite),
         (
             "a slot that was in memory",
@@ -175,15 +176,17 @@ fn an_index_in_place_may_reach_another_variable() {
         let code = format!("{READ_NINE} {} 00", write(slot, last));
         assert_eq!(summary(&code).0, writes, "{slot} to {}", slot + last);
     }
+    let load = format!("{READ_NINE} {} 00", read(2, 7));
+    assert_eq!(summary(&load).0, 0, "a load changes nothing");
     // The members at slots 5 and 9 of structs in one array.
     let structs = format!("{} {} 00", write(5, 7), read(9, 7));
     assert_eq!(summary(&structs), (0, Some(StorageAccessKind::Read)));
 }
 
 /// Each row is `<program> <kind> <compiler/setting> <code>`. In every program, `owner` is at slot 0 and has a getter, and
-/// one function writes. In `open` ones, its caller can overwrite `owner` or another variable with a getter. `known` ones
-/// look alike and write their own variable only. So do `length` ones, but nothing in the code bounds the length that is
-/// stored, and the count may include them.
+/// one function writes. `open` ones write to a slot that is computed, and in all but `caller`, whoever calls the function
+/// can overwrite `owner` or another variable with a getter. `known` ones look alike and write their own variable only. So
+/// do `length` ones, but nothing in the code bounds the length that is stored, and the count may include them.
 #[test]
 fn compiled_writes_that_reach_another_variable_are_not_silent() {
     let rows = MATRIX.lines().filter(|row| !row.starts_with('#'));

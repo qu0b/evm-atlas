@@ -7,7 +7,7 @@
 - Yield: `unresolved_storage_writes`. No run of a random program writes a slot that is only `read` unless it is above zero.
   No other finding changes because of it.
 - Killed by: -
-- Worth retrying: yes, to tell `list.push(v)` apart (see below).
+- Worth retrying: yes, to count fewer honest contracts (see below).
 
 **Counting unknown slots was not enough.** Four more ways to hide a write had a slot that looked known:
 
@@ -20,10 +20,12 @@
    count, only what the block itself pushes. Code that cannot run is not counted at all.
 
 **What it costs in clarity:** 1,016 of 4,479 dev contracts (23 %) have such a write, 1,062 of 4,739 blind ones (22 %).
-In the compiled programs, `list.push(v)` is one of them, because its slot is `keccak256(slot) + length`, and nothing in the
-code bounds a length that is loaded from storage. Without the rule for unchecked indexes it is 628 on dev (14 %). To tell
-`push` apart, the analysis has to know that a word was loaded from the slot of the same list. That needs a new kind of
-unknown value, and refining "unknown" has broken special rules before, so it is a change of its own.
+Without the rule for unchecked indexes it is 628 on dev (14 %). `list.push(v)` is one cause: its slot is
+`keccak256(slot) + length`, and nothing in the code bounds a stored length. For a list of strings, up to five writes of one
+`push` inherit that. **How much of the total this explains is not known.** Sorted by how the block of the write computes the
+slot, in a third of the dev set (1,802 writes in 347 of 1,495 contracts), 22 % are a hash plus a loaded word, and 62 % take
+the slot from an earlier block. That loops over strings lose the slot when several variables share them was a wrong guess:
+nothing is counted in 32 legacy builds of such programs.
 
 **Not covered:** an index that is too large within a struct at a hashed slot (ERC-7201), and arrays in place that overlap,
 which are taken for the members of structs in one array.
