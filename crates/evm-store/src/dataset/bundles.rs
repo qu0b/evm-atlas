@@ -8,7 +8,7 @@ use super::{
     write_atomic,
 };
 use crate::progress::VerifiedSubmissionRecord;
-use crate::segment::open_staged;
+use crate::segment::{mark_host_fault, open_staged};
 use crate::verify::{
     Compilers, HostFault, MAX_JSON_VALUES, SubmissionBundle, VerificationReport, VerificationTier,
     charge_json_values, sha256_hex, shorten,
@@ -26,7 +26,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) fn read_bundle(staging: &Path, path: &Path) -> Result<Vec<u8>> {
-    read_bundle_json(open_staged(staging, path)?)
+    open_staged(staging, path)
+        .and_then(read_bundle_json)
+        .map_err(|err| mark_host_fault(err.context("read error")))
 }
 
 /// The JSON of a bundle, unless it is larger or has more values than
@@ -300,7 +302,8 @@ impl Worker<'_> {
             match self.keep(path, &checked.unused_files, &artifact) {
                 Ok(true) => {}
                 Ok(false) => {
-                    let reason = "the file was changed or removed while it was checked";
+                    let reason = "the file was changed or removed while it was checked, or \
+                                  cannot be read any more";
                     state.outcome.not_checked.push(rejected(path, reason));
                     continue;
                 }
@@ -352,7 +355,7 @@ impl Worker<'_> {
         };
         checked.record = match read_bundle(self.staging, path) {
             Ok(raw) => self.verify(&raw, &mut checked),
-            Err(err) => Err(format!("read error: {err:#}").into()),
+            Err(err) => Err(err.into()),
         };
         checked
     }

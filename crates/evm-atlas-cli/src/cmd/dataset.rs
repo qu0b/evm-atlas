@@ -89,6 +89,7 @@ pub struct VerifySegmentArgs {
 pub struct PromoteArgs {
     /// Staging directory containing untrusted submissions/segments: segments below indexed/ or
     /// sourcify-refs/, bundles below bundles/, each at the top or in a directory per contributor.
+    /// What cannot be read is neither accepted nor rejected, and the exit code is 1.
     #[arg(long)]
     pub staging: PathBuf,
     /// Immutable promoted segments directory. Accepted bundles are kept with their sources in its
@@ -227,7 +228,7 @@ pub fn run(args: Args) -> Result<()> {
                 format!("{}\n", serde_json::to_string_pretty(&summary)?)
             } else {
                 format!(
-                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={} not_checked={}\n  segments: promoted={} rejected={}\n  files not recognized: {}\n{rejected}{without_bundle}  manifest: {}\n  progress: {}\n\n{}",
+                    "promoted staging -> segments/index\n  bundles: checked={} accepted={} skipped_duplicate={} rejected={} not_checked={}\n  segments: promoted={} rejected={} not_checked={}\n  files not recognized: {}\n{rejected}{without_bundle}  manifest: {}\n  progress: {}\n\n{}",
                     summary.staged_bundles_checked,
                     summary.bundles_accepted,
                     summary.bundles_skipped_duplicate,
@@ -235,6 +236,7 @@ pub fn run(args: Args) -> Result<()> {
                     summary.bundles_not_checked,
                     summary.segments_promoted,
                     summary.segments_rejected,
+                    summary.segments_not_checked,
                     summary.files_unrecognized,
                     summary.manifest_path,
                     summary.progress_path,
@@ -246,9 +248,8 @@ pub fn run(args: Args) -> Result<()> {
             // not take these for rejected.
             if let Some(first) = summary.not_checked_details.first() {
                 bail!(
-                    "{} of {} bundles were neither accepted nor rejected; run this again when the cause is gone. The first is {}: {}",
-                    summary.bundles_not_checked,
-                    summary.staged_bundles_checked,
+                    "{} staged files or directories were neither accepted nor rejected; run this again when the cause is gone. The first is {}: {}",
+                    summary.not_checked_details.len(),
                     first.path,
                     first.reason
                 );

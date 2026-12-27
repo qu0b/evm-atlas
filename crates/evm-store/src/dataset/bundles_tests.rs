@@ -698,6 +698,22 @@ fn a_bundle_is_published_only_with_the_digest_that_was_checked() {
     assert_eq!(fs::read(kept_path(&bundles, &digest)).unwrap(), checked);
 }
 
+/// See `segment_tests.rs` for the file: it is a regular one that cannot be read.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_bundle_that_the_system_cannot_read_is_not_refused() {
+    let staging = Path::new("/proc/self");
+    let refusal = read_bundle(staging, &staging.join("mem")).unwrap_err();
+    let Refusal::NotChecked(reason) = refusal.into() else {
+        panic!("rejected");
+    };
+    assert!(
+        reason.starts_with("could not be checked on this machine: read error: "),
+        "{reason}"
+    );
+    assert!(reason.contains("os error 5"), "{reason}");
+}
+
 /// Nobody could check a record without its bundle.
 #[test]
 fn no_record_is_written_for_a_bundle_that_cannot_be_kept() {
