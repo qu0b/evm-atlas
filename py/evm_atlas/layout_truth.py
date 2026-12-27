@@ -42,7 +42,7 @@ from .older_layouts import (
     layout_from_tree,
     modernize,
 )
-from .sourcify import fetch_sourcify_contract
+from .sourcify import compiler_input, fetch_sourcify_contract
 from .split import is_blind, keccak_hex
 from .storage_truth import KEYED, PLACED, UNUSED
 from .vyper_layouts import FIRST_PRINTED, refine_vyper_layout
@@ -508,11 +508,10 @@ def refine_layout(
     `given` is what Sourcify has: `stdJsonInput` and `compilation`. What an earlier run added is replaced.
     Without a `layout`, one is made if the release was too old to print it.
     """
-    given = given if isinstance(given, dict) else {}
-    compilation, request = given.get("compilation") or {}, given.get("stdJsonInput") or {}
+    request, compilation = compiler_input(given)
     file, _, name = str(compilation.get("fullyQualifiedName") or "").rpartition(":")
     release = _release(compilation.get("compilerVersion"))
-    if not name or release is None or not request.get("sources"):
+    if not name or release is None or not request:
         return "no_sources"
     if request.get("language", "Solidity") != "Solidity":
         return "not_solidity"

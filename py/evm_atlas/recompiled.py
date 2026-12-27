@@ -36,7 +36,12 @@ from .generated import (
     run_standard_json,
 )
 from .limits import LIMITS
-from .sourcify import fetch_sourcify_contract, find_rust_cli, ingest_verified_contracts
+from .sourcify import (
+    compiler_input,
+    fetch_sourcify_contract,
+    find_rust_cli,
+    ingest_verified_contracts,
+)
 from .split import is_blind, keccak_hex, mark_split
 
 _ATTEMPTS = 4  # per contract, with other settings each time
@@ -102,11 +107,10 @@ def recompile(
     Without `metadata` the code does not name its compiler. Nothing else changes, so both builds can be
     compared.
     """
-    given = given if isinstance(given, dict) else {}
-    compilation, request = given.get("compilation") or {}, given.get("stdJsonInput") or {}
+    request, compilation = compiler_input(given)
     file, _, name = str(compilation.get("fullyQualifiedName") or "").rpartition(":")
     release = _release(compilation.get("compilerVersion"))
-    if not file or release is None or not request.get("sources"):
+    if not file or release is None or not request:
         return "no_sources"
     if request.get("language", "Solidity") != "Solidity":
         return "not_solidity"

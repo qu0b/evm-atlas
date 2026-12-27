@@ -146,6 +146,20 @@ def fetch_sourcify_contract(
     return None
 
 
+def compiler_input(payload: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """`stdJsonInput` and `compilation` of a contract, or two empty ones if Sourcify has none that can be used.
+
+    One odd answer must not end a run over a whole catalog, so each source has a text and the rest its form.
+    """
+    try:
+        request, compilation = payload["stdJsonInput"], payload["compilation"]
+        texts = [source["content"].encode() for source in request["sources"].values()]
+        parts = compilation, request.get("settings") or {}
+    except (AttributeError, KeyError, TypeError, UnicodeEncodeError):
+        return {}, {}
+    return (request, compilation) if texts and all(isinstance(p, dict) for p in parts) else ({}, {})
+
+
 def _normalize_runtime_bytecode(value: Any) -> str | None:
     if not isinstance(value, str):
         return None

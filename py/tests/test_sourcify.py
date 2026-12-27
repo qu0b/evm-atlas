@@ -443,6 +443,44 @@ def test_extract_sourcify_record_empty_bytecode() -> None:
     assert json.loads(gt["abi_json"]) == []
 
 
+def _with(**changes: object) -> dict[str, object]:
+    request = {"language": "Vyper", "sources": {"a.vy": {"content": "x: uint256"}}, "settings": {}}
+    given = {"stdJsonInput": request, "compilation": {"compilerVersion": "0.4.0"}}
+    return given | {"stdJsonInput": request | changes}
+
+
+def test_compiler_input_is_returned_as_it_is() -> None:
+    for given in (_with(), _with(settings=None), _with(settings={"evmVersion": "paris"})):
+        assert sourcify.compiler_input(given) == (given["stdJsonInput"], given["compilation"])
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        None,
+        [],
+        "text",
+        {},
+        _with() | {"stdJsonInput": None},
+        _with() | {"stdJsonInput": ["x"]},
+        _with() | {"compilation": None},
+        _with() | {"compilation": ["x"]},
+        _with(sources=None),
+        _with(sources={}),
+        _with(sources=["a.vy"]),
+        _with(sources={"a.vy": None}),
+        _with(sources={"a.vy": "x: uint256"}),
+        _with(sources={"a.vy": {"urls": ["ipfs://x"]}}),
+        _with(sources={"a.vy": {"content": None}}),
+        _with(sources={"a.vy": {"content": ["x"]}}),
+        _with(sources={"a.vy": {"content": "ok"}, "b.vy": {"content": "\ud800"}}),
+        _with(settings=["paris"]),
+    ],
+)
+def test_compiler_input_of_another_form_is_none(given: object) -> None:
+    assert sourcify.compiler_input(given) == ({}, {})
+
+
 def test_extract_sourcify_record_malformed_dicts() -> None:
     assert sourcify.extract_sourcify_record({}) == (None, None)
     assert sourcify.extract_sourcify_record(

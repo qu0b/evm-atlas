@@ -35,7 +35,7 @@ import httpx
 
 from .eval_loop import abi_signature, compiler_stratum, normalize_abi_mutability
 from .limits import LIMITS
-from .sourcify import fetch_sourcify_contract
+from .sourcify import compiler_input, fetch_sourcify_contract
 from .split import blind_strata, is_blind, keccak_hex
 
 LABELS = ("pure", "view", "nonpayable")  # from strict to loose
@@ -322,9 +322,7 @@ def _getter_parameters(variable: Mapping[str, Any]) -> int:
 
 
 def _judge(given: Any, compilers: Mapping[tuple[int, ...], str]) -> Truth:
-    if not isinstance(given, dict) or not isinstance(given.get("stdJsonInput"), dict):
-        raise NotJudged("no_sources")
-    compilation = given.get("compilation") or {}
+    request, compilation = compiler_input(given)
     version = _VERSION.match(str(compilation.get("compilerVersion", "")).lstrip("v"))
     if version is None or not compilation.get("fullyQualifiedName"):
         raise NotJudged("no_sources")
@@ -333,11 +331,7 @@ def _judge(given: Any, compilers: Mapping[tuple[int, ...], str]) -> Truth:
         raise NotJudged("release_does_not_check")
     if release not in compilers:
         raise NotJudged("no_compiler")
-    try:
-        solc = Solc(compilers[release], given["stdJsonInput"])
-    except (KeyError, TypeError, AttributeError) as error:
-        raise NotJudged("no_sources") from error
-    target = compilation["fullyQualifiedName"]
+    solc, target = Solc(compilers[release], request), compilation["fullyQualifiedName"]
     return strictest_labels(solc, target, pure_constants=release >= (0, 5, 0))
 
 

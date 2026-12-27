@@ -229,6 +229,11 @@ def test_locks_that_the_compiler_prints():
     # Each function has its own, and all but the last one of a key are missing.
     assert locks(derived(source, (0, 3, 0), layout)) == [0, 1, 2]
     assert locks(derived(source, (0, 3, 1), layout)) == [2]
+    # The same without any variable.
+    alone = lock | {"nonreentrant.other": {"type": "nonreentrant lock", "slot": 1}}
+    assert locks(derived("", (0, 3, 0), alone)) == [0, 1, 2]
+    assert locks(derived("", (0, 3, 1), alone)) == [1, 2]
+    assert locks(derived(source, (0, 3, 0), printed(a=("uint256", 0)))) == []
     # Transient storage has it, but 0.3.10 prints it all the same.
     assert locks(derived(source, (0, 3, 10), layout, evm_version="cancun")) == []
     pragma = "#pragma evm-version {}\n" + source
@@ -453,6 +458,37 @@ def test_reasons_for_no_layout(tmp_path):
         {**payload(), "stdJsonInput": None},
     ):
         assert refine_vyper_layout(given, None, []) == "no_sources"
+
+
+@pytest.mark.parametrize(
+    "path", ["a.vy/b.vy", "b\0.vy", "b" * 300 + ".vy", "", "."], ids=lambda path: path[:9]
+)
+def test_a_path_that_cannot_exist_is_refused(tmp_path, path):
+    vypers = [Compiler(write_vyper(tmp_path / "vyper", "{}"), "0.3.10", "vyper")]
+    given = payload("a: uint256", "0.3.10")
+    assert isinstance(refine_vyper_layout(given, None, vypers), tuple)
+    given["stdJsonInput"]["sources"][path] = {"content": "b: uint256"}
+    assert refine_vyper_layout(given, None, vypers) == "refused"
+
+
+def test_one_odd_contract_does_not_stop_the_others(tmp_path):
+    db = tmp_path / "c.db"
+    odd_layouts = [{"storage_layout": {"a": 1}}, {"storage_layout": {"a": "slot"}}]
+    contracts(db, *[None] * 5, *odd_layouts, None)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE verified_ground_truth SET compiler = 'vyper', compiler_version = '0.2.8'")
+    conn.commit()
+    odd_answers = [
+        {"stdJsonInput": {"sources": {"a.vy": None}}, "compilation": {}},
+        {"stdJsonInput": {"sources": ["a.vy"]}, "compilation": ["0.2.8"]},
+        payload() | {"stdJsonInput": {"sources": {"a.vy": {"urls": []}}}},
+        payload() | {"compilation": "0.2.8"},
+        payload(folders=5) | {"compilation": None},
+    ]
+    answers = [*odd_answers, payload(), payload(), payload()]
+    report = refine_layouts(db, [SOLC], fetch=lambda address: answers[int(address[3:])], jobs=1)
+    assert report["no_sources"] == 5 and report["layout_refused"] == 2 and report["refined"] == 1
+    assert layouts(db)[:7] == [*[None] * 5, *odd_layouts] and variables(layouts(db)[7])
 
 
 def test_a_struct_is_read_once(monkeypatch):

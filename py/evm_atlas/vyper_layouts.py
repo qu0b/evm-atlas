@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .sourcify import compiler_input
 from .storage_truth import UNUSED
 
 if TYPE_CHECKING:
@@ -346,6 +347,8 @@ def _stored(printed: Mapping[str, Any]) -> Mapping[str, Any]:
 def _printed(layout: Mapping[str, Any], prefix: str = "") -> Iterator[tuple[str, str, int]]:
     """Name, type, and slot of all that Vyper lists. Modules are nested from 0.4.0 on."""
     for name, entry in layout.items():
+        if not isinstance(entry, dict):
+            raise Unsupported("printed layout")
         if "slot" in entry and isinstance(entry.get("type"), str):
             yield prefix + name, entry["type"], int(entry["slot"])
         else:
@@ -404,10 +407,10 @@ def vyper_layout(
             for name, text, slot in _printed(_stored(printed))
             if name not in known.transient  # 0.3.10 lists them as storage all the same
         ]
-        starts = [slot for name, _, slot in entries if name != LOCK]
-        if release < _FIRST_SHARED_LOCK and len(starts) < len(entries):
+        if release < _FIRST_SHARED_LOCK:
+            last = max((slot for name, _, slot in entries if name == LOCK), default=-1)
             entries = [entry for entry in entries if entry[0] != LOCK]
-            entries += [(LOCK, "", slot) for slot in range(min(starts, default=0))]
+            entries += [(LOCK, "", slot) for slot in range(last + 1)]  # in front of all variables
         pragma = _EVM_PRAGMA.search(sources[main])
         if release < _FIRST_WITH_SECTION and (pragma[1] if pragma else evm_version) == "cancun":
             entries = [entry for entry in entries if entry[0] != LOCK]
@@ -433,18 +436,19 @@ def _print(
         arguments += ["--evm-version", str(settings["evmVersion"])]
     with tempfile.TemporaryDirectory(prefix="evm-atlas-vyper-") as directory:
         root = Path(directory).resolve()
-        for path, text in sources.items():
-            file = (root / path.lstrip("/")).resolve()
-            if not file.is_relative_to(root):
-                return None
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_text(text)
-        for folder in settings.get("search_paths") or ():
-            inside = (root / str(folder)).resolve()
-            if compiler.version >= _FIRST_WITH_SECTION and inside.is_relative_to(root):
-                inside.mkdir(parents=True, exist_ok=True)  # Vyper refuses one that does not exist
-                arguments += ["-p", str(inside)]
+        folders = settings.get("search_paths")
         try:
+            for path, text in sources.items():
+                file = (root / path.lstrip("/")).resolve()
+                if not file.is_relative_to(root):
+                    return None
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(text)
+            for folder in folders if isinstance(folders, list) else ():
+                inside = (root / str(folder)).resolve()
+                if compiler.version >= _FIRST_WITH_SECTION and inside.is_relative_to(root):
+                    inside.mkdir(parents=True, exist_ok=True)  # Vyper refuses a missing one
+                    arguments += ["-p", str(inside)]
             result = subprocess.run(
                 [compiler.path, "-f", "layout", *arguments, main.lstrip("/")],
                 cwd=root,
@@ -452,10 +456,10 @@ def _print(
                 text=True,
                 timeout=_TIMEOUT_SECONDS,
             )
-        except (subprocess.TimeoutExpired, OSError):
+            line = next((x for x in result.stdout.splitlines() if x.startswith("{")), None)
+            return json.loads(line) if line and result.returncode == 0 else None
+        except (subprocess.TimeoutExpired, OSError, ValueError):  # also a path that cannot exist
             return None
-    line = next((line for line in result.stdout.splitlines() if line.startswith("{")), None)
-    return json.loads(line) if line and result.returncode == 0 else None
 
 
 def refine_vyper_layout(
@@ -466,10 +470,9 @@ def refine_vyper_layout(
     `given` is what Sourcify has: `stdJsonInput` and `compilation`. `layout` is what the catalog has: nothing,
     what the compiler printed, or what an earlier run made of it.
     """
-    given = given if isinstance(given, dict) else {}
-    compilation, request = given.get("compilation") or {}, given.get("stdJsonInput") or {}
+    request, compilation = compiler_input(given)
     version = _VERSION.match(str(compilation.get("compilerVersion")))
-    texts = {path: source["content"] for path, source in (request.get("sources") or {}).items()}
+    texts = {path: source["content"] for path, source in request.get("sources", {}).items()}
     main = str(compilation.get("fullyQualifiedName") or "").rpartition(":")[0]
     main = main if main in texts else next(iter(texts), "") if len(texts) == 1 else ""
     if not main or version is None:
@@ -477,17 +480,17 @@ def refine_vyper_layout(
     release = (int(version[1]), int(version[2]), int(version[3]))
     settings = request.get("settings") or {}
     printed = layout.get(PRINTED) if layout and "storage" in layout else layout
-    if printed and printed is layout:
-        if any(slot >= _FIRST_ROUNDED for _, _, slot in _printed(_stored(printed))):
-            printed = None
-    if printed is None and release >= FIRST_PRINTED:
-        compiler = next((c for c in compilers if c.version == release), None)
-        if compiler is None:
-            return "no_compiler"
-        printed = _print(compiler, texts, main, settings)
-        if printed is None:
-            return "refused"
     try:
+        if printed and printed is layout:
+            if any(slot >= _FIRST_ROUNDED for _, _, slot in _printed(_stored(printed))):
+                printed = None
+        if printed is None and release >= FIRST_PRINTED:
+            compiler = next((c for c in compilers if c.version == release), None)
+            if compiler is None:
+                return "no_compiler"
+            printed = _print(compiler, texts, main, settings)
+            if printed is None:
+                return "refused"
         made = vyper_layout(texts, main, release, printed, str(settings.get("evmVersion")))
     except (Unsupported, RecursionError):
         return "layout_refused"
