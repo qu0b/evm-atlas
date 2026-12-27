@@ -175,6 +175,13 @@ pub fn print(text: &str) -> Result<()> {
     }
 }
 
+/// Write a line to stderr. If that fails, nobody can be told, and the work goes on: `eprintln!` panics
+/// then, so after `fetch .. 2>&1 | head` the contracts that are left would not be stored.
+pub fn print_err(line: impl std::fmt::Display) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
