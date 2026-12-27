@@ -139,6 +139,10 @@ def typed_variables(layout: Any, grade: str) -> list[Typed] | None:
         return None
 
 
+def _is_gap(entry: dict[str, Any]) -> bool:
+    return entry["label"].startswith("__gap_")
+
+
 def _without_empty_gaps(skeleton_layout: Any, truth: Any) -> Any:
     """Leave out what a skeleton calls a gap if no variable is there.
 
@@ -151,7 +155,7 @@ def _without_empty_gaps(skeleton_layout: Any, truth: Any) -> Any:
         taken.append((variable.slots, variable.offset, int(size[1]) if size else 32))
 
     def is_empty_gap(entry: dict[str, Any]) -> bool:
-        if not entry["label"].startswith("__gap_"):
+        if not _is_gap(entry):
             return False
         start, slot = int(entry["offset"]), int(entry["slot"])
         end = start + int(skeleton_layout["types"][entry["type"]]["numberOfBytes"])
@@ -162,6 +166,20 @@ def _without_empty_gaps(skeleton_layout: Any, truth: Any) -> Any:
     except (AttributeError, KeyError, TypeError, ValueError):
         return skeleton_layout
     return skeleton_layout | {"storage": storage}
+
+
+def _without_gaps_in_structs(layout: Any) -> Any:
+    """Leave out each member that a skeleton calls a gap."""
+    try:
+        types = {
+            name: kind | {"members": [m for m in kind["members"] if not _is_gap(m)]}
+            if "members" in kind
+            else kind
+            for name, kind in layout["types"].items()
+        }
+    except (AttributeError, KeyError, TypeError):
+        return layout
+    return layout | {"types": types}
 
 
 def _judged(
@@ -181,6 +199,16 @@ def _judged(
         and d.slots.start in found
         and any(d.slots.start in v.slots for v in truth)
     ]
+    # The rest of a slot in a struct may be unused as well. If a member is there, the struct is not right without
+    # the gap either.
+    plain = {
+        (d.kind, d.slots, d.offset): d
+        for d in typed_variables(_without_gaps_in_structs(skeleton_layout), grade) or []
+    }
+    for at, d in enumerate(declared):
+        other = plain.get((d.kind, d.slots, d.offset))
+        if other and any(_agree(v, other) for v in truth):
+            declared[at] = other
     return truth, declared
 
 

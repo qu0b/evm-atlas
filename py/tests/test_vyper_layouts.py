@@ -565,6 +565,55 @@ def test_a_gap_is_wrong_only_where_a_variable_is():
     assert score(packed, None, (0, 1)) == (3, 0, 0)
 
 
+def test_a_gap_in_a_struct_is_wrong_only_where_a_member_is():
+    """In `mapping(address => struct)`, where the member of a slot leaves some of its bytes unused."""
+
+    def layout(*members):
+        sizes = {"bool": 1, "address": 20, "uint96": 12, "uint248": 31, "uint256": 32}
+        types = {
+            f"t_{name}": {"encoding": "inplace", "label": name, "numberOfBytes": str(size)}
+            for name, size in sizes.items()
+        }
+        parts = [
+            dict(label=label, slot=str(slot), offset=offset, type=f"t_{name}")
+            for label, slot, offset, name in members
+        ]
+        types["t_struct"] = dict(
+            encoding="inplace", label="struct S", numberOfBytes="96", members=parts
+        )
+        types["t_mapping"] = dict(
+            encoding="mapping",
+            label="mapping",
+            numberOfBytes="32",
+            key="t_address",
+            value="t_struct",
+        )
+        return {"storage": [dict(label="m", slot="0", offset=0, type="t_mapping")], "types": types}
+
+    def right(truth, skeleton):
+        slots = {"symbolic": {"storage_slots": [{"slot": "0x0", "is_mapping": True}]}}
+        counts = score_storage_types(truth, skeleton, slots)
+        assert (counts["gt_mappings"], counts["pred_mappings"]) == (1, 1)
+        found = counts["correct_same_encoding_mappings"], counts["found_same_encoding_mappings"]
+        assert found[0] == found[1]
+        return found[0]
+
+    owner, count, gap = (
+        ("a", 0, 0, "address"),
+        ("b", 1, 0, "uint256"),
+        ("__gap_0_20", 0, 20, "uint96"),
+    )
+    assert right(layout(owner, count), layout(owner, gap, count)) == 1
+    assert right(layout(owner, count), layout(owner, ("rest", 0, 20, "uint96"), count)) == 0
+    # A member that the skeleton takes for a gap, one that it does not have, and one too many.
+    flagged = layout(owner, ("c", 0, 20, "bool"), count)
+    assert right(flagged, layout(owner, gap, count)) == right(flagged, layout(owner, count)) == 0
+    assert right(layout(owner), layout(owner, gap, count)) == 0
+    # A struct with one member is stored like that one.
+    flag = layout(("a", 0, 0, "bool"))
+    assert right(flag, layout(("x", 0, 0, "bool"), ("__gap_0_1", 0, 1, "uint248"))) == 1
+
+
 @pytest.mark.skipif(shutil.which("vyper") is None, reason="needs vyper")
 def test_a_real_compiler_agrees():
     try:
