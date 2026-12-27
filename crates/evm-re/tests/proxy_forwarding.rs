@@ -361,15 +361,26 @@ fn ordinary_proxies_have_one_known_target() {
             continue;
         }
         proxies += 1;
-        let [target] = &info.targets[..] else {
-            panic!("{}: {:?}", row.label, info.targets);
+        let slot = |hex: &str| format!("slot 0x{hex:0>64}");
+        let expected = match row.label.split(' ').next().expect("a contract") {
+            "BeaconProxy" => {
+                let beacon = "a3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
+                format!("answer of {}", slot(beacon))
+            }
+            "ImmutableBeaconProxy" => {
+                format!(
+                    "answer of 0x{}",
+                    ["55", "66", "77", "88"].map(|b| b.repeat(5)).concat()
+                )
+            }
+            "RegistryProxy" => format!("answer of {}", slot("0")),
+            "SelectorTableProxy" => "chosen by the selector".to_owned(),
+            "PackedProxy" => "unknown".to_owned(),
+            _ => (row.static_target)
+                .or_else(|| row.first_slot.map(|slot| format!("slot {slot}")))
+                .expect("the address or slot that the row names"),
         };
-        assert_eq!(
-            target == "unknown",
-            row.label.starts_with("PackedProxy"),
-            "{}",
-            row.label
-        );
+        assert_eq!(info.targets, [expected], "{}", row.label);
         // Only these two builds copy the calldata in a loop, which has no end for the walk.
         let copies = row.label.starts_with("AppendingProxy") && !row.label.contains("0.8.28");
         assert!(!info.targets_incomplete || copies, "{}", row.label);
