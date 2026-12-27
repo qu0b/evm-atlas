@@ -391,7 +391,7 @@ def other_arguments(
         found.setdefault(_all_moved(comparisons, arguments), -1)
     better: Counter[tuple[int, int, int, int]] = Counter()
     itself, *guesses = (partial(_written, lengths=way) for way in (_itself, _multiplied, _added))
-    ways = (itself, _moved, *guesses, *((_within,) if in_parts else ()))
+    ways = (itself, _within, _moved, *guesses) if in_parts else (itself, _moved, *guesses)
     for way, (at, arguments) in product(ways, enumerate(made)):
         for pc, name, left, right, time, *_ in comparisons:
             for value, new in other_values(name, int(left, 16), int(right, 16)):

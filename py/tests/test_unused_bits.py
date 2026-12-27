@@ -19,7 +19,7 @@ from evm_atlas.call_truth import in_range, shape
 from evm_atlas.compile_rate import Compiled
 from evm_atlas.rpc import RpcError
 from evm_atlas.skeleton_abi import keccak256_hex
-from evm_atlas.steering import other_arguments
+from evm_atlas.steering import MAX_CHANGES, other_arguments
 
 SELECTOR = b"\x01\x02\x03\x04"
 ADDRESS = (1 << 160) - 1
@@ -99,6 +99,24 @@ def test_a_part_of_a_word_gets_what_the_code_asks_for():
     assert found[0] == 0x01FFC9A7 << 224 | 7
     # Any number has small ones in it, so that is only tried for random words.
     assert steered("EQ", high, 0x1234, SELECTOR + word(dirty) + word(1), in_parts=False) == []
+
+
+def test_parts_of_words_come_before_guesses_about_lengths():
+    """A decoder compares sizes, and any size can be a sum with the length of a list in it. There is only
+    room for some guesses, and four lists have enough of them."""
+    wide = [widened(shape({"type": "address[]"}))]
+    asked, datas = [], []
+    highs = 0xA1B2C3D4E5F6A7B8C9D0E1F2, 0x9C5293E4CC64E1EB52BCB2DF, 0xCCADF5B3, 0x6CC0854DDAC0
+    for high, count in zip(highs, (5, 2, 3, 2), strict=True):
+        datas.append(SELECTOR + encode(wide, [[high << 160 | 5] * count]))
+        size, end = len(datas[-1]), 4 + 32 * (2 + count)
+        seen = [(21, "LT", size, 4), (375, "LT", size - 4, 32), (402, "GT", 32, 1 << 32)]
+        seen += [(420, "GT", 68, size), (445, "GT", end, size), (453, "GT", count, 1 << 32)]
+        seen.append((1099, "EQ", 0x99, high))
+        asked += [(pc, name, f"{left:x}", f"{right:x}", 1, 0) for pc, name, left, right in seen]
+    found = other_arguments(asked, wide, datas, in_parts=True)
+    firsts = [Arguments(wide, data).values[0][:1] for data in found]
+    assert len(found) == MAX_CHANGES and firsts.count([0x99 << 160 | 5]) == len(datas)
 
 
 class Bits(Node):
