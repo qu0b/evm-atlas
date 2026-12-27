@@ -1,0 +1,237 @@
+//! Turns what a build tool has into a submission that `dataset promote` accepts.
+
+use crate::util::{print, printable};
+use anyhow::{Context, Result, ensure};
+use evm_store::AtlasStore;
+use evm_store::dataset::{read_bundle_json, write_atomic};
+use evm_store::verify::{
+    Compilers, SubmissionBundle, VerificationReport, VerificationTier,
+    compile_submission_with_solc, verify_submission_with_compiler,
+};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// What was compiled: the input of `solc --standard-json` or `vyper --standard-json`, a
+    /// build-info file of Foundry (`forge build --build-info`) or Hardhat, or one .sol or .vy file.
+    pub input: PathBuf,
+    /// The contract, as `Name` or `path/File.sol:Name`. Only needed if there are several.
+    #[arg(long)]
+    pub contract: Option<String>,
+    /// Address of the contract in --db
+    #[arg(
+        long,
+        required_unless_present = "codehash",
+        conflicts_with = "codehash"
+    )]
+    pub address: Option<String>,
+    /// Keccak-256 of its runtime bytecode in --db, instead of an address
+    #[arg(long)]
+    pub codehash: Option<String>,
+    #[arg(long, default_value = "data/atlas.db")]
+    pub db: PathBuf,
+    /// Compiler version, such as 0.8.28. A build-info file states it.
+    #[arg(long)]
+    pub compiler_version: Option<String>,
+    /// solc binary, or directory with one per version, as for verify-submission.
+    #[arg(long, required_unless_present = "vyper")]
+    pub solc: Option<PathBuf>,
+    /// Same as --solc for Vyper.
+    #[arg(long)]
+    pub vyper: Option<PathBuf>,
+    /// Runs of the optimizer, for a .sol file. Without it, the optimizer is off.
+    #[arg(long)]
+    pub optimizer_runs: Option<u32>,
+    /// EVM version, for a .sol or .vy file, if it is not the default of the compiler.
+    #[arg(long)]
+    pub evm_version: Option<String>,
+    /// Compile a .sol file with `viaIR`
+    #[arg(long, default_value_t = false)]
+    pub via_ir: bool,
+    /// Who submits it. This name is published.
+    #[arg(long)]
+    pub submitter: String,
+    /// License of the sources, which are published: MIT, Apache-2.0, or another permissive one.
+    #[arg(long)]
+    pub license: String,
+    /// The pass that made the source, if it is a decompilation.
+    #[arg(long)]
+    pub pass_name: Option<String>,
+    /// The model that made the source, if it is a decompilation.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Where to write the submission. Nothing is written if it would not be accepted.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Print the verification report as JSON instead of a summary.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// The parts of a compiler input that a submission needs. A build-info file has the whole input in one
+/// field, next to the version and the output.
+#[derive(Default, Deserialize)]
+struct Input {
+    input: Option<Box<Input>>,
+    #[serde(rename = "solcLongVersion")]
+    version: Option<String>,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    sources: BTreeMap<String, Source>,
+    settings: Option<Map<String, Value>>,
+}
+
+#[derive(Deserialize)]
+struct Source {
+    content: Option<String>,
+}
+
+fn read_input(path: &Path) -> Result<Input> {
+    let text =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let language = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("sol") => "solidity",
+        Some("vy") => "vyper",
+        _ => {
+            let mut file: Input = serde_json::from_str(&text)
+                .with_context(|| format!("{} is no compiler input", path.display()))?;
+            let input = match file.input.take() {
+                Some(input) => Input {
+                    version: file.version,
+                    ..*input
+                },
+                None => file,
+            };
+            ensure!(
+                !input.sources.is_empty(),
+                "{} has no sources; Foundry only writes them with `forge build --build-info`",
+                path.display()
+            );
+            return Ok(input);
+        }
+    };
+    // Only the name of the file, because the directories above it are nobody's business.
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let content = Some(text);
+    Ok(Input {
+        language: language.into(),
+        sources: BTreeMap::from([(name.into_owned(), Source { content })]),
+        ..Input::default()
+    })
+}
+
+/// Verify the submission without the files that its compiler does not name, or with all of them if
+/// that is better. A project has many that do not belong to the contract. Nobody else should get them,
+/// and one can have a license that does not allow it.
+fn verify(
+    submission: SubmissionBundle,
+    target: &[u8],
+    compilers: &Compilers,
+) -> Result<(SubmissionBundle, VerificationReport)> {
+    let check = |submission: &SubmissionBundle| {
+        verify_submission_with_compiler(submission, target, compilers)
+    };
+    if let Some(solc) = &compilers.solc
+        && submission.language.eq_ignore_ascii_case("solidity")
+    {
+        let compiled = compile_submission_with_solc(&submission, solc, target)?;
+        if compiled.names_used_files && !compiled.maybe_unused.is_empty() {
+            let smaller = submission.without(&compiled.maybe_unused);
+            let report = check(&smaller)?;
+            if report.tier >= Some(VerificationTier::BytecodeExecMatch) {
+                return Ok((smaller, report));
+            }
+            // `viaIR` can name functions after numbers that count the declarations of all files.
+            return match check(&submission) {
+                Ok(all) if all.tier > report.tier => Ok((submission, all)),
+                _ => Ok((smaller, report)),
+            };
+        }
+    }
+    let report = check(&submission)?;
+    Ok((submission, report))
+}
+
+pub fn run(args: Args) -> Result<()> {
+    let input = read_input(&args.input)?;
+    let mut sources = BTreeMap::new();
+    for (name, source) in input.sources {
+        let content = source
+            .content
+            .with_context(|| format!("the input has no content for {name:?}, only a link"))?;
+        sources.insert(name, content);
+    }
+    let compiler_version = args
+        .compiler_version
+        .or(input.version)
+        .context("give the version of the compiler with --compiler-version")?;
+
+    let store = AtlasStore::open_existing(&args.db)?;
+    let key = args.address.or(args.codehash.clone()).unwrap_or_default();
+    let target = if args.codehash.is_some() {
+        store.bytecode_by_codehash(&key)?
+    } else {
+        store.bytecode_by_address(&key)?
+    };
+    let target = target.with_context(|| {
+        let db = args.db.display();
+        format!("{db} has no bytecode for {key}; add it with `evm-atlas fetch`")
+    })?;
+
+    let submission = SubmissionBundle {
+        schema_version: 1,
+        codehash: evm_re::keccak256_hex(&target),
+        submitter: args.submitter,
+        license: args.license,
+        language: input.language.to_lowercase(),
+        compiler: String::new(),
+        compiler_version,
+        evm_version: args.evm_version,
+        optimizer_runs: args.optimizer_runs,
+        via_ir: args.via_ir,
+        sources,
+        contract_name: args.contract,
+        compiler_settings: input.settings,
+        immutable_ranges: Vec::new(),
+        compiled_runtime_hex: String::new(),
+        pass_name: args.pass_name,
+        model: args.model,
+    };
+    let given = submission.sources.len();
+    let compilers = Compilers {
+        solc: args.solc,
+        vyper: args.vyper,
+    };
+    let (submission, report) = verify(submission, &target, &compilers)?;
+    ensure!(
+        report.accepted,
+        "it would be rejected: {}",
+        report.reason.trim()
+    );
+    let submission = submission.without(&report.unused_files);
+    // `promote` also has limits for the size of the file.
+    let json = read_bundle_json(&submission.published()?[..])?;
+    write_atomic(&args.out, &json)?;
+
+    if args.json {
+        return print(&format!("{}\n", serde_json::to_string_pretty(&report)?));
+    }
+    let mut out = format!(
+        "wrote {}\n  {}\n  files: {} of {given}\n",
+        args.out.display(),
+        report.reason,
+        submission.sources.len(),
+    );
+    for file in submission.sources.keys() {
+        out += &format!("    {file}\n");
+    }
+    for part in &report.not_checked {
+        out += &format!("  not checked: {}\n", part.explain());
+    }
+    print(&printable(&out))
+}

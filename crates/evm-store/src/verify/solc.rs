@@ -323,7 +323,7 @@ pub(super) fn read_solc_output(
         many => {
             let names: Vec<&str> = many.iter().map(|(name, _, _)| name.as_str()).collect();
             bail!(
-                "solc produced multiple contracts ({}); specify `contract_name` in submission bundle",
+                "solc produced multiple contracts ({}); specify `contract_name` in submission bundle (`new-submission --contract`)",
                 names.join(", ")
             );
         }

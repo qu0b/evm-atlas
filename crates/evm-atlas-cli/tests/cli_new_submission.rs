@@ -1,0 +1,288 @@
+//! `new-submission` makes a file that the unchanged promoter accepts from what a build tool has.
+//!
+//! The stand-in compiler prints one of two outputs: the second one if its input names `extra.sol`.
+#![cfg(unix)]
+
+use serde_json::{Value, json};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const CODE: &str = "6001600255600035600055";
+const OTHER_CODE: &str = "6001600355600035600055";
+const ADDRESS: &str = "0x1111111111111111111111111111111111111111";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    /// A catalog with one contract, and a compiler that prints `output`, or `with_extra`.
+    fn new(tag: &str, output: &Value, with_extra: &Value) -> Self {
+        let name = format!("evm-atlas-new-submission-{tag}-{}", std::process::id());
+        let dir = Self(std::env::temp_dir().join(name));
+        let _ = fs::remove_dir_all(&dir.0);
+        fs::create_dir_all(&dir.0).unwrap();
+        let row = json!({"address": ADDRESS, "bytecode": format!("0x{CODE}"), "block_number": 1});
+        dir.write("rows.jsonl", &row.to_string());
+        let done = dir.run(&["ingest-jsonl", "rows.jsonl", "--db", "atlas.db"]);
+        assert!(done.status.success(), "{done:?}");
+        let (plain, extra) = (
+            dir.write("plain.json", &output.to_string()),
+            dir.write("extra.json", &with_extra.to_string()),
+        );
+        let compiler = format!(
+            "#!/bin/sh\ninput=$(cat)\ncase $input in *extra.sol*) cat '{}';; *) cat '{}';; esac\n",
+            extra.display(),
+            plain.display()
+        );
+        let compiler = dir.write("compiler", &compiler);
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    fn write(&self, file: &str, content: &str) -> PathBuf {
+        let path = self.0.join(file);
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+            .args(args)
+            .current_dir(&self.0)
+            .output()
+            .unwrap()
+    }
+
+    /// Runs `new-submission`, and returns what it wrote and printed, or its error.
+    fn submit(&self, input: &str, more: &[&str]) -> Result<(Value, String), String> {
+        let out = self.0.join("staging/alice/bundles/token.json");
+        let _ = fs::remove_file(&out);
+        let mut args = vec!["new-submission", input, "--db", "atlas.db"];
+        args.extend(["--submitter", "alice", "--license", "MIT"]);
+        args.extend(["--out", out.to_str().unwrap()]);
+        if !more.contains(&"--codehash") {
+            args.extend(["--address", ADDRESS]);
+        }
+        if !more.contains(&"--vyper") {
+            args.extend(["--solc", "./compiler"]);
+        }
+        args.extend(more);
+        let done = self.run(&args);
+        if done.status.success() {
+            let written = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+            Ok((written, String::from_utf8(done.stdout).unwrap()))
+        } else {
+            assert!(!out.exists(), "a file was written in spite of the error");
+            Err(String::from_utf8(done.stderr).unwrap())
+        }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What solc prints for a contract whose metadata names `sources`.
+fn solc_output(code: &str, sources: &[&str]) -> Value {
+    let sources = Value::from_iter(sources.iter().map(|name| (*name, json!({}))));
+    let metadata = json!({"compiler": {"version": "0.8.28+commit.7893614a"}, "sources": sources});
+    json!({"contracts": {"src/Token.sol": {"Token": {
+        "metadata": metadata.to_string(),
+        "evm": {"deployedBytecode": {"object": code}},
+    }}}})
+}
+
+/// The input that a build tool gives to the compiler.
+fn input(files: &[(&str, &str)]) -> Value {
+    let sources = files
+        .iter()
+        .map(|(name, content)| (*name, json!({"content": content})));
+    json!({
+        "language": "Solidity",
+        "sources": Value::from_iter(sources),
+        "settings": {
+            "optimizer": {"enabled": true, "runs": 777},
+            "remappings": ["math/=lib/math/"],
+            "outputSelection": {"*": {"*": ["*"]}},
+        },
+    })
+}
+
+fn names(submission: &Value) -> Vec<&str> {
+    let sources = submission["sources"].as_object().unwrap();
+    sources.keys().map(String::as_str).collect()
+}
+
+const TOKEN: (&str, &str) = ("src/Token.sol", "contract Token {}");
+const MATH: (&str, &str) = ("lib/math/Math.sol", "library Math {}");
+
+#[test]
+fn a_build_becomes_a_submission_that_is_promoted() {
+    let right = solc_output(CODE, &[TOKEN.0, MATH.0]);
+    let dir = TempDir::new("build", &right, &right);
+    // A file of the same project that has nothing to do with the contract and must not be published.
+    let other = ("src/Other.sol", "// SPDX-License-Identifier: UNLICENSED\n");
+    let input = input(&[TOKEN, MATH, other]);
+    let build = json!({"solcLongVersion": "0.8.28", "input": input, "output": {"contracts": {}}});
+    dir.write("build-info.json", &build.to_string());
+
+    let (submission, shown) = dir.submit("build-info.json", &[]).unwrap();
+    assert_eq!(names(&submission), [MATH.0, TOKEN.0]);
+    assert!(shown.contains("files: 2 of 3"), "{shown}");
+    assert!(!shown.contains("Other"), "{shown}");
+    assert!(shown.contains("not checked: the constructor"), "{shown}");
+    let mut settings = input["settings"].clone();
+    settings.as_object_mut().unwrap().remove("outputSelection");
+    assert_eq!(submission["compiler_settings"], settings);
+    assert_eq!(submission["compiler_version"], "0.8.28");
+    assert_eq!(submission["compiler"], "solc");
+
+    let promoted = dir.run(&[
+        "dataset",
+        "promote",
+        "--staging",
+        "staging",
+        "--segments",
+        "segments",
+        "--index",
+        "index",
+        "--db",
+        "atlas.db",
+        "--solc",
+        "./compiler",
+        "--json",
+    ]);
+    let summary: Value = serde_json::from_slice(&promoted.stdout).unwrap();
+    assert_eq!(summary["bundles_accepted"], 1, "{summary}");
+    // What was written is what is published.
+    let written = fs::read(dir.0.join("staging/alice/bundles/token.json")).unwrap();
+    let digest = evm_store::verify::sha256_hex(&written);
+    let published = dir.0.join(format!("segments/bundles/{digest}.json"));
+    assert_eq!(fs::read(published).unwrap(), written);
+
+    // The same with the input alone, which does not say which version it is for.
+    dir.write("input.json", &input.to_string());
+    let error = dir.submit("input.json", &[]).unwrap_err();
+    assert!(error.contains("--compiler-version"), "{error}");
+    let codehash = evm_store::verify::keccak256_hex(&hex::decode(CODE).unwrap());
+    let options = ["--compiler-version", "0.8.28", "--codehash", &codehash];
+    assert_eq!(dir.submit("input.json", &options).unwrap().0, submission);
+}
+
+/// With `viaIR`, the code can depend on a file that the metadata does not name.
+#[test]
+fn a_file_that_only_changes_the_code_stays() {
+    let names_token = |code| solc_output(code, &[TOKEN.0]);
+    let dir = TempDir::new("extra", &names_token(OTHER_CODE), &names_token(CODE));
+    let extra = ("src/extra.sol", "uint constant X = 1;");
+    let build = json!({"solcLongVersion": "0.8.28", "input": input(&[TOKEN, extra])});
+    dir.write("build.json", &build.to_string());
+    let (submission, _) = dir.submit("build.json", &[]).unwrap();
+    assert_eq!(names(&submission), [TOKEN.0, extra.0]);
+}
+
+#[test]
+fn a_source_file_becomes_a_submission() {
+    let output = |file: &str| {
+        let mut output = solc_output(CODE, &[file]);
+        let contract = output["contracts"][TOKEN.0].take();
+        output["contracts"] = json!({ file: contract });
+        output
+    };
+    let dir = TempDir::new("file", &output("Token.sol"), &json!({}));
+    dir.write("Token.sol", TOKEN.1);
+    let options = ["--compiler-version", "0.8.28", "--optimizer-runs", "9"];
+    let path = dir.0.join("Token.sol");
+    let made_by = ["--pass-name", "lift", "--model", "m", "--via-ir"];
+    let (submission, _) = dir
+        .submit(path.to_str().unwrap(), &[&options[..], &made_by].concat())
+        .unwrap();
+    assert_eq!(submission["sources"], json!({"Token.sol": TOKEN.1}));
+    assert_eq!(submission["optimizer_runs"], 9);
+    assert_eq!(submission["via_ir"], true);
+    assert_eq!(submission["pass_name"], "lift");
+    assert_eq!(submission["model"], "m");
+    assert_eq!(submission.get("compiler_settings"), None);
+
+    let vyper = json!({"compiler": "vyper-0.4.3", "contracts": {"Token.vy": {"Token": {
+        "evm": {"deployedBytecode": {"object": format!("0x{CODE}")}},
+    }}}});
+    let dir = TempDir::new("vyper", &vyper, &json!({}));
+    dir.write("Token.vy", "x: uint256\n");
+    let options = ["--compiler-version", "0.4.3", "--vyper", "./compiler"];
+    let (submission, _) = dir.submit("Token.vy", &options).unwrap();
+    assert_eq!(submission["language"], "vyper");
+    assert_eq!(submission["compiler"], "vyper");
+
+    // Vyper does not say which files it used, so the verifier has to find out.
+    let file = json!({"content": "x: uint256\n"});
+    let input = json!({"language": "Vyper", "sources": {"Token.vy": file, "Other.vy": file}});
+    dir.write("input.json", &input.to_string());
+    let error = dir.submit("input.json", &options).unwrap_err();
+    assert!(error.contains("--contract"), "{error}");
+    let options = [
+        &options[..],
+        &["--contract", "Token", "--evm-version", "paris"],
+    ]
+    .concat();
+    let version = dir
+        .submit("Token.vy", &options)
+        .map(|(s, _)| s["evm_version"].clone());
+    assert_eq!(version, Ok(json!("paris")));
+    let (submission, shown) = dir.submit("input.json", &options[..6]).unwrap();
+    assert_eq!(names(&submission), ["Token.vy"]);
+    assert!(shown.contains("files: 1 of 2"), "{shown}");
+}
+
+#[test]
+fn nothing_is_written_that_would_not_be_accepted() {
+    let right = solc_output(CODE, &[TOKEN.0]);
+    let dir = TempDir::new("refused", &solc_output(OTHER_CODE, &[TOKEN.0]), &right);
+    let version = ["--compiler-version", "0.8.28"];
+    let refused = |content: Value, more: &[&str], reason: &str| {
+        dir.write("input.json", &content.to_string());
+        let options = [&version[..], more].concat();
+        let error = dir.submit("input.json", &options).unwrap_err();
+        assert!(error.contains(reason), "{reason:?} is not in {error}");
+    };
+    refused(
+        input(&[TOKEN]),
+        &[],
+        "it would be rejected: bytecode mismatch",
+    );
+    let gpl = (TOKEN.0, "// SPDX-License-Identifier: GPL-3.0\n");
+    refused(input(&[gpl]), &[], "GPL-3.0");
+    let linked = json!({"language": "Solidity", "sources": {"A.sol": {"urls": ["ipfs://x"]}}});
+    refused(linked, &[], "no content for \"A.sol\"");
+    refused(
+        json!({"language": "Yul", "sources": {"A.yul": {"content": "{}"}}}),
+        &[],
+        "\"yul\"",
+    );
+    // What Foundry writes without the option.
+    let short = json!({"id": "1", "source_id_to_path": {"0": TOKEN.0}, "language": "Solidity"});
+    refused(short, &[], "forge build --build-info");
+    refused(json!([]), &[], "is no compiler input");
+    let unknown = ["--codehash", "0x00"];
+    refused(
+        input(&[TOKEN]),
+        &unknown,
+        "atlas.db has no bytecode for 0x00",
+    );
+    refused(
+        input(&[TOKEN]),
+        &["--optimizer-runs", "1"],
+        "optimizer_runs",
+    );
+
+    // It has the right code, but `promote` takes no bundle with so many values.
+    let dir = TempDir::new("large", &right, &json!({}));
+    let mut large = input(&[TOKEN]);
+    large["settings"]["remappings"] = vec!["a=b"; 1 << 17].into();
+    dir.write("input.json", &large.to_string());
+    let error = dir.submit("input.json", &version).unwrap_err();
+    assert!(error.contains("JSON values"), "{error}");
+}

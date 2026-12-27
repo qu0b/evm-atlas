@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Path to a JSON submission bundle to verify deterministically.
+    /// Path to a JSON submission bundle to verify deterministically, as `new-submission` makes them.
     #[arg(long)]
     pub submission: PathBuf,
     /// Target runtime bytecode: hex (0x...), @path/to/file.hex, or - for stdin (mutually exclusive
