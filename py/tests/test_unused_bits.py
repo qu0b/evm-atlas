@@ -53,6 +53,17 @@ def test_only_unused_bits_change(seed):
                 assert not in_range(after[path], kinds[path])
 
 
+def test_each_word_is_changed_alone():
+    shapes = members("address", "uint256", "bool[]", "bytes4")
+    data = SELECTOR + encode(shapes, [5, 6, [1, 0], 7 << 224])
+    _, alone = with_unused_bits([data], shapes, "")
+    before = words(shapes, data)
+    changed = [
+        path for other in alone for path, w in words(shapes, other).items() if w != before[path]
+    ]
+    assert changed == [(0,), (2, 0), (2, 1), (3,), (0,), (2, 0)]
+
+
 def test_calls_without_unused_bits():
     full = members("uint256", "bytes32", "string", "int256[]")
     data = SELECTOR + encode(full, [5, 6, b"text", [7]])
@@ -160,7 +171,9 @@ def test_a_body_that_does_not_ask_for_unused_bits_is_noticed():
     assert judge(pair for _, pair in found) == "same" and len(found) == 2 * MAX_TOGETHER
     found, node = replayed(asking(0x1234), asking(0x1234))
     assert judge(pair for _, pair in found) == "same"
-    assert node.rounds <= 3 * behavior_truth._MAX_UNUSED
+    # Two rounds with random bits, and one with what the code asks for. It asks again there, but no place in
+    # the code is steered twice. Each round runs the original code alone, and then both.
+    assert node.rounds == 3 * 3
 
 
 def test_code_that_refuses_unused_bits_needs_no_body_for_them():

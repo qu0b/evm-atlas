@@ -270,7 +270,7 @@ def _added(value: int, wanted: int, length: int) -> Iterator[int]:
 def _within(arguments: Arguments, value: int, new: int) -> Iterator[bytes | None]:
     """Yield the calldata with `new` in a part of a word, if the `value` is what whole bytes of it hold."""
     for path, kind, word in arguments.places:
-        if value and kind not in LONGEST:
+        if kind not in LONGEST:
             for changed in with_value(word, value, new, None):
                 yield arguments.written({path: changed})
 
@@ -391,7 +391,7 @@ def other_arguments(
         found.setdefault(_all_moved(comparisons, arguments), -1)
     better: Counter[tuple[int, int, int, int]] = Counter()
     itself, *guesses = (partial(_written, lengths=way) for way in (_itself, _multiplied, _added))
-    ways = (itself, _within, _moved, *guesses) if in_parts else (itself, _moved, *guesses)
+    ways = (itself, _moved, *guesses, *((_within,) if in_parts else ()))
     for way, (at, arguments) in product(ways, enumerate(made)):
         for pc, name, left, right, time, *_ in comparisons:
             for value, new in other_values(name, int(left, 16), int(right, 16)):
