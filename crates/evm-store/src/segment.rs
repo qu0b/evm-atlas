@@ -740,13 +740,19 @@ fn collect_files(
     // Only one directory is open at a time, however deep they are.
     let mut dirs = vec![dir.to_path_buf()];
     while let Some(dir) = dirs.pop() {
-        let mut list = || -> io::Result<()> {
+        let mut list = || -> Result<()> {
             for entry in fs::read_dir(&dir)? {
                 let entry = entry?;
                 let path = entry.path();
-                let file_type = entry.file_type()?;
+                let mut file_type = entry.file_type()?;
                 let refused = staged && file_type.is_symlink();
-                if file_type.is_dir() || (!refused && path.is_dir()) {
+                if !staged && file_type.is_symlink() {
+                    // Behind it could be a volume that is not mounted, with most of the segments.
+                    file_type = fs::metadata(&path)
+                        .with_context(|| format!("the link {} leads nowhere", path.display()))?
+                        .file_type();
+                }
+                if file_type.is_dir() {
                     dirs.push(path);
                 } else if refused || wanted(&path) {
                     out.push(path);

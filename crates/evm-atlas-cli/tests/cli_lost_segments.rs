@@ -435,3 +435,23 @@ fn what_the_commands_print_is_the_same_as_text_and_as_json() {
     );
     assert!(print(rollup).contains("(1/1)"));
 }
+
+/// Behind the link could be a volume with most of the segments that is not mounted.
+#[test]
+#[cfg(unix)]
+fn a_link_that_leads_nowhere_is_not_left_out_of_a_rollup() {
+    let bucket = Bucket::new("nowhere");
+    bucket.succeeds(PROMOTE);
+    let rollup = "progress rollup --indexed segments/indexed --out new.json";
+    let elsewhere = bucket.0.join("volume");
+    std::os::unix::fs::symlink(&elsewhere, bucket.0.join("segments/indexed/2026")).unwrap();
+    bucket.fails(rollup, "the link segments/indexed/2026 leads nowhere");
+    assert!(!bucket.0.join("new.json").exists());
+
+    fs::create_dir(&elsewhere).unwrap();
+    let row = fs::read_to_string(bucket.0.join("staging/indexed/a.ndjson")).unwrap();
+    fs::write(elsewhere.join("b.ndjson"), row.replace("0x11", "0x12")).unwrap();
+    bucket.succeeds(rollup);
+    let report = fs::read_to_string(bucket.0.join("new.json")).unwrap();
+    assert!(report.contains("\"total_addresses\": 2,"), "{report}");
+}
