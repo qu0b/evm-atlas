@@ -15,11 +15,17 @@ fn designator(address: [u8; 20]) -> Vec<u8> {
     [&PREFIX[..], &address].concat()
 }
 
-/// The report as JSON, without the two fields that name the delegate.
+/// The report as JSON, without the fields that name the delegate.
 fn report_without_delegate(code: &[u8]) -> serde_json::Value {
     let mut json = serde_json::to_value(analyze_bytecode(code).0).unwrap();
     json["codehash"].take();
-    json["proxy"]["static_target"].take();
+    let delegate = json["proxy"]["static_target"].take();
+    // A list of everything that can run on this account's storage, if the engine makes one.
+    let targets = json["proxy"]["targets"].take();
+    assert!(
+        targets.is_null() || targets == serde_json::json!([delegate]),
+        "{targets}"
+    );
     json
 }
 
