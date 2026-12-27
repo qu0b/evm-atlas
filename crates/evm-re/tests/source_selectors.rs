@@ -384,6 +384,33 @@ fn ways_that_were_not_followed_may_write() {
     assert_eq!(known + unknown, 40, "{labels:?}");
 }
 
+/// The short way to each function rejects value, the long one takes it.
+#[test]
+fn ways_that_were_not_followed_may_take_a_value() {
+    let test = |i: u32| {
+        let selector = push_aligned(0x0100_0000 + i);
+        format!("{} {selector} 14 @hit 57 ", msg_sig())
+    };
+    let tests: String = (0..40).map(test).collect();
+    for blocks in [10, 5_000] {
+        let sled = "5b".repeat(blocks);
+        let code = asm(&format!(
+            "5f 54 @long 57 34 @no 57 test: {tests} no: 5f5ffd
+             hit: 33 5f 55 00 long: {sled} @test 56"
+        ));
+        let functions = dispatch(&code).functions;
+        assert_eq!(functions.len(), 40, "{blocks}");
+        for f in functions {
+            assert_eq!(
+                f.mutability,
+                Mutability::Payable,
+                "{blocks}: {}",
+                f.selector
+            );
+        }
+    }
+}
+
 /// The tested function returns to a caller that writes, so `view` would be wrong.
 #[test]
 fn a_return_to_unseen_code_gets_the_weakest_label() {

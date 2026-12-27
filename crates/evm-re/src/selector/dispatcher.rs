@@ -1826,8 +1826,9 @@ impl Walker<'_> {
                 entry.before = ways.done;
                 entry.value_rejected = !ways.takes_value;
             } else {
-                // A way that was not followed may write.
+                // A way that was not followed may write, or take a value.
                 entry.before.writes = true;
+                entry.value_rejected = false;
             }
             self.found.entries.insert(selector.to_be_bytes(), entry);
         }
