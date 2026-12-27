@@ -435,16 +435,18 @@ def _compile(compiler: Compiler, request: Any, more: dict[str, str], outputs: An
     return None if output is None or errors else output
 
 
+def _line(release: Version, compilers: Sequence[Compiler]) -> list[Compiler]:
+    """Its own release, or else the later ones of its line: sources often accept them."""
+    oldest = max(release, FIRST_WITH_TREE)
+    fitting = (c for c in compilers if c.version[:2] == oldest[:2] and c.version >= oldest)
+    return sorted(fitting, key=lambda c: c.version)
+
+
 def _trees(
     release: Version, request: dict[str, Any], compilers: Sequence[Compiler]
 ) -> tuple[Compiler, dict[str, Any], dict[str, Any]] | str:
     """The syntax trees with the compiler and the request that made them, or why there are none."""
-    # Its own release, or else the next one: sources often accept later ones.
-    oldest = max(release, FIRST_WITH_TREE)
-    line = sorted(
-        (c for c in compilers if c.version[:2] == oldest[:2] and c.version >= oldest),
-        key=lambda c: c.version,
-    )
+    line = _line(release, compilers)
     if not line:
         return "no_compiler"
     tried = line[:1]
@@ -587,13 +589,17 @@ def refine_layouts(
             addresses.setdefault(codehash, []).append(address)
     finally:
         conn.close()
-    items = []
+    items, totals = [], Counter[str]()
     for codehash, text, name, version in rows:
         sources = json.loads(text)
         if not isinstance(sources, dict):
             sources = {"files": sources}
         layout = sources.get("storageLayout")
-        is_older = name == "solc" and (_release(version) or FIRST_WITH_LAYOUT) < FIRST_WITH_LAYOUT
+        release = _release(version) or FIRST_WITH_LAYOUT
+        is_older = name == "solc" and release < FIRST_WITH_LAYOUT
+        if is_older and not _line(release, compilers):
+            totals["no_compiler"] += 1  # and nobody has to fetch the sources
+            continue
         # Generated contracts list these structs already.
         if is_older if layout is None else not layout.get("exact"):
             items.append((codehash, sources))
@@ -623,7 +629,6 @@ def refine_layouts(
                     break
             return outcome
 
-        totals: Counter[str] = Counter()
         changed = []
         for (codehash, sources), outcome in zip(items, pool.map(run, items), strict=True):
             if isinstance(outcome, str):

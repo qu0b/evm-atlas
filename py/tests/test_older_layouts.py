@@ -486,7 +486,8 @@ def test_a_catalog_gets_layouts_for_old_releases_only(tmp_path, monkeypatch, spl
         return made, {"derived": 1}
 
     monkeypatch.setattr(layout_truth, "refine_layout", refine)
-    report = refine_layouts(db, [SOLC], fetch=lambda address: address, jobs=1)
+    known = [SOLC, *releases("0.4.26", "0.5.17")]
+    report = refine_layouts(db, known, fetch=lambda address: address, jobs=1)
     assert given == [("0xa0", None), ("0xa1", None), ("0xa5", {**PLAIN, DERIVED: True})]
     assert layouts(db) == [made, made, None, None, None, made]
     blind = {"blind": True} if split == "holdout" else {}
@@ -495,6 +496,15 @@ def test_a_catalog_gets_layouts_for_old_releases_only(tmp_path, monkeypatch, spl
         "SELECT sources_json FROM verified_ground_truth WHERE codehash = '0x1'"
     )
     assert json.loads(text)["files"] == ["a.sol"]
+
+
+def test_nothing_is_fetched_without_a_compiler(tmp_path):
+    db = tmp_path / "c.db"
+    contracts(db, None, None, {**PLAIN, DERIVED: True})
+    with_versions(db, ["0.4.18", "0.5.3", "0.3.6"]).close()
+    report = refine_layouts(db, [SOLC], fetch=lambda address: pytest.fail("fetched"))
+    assert report == {"layouts": 0, "no_compiler": 3}
+    assert layouts(db) == [None, None, {**PLAIN, DERIVED: True}]
 
 
 def with_versions(path, versions):
