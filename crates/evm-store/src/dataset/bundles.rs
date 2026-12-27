@@ -26,9 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) fn read_bundle(staging: &Path, path: &Path) -> Result<Vec<u8>> {
-    open_staged(staging, path)
-        .and_then(read_bundle_json)
-        .map_err(|err| mark_host_fault(err.context("read error")))
+    read_bundle_json(open_staged(staging, path)?)
 }
 
 /// The JSON of a bundle, unless it is larger or has more values than
@@ -355,7 +353,7 @@ impl Worker<'_> {
         };
         checked.record = match read_bundle(self.staging, path) {
             Ok(raw) => self.verify(&raw, &mut checked),
-            Err(err) => Err(err.into()),
+            Err(err) => Err(mark_host_fault(err.context("read error")).into()),
         };
         checked
     }
@@ -404,12 +402,13 @@ impl Worker<'_> {
         }
         let published = bundle.without(&report.unused_files).published()?;
         checked.unused_files = report.unused_files;
+        let compiler = bundle.compiler_name().to_string();
         Ok(VerifiedSubmissionRecord {
             codehash: report.target_codehash,
             tier: report.tier.ok_or("verification produced no tier")?,
             submitter: bundle.submitter,
             license: bundle.license,
-            compiler: Some(bundle.compiler),
+            compiler: Some(compiler),
             compiler_version: report.recompiled_with,
             pass_name: bundle.pass_name,
             model: bundle.model,

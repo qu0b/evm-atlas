@@ -702,9 +702,10 @@ fn a_bundle_is_published_only_with_the_digest_that_was_checked() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_bundle_that_the_system_cannot_read_is_not_refused() {
-    let staging = Path::new("/proc/self");
-    let refusal = read_bundle(staging, &staging.join("mem")).unwrap_err();
-    let Refusal::NotChecked(reason) = refusal.into() else {
+    let files = [PathBuf::from("/proc/self/mem")];
+    let compilers = Compilers::default();
+    let worker = worker(&files, &compilers, Path::new("unused"));
+    let Err(Refusal::NotChecked(reason)) = worker.check(&files[0]).record else {
         panic!("rejected");
     };
     assert!(
@@ -897,6 +898,50 @@ fn a_record_says_what_nobody_checked() {
     ];
     let expected = expected.map(|(name, tier, parts)| (name.to_string(), (tier, Some(parts))));
     assert_eq!(records, BTreeMap::from(expected));
+}
+
+/// The name in a bundle can be any text.
+#[test]
+fn records_and_published_bundles_name_the_compiler_that_ran() {
+    let targets: Vec<Vec<u8>> = (0..3).map(dispatcher).collect();
+    let setup = Setup::new("compiler-name", &targets);
+    let names = ["solc", "vyper", "solc 0.9.9, audited"];
+    let mut published = Vec::new();
+    for (i, (name, target)) in names.iter().zip(&targets).enumerate() {
+        let path = setup.bundle(&i.to_string());
+        for (target, digest_only) in [(&targets[0], true), (target, false)] {
+            setup.stage(&i.to_string(), target, target, json!({}));
+            let mut bundle: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            bundle["compiler"] = json!(name);
+            if digest_only {
+                bundle["submitter"] = json!("the same");
+            }
+            fs::write(&path, bundle.to_string()).unwrap();
+            if digest_only {
+                published.push(setup.published(&i.to_string()));
+            }
+        }
+    }
+    published.dedup();
+    assert_eq!(published.len(), 1, "the name changes the digest");
+
+    let summary = setup.promote("out", 1, Duration::MAX).unwrap();
+    assert_eq!(summary.bundles_accepted, 3, "{summary:?}");
+    let mut compilers = Vec::new();
+    for path in collect_segment_files(&[setup.segments("out")]).unwrap() {
+        read_segment(&path, crate::progress::SegmentKind::Submissions, |row| {
+            if let Row::Submission { record, .. } = row {
+                compilers.push((record.compiler, record.compiler_version));
+            }
+        })
+        .unwrap();
+    }
+    let ran = ["solc", "0.8.26+commit.8a97fa7a"].map(|text| Some(text.to_string()));
+    assert_eq!(compilers, vec![ran.into(); 3]);
+    for (name, bundle) in setup.kept("out").0 {
+        let bundle: Value = serde_json::from_slice(&bundle).unwrap();
+        assert_eq!(bundle["compiler"], "solc", "{name}");
+    }
 }
 
 /// Such records come from versions that checked less than this one, the licenses of the sources for

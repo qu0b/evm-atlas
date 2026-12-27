@@ -157,8 +157,11 @@ pub fn run(args: Args) -> Result<()> {
             tier,
             submitter: submission.submitter.clone(),
             license: submission.license.clone(),
-            compiler: Some(submission.compiler.clone()),
             // Only what ran, as in the records of `dataset promote`, not what the submitter states.
+            compiler: report
+                .recompiled_with
+                .is_some()
+                .then(|| submission.compiler_name().to_string()),
             compiler_version: report.recompiled_with.clone(),
             pass_name: submission.pass_name.clone(),
             model: submission.model.clone(),
