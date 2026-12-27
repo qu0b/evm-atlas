@@ -1127,8 +1127,8 @@ fn signature_enriched_solidity_skeleton() {
     assert!(emitted.contains("function approve(address,uint256) external"));
     assert!(emitted.contains("function deposit() external payable"));
     assert!(emitted.contains("function add(uint256,uint256) external pure"));
-    assert!(emitted.contains("event Transfer(address,address,uint256);"));
-    assert!(emitted.contains("event Approval(address,address,uint256);"));
+    assert!(emitted.contains("event Transfer(address indexed,address indexed,uint256);"));
+    assert!(emitted.contains("event Approval(address indexed,address indexed,uint256);"));
     assert!(!emitted.contains("unresolved_"));
     assert!(!emitted.contains("UnknownEvent_"));
 }
