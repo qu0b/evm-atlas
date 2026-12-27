@@ -282,6 +282,15 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     A zero that is packed with other values is replaced where the code took it from. Code that several checks
     share, such as `isAdmin(a)` and `isAdmin(b)`, counts as a new place up to 4 times in a call.
     `conditional` counts the verdicts of these functions. Only made-up calls are steered, not traced ones.
+  - The same is done for places. A text or list is where its offset points to, and solc's decoder takes any place in the
+    calldata, so whoever calls can choose it like a length. If the code compares the offset, the place of the length,
+    or that of the data, the text goes to where the other side of the comparison says, and two of them also to the same
+    place. Functions that are the `same` then get up to 12 more calls: each text and list further behind, in front of the
+    others, where the first one is, and in the head, where other arguments are its length and data. Only data that
+    every decoder can read is sent. `moved` counts these functions, and `wrong` ones are also in the total.
+    The body has to do the same there: it is compiled with a decoder that takes such calls, too.
+    - Not noticed: two exact places at once, and bytes that belong to no value (they always hold the same).
+      Traced calls stay as they were made.
     A caller that the code compares with a constant or an immutable, as in `msg.sender == VESTER`, is steered
     too: the calls are made by that account. So is the ether that is sent to a `payable` function.
   - A function that calls other contracts mostly ends there: they refuse a stranger, or the address is a made-up
@@ -499,7 +508,8 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
   no variable has, and some have no mapping, which would tell an engine how to read other hashes. Without the
   option, a seed gives the same contracts as before.
 - `--sizes` writes another kind of contract, for `behavior-eval`: small functions that do something else at a certain
-  size, such as `odd_exact0(bytes a)`, each next to the same one without the condition, `plain_exact0`. If only the
+  size, or if a text or list stands at a certain place in the calldata, such as `odd_exact0(bytes a)` and
+  `odd_shared1(bytes a, bytes b)`, each next to the same one without the condition, `plain_exact0`. If only the
   plain one has a body, the engine knew what it could not tell. If both have the same body, that is wrong, and
   `behavior-eval` has to say so. The name says which kind of condition it is. Needs solc 0.7 or newer.
 - `--flags` writes contracts for the types of storage: each small number (`uint8`, `uint16`, or an enum) stands next to

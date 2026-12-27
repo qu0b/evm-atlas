@@ -379,7 +379,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="vypers",
         nargs="+",
         default=[],
-        help="Compilers from 0.2.16 to 0.4.0. Each contract needs its own; others need none",
+        help="Compilers from 0.2.16 on. Each contract without a usable layout needs its own; older ones need none",
     )
     p_refine.add_argument("--jobs", type=int, default=4)
 

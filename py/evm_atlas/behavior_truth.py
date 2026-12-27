@@ -36,10 +36,12 @@ from .abi_calls import (
     forwarder,
     is_address,
     make_calls,
+    moved,
     spoil,
     words_in,
 )
 from .activity_truth import CALLS, embedded_compiler, frames
+from .arguments import is_plain
 from .call_truth import Shape, compare, shape
 from .compile_rate import Compiled, EmitError, compile_skeleton, emit
 from .eval_loop import (
@@ -648,6 +650,34 @@ def replay_steered(
     return pairs
 
 
+def _telling(pairs: Pairs) -> list[Execution]:
+    """Return calls that the original code accepted. All of them see the same storage."""
+    accepted = [(c, p[0]) for c, p in pairs if p and p[0].succeeded and not c.value]
+    if not accepted:
+        return []
+    # Best one where the result shows something.
+    best = min(accepted, key=lambda found: found[1].is_idle)[0]
+    return [call for call, _ in accepted if call[5:] == best[5:]]
+
+
+def replay_moved(
+    rpc: ArchiveRpcClient, pairs: Pairs, members: Sequence[Shape], code: Code, other: Code
+) -> Pairs:
+    """Repeat calls that the original code accepted with their texts and lists in other places.
+
+    The arguments are the same to anybody who reads them as the ABI says. Whoever hides something can ask
+    where they stand, as the caller chooses that, and no test with ordinary calls shows it.
+    """
+    calls = _telling(pairs)
+    # Those that `replay_steered` has moved already stand anywhere.
+    datas = moved([call.data for call in calls if is_plain(members, call.data)], members)
+    found: Pairs = []
+    for at in range(0, len(datas), MAX_TOGETHER):
+        group = [calls[0]._replace(data=data) for data in datas[at : at + MAX_TOGETHER]]
+        found += _compare(rpc, group, code, other)
+    return found
+
+
 def replay_malformed(
     rpc: ArchiveRpcClient,
     pairs: Pairs,
@@ -656,12 +686,9 @@ def replay_malformed(
     other: Code,
 ) -> dict[str, Pairs]:
     """Repeat calls that the original code accepted with arguments that no ABI encoder writes."""
-    accepted = [(c, p[0]) for c, p in pairs if p and p[0].succeeded and not c.value]
-    if not accepted:
+    calls = _telling(pairs)
+    if not calls:
         return {}
-    # All of them have to see the same storage. Best one where the result shows something.
-    best = min(accepted, key=lambda found: found[1].is_idle)[0]
-    calls = [call for call, _ in accepted if call[5:] == best[5:]]
     made = {}
     for kind, datas in spoil([c.data for c in calls], members, calls[0].account).items():
         group = [calls[0]._replace(data=data) for data in datas]
@@ -967,6 +994,8 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
         # Of those that are the `same`, how many still are with a 2 wherever a 1 was in storage. They
         # are `not_replayed` if the original code reads each of these as a flag.
         "doubled": {name: counts[f"doubled_{name}"] for name in names[:4]},
+        # Of those that are the `same`, how many still are if texts and lists stand in other places.
+        "moved": {name: counts[f"moved_{name}"] for name in names[:4]},
         # Of the functions that are the `same` for good calls: what happens to malformed arguments.
         "malformed": {
             kind: {name: counts[f"{kind}_{name}"] for name in _DECODING}
@@ -1171,12 +1200,12 @@ def evaluate_behavior(
 
     def run(
         job: tuple[str, str, Body, list[Execution]],
-    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs]:
+    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs]:
         codehash, selector, body, seen = job
         code = codes[codehash]
         other = Skeleton(skeletons[codehash].runtime, selector, body.selector, code)
         if not made_up:
-            return [(call, replay(rpc, call, code, other)) for call in seen], {}, [], []
+            return [(call, replay(rpc, call, code, other)) for call in seen], {}, [], [], []
         pairs = replay_together(rpc, seen, code, other)
         is_payable = selector in payable_functions(known[codehash][1])
         if any(call.value and pair and pair[0].succeeded for call, pair in pairs):
@@ -1188,11 +1217,12 @@ def evaluate_behavior(
         # Always: a body that lost its condition looks as if there was nothing to steer.
         pairs += replay_steered(rpc, seen, members, code, other, is_payable=is_payable)
         if judge(pair for _, pair in pairs) != "same":
-            return pairs, {}, [], []
+            return pairs, {}, [], [], []
         malformed = replay_malformed(rpc, pairs, members, code, other)
         is_clean = cleans_flags(strata[codehash], releases.get(codehash))
         twos = replay_doubled(rpc, pairs, code, other) if is_clean else []
-        return pairs, malformed, replay_called_back(rpc, pairs, code, other), twos
+        elsewhere = replay_moved(rpc, pairs, members, code, other)
+        return pairs, malformed, replay_called_back(rpc, pairs, code, other), twos, elsewhere
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         results = list(zip(pending, pool.map(run, pending), strict=True))
@@ -1204,13 +1234,14 @@ def evaluate_behavior(
     judged: dict[tuple[str, str], Pairs] = {}
     replayed, refused = 0, Counter[str]()
     misread = []
-    for (codehash, selector, *_), (pairs, malformed, called_back, twos) in results:
+    for (codehash, selector, *_), (pairs, malformed, called_back, twos, elsewhere) in results:
         judged.setdefault((codehash, selector), []).extend(pairs)
-        if twos:
-            verdict = judge(pair for _, pair in twos)
-            if verdict == "wrong":
-                judged[codehash, selector] += twos
-            count(codehash, **{f"doubled_{verdict}": 1})
+        for kind, others in (("doubled", twos), ("moved", elsewhere)):
+            if others:
+                verdict = judge(pair for _, pair in others)
+                if verdict == "wrong":
+                    judged[codehash, selector] += others
+                count(codehash, **{f"{kind}_{verdict}": 1})
         if called_back:
             verdict = judge(pair for _, pair in called_back)
             if verdict == "wrong":
@@ -1219,7 +1250,7 @@ def evaluate_behavior(
             elif not any(pair and rewrites_shown(call, pair[0]) for call, pair in called_back):
                 verdict = "unseen"
             count(codehash, **{f"called_back_{verdict}": 1})
-        for _, pair in chain(pairs, called_back, twos, *malformed.values()):
+        for _, pair in chain(pairs, called_back, twos, elsewhere, *malformed.values()):
             if isinstance(pair, Refusal):
                 refused[pair.reason] += 1
             else:

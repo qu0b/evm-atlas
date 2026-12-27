@@ -1,7 +1,8 @@
-"""Random contracts whose functions do something else at certain sizes.
+"""Random contracts whose functions do something else at certain sizes, or for data at certain places.
 
 A function body that is right for a few lengths can be wrong at others: where two lengths have to be
 equal, at one size of all calldata, for a long text in storage, or if a call returns more than usual.
+The same holds for the place of a text or a list in the calldata, which the caller chooses as well.
 Nothing in a skeleton says so, and whoever hides something hides it there.
 
 So each function here has one such condition, and next to it is the same function without it. An engine
@@ -31,10 +32,13 @@ class SizeGenerator:
         self.rng = rng
         self.functions = [self._pair(number) for number in range(functions)]
 
-    def _condition(self, lengths: dict[str, bool], words: list[str], size: str) -> tuple[str, str]:
+    def _condition(
+        self, lengths: dict[str, bool], words: list[str], size: str, offsets: list[int], head: int
+    ) -> tuple[str, str]:
         """Return the kind of a random condition, and an expression for it that can be true and false.
 
-        `lengths` says which of them are those of lists.
+        `lengths` says which of them are those of lists. `offsets` is where the offsets of all texts and
+        lists are in the calldata, and `head` the size of what stands in front of the first.
         """
         rng = self.rng
 
@@ -52,6 +56,14 @@ class SizeGenerator:
             "stored": f"bytes(text).length {rng.choice(('==', '<', '>'))} {any_turn}",
             "answer": f"said.length {rng.choice(('==', '<', '>'))} {any_turn}",
         }
+        first, *others = (f"_word({at})" for at in offsets)
+        found["place"] = f"{first} {rng.choice(('==', '!=', '<=', '>'))} {head}"
+        found["inside"] = f"{first} < {head}"  # which is in front of all data
+        found["further"] = f"{first} == {head + rng.choice((1, 32, 64, 100, 320))}"
+        if others:
+            later = rng.choice(others)
+            found["shared"] = f"{first} == {later}"
+            found["swapped"] = f"{first} > {later}"
         if words:
             found["counted"] = f"{rng.choice(words)} == {at}"
         if len(lengths) > 1:
@@ -81,7 +93,8 @@ class SizeGenerator:
         words = [name for kind, name in named if kind == "uint256"]
         # What the arguments take is their heads, the lengths, and what is rounded up to whole words.
         size = str(4 + 32 * (len(kinds) + len(lengths)))
-        kind, condition = self._condition(lengths, words, size)
+        offsets = [4 + 32 * at for at, (kind, _) in enumerate(named) if kind in _DYNAMIC]
+        kind, condition = self._condition(lengths, words, size, offsets, 32 * len(kinds))
         value = rng.choice([*words, *lengths, "7"])
         effect = rng.choice(
             (
@@ -114,6 +127,11 @@ class SizeGenerator:
         self.rng.shuffle(declared)
         if "text" in code:
             code += "\nfunction setText(string calldata a) external { text = a; }"
+        if "_word(" in code:
+            code += (
+                "\nfunction _word(uint256 at) internal pure"
+                " returns (uint256 r) { assembly { r := calldataload(at) } }"
+            )
         if "_both(" in code:
             code += (
                 "\nfunction _both(uint256 a, uint256 b, uint256 c, uint256 d) internal pure"

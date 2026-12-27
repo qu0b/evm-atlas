@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import random
 from collections.abc import Iterator, Sequence
+from itertools import chain, zip_longest
 from typing import Any
 
-from .arguments import LONGEST, Value, encode, places, with_changes
+from .arguments import LONGEST, Arguments, Value, encode, places, with_changes
 from .call_truth import Shape, shape
 from .split import strip_trailing_zero_bits
 
@@ -118,6 +119,37 @@ def spoil(datas: Sequence[bytes], members: Sequence[Shape], seed: str) -> dict[s
     head = sum(32 if size is None else size for _, size, _ in members)
     short = [data[: 4 + end] for data in datas[:2] for end in (0, head // 2, head - 1) if head]
     return {"dirty": list(dict.fromkeys(dirty)), "short": list(dict.fromkeys(short))}
+
+
+def moved(datas: Sequence[bytes], members: Sequence[Shape]) -> list[bytes]:
+    """Return good calls whose texts and lists stand elsewhere, which the ABI allows.
+
+    Each of them stands further behind, in front of all others, where the first one is, or in the head,
+    where other arguments are its length and its data. No encoder does that, so code that asks for the
+    place can do something else then without anybody noticing.
+    """
+    calls = [Arguments(members, data) for data in datas]
+    stands = calls[0].stands if calls else {}
+    behind, front, shared, inside = [], [], [], []
+    for number, (path, (_, offset)) in enumerate(stands.items()):
+        level = [other for other in stands if other[:-1] == path[:-1]]
+        first = min(stands[other][1] for other in level)
+        behind.append({path: offset + (32, 5, 64, 33)[number % 4]})
+        if offset > first:
+            front.append({path: first})
+            shared.append(dict.fromkeys((path, *level[:1]), first))
+        inside += [{path: 32 * word} for word in range(first // 32)]
+    found: dict[bytes, None] = {}
+    # Any number can be a length in the head, if it is small.
+    small = calls[0].written({at: 1 for at, _, _ in calls[0].places}) if inside else None
+    last = [] if small is None else [Arguments(members, small)]
+    for offsets in filter(None, chain.from_iterable(zip_longest(behind, front, shared, inside))):
+        tried = (call.moved(offsets) for call in (*calls, *last))
+        data = next((data for data in tried if data not in (None, *datas)), None)
+        if data is not None:
+            found[data] = None
+            calls.append(calls.pop(0))  # the next one starts with other values
+    return list(found)[: 2 * MAX_TOGETHER]
 
 
 def words_in(outputs: Sequence[bytes]) -> list[int]:

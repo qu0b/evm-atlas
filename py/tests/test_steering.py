@@ -21,7 +21,7 @@ from test_behavior_truth import function, tree
 from test_flow_truth import A
 
 from evm_atlas import behavior_truth
-from evm_atlas.arguments import decode, encode
+from evm_atlas.arguments import decode, encode, is_plain
 from evm_atlas.behavior_truth import (
     _FILLING,
     Execution,
@@ -173,6 +173,8 @@ def lengths_of(names, comparisons, *made):
     found = []
     for data in other_arguments(seen, members, datas):
         assert data[:4] == datas[0][:4]
+        if not is_plain(members, data):
+            continue  # a number can be a place as well, see `test_moved`
         values, end = decode(members, data, 4)
         assert end == len(data)
         found.append(tuple(len(v) if isinstance(v, bytes | list) else v for v in values))

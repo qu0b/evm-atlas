@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from contextlib import suppress
+from functools import partial
 from itertools import product
 from typing import Any
 
@@ -321,6 +322,22 @@ def _written(
         yield arguments.written(dict([change]))
 
 
+def _moved(arguments: Arguments, value: int, new: int) -> Iterator[bytes | None]:
+    """Yield the calldata with a text or list elsewhere, if the `value` says where it stands.
+
+    That is its offset, the place of its length, or the place of what it holds. Another one that cannot
+    be is as good as any.
+    """
+    for path, (start, offset) in arguments.stands.items():
+        for before in (0, start, start + 32):
+            if value == before + offset:
+                wanted = new - before if new >= before else offset + 32
+                yield arguments.moved({path: wanted})
+                others = [at for at, stand in arguments.stands.items() if stand == (start, wanted)]
+                if others:  # the code may ask whether both are the same
+                    yield arguments.moved(dict.fromkeys((path, *others), wanted))
+
+
 def other_arguments(
     comparisons: Iterable[Sequence[Any]], members: Sequence[Shape], datas: Sequence[bytes]
 ) -> list[bytes]:
@@ -329,7 +346,7 @@ def other_arguments(
     Words change, or the lengths of texts and lists, or what follows the arguments. The first result
     is the first calldata with all that `_joined` finds, and then the best changes for each side of each
     comparison, as nobody knows which one the arguments decide. Any number can be a sum, so what is
-    based on that comes last. Data that no ABI encoder writes stays as it is.
+    based on that comes last. Data that has bytes of no value stays as it is.
     """
     comparisons = list(comparisons)
     found: dict[bytes | None, int] = {}
@@ -341,10 +358,11 @@ def other_arguments(
         if len(together := _joined(comparisons, arguments.places)) > 1:
             found[arguments.written(together)] = -1
     better: Counter[tuple[int, int, int, int]] = Counter()
-    for lengths, (at, arguments) in product((_itself, _multiplied, _added), enumerate(made)):
+    itself, *guesses = (partial(_written, lengths=way) for way in (_itself, _multiplied, _added))
+    for way, (at, arguments) in product((itself, _moved, *guesses), enumerate(made)):
         for pc, name, left, right, time, *_ in comparisons:
             for value, new in other_values(name, int(left, 16), int(right, 16)):
-                for changed in _written(arguments, value, new, lengths):
+                for changed in way(arguments, value, new):
                     if changed not in (None, arguments.data) and changed not in found:
                         found[changed] = better[at, pc, time, value]
                         better[at, pc, time, value] += 1

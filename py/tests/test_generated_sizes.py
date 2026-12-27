@@ -12,7 +12,7 @@ from test_generated import _installed_solc, write_solc
 
 from evm_atlas import cli, generated
 from evm_atlas.eval_loop import abi_names
-from evm_atlas.generated_sizes import SizeGenerator
+from evm_atlas.generated_sizes import _DYNAMIC, SizeGenerator
 from evm_atlas.split import BlindCatalogError, mark_split
 
 FUNCTION = re.compile(r"function (odd|plain)_(([a-z]+)\d+_\w+)\((.*)\) external(.*) \{ (.*) \}")
@@ -39,14 +39,38 @@ def test_each_function_stands_next_to_one_without_its_condition():
             plain = forms["plain"][3].strip()
             effect = odd.removesuffix(plain.split("; ", 1)[-1] if kind == "answer" else plain)
             assert effect != odd, "both end in the same way"
-            assert re.search(r"length|_both", effect) and not re.search(r"77|owner|size", plain)
+            assert re.search(r"length|_both|_word", effect)
+            assert not re.search(r"77|owner|size", plain)
             kinds.add(kind)
             effects.add(re.search(r"require\((?!done)|owner|77", effect)[0])
     assert len(effects) == 3
     assert kinds == {
         *("exact", "order", "modulo", "product", "calldata", "stored", "answer"),
         *("joined", "counted", "alike", "sum", "then", "chain"),
+        *("place", "inside", "further", "shared", "swapped"),
     }
+
+
+def test_conditions_on_places_ask_for_the_offsets_of_texts_and_lists():
+    kinds = set()
+    for seed in range(200):
+        for forms in pairs(seed).values():
+            kind, parameters, _, body = forms["odd"]
+            asked = [int(at) for at in re.findall(r"_word\((\d+)\)", body)]
+            named = [parameter.split()[0] for parameter in parameters.split(", ")]
+            if not asked:
+                assert kind not in ("place", "inside", "further", "shared", "swapped")
+                continue
+            kinds.add(kind)
+            offsets = [4 + 32 * at for at, name in enumerate(named) if name in _DYNAMIC]
+            assert set(asked) <= set(offsets) and asked[0] == offsets[0]
+            if kind in ("shared", "swapped"):  # a place is never asked for twice
+                assert len(set(asked)) == 2
+            else:
+                (place,) = re.findall(r"_word\(\d+\) [=!<>]+ (\d+)", body)
+                more = int(place) - 32 * len(named)
+                assert more in (1, 32, 64, 100, 320) if kind == "further" else more == 0
+    assert len(kinds) == 5
 
 
 def test_two_lengths_that_are_joined_are_not_the_same():
@@ -85,7 +109,8 @@ def test_a_contract_only_has_what_it_uses():
         ):
             assert (declared in source) == (used in source)
         assert ("setText" in source) == ("string internal text;" in source) == ("(text)" in source)
-        assert ("function _both" in source) == (source.count("_both(") > 1)
+        for helper in ("_both", "_word"):
+            assert (f"function {helper}" in source) == (source.count(f"{helper}(") > 1)
 
 
 def test_the_layout_says_that_every_variable_is_written():
