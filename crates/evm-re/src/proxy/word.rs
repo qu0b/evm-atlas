@@ -75,6 +75,13 @@ impl Word {
         }
     }
 
+    fn flip_sign(self) -> Self {
+        Self {
+            hi: self.hi ^ (1 << 127),
+            lo: self.lo,
+        }
+    }
+
     fn add(self, rhs: Self) -> Self {
         let (lo, carry) = self.lo.overflowing_add(rhs.lo);
         let hi = self.hi.wrapping_add(rhs.hi).wrapping_add(u128::from(carry));
@@ -132,6 +139,9 @@ impl Word {
             }
             0x10 => Self::from_bool(a < b),
             0x11 => Self::from_bool(a > b),
+            // With the sign bits flipped, the signed order is the unsigned one.
+            0x12 => Self::from_bool(a.flip_sign() < b.flip_sign()),
+            0x13 => Self::from_bool(a.flip_sign() > b.flip_sign()),
             0x14 => Self::from_bool(a == b),
             0x16 => Self {
                 hi: a.hi & b.hi,
@@ -209,6 +219,18 @@ mod tests {
         assert_eq!(op(0x10, Word::ONE, MAX), Word::ONE);
         assert_eq!(op(0x11, Word::ONE, MAX), Word::ZERO);
         assert_eq!(Word::from_be_bytes(MAX.to_be_bytes()), MAX);
+    }
+
+    #[test]
+    fn signed_comparisons_order_negative_numbers_before_zero() {
+        let least = Word::from_halves(1 << 127, 0);
+        let ascending = [least, MAX, Word::ZERO, Word::ONE, MAX_LOW];
+        for (i, &a) in ascending.iter().enumerate() {
+            for (j, &b) in ascending.iter().enumerate() {
+                assert_eq!(op(0x12, a, b), Word::from_bool(i < j));
+                assert_eq!(op(0x13, a, b), Word::from_bool(i > j));
+            }
+        }
     }
 
     #[test]

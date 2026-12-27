@@ -165,6 +165,20 @@ fn delegatecall_without_the_callers_calldata_is_not_forwarding() {
     );
 }
 
+/// `calldatasize() - sload(1)` bytes can be fewer than the caller sent, and `calldatasize() + sload(1)` cannot.
+#[test]
+fn an_input_that_can_be_shorter_than_the_calldata_is_not_forwarding() {
+    let kind = |operator: &str| {
+        // calldatacopy(0, 0, calldatasize()); delegatecall(gas(), sload(7), 0, size, 0, 0)
+        let size = format!("6001 54 36 {operator}");
+        let info = detect(&ops(&format!("365f5f37 5f5f {size} 5f 6007 54 5a f4 00")));
+        assert_eq!(info.targets, [format!("slot 0x{:0>64}", "7")]);
+        info.kind
+    };
+    assert_eq!(kind("01"), ProxyKind::CustomDelegatecallProxy);
+    assert_eq!(kind("03"), ProxyKind::None);
+}
+
 #[test]
 fn one_of_several_targets_is_not_reported_as_the_target() {
     let mut code = ops(concat!(
@@ -204,17 +218,22 @@ fn a_second_way_to_another_contract_is_reported() {
             "by arithmetic" => vec![unknown.clone()],
             "from the call" => vec![standard.clone(), unknown.clone()],
             "other slot" => vec![slot("2"), standard.clone()],
+            "default instead of an answer" | "default instead of a copied answer" => {
+                vec![hidden.clone(), format!("answer of {standard}")]
+            }
             _ => vec![hidden.clone(), standard.clone()],
         };
         for runtime in fields {
             let info = detect(&hex::decode(runtime).expect("hex runtime"));
-            assert_eq!(info.kind, ProxyKind::Eip1967TransparentOrUups, "{name}");
+            if !name.starts_with("default") {
+                assert_eq!(info.kind, ProxyKind::Eip1967TransparentOrUups, "{name}");
+            }
             assert_eq!(info.targets, expected, "{name}");
             assert_eq!(info.targets_incomplete, is_endless, "{name}");
             runtimes += 1;
         }
     }
-    assert_eq!(runtimes, 44);
+    assert_eq!(runtimes, 58);
 }
 
 /// `impl = sload(7); if (!skip) impl = 0x2222..;`, then a forward to `impl`.
@@ -337,12 +356,37 @@ fn ways_that_cannot_be_followed_are_admitted() {
         (info.kind, info.targets_incomplete),
         (ProxyKind::None, true)
     );
+    // jump(good + (last byte of the selector == 0x12) * (bad - good)): it is known where the walked selector leads, not
+    // where all others do.
+    let by_selector = "5f35 60e0 1c 60ff 16 6012 14 6007 02 6012 01 56";
+    let ways = "5b 6001 601f 56 00 5b 6002 601f 56 5b";
+    let info = detect(&ops(&format!("{by_selector} {ways} f4")));
+    assert!(info.targets_incomplete);
     // A jump to a number that is no `JUMPDEST` always fails, as `throw` does in old Solidity code.
     let info = detect(&ops("6020 56 f4"));
     assert!(!info.targets_incomplete);
     // There is nothing to miss without an instruction that runs foreign code.
     let info = detect(&ops(computed));
     assert!(!info.targets_incomplete);
+}
+
+/// The target lies in memory at 0x40 while something else is written to a place that is not known.
+#[test]
+fn a_write_to_an_unknown_place_can_replace_the_target() {
+    let slot_7 = format!("slot 0x{:0>64}", "7");
+    let targets = |code: &str| {
+        let mut code = ops(code);
+        code.extend(forwarder("6040 51"));
+        detect(&code).targets
+    };
+    let target = "6007 54 6040 52";
+    let both = vec![slot_7.clone(), "unknown".to_owned()];
+    assert_eq!(targets(&format!("{target} 33 600435 52")), both);
+    assert_eq!(targets(&format!("{target} 6020 6024 600435 37")), both);
+    // Behind the end of memory is nothing yet, and there Vyper copies the calldata to.
+    assert_eq!(targets(&format!("{target} 33 59 52")), [slot_7.as_str()]);
+    // But the end can have moved since `MSIZE` was read: mstore(0x20, 1), msize(), the target, a write to the old end.
+    assert_eq!(targets(&format!("6001 6020 52 59 {target} 33 90 52")), both);
 }
 
 /// Most proxies have one target, which is the slot or address that the report names anyway.

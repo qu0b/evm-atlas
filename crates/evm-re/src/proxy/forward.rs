@@ -8,9 +8,10 @@
 //! Because the walk is an execution, creation code embedded in a factory, library calls with
 //! re-encoded arguments, and slot constants that are merely mentioned are not evidence.
 //!
-//! Three approximations: memory writes whose distance is not a constant are assumed not to overlap,
-//! an address computed twice from unknown values is assumed to be the same address, and the walk stops
-//! after [`MAX_STEPS`], in which case targets found so far are kept.
+//! Four approximations: memory writes whose distance is not a constant are assumed not to overlap, except
+//! that the address of a contract may be replaced by one that is not known, an address computed twice from
+//! unknown values is assumed to be the same address, a copy or an answer of unknown length is either
+//! complete or empty, and the walk stops after [`MAX_STEPS`], in which case targets found so far are kept.
 
 use super::word::Word;
 use crate::disasm::Instruction;
@@ -305,7 +306,9 @@ impl Arena {
     /// Whether `size` bytes hold all calldata, possibly followed by appended data.
     fn covers_calldata(&self, size: Id) -> bool {
         let (terms, constant) = self.terms(size);
+        // Whatever is added to it must not be able to make it shorter.
         !constant.is_negative()
+            && terms.iter().all(|(_, c)| !c.is_negative())
             && terms
                 .iter()
                 .any(|&(t, c)| c == Word::ONE && self.node(t).expr == Expr::CalldataSize)
@@ -445,10 +448,17 @@ struct State {
     stack: Vec<Id>,
     /// Memory words by offset expression.
     memory: BTreeMap<Id, Id>,
-    /// First word returned by the latest call, or `None` before any call.
+    /// First word returned by the latest call, or `None` if nothing was returned.
     answer: Option<Id>,
+    /// Whether what runs from here on only adds targets and does not tell what kind of proxy this is: the caller's
+    /// calldata was passed on already, a copy was empty, or a word in memory was replaced.
+    is_aside: bool,
     /// Whether anything was written to memory, which starts out zeroed.
     written: bool,
+    /// Whether something was written to an unknown place, which can be that of any word in `memory`.
+    may_overlap: bool,
+    /// An `MSIZE` that is behind all words in `memory`.
+    end: Option<Id>,
 }
 
 impl State {
@@ -504,7 +514,10 @@ impl<'a> Walker<'a> {
             stack: Vec::new(),
             memory: BTreeMap::new(),
             answer: None,
+            is_aside: false,
             written: false,
+            may_overlap: false,
+            end: None,
         });
         while let Some(mut state) = self.queue.pop_front() {
             while self.step(&mut state).is_some() {
@@ -585,7 +598,7 @@ impl<'a> Walker<'a> {
                 let (to, _, len) = (state.pop()?, state.pop()?, state.pop()?);
                 self.clobber(state, to, self.arena.constant(len));
             }
-            // Zero until the first call. Clones use it as a one-byte zero.
+            // Zero until a contract is called or created. Clones use it as a one-byte zero.
             0x3d if state.answer.is_none() => state.stack.push(self.arena.word(Word::ZERO)),
             0x51 => {
                 let offset = state.pop()?;
@@ -593,6 +606,13 @@ impl<'a> Walker<'a> {
                     Some(&word) => word,
                     None => self.arena.add(Expr::Opaque(insn.pc)),
                 };
+                // Pointers are not told apart, only what can be the address of a contract.
+                if state.may_overlap && self.is_place(word) {
+                    let mut other = state.clone();
+                    other.is_aside = true;
+                    other.stack.push(self.arena.add(Expr::Opaque(insn.pc)));
+                    self.enqueue(other);
+                }
                 state.stack.push(word);
             }
             0x52 => {
@@ -604,9 +624,15 @@ impl<'a> Walker<'a> {
                 let (offset, _) = (state.pop()?, state.pop()?);
                 self.clobber(state, offset, Some(Word::ONE));
             }
+            // Vyper copies the calldata to there.
+            0x59 => {
+                let end = self.arena.add(Expr::Opaque(insn.pc));
+                state.end = Some(end);
+                state.stack.push(end);
+            }
             0x54 => {
                 let slot = state.pop()?;
-                if let Some(slot) = self.arena.constant(slot) {
+                if let Some(slot) = self.arena.constant(slot).filter(|_| !state.is_aside) {
                     self.found.slots_read.insert(slot.to_be_bytes());
                 }
                 state.stack.push(self.arena.add(Expr::Load(slot)));
@@ -645,13 +671,31 @@ impl<'a> Walker<'a> {
                 for _ in 0..insn.opcode.outputs {
                     state.stack.push(self.arena.add(Expr::Opaque(insn.pc)));
                 }
+                // A constructor that reverts returns data.
+                if matches!(op, 0xf0 | 0xf5) {
+                    state.answer = Some(self.arena.add(Expr::Opaque(insn.pc)));
+                }
             }
         }
         (state.stack.len() <= MAX_STACK).then_some(())
     }
 
+    /// Whether a word can be the address of a contract that is known.
+    fn is_place(&self, word: Id) -> bool {
+        !matches!(
+            self.arena.origin(word),
+            Origin::Nowhere | Origin::Unresolved | Origin::Selector
+        )
+    }
+
     fn destination(&mut self, target: Id) -> Option<usize> {
-        let Some(pc) = self.arena.value(target) else {
+        let node = self.arena.node(target);
+        // Another selector can have another target. In a table of the code, the walked one stands for all of them.
+        self.found.is_partial |= matches!(
+            node.scope,
+            Scope::Selector(_) | Scope::Difference | Scope::Varies
+        );
+        let Some(pc) = node.value else {
             self.found.is_partial = true;
             return None;
         };
@@ -672,23 +716,27 @@ impl<'a> Walker<'a> {
             && self.arena.node(self.arena.address_source(callee)).expr != Expr::This
         {
             let origin = self.arena.origin(callee);
-            let forwards = op == 0xf4 && state.memory.get(&input) == Some(&head);
-            if forwards && self.arena.covers_calldata(input_len) {
+            let forwards = op == 0xf4
+                && !state.is_aside
+                && state.memory.get(&input) == Some(&head)
+                && self.arena.covers_calldata(input_len);
+            if forwards {
                 self.found.origins.insert(origin);
-                return None;
+                state.is_aside = true;
+            } else {
+                self.found.others.insert(origin);
             }
-            self.found.others.insert(origin);
         }
 
         let selector = self.outgoing_selector(state, input);
         let answer = self.arena.add(Expr::Answer(callee, selector));
         let len = self.arena.constant(output_len);
-        self.clobber(state, output, len);
+        state.stack.push(self.arena.add(Expr::Opaque(pc)));
+        self.overwrite(state, output, len, |before| before.answer = None);
         if len.is_some_and(|n| n >= Word::new(32)) {
             self.remember(state, output, answer);
         }
         state.answer = Some(answer);
-        state.stack.push(self.arena.add(Expr::Opaque(pc)));
         Some(())
     }
 
@@ -712,7 +760,15 @@ impl<'a> Walker<'a> {
         let moved = state.memory.get(&from).copied();
         let zeroed = !state.written;
         let len = self.arena.constant(len);
-        self.clobber(state, to, len);
+        if len.is_some() {
+            self.clobber(state, to, len);
+        } else {
+            self.overwrite(state, to, len, |before| {
+                if op == 0x3e {
+                    before.answer = None;
+                }
+            });
+        }
         let from_start = self.arena.value(from) == Some(Word::ZERO);
         let whole_word = len.is_none_or(|n| n >= Word::new(32));
         let word = match op {
@@ -812,16 +868,40 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// [`Self::clobber`] for data that may be empty. If a known word is there, a way on which it stays is followed as well,
+    /// after `empty` has told its state so.
+    fn overwrite(
+        &mut self,
+        state: &mut State,
+        offset: Id,
+        len: Option<Word>,
+        empty: impl FnOnce(&mut State),
+    ) {
+        let mut before = state.clone();
+        self.clobber(state, offset, len);
+        if state.memory.len() < before.memory.len() {
+            empty(&mut before);
+            before.is_aside = true;
+            self.enqueue(before);
+        }
+    }
+
     /// Forget words overlapping `len` bytes at `offset` (to the end of memory if unknown).
     fn clobber(&mut self, state: &mut State, offset: Id, len: Option<Word>) {
         if len == Some(Word::ZERO) {
             return;
         }
         state.written = true;
+        let is_behind_all = state.end == Some(offset);
+        if !is_behind_all {
+            state.end = None;
+        }
         self.steps += state.memory.len();
         let arena = &mut self.arena;
+        let may_overlap = &mut state.may_overlap;
         state.memory.retain(|&at, _| {
             let Some(distance) = arena.distance(at, offset) else {
+                *may_overlap |= !is_behind_all;
                 return true;
             };
             let ends_before = distance.is_negative()
