@@ -133,6 +133,16 @@ def test_variables_belong_to_the_code_that_accessed_them():
     assert unknown.values == set() and unknown.readers == {SEL}
 
 
+def test_stored_variables_are_recorded_apart():
+    codes = {A: bytes.fromhex("60056007")}
+    seen = observe_transaction(frame(slots=slots(read=["5", "7"], written=["7"])), codes)[A]
+    assert (seen.values, seen.stored_values, seen.stored_mappings) == (
+        {"0x5", "0x7"},
+        {"0x7"},
+        set(),
+    )
+
+
 def test_only_a_call_with_value_proves_payable():
     assert observe_transaction(frame(value=1))[A].paid == {SEL}
     # Library functions accept inherited value although they cannot be declared payable.
@@ -165,10 +175,15 @@ def test_forwarded_calldata_may_have_arguments_appended():
     assert (seen[A].forwarded, seen[A].selectors) == (set(), {SEL})
 
 
-def test_creations_and_short_calldata_are_not_calls_to_a_function():
+def test_accepted_calldata_that_names_no_function():
+    assert observe_transaction(frame(data="0x"))[A] == Activity(short={"0x"})
+    assert observe_transaction(frame(data="0x1122"))[A] == Activity(short={"0x1122"})
+    assert not observe_transaction(reverted("0x", data="0x"))[A]
+
+
+def test_creations_are_not_calls_to_a_function():
     assert observe_transaction(frame(kind="CREATE")) == {}
     assert observe_transaction({"type": "CREATE", "from": C}) == {}  # failed creation
-    assert not observe_transaction(frame(data="0x1122"))[A]
 
 
 # --- scoring ----------------------------------------------------------------
@@ -213,6 +228,39 @@ def test_a_slot_of_the_wrong_kind_is_missed():
     assert (score["counts"]["values_found"], score["counts"]["values_attainable"]) == (1, 2)
 
 
+def test_slots_of_the_callers_of_a_library_are_not_missed():
+    large = hex(1 << 200)
+    activity = Activity(mappings={"0x5"}, values={"0x7", large})
+    library = b"\x73" + bytes(20) + b"\x30\x14" + CODE
+    score = score_activity(activity, {}, library)
+    assert score["errors"] == {"values": [large]}
+    counts = score["counts"]
+    assert (counts["values_observed"], counts["values_attainable"]) == (2, 1)
+    assert score_activity(activity, {}, CODE)["counts"]["values_attainable"] == 2
+
+
+def test_a_variable_seen_stored_to_is_not_read_only():
+    entries = [(5, False, "read"), (6, False, "read_write"), (5, True, "write")]
+    recovered = [{"slot": hex(s), "is_mapping": m, "access": a} for s, m, a in entries]
+    activity = Activity(
+        values={"0x5", "0x6", "0x7"},
+        mappings={"0x5"},
+        stored_values={"0x5", "0x6", "0x7"},
+        stored_mappings={"0x5"},
+    )
+    score = score_activity(activity, {"symbolic": {"storage_slots": recovered}}, CODE)
+    # 0x7 is missed altogether, which `values` already counts.
+    assert score["errors"] == {"values": ["0x7"], "stored_values_wrong": ["0x5"]}
+    assert (score["counts"]["stored"], score["counts"]["stored_wrong"]) == (3, 1)
+
+
+def test_activity_recorded_before_stores_is_still_readable():
+    old = {
+        k: v for k, v in json.loads(Activity(values={"0x5"}).to_json()).items() if "stored" not in k
+    }
+    assert Activity.from_json(json.dumps(old)) == Activity(values={"0x5"})
+
+
 def test_missed_functions_and_events():
     activity = Activity(selectors={SEL}, writers={SEL}, events={TOPIC}, errors={SEL})
     score = score_activity(activity, {}, CODE)
@@ -247,9 +295,35 @@ def test_forwarding_is_a_proxy_only_for_selectors_missing_from_the_code():
     declared = score_activity(Activity(forwarded={SEL}), {}, CODE)
     assert declared["counts"]["proxies"] == 0 and declared["errors"] == {}
     unknown = Activity(forwarded={SEL, OTHER})
-    assert score_activity(unknown, {}, CODE)["errors"] == {"proxy": [SEL, OTHER]}
+    errors = score_activity(unknown, {}, CODE)["errors"]
+    assert errors == {"proxy": [SEL, OTHER], "fallback": [OTHER]}
     found = score_activity(unknown, analysis(proxy="custom_delegatecall"), CODE)
     assert found["counts"]["proxies_found"] == 1
+
+
+@pytest.mark.parametrize(
+    ("activity", "accepts"),
+    [
+        (Activity(short={"0x"}), True),
+        (Activity(selectors={OTHER}), True),
+        (Activity(forwarded={OTHER}), True),
+        (Activity(selectors={SEL}), False),  # a function, although this analysis misses it
+        (Activity(selectors={"0x00000001"}), False),  # those bytes could be in any code
+        (Activity(events={TOPIC}), False),
+    ],
+)
+def test_accepting_an_unmatched_call_needs_a_fallback(activity, accepts):
+    missed = score_activity(activity, {}, CODE)
+    assert ("fallback" in missed["errors"]) == accepts
+    assert (missed["counts"]["fallbacks"], missed["counts"]["fallbacks_found"]) == (accepts, 0)
+    found = score_activity(activity, {"dispatch": {"has_fallback_or_receive": True}}, CODE)
+    assert "fallback" not in found["errors"] and found["counts"]["fallbacks_found"] == accepts
+
+
+def test_a_selector_that_the_analysis_found_is_no_unmatched_call():
+    """Not every encoding of a selector can be recognized in the code."""
+    score = score_activity(Activity(selectors={OTHER}), analysis(selector=OTHER), CODE)
+    assert score["counts"]["fallbacks"] == 0
 
 
 @pytest.mark.parametrize(
@@ -347,7 +421,7 @@ def test_splits_partition_the_active_code(world):
     [raw] = sqlite3.connect(dev).execute("SELECT activity_json FROM observed_activity LIMIT 1")
     activity = Activity.from_json(raw[0])
     assert len(activity.selectors) == 3 and activity.writers == activity.selectors
-    assert activity.values == {SEL}
+    assert activity.values == activity.stored_values == {SEL}
     assert sample(node, dev, "dev")["stats"]["ingested"] == 0
 
 

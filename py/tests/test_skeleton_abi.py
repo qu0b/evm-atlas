@@ -54,6 +54,24 @@ def test_exact_skeleton_scores_one_everywhere():
     assert report["events"]["indexed_exact"] == 1
 
 
+def test_fallbacks_match_by_kind_and_mutability():
+    receive = {"type": "receive", "stateMutability": "payable"}
+    fallback = {"type": "fallback", "stateMutability": "payable"}
+    legacy = {"type": "fallback", "payable": True}
+    refusing = {"type": "fallback", "stateMutability": "nonpayable"}
+    for truth, skeleton, expected in [
+        ([receive, refusing], [receive, refusing], (2, 2, 2)),
+        ([legacy], [fallback], (1, 1, 1)),
+        ([receive], [fallback], (0, 1, 1)),
+        ([refusing], [fallback], (0, 1, 1)),
+        ([], [fallback], (0, 1, 0)),
+        ([receive], None, (0, 0, 1)),
+    ]:
+        assert pick(score(truth, skeleton)["fallbacks"], "tp", "pred", "gt") == expected
+    unjudged = skeleton_abi.score_interface([], [fallback, function("f")], fallbacks=False)
+    assert (unjudged["pred_fallbacks"], unjudged["pred_functions"]) == (0, 1)
+
+
 def test_placeholder_is_a_wrong_signature_with_the_right_selector():
     report = score([TRANSFER], [unresolved(TRANSFER, mutability="nonpayable")])
     assert pick(report["functions"], "tp", "pred", "gt") == (0, 1, 1)
@@ -87,6 +105,114 @@ def test_missing_types_are_only_credited_where_there_are_types():
     invented = score([getter], [unresolved(getter, inputs=["uint256"], outputs=["uint256"])])
     assert pick(invented["unnamed_parameters"], "tp", "pred", "gt") == (0, 1, 0)
     assert pick(invented["returns"], "tp", "pred", "gt") == (0, 1, 0)
+
+
+def struct(*types, suffix=""):
+    return {"type": f"tuple{suffix}", "components": params(*types)}
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (params("uint256"), params("bytes32")),
+        (params("int256[]"), params("uint[]")),
+        (params("address"), params("uint160")),
+        (params("string"), params("bytes")),
+        (params("uint8[3]"), params("uint8", "uint8", "uint8")),
+        (params("bool[2][2]"), params("bool[4]")),
+        ([struct("uint256", "address")], params("bytes32", "address")),
+        ([struct("bool", "address", suffix="[2]")], params("bool", "address", "bool", "address")),
+        ([struct("bool", "bool", suffix="[]")], params("bool[2][]")),
+        # A dynamic array of fixed length is encoded like a dynamic struct.
+        (params("string[2]"), [struct("string", "bytes")]),
+    ],
+)
+def test_types_with_the_same_encoding(one, other):
+    assert skeleton_abi.encoding(one) == skeleton_abi.encoding(other)
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (params("uint256"), params("uint128")),
+        (params("uint32"), params("bytes4")),
+        (params("uint24"), params("int24")),
+        (params("address"), params("bytes20")),
+        (params("bool"), params("uint8")),
+        (params("uint256"), params("uint256", "uint256")),
+        (params("uint256"), []),
+        (params("bytes"), params("uint8[]")),
+        (params("uint256[2]"), params("uint256[]")),
+        # The members of a dynamic struct are behind an offset.
+        ([struct("uint256", "string")], params("uint256", "string")),
+        (params("uint256[][2]"), params("uint256[]", "uint256[]")),
+        (params("bool[2][]"), params("bool[][2]")),
+        ([struct("uint256", suffix="[]"), *params("bool")], [struct("uint256", "bool")]),
+    ],
+)
+def test_types_with_different_encodings(one, other):
+    assert skeleton_abi.encoding(one) != skeleton_abi.encoding(other)
+
+
+@pytest.mark.parametrize(
+    ("declared", "internal", "encoded"),
+    [
+        ("IOracle", "contract IOracle", "address"),
+        ("IOracle[2][]", "contract IOracle[2][]", "address[2][]"),
+        ("Lib.Mode", "enum Lib.Mode", "uint8"),
+        ("Lib.Set storage", "struct Lib.Set", "uint256"),
+        ("mapping(address => bool) storage", None, "uint256"),
+        # Outside of libraries the ABI has elementary types already, and enums can be larger.
+        ("address", "contract IOracle", "address"),
+        ("uint16", "enum Mode", "uint16"),
+    ],
+)
+def test_library_types_are_encoded_like_elementary_ones(declared, internal, encoded):
+    param = {"type": declared, "internalType": internal}
+    assert skeleton_abi.encoding([param]) == skeleton_abi.encoding(params(encoded))
+
+
+@pytest.mark.parametrize("internal", [None, 1, "enum IOracle2", "contract Other", "struct IOracle"])
+def test_named_types_are_not_guessed(internal):
+    assert skeleton_abi.encoding([{"type": "IOracle", "internalType": internal}]) == "IOracle"
+
+
+def test_encoding_of_unusual_types_stays_small():
+    huge = [struct("address", "bool", suffix="[1000000000]")]
+    assert skeleton_abi.encoding(huge) == "<address,bool>*1000000000"
+    assert skeleton_abi.encoding(params("uint256[1000000000]")) == "uint256*1000000000"
+    for malformed in (None, "uint256", [None, "x"], [{"type": 1}], [{"type": "a\nb[2"}]):
+        assert isinstance(skeleton_abi.encoding(malformed), str)
+    assert skeleton_abi.encoding([{"type": "tuple"}]) == ""
+
+
+def test_same_encoding_is_scored_next_to_the_exact_types():
+    truth = [function("f", ["bytes32"], ["int256"]), function("g", ["bool"], ["bool"])]
+    skeleton = [
+        unresolved(truth[0], inputs=["uint256"], outputs=["uint256"]),
+        unresolved(truth[1], inputs=["uint256"], outputs=["bool"]),
+    ]
+    report = score(truth, skeleton)
+    assert pick(report["returns"], "tp", "pred", "gt") == (1, 2, 2)
+    assert pick(report["returns"]["same_encoding"], "tp", "precision", "recall") == (2, 1.0, 1.0)
+    assert pick(report["unnamed_parameters"], "tp", "pred", "gt") == (0, 2, 2)
+    assert report["unnamed_parameters"]["same_encoding"]["tp"] == 1
+    assert "same_encoding" not in report["functions"]
+
+
+def test_type_differences_list_only_what_is_wrong():
+    truth = [function("f", ["bytes32"], ["int256"]), function("g", ["bool"], ["bool"])]
+    truth.append(function("silent", ["bool"]))
+    skeleton = [
+        unresolved(truth[0], inputs=["uint256"], outputs=["uint256"]),  # same encoding
+        unresolved(truth[1], outputs=["uint8"]),  # claims nothing about the parameters
+        function("silent", ["bool"], ["string"]),
+        function("unknown", [], ["bool"]),  # not in the ABI, so nothing to compare with
+    ]
+    assert skeleton_abi.type_differences(truth, skeleton) == {
+        "returns: bool -> uint8": 1,
+        "returns: nothing -> bytes": 1,
+    }
 
 
 def test_selector_collision_is_a_wrong_name():
@@ -170,6 +296,31 @@ def test_consistency_allows_what_solidity_cannot_express():
     abi = [event("E", "address", indexed=[0])]
     assert consistency(both, abi, layout((0, "t_uint"))) == ((1, 1), (1, 1))
     assert consistency({}, [], layout()) == ((0, 0), (0, 0))
+
+
+@pytest.mark.parametrize(
+    ("right", "wrong", "unknown", "expected"),
+    [
+        (1, 3, 0, 1),
+        (2, 2, 0, 0),  # half is not most
+        (0, 3, 0, 0),  # too few to tell a pattern
+        (0, 4, 0, 1),
+        (4, 0, 9, 0),  # what the ABI lacks is not wrong
+        (0, 3, 9, 0),
+        (4, 5, 9, 1),
+    ],
+)
+def test_contracts_with_mostly_wrong_returns(right, wrong, unknown, expected):
+    # Both kinds of wrong: another encoding, and a result where there is none. `bytes32` is encoded
+    # like `uint256`, so that is right.
+    declared = [("bytes32", "uint256")] * right + [("bool", "string")] * wrong
+    declared[-1] = ("", "string") if wrong else declared[-1]
+    truth = [function(f"f{n}", (), [t] if t else []) for n, (t, _) in enumerate(declared)]
+    skeleton = [function(f"f{n}", (), [t]) for n, (_, t) in enumerate(declared)]
+    skeleton += [function(f"g{n}", (), ["string"]) for n in range(unknown)]
+    counts = skeleton_abi.score_interface(truth, skeleton)
+    report = skeleton_abi.summarize_interface(counts + counts)
+    assert report["returns"]["mostly_wrong_contracts"] == 2 * expected
 
 
 def test_counts_of_several_contracts_add_up():

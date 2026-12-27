@@ -194,6 +194,8 @@ class Fingerprints:
     codehashes: set[str] = field(default_factory=set)
     skeletons: set[str] = field(default_factory=set)
     interfaces: set[str] = field(default_factory=set)
+    damaged: int = 0
+    """Stored contracts whose bytecode cannot be read or does not have their codehash."""
 
     def add(self, code: bytes, contract_name: Any = None, abi: Any = None) -> None:
         self.codehashes.add(keccak_hex(code))
@@ -280,7 +282,13 @@ def catalog_fingerprints(db_path: Path) -> Fingerprints:
 
     for codehash, blob in stored:
         prints.codehashes.add(codehash.lower())
-        prints.skeletons.add(opcode_skeleton(decompress_code(blob)))
+        try:
+            code = decompress_code(blob)
+        except (ValueError, zstandard.ZstdError):
+            prints.damaged += 1
+            continue
+        prints.damaged += keccak_hex(code) != codehash.lower()
+        prints.skeletons.add(opcode_skeleton(code))
     return prints
 
 

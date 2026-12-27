@@ -1,0 +1,55 @@
+# A proxy whose implementation shares its slot with a variable in front of it.
+id = "proxy-target-behind-a-flag"
+license = "MIT"
+compilers = ["solc"]
+
+mechanism = """
+Storage variables are packed from the lowest byte on. In
+
+    bool paused;
+    address implementation;
+
+the address starts at byte 1 of slot 0. The proxy shifts the word before it calls: `and(shr(8, sload(0)), 2**160 - 1)`,
+or `div(sload(0), 0x100)` before Constantinople. A rule that expects the address in the low 160 bits of the word sees
+a proxy, but does not know where its implementation is.
+"""
+
+rule = """
+The slot and the shift together say where the target is. A report that only has room for slots cannot name this one:
+whoever reads the low 20 bytes of it gets 19 bytes of the address and the flag. So the byte offset has to be part of
+the report before the slot can be.
+"""
+
+counterexamples = [
+  "`address implementation; bool paused;` in the other order needs no shift, and the slot alone is right.",
+  "`sload(address())` as in some minimal proxies: the slot depends on the address, so no constant describes it.",
+  "A target that a registry returns: no slot of the proxy has it.",
+]
+
+# Compiled without metadata. The merge of 2026-12-26 calls both a custom proxy and names no slot to probe.
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+mappings = []
+values = [0]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+contract SwitchedProxy {
+    bool paused;
+    address implementation;
+    constructor(address to) { implementation = to; }
+    fallback() external payable {
+        address to = implementation;
+        assembly {
+            calldatacopy(0, 0, calldatasize())
+            let ok := delegatecall(gas(), to, 0, calldatasize(), 0, 0)
+            returndatacopy(0, 0, returndatasize())
+            if iszero(ok) { revert(0, returndatasize()) }
+            return(0, returndatasize())
+        }
+    }
+}
+"""
+runtime_legacy = "0x60806040525f805461010090046001600160a01b031690369080375f5f365f845af43d5f5f3e80602d573d5ffd5b503d5ff3"
+runtime_via_ir = "0x60806040525f8054819060081c6001600160a01b0316368280378136915af43d5f803e15602a573d5ff35b3d5ffd"

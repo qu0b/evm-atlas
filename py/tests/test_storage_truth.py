@@ -131,6 +131,56 @@ def test_undeclared_hashed_slots_are_not_judged():
     score([("uint", 0)], found, pred_values=1, correct_values=1, unlisted=1)
 
 
+def test_exact_layouts_judge_every_slot():
+    known = {**layout(("uint", 0)), "exact": True}
+    result = score_storage(known, analysis(values=[0, 1 << 200], mappings=[1 << 200]), b"")
+    assert result is not None
+    assert result["extra_values"] == result["extra_mappings"] == [hex(1 << 200)]
+    assert result["counts"]["unlisted"] == 0
+
+
+def accesses(*entries):
+    slots = [{"slot": hex(s), "is_mapping": m, "access": a} for s, m, a in entries]
+    return {"symbolic": {"storage_slots": slots}}
+
+
+def test_writes_are_compared_per_slot():
+    known = layout(("bool", 0), ("bool", 0), ("map", 1), ("uint", 2), ("gap", 3), ("uint", 60))
+    for entry, written in zip(
+        known["storage"], (False, True, False, True, True, True), strict=True
+    ):
+        entry["written"] = written
+    found = accesses(
+        (0, False, "write"),  # one of two packed variables is written
+        (1, True, "read_write"),
+        (2, False, "read"),
+        (7, False, "read"),  # an element of the array
+        (1, False, "write"),  # of the wrong kind, so already an error
+    )
+    result = score_storage(known, found, b"")
+    assert result is not None
+    assert (result["missed_writes"], result["extra_writes"]) == (["0x2", "0x7"], ["0x1"])
+    summary = summarize_storage(Counter(result["counts"]))
+    assert summary["writes"] == {"checked": 4, "missed": 2, "extra": 1}
+
+
+def test_real_layouts_do_not_judge_writes_or_namespaces():
+    result = score_storage(layout(("uint", 0)), accesses((0, False, "write")), b"")
+    assert result is not None
+    assert not {"writes", "namespaces"} & summarize_storage(Counter(result["counts"])).keys()
+
+
+def test_namespaces():
+    known = {**layout(("uint", 0x1100)), "namespaces": ["0x1100", "0x2200"]}
+    found = {"symbolic": {"erc7201_slots": ["0x1100", "0x3300", "0x4400"]}}
+    result = score_storage(known, found, b"")
+    assert result is not None
+    assert result["missed_namespaces"] == ["0x2200"]
+    assert result["extra_namespaces"] == ["0x3300", "0x4400"]
+    scores = summarize_storage(Counter(result["counts"]))["namespaces"]
+    assert (scores["precision"], scores["recall"]) == (0.3333, 0.5)
+
+
 def test_declared_slots_beyond_a_huge_array_are_judged():
     found = analysis(values=[10**29 + 1])
     score(
@@ -167,6 +217,43 @@ def test_attainable_struct_members():
     score([("struct", 5)], {}, "6007", attainable_mappings=0, attainable_values=1)
     # An offset alone is just a small number.
     score([("struct", 5)], {}, "60016002", attainable_mappings=0, attainable_values=0)
+
+
+def test_attainable_slots_in_a_data_section():
+    base = 0x98959BB54005B8795FAB611E1E3A03488F96E0B56D178A89B4F1FD37D7502900
+    data = f"600100fe{base:064x}"
+    score([("uint", base)], {}, data, attainable_values=1)
+    assert len(score([("struct", base)], {}, data)["missed_mappings"]) == 1  # base + 1
+    score([("uint", base + 1)], {}, data, attainable_values=0)
+
+
+@pytest.mark.parametrize(
+    ("label", "variable", "attainable"),
+    [
+        ("__gap", "gap", 0),
+        ("______gap", "gap", 0),
+        ("__GAP", "gap", 0),
+        ("__gapUUPS", "gap", 0),
+        # Only the name and the type together say that an array is a reserve.
+        ("gaps", "gap", 1),
+        ("balances", "gap", 1),
+        ("total__gap", "gap", 1),
+        ("__gap", "uint", 1),
+        ("__gap", "uint[]", 1),
+    ],
+)
+def test_reserved_slots_are_not_attainable(label, variable, attainable):
+    declared = layout((variable, 1))
+    declared["storage"][0]["label"] = label
+    code = bytes.fromhex("6001")
+    result = score_storage(declared, analysis(), code)
+    assert result["counts"]["gt_values"] == 1
+    assert result["counts"]["attainable_values"] == attainable
+    assert len(result["missed_values"]) == attainable
+
+    # One that the analysis does report is found like any other variable.
+    counts = score_storage(declared, analysis(values=[1]), code)["counts"]
+    assert counts["found_values"] == counts["attainable_values"] == 1
 
 
 def test_attainable_never_falls_below_what_was_found():
@@ -251,11 +338,24 @@ def test_eval_reports_storage_only_for_contracts_with_a_layout(tmp_path, capsys)
     assert report["by_stratum"]["solidity 0.8"]["storage"] == report["storage"]
     assert [c["storage"] is None for c in report["per_contract"]] == [False, True]
     assert cli.main(["eval", "--db", str(db)]) == 0
-    assert "1 contracts with a known layout" in capsys.readouterr().out
+    assert "1 contracts with a known layout (1 have none)" in capsys.readouterr().out
+    # Without this number, nobody notices a compiler that is missing in the score.
+    assert report["without_layout"] == report["by_stratum"]["solidity 0.8"]["without_layout"] == 1
 
-    empty = tmp_path / "empty.db"
-    make_catalog(empty, [None])
-    assert "storage" not in evaluate_store(empty)
+    for number, (known, without) in enumerate([(None, 1), (layout(), 0), ("unusable", 1)]):
+        empty = tmp_path / f"empty{number}.db"
+        make_catalog(empty, [known])
+        report = evaluate_store(empty)
+        assert "storage" not in report and report["without_layout"] == without
+
+
+@pytest.mark.parametrize(("without", "published"), [(0, True), (1, False), (4, False), (5, True)])
+def test_blind_eval_hides_few_contracts_without_a_layout(tmp_path, without, published):
+    db = tmp_path / "holdout.db"
+    make_catalog(db, [layout(("uint", 0))] * 6 + [None] * without, split="holdout")
+    report = evaluate_store(db)
+    assert report["storage"]["contracts"] == 6
+    assert report.get("without_layout", "few") == (without if published else "few")
 
 
 @pytest.mark.parametrize(("known", "published"), [(4, False), (5, True)])

@@ -5,6 +5,7 @@
 | Golden | `corpus/golden/` (in git, CI gate) | everyone |
 | Dev | off-git catalog | everyone: diagnose failures here |
 | Blind holdout | off-git catalog marked `holdout` | nobody: aggregate scores only |
+| Generated | made on demand by `generate-catalog`, and 28 contracts in `corpus/generated/` (in git, CI gate) | everyone |
 
 An engine change generalizes when dev **and** holdout improve. If golden or dev improves while the
 holdout stays flat or loses precision, treat the change as overfit.
@@ -17,30 +18,111 @@ Run from `py/`:
 uv run evm-atlas-py eval --fresh --db "$CATALOG"            # P/R/F1, mutability, per stratum
 uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28  # and declared ABI
 uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceCall at ETH_RPC_URL
-uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by sample-active
+uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by sample-active, or trace-activity run once
+uv run evm-atlas-py flow-eval --db "$ACTIVE"                # needs evm-eval, and trace-flow run once
+uv run evm-atlas-py call-eval --fresh --no-sigs --db "$ACTIVE"  # needs trace-calls run once
+uv run evm-atlas-py behavior-eval --fresh --db "$ACTIVE"    # needs debug_traceCall with stateOverrides
+uv run evm-atlas-py behavior-eval --fresh --db "$CATALOG"   # the same with calls made from the ABI
+uv run evm-atlas-py dispatch-eval --fresh --db "$CATALOG"   # the same node; also for "$ACTIVE"
+uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atlas  # CPU time and crashes
 ```
 
 - `--fresh` re-analyzes a private copy with this checkout's `evm-atlas` binary. Without it,
   both commands use whatever analyses are stored, which in a shared catalog may come from another
   build.
+- `compile-rate` compiles with default settings, except that a skeleton whose header asks for `--via-ir`
+  gets it. `need_via_ir` counts these.
 - Pass `compile-rate` an explicit solc. A `solc-select` shim can resolve to another version inside
   a virtualenv; a compiler that rejects the emitted pragma is an error, not a 0% rate.
 - Custom errors are scored like events. Errors the ABI does not list are not always wrong: they can
   come from inline assembly or from embedded creation code.
+- Before solc 0.8.4 there is no `error`, so no ABI lists one, but libraries encode and throw them all the
+  same. `precision` counts these as wrong. `unlistable` is their number, and `listable_precision` leaves them
+  out. If an engine change lowers only `precision`, check the new errors in the bytecode or by running it
+  before you call the change overfit.
 - `attainable` counts the declared events or errors that are recovered or whose constant occurs in
   the bytecode. ABIs also list ones the code never uses, so compare `attainable_recall`, not
-  `recall`, with 1.0. It is an upper bound: a constant can occur for another reason.
+  `recall`, with 1.0. It is an upper bound: a constant can occur for another reason. If the end of the
+  contract's own code is known, a constant that is only pushed behind it does not count, because that is the
+  code of a contract that this one deploys.
+- `fallback` scores whether the contract accepts calls that match no function: declared `fallback` or
+  `receive` against the analysis' `has_fallback_or_receive`. Precision can reach 1.0. Recall cannot,
+  because a declared fallback may do nothing but revert, which is common in solc 0.4.
+- `compiler` and `version` compare the compiler that the analysis names with the one that built the contract. Rules
+  that hold for one compiler only run if it is named, so a gain on compiled contracts, which have metadata, may not
+  reach deployed ones, which often have none. The version of Solar is its own, not the one of solc it is compatible
+  with. A "wrong" version can be right: if Sourcify says `match` and not `exact_match`, it compiled the same code
+  with another version than the authors, whose version is in the metadata. All five on dev are like that.
+- Before solc 0.4.0, every function accepted ether, and so did a call that matches no function. The ABIs of
+  that time do not say so and do not list a declared fallback. So `payable` is the expected label for these
+  functions, and their fallbacks are not judged. Tried on the chain for 75 contracts: 580 of 582 functions that
+  work without ether also work with it, and the two others look at the amount themselves.
 - An ABI bounds mutability from above only. `pure` predicted for a declared `view` can be a correct
-  reading of a constant getter or a missed read; `nonpayable` predicted for a declared `view` is
-  always an error from solc 0.5 on.
-- Storage slots are scored against solc's `storageLayout` (available from solc 0.5.13 on), separately
-  for mappings and for all other variables. A slot of the wrong kind is wrong. Layouts omit slots that
-  inline assembly picks: undeclared hashes, such as EIP-1967 slots, are therefore counted as
-  `unlisted_slots` and not judged, while an undeclared small slot counts as wrong although it can be
-  real. Check it in the bytecode before calling it an engine error.
+  reading of a constant getter or a missed read. `nonpayable` predicted for a declared `view` is an
+  error from solc 0.5 on, unless the function calls an external library: that takes a `DELEGATECALL`,
+  and no bytecode shows that the library only reads.
+- Storage slots are scored against solc's `storageLayout` (printed from solc 0.5.13 on, and made by `refine-layouts` for
+  older releases and for Vyper; generated Vyper contracts have one too). **`without_layout` counts the contracts that this score leaves
+  out,** for each compiler. Before it was there, a third of the catalogs was missing without a word. Mappings and all
+  other variables are scored separately. A slot of the wrong kind is wrong. Layouts omit slots that inline assembly picks: undeclared hashes, such as EIP-1967
+  slots, are therefore counted as `unlisted_slots` and not judged, while an undeclared small slot counts
+  as wrong although it can be real. **Judge the precision of storage by `source-eval`**, which looks both
+  kinds up in the sources.
+- Do not aim for a storage `attainable_recall` of 1.0. Small numbers occur in any code, so it still counts
+  low slots that no deployed code accesses: unused variables, those that only the constructor sets,
+  and those that are only handed to external libraries. Take recall from `activity-eval`, or run `refine-layouts`.
+- **`refine-layouts` completes the layouts of a real catalog** from the syntax trees of its sources. It
+  changes the catalog, so use a copy if others compare scores on it:
+
+```bash
+uv run evm-atlas-py refine-layouts --db "$COPY" --solc /path/to/solc-0.4.1[2-9] /path/to/solc-0.4.2* /path/to/solc-0.[5-8].* \
+  --vyper /path/to/vyper-0.2.16 /path/to/vyper-0.3.* /path/to/vyper-0.4.*
+uv run evm-atlas-py eval --fresh --db "$COPY"
+```
+
+  - **It makes the layouts that solc before 0.5.13 does not print,** a quarter of the solc contracts in both catalogs. The
+    syntax tree lists the variables, and a contract that declares the same ones makes a current release print their
+    layout. For 236 contracts of 0.5.13 to 0.5.17, which have a layout to compare with, all 2,449 variables get the same
+    names, slots, offsets, and types. No release before 0.4.12 prints a tree that can be read here, so the sources of
+    those go through a later one of 0.4, which refused 30 of 198 on dev. From 0.4.12 on, 1 of 675 was refused.
+  - Such a layout cannot show what a local variable without a data location does: before 0.5 it is a pointer to
+    slot 0, and writing to it changes other variables. One dev contract has eight "wrong" slots for this reason.
+  - **It makes the layouts of Vyper contracts.** From 0.2.16 on, Vyper prints slots and names of types. What a struct
+    contains is taken from the sources. Older releases print nothing, and their rules are applied to the sources: up to
+    0.2.12 each variable has one slot, and an array, a struct, or a text lies behind its hash; later they lie in a row.
+    The intermediate code of these compilers names the variable next to each slot, and in 127 contracts all 1,793 names and all
+    122 locks are where the rules put them. Sourcify rounds slots from 2**53 on, so those are printed again.
+  - It adds the structs that assembly places at a constant slot, as diamonds and ERC-7201 do. solc prints their layouts
+    for a small contract that declares them. Then each member counts, and an undeclared slot up to 255 behind the start
+    of such a struct is wrong. This is the only score of real contracts that notices a wrong or a missed member.
+  - It marks structs whose slot assembly hashes together with more bytes, such as Solady's sets. A mapping there is
+    neither right nor wrong, because the layout cannot tell a key from a constant. It counts as `unlisted_slots`.
+  - It marks variables and members that no function mentions which the contract can run. They no longer count as
+    attainable, so **read each miss that is left.** Some are still no fault: the optimizer removes an access behind a
+    constant condition, and `roles[ROLE]` may be hashed in advance.
+  - Places that are no constant are counted as `slots_not_constant` and left out. It prints totals only, so it can run on
+    a blind holdout. Each contract needs its own release of solc, or a later one of the same line.
+- A deployed library has no variables. The small slots it reads belong to its callers, so `activity-eval`
+  lists them as observed but not as attainable. Libraries built with via-IR are not recognized.
+- Layouts of generated Solidity contracts list every slot, so there undeclared hashes are wrong too. They
+  add two scores: `namespaces` for `erc7201_slots`, and `writes` for the `access` of each recovered
+  variable. A variable reported as read-only although some function writes it is a missed write.
+- `code` scores what a contract can do: whether its own code has a `CALL`, `STATICCALL`, `DELEGATECALL`,
+  `CREATE` or `CREATE2`, and `SELFDESTRUCT`, against the counters in `symbolic`. Bytecode also holds
+  constants and the creation code of deployed contracts, whose bytes are no instructions of this contract.
+  The source maps of solc and Solar have one entry per instruction, so their length tells where the contract's own
+  code ends. Without a separator behind it, that code must be closed: it ends in a halt or a jump, and all static
+  jumps stay inside.
+  This covers every solc version, but not Vyper. Both precision and recall can reach 1.0. A contract
+  counts once per operation. solc also leaves functions in the code that nothing calls. An operation that only
+  occurs there is `undecided` and does not count: it cannot run, unless the constructor stored a pointer to the
+  function, which the runtime code does not show. Solar takes addresses from tables too, so there everything counts. `misplaced_functions` and `misplaced_events` were reported at an address
+  in the data, and must be 0.
 - `proxy-eval` labels a contract by tracing a call with an unknown selector: it is a proxy if it
   delegates that calldata, or routes `facets()` like a diamond. Factories, routers, and libraries
-  that merely contain a `DELEGATECALL` or a proxy's creation code are not. `targets` counts the
+  that merely contain a `DELEGATECALL` or a proxy's creation code are not. Some proxies only serve their
+  owner, so the addresses in the code and in the storage that it reads call too. If another contract decides
+  who may call, the proxy is missed and lowers `precision`: look at each one on dev. `targets` counts the
   proxies whose current implementation can be found from the analysis: embedded in the code, in a
   slot to probe, or behind a beacon in such a slot.
 - `compile-rate` also scores what the compiled skeletons declare, because a skeleton without a single
@@ -51,9 +133,26 @@ uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by s
   - `returns` covers every function, `unnamed_parameters` only those without a name. A signature
     database cannot supply either, so these two measure type recovery from bytecode. Two empty type
     lists are not counted as a match.
+  - `fallbacks` compares `fallback` and `receive` by kind and mutability. Recall cannot reach 1.0, because
+    a declared fallback may do nothing but revert, and newer solc merges the two if both are empty. A
+    fallback of solc 0.4 or 0.5 that refuses calldata acts like a `receive` and counts as wrong.
   - `functions`, `events`, and `errors` depend on the signature database in `EVM_ATLAS_SIGS_DB`. A
     database that contains the evaluated contracts' own verified signatures makes these scores
     circular. Always state which database was used.
+  - `returns.mostly_wrong_contracts` counts contracts in which most declared results (of at least four) have
+    another encoding. Anything above zero is one fault per contract, such as a walk that takes one function
+    for another, and disappears among the totals of all functions.
+  - `storage_types` compares the types of the declared variables with solc's `storageLayout`, in slots that the
+    analysis found with the right kind. `eval` only scores the slots, so a skeleton that declares
+    `uint256` and `mapping(uint256 => uint256)` everywhere passes there. Its scores go from strict to lenient:
+    `exact`, `same_encoding` (types that no bytecode can tell apart are equal; **judge by this one**),
+    `same_bytes` (only the place and size, and for mappings the size of what they contain), and for
+    mappings `same_keys` (the keys and the nesting, whatever the value). Variables that share a slot count
+    one by one. `mostly_wrong_contracts` counts, for values and for mappings, the contracts in which most
+    types (of at least four) have another encoding. `wrong_storage_types` lists the wrong slots, on dev
+    only. **Vyper is judged after `refine-layouts`.** Solidity can declare what Vyper stores: with a gap behind a
+    `bool` or an `address` whose neighbour would fit into the same slot, and with a struct of one member as the element
+    of an array. A variable that the skeleton calls `__gap_..` is not counted if nothing is there.
   - `consistency` needs no ground truth: declared events must have the topic count of their `LOG`, and
     recovered slots must hold a variable. Anything below 100% is an emitter error.
 - `activity-eval` compares analyses with what the code was seen doing in traced mainnet blocks, so it
@@ -64,14 +163,252 @@ uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by s
     selector, whose first four bytes mean something else.
   - `mappings`, `values`: storage variables that were accessed, and not found with the right kind. The
     slot number comes from the preimages of the hashes that the code computed, so this works for every
-    compiler, while a `storageLayout` needs solc 0.5.13. Only slots that are constants of the code
-    count. An element of a fixed-size array can still be counted as a variable of its own, when its
+    compiler, Vyper too. Only slots that are constants of the code
+    count, and members of a struct at a large constant such as an ERC-7201 base. An element of a fixed-size array can still be counted as a variable of its own, when its
     slot happens to equal some other constant.
   - `writers`: functions that stored, logged, created, or sent value, but are labelled `view` or `pure`.
   - `readers`: functions that accessed storage, but are labelled `pure`.
   - `paid`: functions that accepted value in a CALL but are not labelled `payable`.
+  - `stored`: recovered variables that were stored to, but whose `access` is `read`. Zero in catalogs that
+    were sampled before stores were recorded.
+  - `fallbacks`: contracts that accepted a call without a selector, or with one that is not in their code,
+    although the analysis says that they accept no such call.
   - There is no precision, because functions nobody called are unknown. A selector that the code uses
     for an outgoing call or an expected callback can be counted as missed by mistake.
+  - **`trace-activity` gives other catalogs such facts,** also those from `sample-created`, where nothing else says
+    which events, errors, and variables are missed. It calls each function on the state of a recent block, like
+    `behavior-eval`, and stores what the code does. The engine under test only chooses the types of the arguments if
+    there is no ABI. Another run adds to what is known. Most functions that change something refuse a stranger, so
+    this shows few events: read the counts, not only the rates.
+    An empty text as a key makes `keccak(key . slot)` the start of an array at that slot, so a mapping with `string` keys
+    can be listed under missed `values`.
+- `flow-eval` compares the code that the engine reaches from each function's entry with the jumps that
+  traced calls took. Everything else is recovered from reached code only, so look here first when several
+  scores drop together. `trace-flow` records the jumps, in seconds for 60 blocks.
+  - `claimed_complete_wrongly` counts functions for which the analysis reports no unknown jump although
+    a block that ran is missing. It must be 0: mutability relies on that claim.
+  - `misses` holds the points where a path is lost, not everything behind them. `unknown_target` is a
+    jump whose target was not derived, `out_of_states` a block that a larger budget reaches, and
+    `not_decoded` an address without a block. `excluded_branch` is a branch whose condition is constant
+    on every path that was followed: usually another path was lost earlier, else the condition was
+    evaluated wrongly.
+  - `computed_jump_recall` is about the exploration of the whole contract, which events and errors come
+    from, and `out_of_states` counts the contracts where that was cut short. 1.0 is not reachable: jump
+    tables that only the dispatcher analysis reads count as unresolved here.
+  - It scores the `evm-re` that `evm-eval` was built with: `EVM_EVAL_BIN`, or the one next to the
+    `evm-atlas` in use. Blocks that no traced call ran are unknown, so there is no precision.
+- `call-eval` checks the parameter and return types that skeletons declare against the data of calls that
+  succeeded. This needs no ABI, so it also judges types on code that nobody verified. `trace-calls` records up to
+  16 distinct calls per function, in seconds for 60 blocks. Each list of types gets the worst result of its calls:
+  - `unfit`: the data does not decode: a value is out of range or an offset leads nowhere. With the types of
+    known signatures this happens to 6 of 4531 functions, so nearly every one is a wrong type.
+  - `unread`: it decodes, but some bytes belong to no value. A missing parameter does this, but so do callers
+    that append a tag to their calldata, and contracts with their own format: 2.9% with the types of known
+    signatures. Compare this rate between engines, not with 0.
+  - `fit`: nothing contradicts the types, which does not prove them. Small numbers fit any integer type, and
+    types with the same encoding always fit. `compile-rate` is the score for exact types.
+  - `coverage` is `fit` over the functions that were seen with any data (`seen`). Always pass `--no-sigs`, or
+    the parameters of functions with a known name come from the signature database.
+- `behavior-eval` runs the function bodies that skeletons have. It takes up to 4 calls per function from the
+  traced blocks, and repeats each on the state in front of its block, with the same sender and value: once with
+  the original code and once with the compiled skeleton in its place. This is the only score of what
+  functions do: all others can be perfect for a skeleton with empty functions.
+  - `same`: success, returned data, logs, all changes of the state, and the calls to other contracts that could
+    change something are equal: target, value, and data. Gas is not compared.
+  - Only the function under test comes from the skeleton. If the code asks another contract and that one calls
+    back, all other functions are the original ones, under their own selectors. So a verdict never depends on
+    whether other functions have bodies or known names.
+  - `wrong`: a call differs. On dev, `failures` shows one for each function.
+  - `misfit`: the data cannot be read as the parameters that the skeleton declares, and it refuses the call. Some
+    contracts give a well-known selector to a function that reads packed data. No body can be right there, so
+    this is not `wrong`, but look at `misfits` on dev: an inferred type can be the reason as well (`call-eval`).
+  - `failed` skeletons do not compile, with code generation. On dev, `not_compiled` says which and why.
+  - `idle`: equal, but an empty body would do the same in these calls, so this shows nothing. `not_replayed`:
+    the node could not run the calls.
+  - `calls` counts the `replayed` calls, and the `refused` ones by error code. Read it before any verdict: with
+    too many calls at once a node refuses some, and a score of the rest looks as good as a full one. A
+    function can be `same` although some of its calls were refused. Calls `before Byzantium` are not run, because
+    the code that puts the skeleton in place needs `RETURNDATACOPY`.
+  - That code can change what a call does, for example if the contract gets ether with 2300 gas. So before a
+    difference counts, the original code runs behind it as well. If it does not do there what it does at its own
+    place, the call is refused as `changed by the code in front`.
+  - `empty`: the function was called, and the skeleton has no body for it.
+  - `precision` is `same` over `same` and `wrong`. **It has to be 1.0**, because an empty body is the honest
+    answer if the code was not understood. `coverage` is `same` over all functions that were called.
+  - Names come from the signature database, and a wrong one can make a body wrong. Score with and without
+    `--no-sigs`.
+  - Skeletons are compiled for the EVM of the block. Otherwise all of them fail at `PUSH0` in old blocks.
+  - `same` covers the arguments and the state of real calls only. Random calls, as in differential fuzzing,
+    reach other states, but only calls that seem well-formed: use both.
+  - On a catalog from `sample-catalog` there are no traced calls, so it makes up 3 to 6 calls per function from
+    the verified ABI, on the state of one recent block (`--block` repeats an earlier run). This covers old
+    contracts and Vyper, which real traffic hardly touches. Owners and tokens that the contract names in its
+    own getters are callers and arguments. One call has data behind its arguments, and one sends ether.
+    It runs contracts from `generate-catalog` as well, although nobody deployed them, because the code is put in
+    place for each call. **Every new seed tests function bodies on programs that nobody has seen.**
+    If the original code accepts the ether although the ABI does not say `payable`, as functions of
+    libraries do, the calls are repeated without it: no declaration can match that.
+  - Nobody verified most contracts from `sample-created`, so calls to them are made from the types that the
+    skeleton declares. A wrong type makes unusual calls, but both codes have to do the same with them.
+  - Calls that the original code accepted are repeated with something in the empty slots that it read, the same
+    for both codes. Without this, nearly every mapping getter looks right, whatever it reads, and so does a body
+    that forgot to add a variable that happens to be zero.
+    If the original code refuses that, the call is left out, because no list is as long as the ones say.
+    `stored` in `failures` lists the slots that differ from the chain.
+  - What goes into empty slots are ones, which are valid for each type. A body that reads a number as a `bool` looks
+    right then, as both are 1. So functions that are the `same` run again in up to 2 states, with a 2 for each byte
+    that was 1. No `bool` is ever 2, so a difference only counts if the original code does something else with this
+    2 than with the 1, for a single byte: solc cleans a `bool` before it returns, compares, stores, hashes, or logs
+    it. `doubled` counts these functions, and `wrong` ones are also in the total. In `refused`, `only a flag` counts
+    calls in which the skeleton read a real flag as a number, which does no harm.
+    - Not noticed: two numbers that are only compared with each other, and numbers that the original code refuses to
+      be 2. Left out: Vyper, which returns and logs a `bool` as it
+      is stored, solc before 0.4.4 and Solar, which were hardly tried, code that does not name its compiler, and traced
+      calls.
+    - False alarm: inline assembly that uses a `bool` from storage as it is, as in `mul(amount, isOpen)`.
+  - A condition like `block.timestamp >= slot_4` hardly ever changes its answer with such calls. So each
+    function gets up to 8 more rounds: the operands that the **original** code compares are
+    traced, and the value on one side is written into the argument or slot where the other side came from, also
+    one more and one less. Comparisons that nothing reached before are steered in turn. This does not depend on
+    the body: one that lost its condition looks as if there was nothing to steer.
+  - The same is done for sizes, where a body is easily right for the few that somebody tried: the lengths of texts
+    and lists in the arguments, also if the code compares a multiple or a sum of them, the size of all calldata, the
+    length of a text in storage (as solc stores it), and how much a call returned. The first call gives each text and
+    list a length of its own, so that a comparison shows whose it is. Values that are equal change together and
+    alone, and all equalities that the code asked for become true at once, because
+    `and(eq(a.length, b.length), eq(b.length, c.length))` has no branch in between. Lengths go up to 32 KB, and
+    256 items for a list. Storage is only changed for comparisons behind a read, and answers for those behind a call.
+    A branch on a plain value, such as `require(isOpen)`, counts as a comparison with zero.
+    A zero that is packed with other values is replaced where the code took it from. Code that several checks
+    share, such as `isAdmin(a)` and `isAdmin(b)`, counts as a new place up to 4 times in a call.
+    `conditional` counts the verdicts of these functions. Only made-up calls are steered, not traced ones.
+  - The same is done for places. A text or list is where its offset points to, and solc's decoder takes any place in the
+    calldata, so whoever calls can choose it like a length. If the code compares the offset, the place of the length,
+    or that of the data, the text goes to where the other side of the comparison says, and two of them also to the same
+    place. Functions that are the `same` then get up to 12 more calls: each text and list further behind, in front of the
+    others, where the first one is, and in the head, where other arguments are its length and data. Only data that
+    every decoder can read is sent. `moved` counts these functions, and `wrong` ones are also in the total.
+    The body has to do the same there: it is compiled with a decoder that takes such calls, too.
+    - Not noticed: a condition on the sum of two places, or on bytes between the values, which always hold
+      the same here. Traced calls stay as they were made.
+    - Code that computes with a place or a size before it compares it, as in `offset * 255 == x`, is mostly missed: of 90
+      random conditions on the encoding from another generator, about half are noticed.
+  - The same is done for the bits of a word that its type does not have, such as the upper 96 of an `address`. Decoders of
+    solc before 0.8 ignore them, so code that reads the word can do something else at one value of them. Functions that
+    are the `same` get calls with random bits there, in all words and in one at a time, also in lists. Then these
+    bits, or a part of them, become what the original code compares with them, for up to 8 rounds. A skeleton refuses such calls, so
+    its body runs in a second build, with `pragma abicoder v1;`, whose decoder ignores the bits as well.
+    `unused_bits` counts the functions whose original code took such a call, and `wrong` ones are also in the total.
+    - What the original code refuses is left out, so most contracts of solc from 0.8 on do not count here. Neither
+      do skeletons that the old coder cannot compile: those with a struct or a nested list in any function, and
+      those that need the via-IR pipeline.
+    A caller that the code compares with a constant or an immutable, as in `msg.sender == VESTER`, is steered
+    too: the calls are made by that account. So is the ether that is sent to a `payable` function.
+  - A function that calls other contracts mostly ends there: they refuse a stranger, or the address is a made-up
+    argument without code. So the first call to each address and selector puts a stand-in there, for both
+    codes. In turn it returns ones, returns numbers that all differ, returns a valid text or list with three items,
+    refuses, and has no code. After that, its
+    answers are steered like storage. There are up to 6 more rounds. The caller accepts or refuses ether, and the
+    contract gets some to send. An argument that names address zero or the contract itself names somebody else
+    then. `answers` in `failures` lists all this as address, selector, words, and the
+    number of bytes that are returned.
+  - All calls that are new in a round get the same kind of answer. So a function that needs a flag from one contract
+    and a text from another can stay out of reach, and so does one that expects two texts, or a list of texts.
+  - Nobody notices a slot that is read or written behind a call instead of in front of it, unless somebody looks
+    at the storage and changes it during the call. So functions that are the `same` run again in up to 2 states, and
+    now everybody who is called first logs and changes the slots that the original code uses, and sends one wei.
+    The code in front of both versions does that when it gets a message that no caller sends, so no function that
+    writes to these slots is needed. `rewritten` in `failures` lists them. If the original code refuses that, the
+    slots change one at a time.
+  - `called_back` counts these functions. `wrong` ones are also in the total. They are `unseen` if the call never
+    went on after such a change, for example because `transfer` leaves no gas for it.
+  - `calling` counts the functions that are `same` or `wrong` and were seen calling others in a way that could
+    change something.
+  - `writing` counts functions whose body can emit an event or change a state. They are steered as well, and
+    most of them refuse a stranger. If all calls are refused, both codes give the same reason, and the function
+    is `same` although nothing that it writes was compared. Here that is `unseen`. So read `writing` for
+    bodies that write: `same` means that some call showed an event, a changed slot, or a call to another contract. Dev reports list the
+    others in `unseen_writes`. Functions that write and those that only read take turns in what is run.
+  - `malformed` says what happens to arguments that no ABI encoder writes. Only functions that are the `same`
+    for good calls are asked, with made-up calls. In `dirty` data one bit outside of an `address`, `bool`, or
+    other narrow value is set, `short` data ends inside the arguments. A skeleton `refuses` what the original
+    code accepts, `accepts` what it refuses, or `differs` in another way. This does not count as `wrong`,
+    because no caller that knows the types sends such data, but it changes who can call: solc before 0.8
+    ignores unused bits. Whether the original code does something else with them is a matter of `unused_bits`. Words
+    behind an offset are not changed. `malformed_failures` lists the calls on dev.
+  - It takes `--contracts` of them, equally many of each compiler, so totals are not those of the catalog:
+    read `by_stratum`. At most 3 bodies per contract are run, those with conditions
+    first, then those with arguments. The others are `not_chosen`, and `coverage` is then null. `have_body` is
+    the share of functions with a body, run or not.
+  - These calls are made by a small contract in the place of the caller, one after the other. So `msg.sender`
+    is not `tx.origin`, and a call sees what the ones before it changed. A caller that is itself a contract
+    in the original state does not answer if it is called back.
+- `dispatch-eval` calls the functions that the ABI does not list, and the ABI's functions that were missed, on
+  the state of one recent block. ABIs omit functions: those of a library that change state or take storage
+  pointers, and those that a proxy compares with by hand. So `eval` counts them as wrong although they exist.
+  The code itself decides: it knows a selector if the call takes a jump that no call with an unknown one takes.
+  - `confirmed`: not in the ABI, but the code knows it. `not_in_code`: in the ABI, but the code does not tell it
+    from unknown ones, for example because it does the same as the fallback and solc dropped the comparison.
+  - `unconfirmed` functions lower `precision`, which is a lower bound. Look at each one on dev: some code only
+    compares a selector in the middle of its own transaction, or for certain arguments. Calls are made by a
+    stranger, by each address that the code or its storage names, in transactions that those started, and
+    with the empty slots filled.
+  - A contract without an ABI has all its functions called, up to `--contracts` of them, spread over compilers.
+  - `overlooked` functions are in no ABI and not reported, but the code has the selector as a constant and knows
+    it. They lower `recall`. For a contract without an ABI this is the only sign that a function is missing. Only
+    a stranger calls them, with empty storage, so one that needs the owner's address or a set flag is not noticed, nor a
+    selector in a table, as Vyper has them. `constants_not_judged` counts contracts that the node did not try,
+    mostly because of its rate limit. On dev, `not_judged_contracts` names them. Run nothing else on the node.
+  - What a call does after it passes its selector on does not count, as that can depend on the implementation of
+    a proxy. A selector that only the storage knows, as in a diamond, is not overlooked.
+  - Vyper chooses a list by the remainder of the selector, and jumping to a list that no unknown selector reached
+    looks like a comparison. So 256 unknown selectors in a row are called too, which reach each of up to 256 lists.
+- `source-eval` looks for the events and errors that an ABI does not list in the contract's sources, which it
+  gets from Sourcify. ABIs omit some: solc lists events of libraries only since 0.8.20, and never an error that
+  is encoded by hand. So `eval` counts them as wrong although the authors wrote them down. **Judge the precision
+  of errors by this score.** It covers Solidity only.
+  - `slots` does the same for storage slots that solc's layout does not list, because assembly picks them:
+    those of proxies, of diamond storage, and of ERC-7201 namespaces. Right are a `constant` that is a hash or is
+    used as a slot, a `text` that hashes to it (EIP-1967 and ERC-7201 included), and an `element` of a mapping
+    whose key is in the sources, such as `config["owner"]`, which solc hashes in advance. A member of a struct is
+    up to 255 slots behind. Without a layout, only slots that must be hashes are judged. An element behind two such
+    keys, `allowance[address(0)][address(0)]`, is not recognized and counts as `absent`.
+  - Measured on generated contracts, whose layouts list all: every one of 559 right slots was found, and 452 of
+    502 wrong ones were `absent`. The other 50 were near a real hash, so **a wrong member of a struct passes** here. `eval` notices it after
+    `refine-layouts`.
+  - Right: `declared`, `text` (the signature is spelled out, as in `keccak256("E(uint256)")`), and `constant`.
+  - Wrong: `embedded` lies behind the contract's own code, so it belongs to a contract that this one deploys.
+    `function` is the selector of a function: a call taken for a revert. `absent` is nowhere.
+  - `control` looks for the items that the ABI does list. As far as `declared` is below `listed` there, the
+    parser misses declarations, and `absent` proves nothing. The ones that are `embedded` there show
+    how often that rule hits an item that the ABI does list.
+  - `unjudged` items are in contracts whose sources Sourcify did not give (`no_sources`) or that could not be
+    asked for (`not_fetched`). Repeat the run if there are any of the latter.
+- `mutability-eval` compares `view` and `pure` to the strictest labels that solc accepts. An ABI says what
+  authors declared, and they often declare less than they could: the getter of a constant is always `view`.
+  So `eval` counts a label as wrong that is right. **Judge mutability by this score.** It gets the compiler
+  input from Sourcify, starts with `pure` everywhere, and loosens what solc's own check refuses. It needs
+  the releases that the contracts were built with (`--solc ~/.solc-select/artifacts/*/solc-*`), from 0.4.17 on.
+  - `reported` is the analysis, `declared` is the ABI, both compared to the same truth.
+  - `too_loose`: solc accepts a stricter label. Not always in the reach of an analysis: a call to a linked
+    library is a `DELEGATECALL`, which may write, and before 0.5 a call to a `view` function is a `CALL`.
+  - `unproven`: stricter than what solc accepts, which is the dangerous kind if it is wrong. Look at each
+    `check` on dev. Code that never runs, a value that is not used, or a hook that another contract of the
+    sources overrides explain it without a fault. An `immutable` of 32 bytes looks like a constant.
+  - `not_judged` says why contracts are left out. Functions with `payable` are not compared.
+- `cost-eval` analyzes each contract in a process of its own and reports CPU milliseconds, crashes, and
+  timeouts. Compare engines only within one run, with `--baseline`: times from different runs also
+  differ by what else the machine was doing, and small differences stay noise even then. Look at
+  `p99`, `max`, and `slowest`, not only at `cpu_ratio`: a search that runs into its limit costs the same
+  on 500 bytes of code as on 24,000, and hardly shows in a total. `max_peak_mb` is never less than what
+  Python itself uses. `EVM_ATLAS_BIN` selects the engine; there is no `--fresh`, because stored analyses
+  are not used.
+  - Time limits are in wall time, so on a busy machine a slow contract can count as a timeout. Look at
+    `over_1s`, which counts by CPU time, and measure again before you call it an endless loop.
+  - `--command emit` measures the analysis and the skeleton together, without names. Run it, too, when the
+    emitter changes: an endless loop there does not show in `analyze`.
+- Scores that need skeletons give up on `emit` after 30 seconds. `compile-rate` counts it as `EmitTimeout`,
+  `behavior-eval` and `call-eval` as `failed`. Look at such a contract with `cost-eval --command emit`.
 - Strata are compiler family, minor version, and pipeline (`solidity 0.8` vs `solidity 0.8 via-ir`).
 
 On a holdout these commands omit per-contract output and pool strata smaller than five contracts,
@@ -83,8 +420,12 @@ control: `evm-atlas disasm` or `sqlite3` can still open the file, so don't.
 ```bash
 uv run --with duckdb evm-atlas-py sample-catalog --split holdout --db "$HOLDOUT" --exclude-db "$DEV"
 uv run --with duckdb evm-atlas-py sample-catalog --split dev --db "$DEV" --exclude-db "$HOLDOUT"
-uv run evm-atlas-py check-split --db "$HOLDOUT" --against "$DEV"     # exits 1 on any overlap
+uv run evm-atlas-py check-split --db "$HOLDOUT" --against "$DEV"     # exits 1 on any overlap or damaged code
 ```
+
+Draw the splits one after the other. Two runs at the same time cannot exclude what the other one takes: this
+once put 2 of 244 contracts into both. Remove such contracts from the holdout, not from dev, where they may
+have been looked at.
 
 Contracts come from [Sourcify's Parquet export](https://docs.sourcify.dev/docs/repository/download-dataset/),
 read in place with DuckDB, and their bytecode from the archive RPC. Do not loop over the Sourcify
@@ -101,14 +442,145 @@ uv run evm-atlas-py sample-active --split holdout --db "$ACTIVE_HOLDOUT" --exclu
 
 `sample-active` instead takes all code that ran in random blocks (`--blocks`) and records what it
 did. It needs `debug_traceBlockByNumber` and no other source. The hash of its opcode skeleton assigns
-each code to one split, so the splits are equally distributed and new draws never overlap.
+each code to one split, so the splits are equally distributed and new draws never overlap. Run
+`trace-flow --db "$ACTIVE"` and `trace-calls --db "$ACTIVE"` after each draw: they trace the same blocks
+again for `flow-eval` and `call-eval`. `behavior-eval` traces them itself.
 
-Each run of `sample-catalog` draws random 1M-row ranges of the export (`--ranges`), then takes
-candidates in random order until each stratum's quota is full. Rerunning tops up. Raising a `--quota`
+```bash
+uv run evm-atlas-py sample-created --split dev --db "$CREATED_DEV" --exclude-db "$DEV" "$HOLDOUT"
+uv run evm-atlas-py sample-created --split holdout --db "$CREATED_HOLDOUT" --exclude-db "$DEV" "$HOLDOUT"
+```
+
+`sample-created` takes the code that random blocks created, verified or not, and needs `trace_block`. Most
+creations are clones, so 1,500 blocks give 90 to 160 new contracts for a split. Clones with other data behind
+their code, such as the arguments of a minimal proxy, count as one. As these have no ABI, score them with
+`dispatch-eval`, `proxy-eval`, `behavior-eval`, and `cost-eval`, and with `activity-eval` after `trace-activity`. The
+others find nothing to compare with.
+Do not add them to a catalog from `sample-active`: scores that repeat its traced calls leave out what has none.
+
+Each run of `sample-catalog` takes candidates from the whole export in random order until each stratum's
+quota is full. That takes about 45 seconds and 3 GB of memory. `--ranges N` reads only N random 1M-row
+ranges, which mostly miss the compilers that few contracts use. `without_quota` in the output lists strata that
+no quota asks for, with at most 5,000 candidates each. **Look at it:** no score can show a compiler that is
+never drawn. Contracts in plain Yul have no ABI in the export and cannot be scored. Rerunning tops up. Raising a `--quota`
 adds fresh contracts, which is how the holdout is rotated. Before adding a new draw to the holdout,
 sample it into its own catalog and score it once: a gap between the two draws shows what the old one
 no longer measures. If a stratum is weaker there than on dev, enlarge that stratum of dev and
 diagnose on dev.
+
+### Generated contracts
+
+```bash
+uv run evm-atlas-py generate-catalog --db "$GENERATED" --seed 1 --solc /path/to/solc-0.5.17 /path/to/solc-0.8.28
+uv run evm-atlas-py generate-catalog --db "$GENERATED_VYPER" --seed 1 --vyper /path/to/vyper-0.2.8 /path/to/vyper-0.4.3
+uv run evm-atlas-py eval --fresh --db "$GENERATED"
+uv run evm-atlas-py behavior-eval --fresh --no-sigs --db "$GENERATED"   # needs the node, and an engine that writes bodies
+uv run evm-atlas-py abi-names --db "$GENERATED" > names.txt             # one signature per line, for a signature database
+```
+
+The names of generated functions are in no signature database. An engine that takes the types of parameters from
+there writes hardly any body without them, so import `abi-names` first and leave out `--no-sigs`. It works on every
+dev catalog with ABIs, and refuses blind ones.
+
+`--solc` also takes [Solar](https://github.com/paradigmxyz/solar), another compiler for Solidity with its own code
+generator. Its contracts get the stratum `solar 0.8`.
+
+`generate-catalog` writes random Solidity and Vyper and compiles it with random settings: optimizer off
+or at extreme `runs`, via-ir, and old EVM versions, for any solc from 0.4.22 on, and every optimizer
+mode and Venom for any Vyper from 0.2.4 on. Real contracts rarely use most of these. The ground truth is exact: every declared event, error, and variable is used, and
+every mutability is as strict as possible. A miss, an extra event, or a wrong mutability is therefore
+an engine error, not a limit of the ABI, and 1.0 is reachable. It needs no network and takes
+about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowly: allow 2 CPU seconds per contract.
+
+- The Solidity programs also cover what makes control flow and storage hard to follow: recursion, calls
+  through function pointers, `try`/`catch`, loops with `break` and `continue`, reentrancy locks in
+  persistent and transient storage, and libraries that receive storage by reference.
+- From solc 0.7 on, 40% of them use inline assembly the way gas-saving libraries do: they build errors,
+  events, and mapping slots in scratch memory, and leave the selector of an outgoing call there when they
+  pass on its revert data. That selector is not an error of the contract.
+- Their storage also lies in structs at ERC-7201 and `keccak256("...")` slots, and behind `layout at` from
+  solc 0.8.29 on. solc prints no layout for such structs, so a second contract in the same source declares
+  them as ordinary variables, and their slots are moved to the base.
+- About half of the Solidity contracts deploy others, with or without `CREATE2`, and thus contain their
+  creation code. These are generated the same way and can deploy further ones. Nothing in that code
+  belongs to the deploying contract, so every event, error, slot, or operation reported from it lowers
+  precision.
+- Contracts accept unmatched calls through every kind of `fallback`, `receive`, and `__default__`.
+- The layouts of Vyper are stored in solc's format, see `refine-layouts`, with the lock slots that 0.2.16 and 0.3.0 leave
+  out. Up to 0.2.15 it prints none, and they come from the source.
+- `--rare-settings` also draws revert strings (`debug` or `strip`), single optimizer steps, pipelines for the
+  Yul optimizer (`optimizerSteps`, from solc 0.6.7 on: `u`, none, or steps in any order), metadata without a
+  hash or with one of Swarm (from solc 0.6.0 on) or no metadata at all (from 0.8.18 on), and from solc 0.8.35
+  on the experimental SSA code generator. Few contracts use these, but they lay out code and data in ways that
+  ordinary settings do not. Some contracts also keep two error selectors in one constant and
+  choose one by where they store it, as Solady does. With via-IR, half of them have functions with more variables
+  than fit on the stack. solc then keeps some in memory in front of the heap, sometimes a 0 that it later uses
+  as an address. Such contracts take solc several seconds each. Half of the string keys are `abi.encode(..)` of
+  one to three words. Some contracts read slots at `keccak256(abi.encode(text))` of a string in storage, which
+  no variable has, and some have no mapping, which would tell an engine how to read other hashes. Without the
+  option, a seed gives the same contracts as before.
+- `--sizes` writes another kind of contract, for `behavior-eval`: small functions that do something else at a certain
+  size, or if a text or list stands at a certain place in the calldata, such as `odd_exact0(bytes a)` and
+  `odd_shared1(bytes a, bytes b)`, each next to the same one without the condition, `plain_exact0`. If only the
+  plain one has a body, the engine knew what it could not tell. If both have the same body, that is wrong, and
+  `behavior-eval` has to say so. The name says which kind of condition it is. Needs solc 0.7 or newer.
+- `--flags` writes contracts for the types of storage: each small number (`uint8`, `uint16`, or an enum) stands next to
+  a flag that is used in the same way, such as `number0_divisor` and `flag0_divisor`. Many functions share code,
+  as in real contracts. `compile-rate` compares the declared types, offline, and `behavior-eval` the bodies.
+  Needs solc 0.5 or newer, and 0.5.13 for the types.
+- After fixing what one seed shows, measure with a new seed.
+- The scores do not say how often a construct occurs on mainnet. Check that on dev before ranking
+  causes, and use the holdout, not generated code, to judge whether a change generalizes.
+
+### Real contracts with other settings
+
+```bash
+uv run evm-atlas-py recompile-catalog --origin "$DEV" --db "$RECOMPILED" --seed 1 --solc /path/to/solc-0.8.* /path/to/solar
+uv run evm-atlas-py eval --fresh --db "$RECOMPILED"
+uv run evm-atlas-py source-eval --fresh --db "$RECOMPILED"
+```
+
+`recompile-catalog` compiles the sources of a dev catalog again, with settings drawn as for generated contracts
+(`--rare-settings` too) and often with a newer release of the same line. Real programs are larger than generated ones,
+and most of them use a few common settings. With Solar alone, 404 of 409 contracts compile, while mainnet has a handful.
+
+- The truth is as good as for other real contracts, not as for generated ones: sources declare variables that
+  nothing uses. **Compare each contract with its original** (`sourcesOf` in `sources_json` is the address). What only one
+  of the two builds shows is due to the settings.
+- Read each difference before calling it a fault. Constants that the optimizer moves into a function can make an error
+  unreachable, `roles[ROLE]` may be hashed in advance, and immutables have made-up values.
+- `--no-metadata` leaves out what names the compiler and changes nothing else. **Score both.** 30 of 32 real contracts of
+  Solar have no metadata, and an analysis that asks it for the compiler finds almost no types there.
+- Sources come from Sourcify, about 240 contracts a minute. A blind holdout is refused.
+
+### Known errors
+
+`corpus/generated/` holds 28 of these contracts, with their sources, for CI: `cargo test` compares what the
+engine reports about them with `known-errors.json`, which lists every error that it still makes. Any other
+error fails, whatever else improves. See the list, or shorten it after an improvement, from the root:
+
+```bash
+cargo run --release -p evm-eval -- known-errors
+cargo run --release -p evm-eval -- known-errors --record
+```
+
+- A fixed error passes without `--record`, so branches that fix different errors do not conflict.
+- An item that was `missed` may get any other error without failing: finding it is an improvement.
+- `--record` never adds an error to a contract that it knows. If a change is right and still causes one, add
+  the line by hand and explain it in the pull request. This happens when the old answer was right by accident.
+- Do not aim changes at these contracts. They catch what breaks; whether a change generalizes shows on the
+  holdout and on a new seed.
+- To replace them all, with one contract per compiler given, run `generate-suite` from `py/`, then `--record`.
+  Do so for new constructs, never because of what an engine gets wrong. The first 20 are the first draw of seed
+  20261225, with the compilers that the file names show:
+
+```bash
+uv run evm-atlas-py generate-suite --seed 20261225 --solc /path/to/solc-0.4.26 .. --vyper /path/to/vyper-0.2.8 ..
+```
+
+- For a new compiler, `--add` keeps the contracts that are there. The eight of Solar are the first draw of seed
+  20261226, with 0.3.1 and 0.3.0 in turns. Look at the bytecode, not at an engine's report, to decide how many are
+  needed: these have both ways to write a zero, both kinds of jump tables, and contracts that deploy others.
 
 Totals weight strata by quota, not by mainnet frequency; compare strata, or the same catalog across
 engine versions.
@@ -121,8 +593,9 @@ sampled contract on any of:
 2. opcode skeleton (opcodes without PUSH immediates or the metadata trailer);
 3. contract name plus ABI, which catches the same source rebuilt with other compiler settings.
 
-The third test needs an ABI, so `sample-active` applies only the first two.
+The third test needs an ABI, so `sample-active` and `sample-created` apply only the first two.
 
 Known limits: the population of `sample-catalog` is Sourcify-verified contracts, and that of
-`sample-active` is code in use, neither of which is all deployments; a fork that
+`sample-active` is code in use, neither of which is all deployments. `sample-created` covers those, but the
+contracts of one block often belong together, so its numbers vary more than their count suggests; a fork that
 renames the contract and changes its opcodes is not recognized as a clone.

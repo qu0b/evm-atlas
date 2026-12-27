@@ -30,6 +30,7 @@ from typing import Any
 import httpx
 
 from .eval_loop import evaluate_store
+from .limits import ASYNC_LIMITS, LIMITS, AnswerError
 from .sourcify import find_rust_cli
 from .split import require_not_blind
 
@@ -160,6 +161,8 @@ async def _post_with_retry(
                 status_code=None,
                 retriable=True,
             ) from None
+        except AnswerError as exc:
+            raise LlmProviderError(provider=provider, message=str(exc)) from None
         if resp.status_code in _TRANSIENT_LLM_STATUS_CODES:
             if attempt < retries:
                 delay = _retry_after_seconds(resp)
@@ -189,7 +192,7 @@ async def _post_with_retry(
 def _parse_json_response(provider: str, resp: httpx.Response, api_key: str | None) -> Any:
     try:
         return resp.json()
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise LlmProviderError(
             provider=provider,
             message="invalid JSON response",
@@ -267,7 +270,7 @@ def check_llm_status(
         )
         try:
             headers = {"Authorization": f"Bearer {cfg['api_key']}"} if cfg["api_key"] else {}
-            with httpx.Client(timeout=3.0) as client:
+            with httpx.Client(timeout=3.0, **LIMITS) as client:
                 r = client.get(models_url, headers=headers)
                 info["llm_http_status"] = r.status_code
                 if r.status_code == 200:
@@ -655,7 +658,7 @@ async def batch_lift_contracts(
         return []
 
     sem = asyncio.Semaphore(max(1, min(concurrency, 32)))
-    async with httpx.AsyncClient(timeout=300.0) as client:
+    async with httpx.AsyncClient(timeout=300.0, **ASYNC_LIMITS) as client:
 
         async def run_one(ch: str) -> dict[str, Any]:
             prompt = await asyncio.to_thread(_build_contract_prompt, cli_bin, db_path, ch)
@@ -739,7 +742,7 @@ async def diagnose_eval_failures(
     if not failures:
         return []
 
-    async with httpx.AsyncClient(timeout=300.0) as client:
+    async with httpx.AsyncClient(timeout=300.0, **ASYNC_LIMITS) as client:
 
         async def run_case(case: dict[str, Any]) -> dict[str, Any]:
             ch = case["codehash"]

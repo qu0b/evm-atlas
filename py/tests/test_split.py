@@ -7,6 +7,7 @@ import random
 import sqlite3
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import httpx
@@ -25,6 +26,7 @@ from evm_atlas.split import (
     golden_fingerprints,
     interface_fingerprint,
     is_blind,
+    keccak_hex,
     mark_split,
     opcode_skeleton,
     parse_code,
@@ -300,6 +302,7 @@ print(json.dumps({"errors": errors, "contracts": contracts}))
 """
 FAKE_EMIT = """
 import sys
+from collections import Counter
 n = int(sys.argv[sys.argv.index("--codehash") + 1], 16)
 if n == 3:
     raise SystemExit(1)
@@ -332,6 +335,38 @@ def test_compile_rate_dev_and_blind(tmp_path):
     blind = compile_rate.measure_compile_rate(holdout, engine, solc)
     assert blind["blind"] is True and blind["rate"] == 0.6667
     assert "failures" not in blind and "secretFn" not in json.dumps(blind)
+
+
+def test_only_a_skeleton_that_asks_for_via_ir_gets_it(tmp_path):
+    solc = write_exe(
+        tmp_path / "solc",
+        """import json, sys
+via_ir = json.load(sys.stdin)["settings"].get("viaIR", False)
+errors = [] if via_ir else [{"severity": "error", "message": "Stack too deep."}]
+contracts = {"emitted.sol": {"C": {"abi": []}}} if via_ir else {}
+print(json.dumps({"errors": errors, "contracts": contracts}))""",
+    )
+    asks = "// Compile with `solc --via-ir`: a signature is too wide.\n"
+    contract = "\ncontract C {{ {} }}\n"
+    for source, error in (
+        (asks + contract.format(""), None),
+        (contract.format(""), "StackTooDeep"),
+        # Only the header counts, not what the contract contains.
+        (contract.format("\n" + asks), "StackTooDeep"),
+    ):
+        assert compile_rate.compile_skeleton(str(solc), source).error == error
+
+
+def test_a_skeleton_without_an_end_is_a_result(tmp_path, monkeypatch):
+    monkeypatch.setattr(compile_rate, "_EMIT_TIMEOUT_SECONDS", 1.0)
+    hangs = "import sys, time\nif int(sys.argv[3], 16) == 2: time.sleep(60)\n" + FAKE_EMIT
+    engine = write_exe(tmp_path / "engine", hangs)
+    solc = str(write_exe(tmp_path / "solc", FAKE_SOLC % "3546"))
+    for n in range(1, 4):
+        add_contract(tmp_path / "dev.db", n)
+    report = compile_rate.measure_compile_rate(tmp_path / "dev.db", engine, solc)
+    assert (report["compiled"], report["contracts"]) == (1, 3)
+    assert report["errors"] == {"EmitTimeout": 1, "EmitFailed": 1}
 
 
 def test_compile_rate_rejects_solc_that_cannot_satisfy_pragma(tmp_path):
@@ -385,7 +420,11 @@ class FakeChain:
         chosen = {c.compilation_id: self.contracts[c.compilation_id] for c in candidates}
         return {
             a: sampling.Details(
-                c["name"], c["abi"], {"viaIR": c.get("via_ir", False)}, c.get("layout")
+                c["name"],
+                c["abi"],
+                {"viaIR": c.get("via_ir", False)},
+                c.get("layout"),
+                c.get("source_map"),
             )
             for a, c in chosen.items()
             if c["abi"] is not None
@@ -449,7 +488,9 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
             "0x" + "01" * 20: known,
             "0x" + "02" * 20: contract("6007600901", name="ImmutableClone"),
             "0x" + "03" * 20: contract("600160020101", name="Known"),  # same source, rebuilt
-            "0x" + "04" * 20: contract("600160020303", name="Fresh", layout={"storage": []}),
+            "0x" + "04" * 20: contract(
+                "600160020303", name="Fresh", layout={"storage": []}, source_map="1:2;;;"
+            ),
             "0x" + "05" * 20: contract("600160020404", name="FreshIr", via_ir=True),
             "0x" + "06" * 20: contract("600160020505", "0.6.12", name="Unwanted"),
             "0x" + "07" * 20: {"code": "0x", "version": "0.8.20", "name": "Gone", "abi": []},
@@ -463,6 +504,7 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
 
     assert result["strata"] == {"solidity 0.8": 1, "solidity 0.8 via-ir": 1}
     assert result["complete"] is False
+    assert result["without_quota"] == {"solidity 0.6": 1}
     assert result["stats"] == {
         "candidates": 7,
         "duplicate_codehash": 1,
@@ -485,6 +527,10 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
     assert all(s["files"] == {} for s in sources)
     assert {s["compilerSettings"]["viaIR"]: s["storageLayout"] for s in sources} == {
         False: {"storage": []},
+        True: None,
+    }
+    assert {s["compilerSettings"]["viaIR"]: s["ownInstructions"] for s in sources} == {
+        False: 4,
         True: None,
     }
 
@@ -576,6 +622,7 @@ def test_export_queries_against_local_parquet(tmp_path):
         "0_10",
         """SELECT id, 'solc' AS compiler, '0.8.20+commit.x' AS version, name,
                   settings AS compiler_settings, artifacts AS compilation_artifacts,
+                  '{"sourceMap": "1:2:0:-:0;;"}' AS runtime_code_artifacts,
                   TIMESTAMP_NS '2026-01-01 00:00:00.123456789' AS created_at
            FROM (VALUES
             ('c1', 'One', '{"viaIR": true}',
@@ -593,7 +640,9 @@ def test_export_queries_against_local_parquet(tmp_path):
     details = export.details([candidate])
     layout = {"storage": [], "types": None}
     assert details == {
-        "c1": sampling.Details("One", [{"type": "fallback"}], {"viaIR": True}, layout)
+        "c1": sampling.Details(
+            "One", [{"type": "fallback"}], {"viaIR": True}, layout, "1:2:0:-:0;;"
+        )
     }
     no_layout = sampling.Candidate(
         "c2", "", 1, True, "solc", "", False, candidate.created_at, candidate.file
@@ -602,12 +651,90 @@ def test_export_queries_against_local_parquet(tmp_path):
     assert export.details([]) == {}
 
 
+def test_rare_compilers_survive_the_limit_on_candidates(tmp_path, monkeypatch):
+    """Runs with `uv run --with duckdb pytest`, like the test above."""
+    duckdb = pytest.importorskip("duckdb")
+    db = duckdb.connect()
+
+    def write(table: str, name: str, query: str) -> None:
+        (tmp_path / table).mkdir(exist_ok=True)
+        db.execute(f"COPY ({query}) TO '{tmp_path / table / f'{table}_{name}.parquet'}'")
+
+    # Two row ranges: 100 contracts of a common compiler, and one each of two rare ones in the second range.
+    for name, first, last in (("0_100", 0, 100), ("100_200", 100, 102)):
+        write(
+            "contract_deployments",
+            name,
+            f"SELECT 'd' || i AS id, 1 AS chain_id, from_hex(printf('%040x', i)) AS address, "
+            f"i AS block_number FROM range({first}, {last}) t(i)",
+        )
+        write(
+            "verified_contracts",
+            name,
+            "SELECT 'd' || i AS deployment_id, 'c' || i AS compilation_id, true AS runtime_match, "
+            f"true AS runtime_metadata_match FROM range({first}, {last}) t(i)",
+        )
+    write(
+        "compiled_contracts",
+        "0_200",
+        """SELECT 'c' || i AS id, if(i = 101, 'solar', 'solc') AS compiler,
+                  if(i = 100, '0.1.6+commit.x', '0.8.' || (i % 30) || '+commit.x') AS version,
+                  '{"viaIR": false}' AS compiler_settings, now()::TIMESTAMP_NS AS created_at
+           FROM range(102) t(i)""",
+    )
+    monkeypatch.setattr(sampling, "MOST_CANDIDATES", 10)
+
+    def drawn(seed: int, **options) -> list[sampling.Candidate]:
+        return sampling.SourcifyExport(str(tmp_path), **options).candidates(random.Random(seed))
+
+    found = drawn(1)
+    assert Counter(c.stratum for c in found) == {
+        "solidity 0.8": 10,
+        "solidity 0.1": 1,
+        "solar 0.8": 1,
+    }
+    # The choice among the common ones is random, and repeats for a seed.
+    assert drawn(1) == found
+    assert {c.address for c in drawn(2)} != {c.address for c in found}
+    assert len({c.stratum for c in drawn(1, ranges=1)}) < 3
+
+
 def test_check_split_cli_exit_code(tmp_path, capsys):
     db = tmp_path / "dev.db"
     add_contract(db, 1)
     argv = ["check-split", "--db", str(db), "--against", str(db)]
     assert cli.main(argv) == 1
     assert json.loads(capsys.readouterr().out)["overlaps"]["catalog 1"]["codehash"] == 1
+
+
+def test_check_split_counts_code_that_does_not_have_its_codehash(tmp_path, capsys):
+    db, other = tmp_path / "dev.db", tmp_path / "holdout.db"
+    add_contract(other, 99)
+    codes = [bytes([0x60, n]) + b"\x01" * n for n in range(1, 5)]
+    for n in range(1, 5):
+        add_contract(db, n)
+    conn = sqlite3.connect(db)
+    for n, code in enumerate(codes, 1):
+        conn.execute(
+            "UPDATE bytecodes SET codehash = ? WHERE codehash = ?",
+            (keccak_hex(code), f"0x{n:064x}"),
+        )
+    conn.commit()
+    argv = ["check-split", "--db", str(db), "--against", str(other)]
+    assert cli.main(argv) == 0  # the damaged code of the other catalog is its own problem
+    assert json.loads(capsys.readouterr().out)["damaged"] == 0
+
+    replaced = zstandard.ZstdCompressor().compress(codes[0][:-1] + b"\x02")
+    for codehash, blob in ((codes[0], replaced), (codes[1], b"no zstd frame")):
+        conn.execute(
+            "UPDATE bytecodes SET bytecode_zstd = ? WHERE codehash = ?",
+            (blob, keccak_hex(codehash)),
+        )
+    conn.commit()
+    conn.close()
+    assert cli.main(argv) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert (result["contracts"], result["damaged"], result["disjoint"]) == (4, 2, True)
 
 
 def test_catalog_fingerprints_use_stored_bytecode(tmp_path):
