@@ -73,8 +73,16 @@ impl Input {
 /// A program of 3 to 14 blocks that call, return, loop, and branch through values on the stack and
 /// in memory. Every code address is a `PUSH2`, and block 0 leaves a few items for the others to use.
 pub fn program(rng: &mut Rng) -> Vec<u8> {
+    program_behind(rng, &[], &[0, 0x01, 0x1f, 0x20, 0x21, 0x40, 0x60])
+}
+
+/// The same behind other code, with these memory offsets. If there is such code, it also stores words at
+/// addresses from the call data.
+#[allow(dead_code)]
+pub fn program_behind(rng: &mut Rng, prologue: &[u8], offsets: &[u8]) -> Vec<u8> {
     let blocks = 3 + rng.below(12);
-    let mut code = Vec::new();
+    let kinds = if prologue.is_empty() { 16 } else { 19 };
+    let mut code = prologue.to_vec();
     // Positions of `PUSH2` operands, and the block each one refers to.
     let mut labels: Vec<(usize, usize)> = Vec::new();
     let mut starts = Vec::new();
@@ -87,8 +95,8 @@ pub fn program(rng: &mut Rng) -> Vec<u8> {
         };
         let ops = if block == 0 { 12 } else { rng.below(12) };
         for _ in 0..ops {
-            let offset = rng.pick(&[0, 0x01, 0x1f, 0x20, 0x21, 0x40, 0x60]);
-            match rng.below(16) {
+            let offset = rng.pick(offsets);
+            match rng.below(kinds) {
                 0..=2 => push_label(&mut code, rng),
                 3 | 4 => code.extend([0x60, rng.pick(&[0, 1, 2, 0x20, 0x40, 0xff])]),
                 5 => code.extend([rng.pick(&[0x34, 0x36, 0x3d, 0x58, 0x59]), 0x80]),
@@ -114,6 +122,15 @@ pub fn program(rng: &mut Rng) -> Vec<u8> {
                     code.push(rng.pick(&[0x37, 0x39, 0x5e]));
                     code.extend([0x60, rng.next() as u8, 0x60, offset, 0x53]);
                 }
+                16..=18 => {
+                    // A word, MSTORE at an address from the call data, and often a look at the word.
+                    code.extend([0x60, rng.below(2) as u8, 0x60, offset, 0x52]);
+                    code.extend([0x60, rng.below(2) as u8]);
+                    code.extend([0x60, 4 + 0x20 * rng.below(3) as u8, 0x35, 0x52]);
+                    if rng.below(2) == 0 {
+                        code.extend([0x60, offset, 0x51]);
+                    }
+                }
                 _ => {
                     // CALL that returns `out_len` bytes to `offset`.
                     code.extend([0x60, rng.pick(&[0, 4, 0x20]), 0x60, offset]);
@@ -121,7 +138,20 @@ pub fn program(rng: &mut Rng) -> Vec<u8> {
                 }
             }
         }
-        match rng.below(8) {
+        match rng.below(11) {
+            // Compare a copy of a stack item with a bound or with another item.
+            8..=10 => {
+                code.push(0x80 + rng.below(4) as u8);
+                match rng.below(4) {
+                    0 => code.push(0x80 + rng.below(4) as u8),
+                    _ => code.extend([0x60, rng.pick(&[0, 1, 2, 9, 0xff])]),
+                }
+                code.extend(std::iter::repeat_n(0x90, rng.below(2)));
+                code.push(rng.pick(&[0x10, 0x11]));
+                code.extend(std::iter::repeat_n(0x15, rng.below(3)));
+                push_label(&mut code, rng);
+                code.push(0x57);
+            }
             0 | 1 => {
                 push_label(&mut code, rng);
                 code.push(0x56);

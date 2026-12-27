@@ -10,9 +10,11 @@ mod oracle;
 use evm_re::cfa::{CfaResult, run_rc_cfa};
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::Instruction;
+use evm_re::ir::{StorageAccessKind, StorageSlotSummary};
 use evm_re::selector::{FunctionEntry, Mutability};
 use evm_re::{analyze_bytecode, keccak256_hex};
-use oracle::generate::{Rng, interesting_words, program};
+use oracle::constants::Constants;
+use oracle::generate::{Rng, interesting_words, program, program_behind};
 use oracle::{Halt, Input, Machine, U256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +37,8 @@ struct Claims {
     /// that most explorations are cut short.
     functions: Vec<(FunctionEntry, Reach, Reach)>,
     events: BTreeSet<String>,
+    errors: BTreeSet<String>,
+    storage: Vec<StorageSlotSummary>,
 }
 
 impl Claims {
@@ -53,6 +57,8 @@ impl Claims {
         Self {
             functions: functions.collect(),
             events: events.collect(),
+            errors: analysis.symbolic.revert_selectors.into_iter().collect(),
+            storage: analysis.symbolic.storage_slots,
             cfa: run_rc_cfa(&insns, &cfg, &[]),
             from_start: reach(0, 24_000),
             insns,
@@ -60,12 +66,12 @@ impl Claims {
         }
     }
 
+    /// Whatever the dispatcher may compare with, whether the analysis recognized it or not.
     fn selectors(&self) -> Vec<[u8; 4]> {
-        let selector = |(f, ..): &(FunctionEntry, _, _)| {
-            let bytes = hex::decode(&f.selector[2..]).ok()?;
-            bytes.try_into().ok()
-        };
-        self.functions.iter().filter_map(selector).collect()
+        let literals = self.insns.iter();
+        let literals = literals.filter(|insn| matches!(insn.immediate.len(), 3 | 4));
+        let selectors: BTreeSet<_> = literals.filter_map(Instruction::imm_as_selector4).collect();
+        selectors.into_iter().collect()
     }
 
     /// Edge values, and the constants the contract itself compares with.
@@ -90,14 +96,33 @@ struct Run {
     path: Vec<(usize, u8)>,
     /// `topic0` by the PC of the `LOG`.
     logs: Vec<(usize, U256)>,
+    /// Every access to persistent storage.
+    storage: Vec<Access>,
+    /// Input of every hash.
+    preimages: BTreeMap<U256, Vec<u8>>,
+    /// Words written to memory that are the sum of a constant and an index from the input, with that
+    /// constant. For a mapping in an array in place, it is the slot of the array.
+    elements: BTreeSet<(U256, U256)>,
     halt: Halt,
+}
+
+struct Access {
+    pc: usize,
+    address: U256,
+    /// The address without the terms that depend on the input, such as an index.
+    constant_part: U256,
+    is_write: bool,
 }
 
 fn execute(code: &[u8], input: &Input, max_steps: usize) -> Run {
     let mut machine = Machine::new(code, input);
+    let mut constants = Constants::default();
     let mut run = Run {
         path: Vec::new(),
         logs: Vec::new(),
+        storage: Vec::new(),
+        preimages: BTreeMap::new(),
+        elements: BTreeSet::new(),
         halt: Halt::StepLimit,
     };
     for _ in 0..max_steps {
@@ -108,12 +133,54 @@ fn execute(code: &[u8], input: &Input, max_steps: usize) -> Run {
         if let (0xa1..=0xa4, Some(topic)) = (op, machine.peek(2)) {
             run.logs.push((machine.pc, topic));
         }
-        if let Some(halt) = machine.step() {
+        if let (0x54 | 0x55, Some(slot)) = (op, machine.peek(0)) {
+            run.storage.push(Access {
+                pc: machine.pc,
+                address: slot,
+                constant_part: constants.peek(0).unwrap_or_default(),
+                is_write: op == 0x55,
+            });
+        }
+        if let (0x52, Some(word), Some(first)) = (op, machine.peek(1), constants.peek(1))
+            && !first.is_zero()
+            && first < word
+            && word.sub(first) < U256::from(1024)
+        {
+            run.elements.insert((word, first));
+        }
+        if let Some(halt) = constants.step(&mut machine) {
             run.halt = halt;
             break;
         }
     }
+    run.preimages = machine.preimages;
     run
+}
+
+/// The declared slots that `address` may belong to, and whether each is a mapping. solc hashes
+/// `key . slot` and Vyper `slot . key`, so a pair of words has two candidates. The slot alone is an
+/// array, or a mapping with an empty string as key. Elements and members follow the hash at a small
+/// distance.
+fn variables(address: U256, preimages: &BTreeMap<U256, Vec<u8>>) -> Vec<(U256, bool)> {
+    let hash = preimages.range(..=address).next_back();
+    let Some((_, input)) = hash.filter(|(h, _)| address.sub(**h) < U256::from(1 << 32)) else {
+        return vec![(address, false)];
+    };
+    let Some(last) = input.len().checked_sub(32) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for at in BTreeSet::from([if last == 32 { 0 } else { last }, last]) {
+        let slot = U256::from_be(&input[at..at + 32]);
+        if slot >= U256::from(1).shl(64) {
+            // The outermost hash tells what the variable is.
+            out.extend(variables(slot, preimages));
+        } else {
+            out.push((slot, true));
+            out.extend((last == 0).then_some((slot, false)));
+        }
+    }
+    out
 }
 
 fn modifies_state(op: u8) -> bool {
@@ -148,6 +215,8 @@ fn violations(claims: &Claims, input: &Input, run: &Run) -> Vec<String> {
                 out.push(format!("edge: {:#x} -> {:#x}", step[0], step[1]));
             }
         }
+    }
+    if !partial {
         let guarded = |pc: &&usize| claims.cfa.callvalue_guarded_blocks.contains(pc);
         let entered = executed.iter().find(guarded).filter(|_| pays);
         out.extend(entered.map(|pc| format!("callvalue guard: block {pc:#x}")));
@@ -192,7 +261,106 @@ fn violations(claims: &Claims, input: &Input, run: &Run) -> Vec<String> {
             out.push(format!("event: {topic} at {pc:#x}"));
         }
     }
+
+    if let Halt::Revert(data) = &run.halt
+        && let Some(selector) = data.first_chunk::<4>().filter(|s| **s != [0; 4])
+    {
+        // Revert data may also be passed on from a call, or be built from the input.
+        let drawn = input.pool.iter().any(|w| w.to_be().starts_with(selector));
+        let passed_on = drawn || input.calldata.windows(4).any(|w| w == selector);
+        let selector = format!("0x{}", hex::encode(selector));
+        if !passed_on && !claims.errors.contains(&selector) {
+            out.push(format!("error: {selector}"));
+        }
+    }
     out
+}
+
+/// Storage accesses that are not listed: the slot that should be, or an element of an array that
+/// should have its first slot listed, and a description.
+fn unlisted_storage(claims: &Claims, input: &Input, run: &Run) -> Vec<(U256, String)> {
+    let mut out = Vec::new();
+    for access in &run.storage {
+        let undone = if access.is_write {
+            StorageAccessKind::Read
+        } else {
+            StorageAccessKind::Write
+        };
+        let listed = |(slot, is_mapping): &(U256, bool)| {
+            let name = slot.as_usize().map(|slot| format!("{slot:#x}"));
+            // Only a declared slot is small; what solc hashed in advance has no preimage here.
+            name.is_none_or(|name| {
+                let mut slots = claims.storage.iter();
+                slots.any(|s| s.slot == name && s.is_mapping == *is_mapping && s.access != undone)
+            })
+        };
+        let mut candidates = variables(access.address, &run.preimages);
+        if candidates == [(access.address, false)] && access.address < U256::from(1).shl(128) {
+            // An array in place is declared where its first element is.
+            candidates = vec![(access.constant_part, false)];
+        }
+        // A slot that occurs in the input may have been chosen by the caller, or belong to the key.
+        let given = |(slot, _): &(U256, bool)| {
+            let word = slot.to_be();
+            input.calldata.windows(32).any(|w| w == word)
+        };
+        let is_given = given(&(access.address, false)) || candidates.iter().any(given);
+        let checkable = !candidates.is_empty() && !is_given;
+        // An array of mappings in place is declared where its first element is, too.
+        let of_array = |(slot, is_mapping): (U256, bool)| {
+            let elements = run
+                .elements
+                .iter()
+                .filter(move |e| is_mapping && e.0 == slot);
+            elements.map(|&(_, first)| (first, true))
+        };
+        let arrays: Vec<_> = candidates.iter().copied().flat_map(of_array).collect();
+        candidates.extend(arrays);
+        if checkable && !candidates.iter().any(listed) {
+            let slots: Vec<_> = candidates.iter().map(|(s, m)| (s.as_usize(), *m)).collect();
+            let description = format!("storage: {slots:x?} at {:#x}", access.pc);
+            out.push((candidates[0].0, description));
+        }
+    }
+    out
+}
+
+/// First and last slots of arrays, as executions show them.
+#[derive(Default)]
+struct Arrays {
+    /// A small index led from one to the other. Anything further apart may be unrelated.
+    indexed: BTreeMap<U256, U256>,
+    /// One instruction went from one to the other in small steps.
+    looped: BTreeSet<(U256, U256)>,
+}
+
+impl Arrays {
+    fn observe(&mut self, run: &Run) {
+        let mut loops: BTreeMap<usize, (U256, U256)> = BTreeMap::new();
+        for access in &run.storage {
+            let (first, last) = (access.constant_part, access.address);
+            if first < last && last.sub(first) < U256::from(1024) {
+                let known = self.indexed.entry(first).or_insert(last);
+                *known = last.max(*known);
+            }
+            let (first, last) = loops.entry(access.pc).or_insert((last, last));
+            if access.address.sub(*last) > U256::from(32) {
+                *first = access.address;
+            }
+            *last = access.address;
+        }
+        self.looped.extend(loops.into_values());
+    }
+
+    /// Whether `slot` is an element of an array that starts at one of the `listed` slots. With an
+    /// index, no other listed slot may be in between.
+    fn contain(&self, slot: U256, listed: &BTreeSet<U256>) -> bool {
+        let before = listed.range(..slot).next_back();
+        let reached = before.and_then(|first| self.indexed.get(first));
+        let mut loops = self.looped.iter();
+        reached.is_some_and(|last| slot <= *last)
+            || loops.any(|(first, last)| listed.contains(first) && *first < slot && slot <= *last)
+    }
 }
 
 /// Distinct violations over `runs` executions, and the share of reachable blocks that were executed.
@@ -204,6 +372,8 @@ fn check(code: &[u8], runs: usize) -> (BTreeSet<String>, f64) {
     // Inputs that reached new code, to be varied further.
     let mut useful: Vec<Input> = Vec::new();
     let mut found = BTreeSet::new();
+    let mut unlisted: BTreeSet<(U256, String)> = BTreeSet::new();
+    let mut arrays = Arrays::default();
     for n in 0..runs {
         let mut input = Input::random(&mut rng, &selectors, &pool);
         if n % 2 == 1 && !useful.is_empty() {
@@ -212,6 +382,8 @@ fn check(code: &[u8], runs: usize) -> (BTreeSet<String>, f64) {
         }
         let run = execute(code, &input, CONTRACT_STEPS);
         found.extend(violations(&claims, &input, &run));
+        unlisted.extend(unlisted_storage(&claims, &input, &run));
+        arrays.observe(&run);
         let before = covered.len();
         let reached = run.path.iter().map(|(pc, _)| pc);
         covered.extend(reached.filter(|pc| claims.from_start.0.contains(pc)));
@@ -219,13 +391,23 @@ fn check(code: &[u8], runs: usize) -> (BTreeSet<String>, f64) {
             useful.push(input);
         }
     }
+    let slots = claims.storage.iter().filter(|s| !s.is_mapping);
+    let slots = slots.filter_map(|s| usize::from_str_radix(&s.slot[2..], 16).ok());
+    let listed: BTreeSet<U256> = slots.map(|slot| U256::from(slot as u64)).collect();
+    let unlisted = unlisted.into_iter();
+    let unlisted = unlisted.filter(|(slot, _)| !arrays.contain(*slot, &listed));
+    found.extend(unlisted.map(|(_, description)| description));
     let coverage = covered.len() as f64 / claims.from_start.0.len().max(1) as f64;
     (found, coverage)
 }
 
 /// `(label, runtime)` for every contract of the checked-in compiler matrix.
 fn compiled() -> Vec<(String, Vec<u8>)> {
-    let matrices = [include_str!("fixtures/const_prop/matrix.txt")];
+    let matrices = [
+        include_str!("fixtures/const_prop/matrix.txt"),
+        include_str!("fixtures/revert_errors/matrix.txt"),
+        include_str!("fixtures/storage/matrix.txt"),
+    ];
     let rows = matrices.iter().flat_map(|m| m.lines());
     parse(rows.filter(|row| !row.starts_with('#')))
 }
@@ -238,77 +420,134 @@ fn parse<'a>(rows: impl Iterator<Item = &'a str>) -> Vec<(String, Vec<u8>)> {
     rows.map(row).collect()
 }
 
-#[test]
-fn compiled_contracts_do_what_the_analysis_says() {
-    for (label, code) in compiled() {
-        let (found, coverage) = check(&code, 400);
-        assert!(found.is_empty(), "{label}: {found:?}");
-        assert!(coverage > 0.6, "{label}: only {coverage:.2} executed");
-    }
+/// `work` for every item, on all cores. The results are in no particular order.
+fn in_parallel<'a, T: Sync, R: Send>(items: &'a [T], work: impl Fn(&'a T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let work = &work;
+    std::thread::scope(|scope| {
+        let spawn = |t| {
+            let mine = items.iter().skip(t).step_by(threads);
+            scope.spawn(move || mine.map(work).collect::<Vec<_>>())
+        };
+        let workers: Vec<_> = (0..threads).map(spawn).collect();
+        let joined = workers.into_iter().map(|w| w.join().expect("worker"));
+        joined.flatten().collect()
+    })
 }
 
 #[test]
-fn generated_programs_stay_within_the_reachable_set() {
-    let pool = interesting_words();
-    let (mut complete, mut jumps) = (0, 0);
-    for seed in 0..3_000 {
+fn compiled_contracts_do_what_the_analysis_says() {
+    in_parallel(&compiled(), |(label, code)| {
+        let (found, coverage) = check(code, 4000);
+        assert!(found.is_empty(), "{label}: {found:?}");
+        assert!(coverage > 0.6, "{label}: only {coverage:.2} executed");
+    });
+}
+
+/// Runs programs of `generate` with words from `pool` as input, and returns how many had a known reachable
+/// set and how often they jumped.
+fn check_generated(
+    seeds: u64,
+    pool: &[U256],
+    generate: impl Fn(&mut Rng) -> Vec<u8> + Sync,
+) -> (usize, usize) {
+    let seeds: Vec<u64> = (0..seeds).collect();
+    let checked = in_parallel(&seeds, |&seed| {
         let mut rng = Rng(seed);
-        let code = program(&mut rng);
+        let code = generate(&mut rng);
         let claims = Claims::new(&code);
-        if claims.from_start.1 || claims.cfa.hit_state_cap {
-            continue;
+        if claims.from_start.1 {
+            return None;
         }
-        complete += 1;
+        let mut jumps = 0;
         for _ in 0..8 {
-            let input = Input::random(&mut rng, &[], &pool);
+            let input = Input::random(&mut rng, &[], pool);
             let run = execute(&code, &input, GENERATED_STEPS);
             jumps += run.path.iter().filter(|(_, op)| *op == 0x56).count();
             let found = violations(&claims, &input, &run);
             // Topics of generated programs may depend on the input.
-            let found: Vec<_> = found.iter().filter(|v| !v.starts_with("event")).collect();
+            let computed = |v: &&String| v.starts_with("event");
+            let found: Vec<_> = found.iter().filter(|v| !computed(v)).collect();
             assert!(
                 found.is_empty(),
                 "seed {seed}: {found:?}\n{}",
                 hex::encode(&code)
             );
         }
-    }
+        Some(jumps)
+    });
+    (
+        checked.iter().flatten().count(),
+        checked.iter().flatten().sum(),
+    )
+}
+
+#[test]
+fn generated_programs_stay_within_the_reachable_set() {
+    let (complete, jumps) = check_generated(3_000, &interesting_words(), program);
     assert!(complete > 800 && jumps > 8_000, "{complete}, {jumps}");
+}
+
+/// Behind `mstore(0x40, 0xe0)` and the question for a selector, solc keeps variables between `0x80` and `0xe0`
+/// and reaches them by literals only. These programs also write there with addresses from the call data.
+#[test]
+fn generated_programs_may_write_to_memory_that_looks_private() {
+    let prologue = [
+        0x60, 0xe0, 0x60, 0x40, 0x52, 0x60, 4, 0x36, 0x10, 0x60, 12, 0x57, 0x5b,
+    ];
+    let offsets = [0x80, 0x80, 0xa0, 0x20, 0x60];
+    let generate = |rng: &mut Rng| program_behind(rng, &prologue, &offsets);
+    let mut pool = interesting_words();
+    pool.extend([0x80, 0xa0].repeat(10).into_iter().map(U256::from));
+    let (complete, jumps) = check_generated(1_500, &pool, generate);
+    assert!(complete > 200 && jumps > 1_000, "{complete}, {jumps}");
 }
 
 #[test]
 fn false_claims_are_detected() {
-    let (_, code) = compiled().swap_remove(0);
-    let kinds = |claims: &Claims| -> BTreeSet<String> {
+    let kinds = |code: &[u8], claims: &Claims| -> BTreeSet<String> {
         let mut rng = Rng(7);
         let (selectors, pool) = (claims.selectors(), claims.pool());
         let found = (0..300).flat_map(|_| {
             let input = Input::random(&mut rng, &selectors, &pool);
-            violations(claims, &input, &execute(&code, &input, CONTRACT_STEPS))
+            let run = execute(code, &input, CONTRACT_STEPS);
+            let storage = unlisted_storage(claims, &input, &run);
+            let storage = storage.into_iter().map(|(_, description)| description);
+            violations(claims, &input, &run).into_iter().chain(storage)
         });
         let kind = |v: String| v.split([':', ' ']).next().map(String::from);
         found.filter_map(kind).collect()
     };
-    let mut claims = Claims::new(&code);
-    assert!(kinds(&claims).is_empty());
-    let entry = claims.functions[0].0.entry_pc;
-    claims.from_start.0.remove(&entry);
-    claims.functions[0].1.0.remove(&entry);
-    claims.cfa.resolved_dynamic_edges.clear();
-    claims.cfa.callvalue_guarded_blocks.insert(0);
-    claims.events.clear();
-    for (function, ..) in &mut claims.functions {
-        function.mutability = Mutability::Pure;
+    let mut detected = BTreeSet::new();
+    for label in ["FlowProbe 0.8.28 legacy", "ErrorProbe 0.8.28 legacy"] {
+        let mut contracts = compiled().into_iter();
+        let (_, code) = contracts.find(|(l, _)| l == label).expect("matrix row");
+        let mut claims = Claims::new(&code);
+        assert!(kinds(&code, &claims).is_empty());
+        let entry = claims.functions[0].0.entry_pc;
+        claims.from_start.0.remove(&entry);
+        claims.functions[0].1.0.remove(&entry);
+        claims.cfa.resolved_dynamic_edges.clear();
+        claims.cfa.callvalue_guarded_blocks.insert(0);
+        claims.events.clear();
+        claims.errors.clear();
+        claims.storage.clear();
+        for (function, ..) in &mut claims.functions {
+            function.mutability = Mutability::Pure;
+        }
+        detected.extend(kinds(&code, &claims));
     }
     let expected = [
-        "reachability",
-        "edge",
-        "callvalue",
-        "function",
         "Pure",
+        "callvalue",
+        "edge",
+        "error",
         "event",
+        "function",
+        "reachability",
+        "storage",
     ];
-    assert_eq!(kinds(&claims), expected.map(String::from).into());
+    assert_eq!(detected, expected.map(String::from).into());
 }
 
 #[test]
@@ -372,18 +611,7 @@ fn corpus() {
     let contracts = parse(text.lines());
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut coverage = 0.0;
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let results: Vec<_> = std::thread::scope(|scope| {
-        let chunks = (0..threads).map(|t| {
-            let mine = contracts.iter().skip(t).step_by(threads);
-            scope.spawn(move || mine.map(|c| (&c.0, check(&c.1, 1_000))).collect::<Vec<_>>())
-        });
-        let handles: Vec<_> = chunks.collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("worker"))
-            .collect()
-    });
+    let results = in_parallel(&contracts, |(label, code)| (label, check(code, 1_000)));
     for (label, (found, covered)) in &results {
         coverage += covered;
         let kind = |v: &String| v.split([':', ' ']).next().unwrap_or_default().to_string();

@@ -3,12 +3,14 @@
 //! Hand-assembled programs end in a `LOG1` block on the path under test, so "that block is reached"
 //! is exactly "the analysis did not prune or lose that path".
 
+mod timing;
+
 use evm_re::cfa::{CfaResult, run_rc_cfa};
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::{analyze_bytecode, keccak256_hex};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const JUMPDEST: u8 = 0x5b;
 
@@ -103,8 +105,23 @@ fn compiled_mutability_and_events_match_source_across_solc_versions() {
         ("move(address,uint256)", "nonpayable"),
         ("topic()", "pure"),
     ];
+    let spill: &[(&str, &str)] = &[
+        ("move(uint256)", "nonpayable"),
+        ("turn(uint256)", "nonpayable"),
+        ("peek(uint256)", "view"),
+        ("mix(uint256)", "pure"),
+    ];
+    let attempts: &[(&str, &str)] = &[
+        ("attempt(address)", "nonpayable"),
+        ("explain(address)", "nonpayable"),
+        ("probe(address)", "view"),
+    ];
+    let reserved: &[(&str, &str)] = &[(
+        "run(uint256,uint256,uint256,uint256,uint256[])",
+        "nonpayable",
+    )];
     let rows = matrix();
-    assert_eq!(rows.len(), 27);
+    assert_eq!(rows.len(), 49);
     for (contract, label, code) in rows {
         let (functions, events): (_, &[&str]) = match contract {
             "FlowProbe" => (
@@ -112,6 +129,13 @@ fn compiled_mutability_and_events_match_source_across_solc_versions() {
                 &["Added(uint256)", "Folded(uint256)", "Made(address)"],
             ),
             "DataProbe" => (data, &["Moved(address,address,uint256)"]),
+            "SpillProbe" => (spill, &["Moved(uint256)", "Turned(uint256)"]),
+            "TryProbe" => (
+                attempts,
+                &["Got(uint256)", "Failed(uint256)", "Refused(bytes)"],
+            ),
+            "FallbackProbe" => (&[], &["Kept(uint256)", "Replaced(uint256)"]),
+            "ReservedProbe" => (reserved, &["Done(uint256)"]),
             _ => (immutable, &[]),
         };
         let analysis = analyze_bytecode(&hex::decode(code).expect("hex runtime")).0;
@@ -136,6 +160,9 @@ fn compiled_mutability_and_events_match_source_across_solc_versions() {
             .iter()
             .map(|e| e.topic0.clone())
             .collect();
+        let unresolved = analysis.dispatch.functions.iter();
+        let unresolved = unresolved.filter(|f| f.has_dynamic_jumps).count();
+        assert_eq!(unresolved, 0, "{label}: functions with an unknown jump");
         let want: BTreeSet<String> = events.iter().map(|s| keccak256_hex(s.as_bytes())).collect();
         assert_eq!(got, want, "{label}: events");
     }
@@ -169,8 +196,13 @@ fn mask_that_changes_the_target_or_an_unknown_mask_does_not_resolve() {
     let (code, pc) = with_target(&[0x61, 0xff, 0x00], &[0x16, 0x56]);
     assert!(!reaches(&code, pc));
     assert!(has_unresolved_jump(&code));
-    // CALLDATASIZE as the mask: the target is input-dependent.
+    // CALLDATASIZE as the mask: the target is input-dependent. With as many bytes of call data as the
+    // address of the sink, this is where the jump goes.
     let (code, pc) = with_target(&[0x36], &[0x16, 0x56]);
+    assert!(reaches(&code, pc));
+    assert!(has_unresolved_jump(&code));
+    // The same with a word of call data added: nothing bounds the target.
+    let (code, pc) = with_target(&[0x36], &[0x16, 0x5f, 0x35, 0x01, 0x56]);
     assert!(!reaches(&code, pc));
     assert!(has_unresolved_jump(&code));
 }
@@ -206,6 +238,76 @@ fn branch_conditions_wider_than_64_bits_are_decided() {
     // The same word shifted out entirely is zero, so the branch is never taken.
     let (code, pc) = with_target(&[0x60, 1, 0x61, 1, 0, 0x1b], &[0x57]);
     assert!(!reaches(&code, pc));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Values that a branch tested before
+// ---------------------------------------------------------------------------------------------
+
+/// `<first>; JUMPI`, then `<second>; PUSH2 <sink>; JUMPI` on the branch that is `taken` or not.
+fn tested_twice(first: &[u8], taken: bool, second: &[u8]) -> bool {
+    let mut prefix = first.to_vec();
+    let at = prefix.len() as u8;
+    if taken {
+        prefix.extend([0x60, at + 4, 0x57, 0x00, JUMPDEST]);
+    } else {
+        // The other branch stops.
+        prefix.extend([0x60, at + 6, 0x57, 0x60, at + 8, 0x56, JUMPDEST, 0x00]);
+        prefix.push(JUMPDEST);
+    }
+    prefix.extend(second);
+    let (code, sink) = with_target(&prefix, &[0x57]);
+    reaches(&code, sink)
+}
+
+const DUP1: u8 = 0x80;
+const ISZERO: u8 = 0x15;
+const EQ: u8 = 0x14;
+const LT: u8 = 0x10;
+/// Something that is not known: `CALLDATASIZE`.
+const X: u8 = 0x36;
+
+#[test]
+fn a_value_that_was_tested_to_be_zero_stays_zero() {
+    // The value itself or its negation was the condition.
+    assert!(!tested_twice(&[X, DUP1, ISZERO], true, &[]));
+    assert!(!tested_twice(&[X, DUP1], false, &[]));
+    assert!(!tested_twice(&[X, DUP1, ISZERO, ISZERO], false, &[]));
+    assert!(tested_twice(&[X, DUP1], false, &[ISZERO]));
+    // The copy may lie below others: `x y -> y x` with `x` tested.
+    let below = [X, 0x5a, 0x81, ISZERO];
+    assert!(!tested_twice(&below, true, &[0x90]));
+    assert!(tested_twice(&below, true, &[]), "GAS was not tested");
+}
+
+#[test]
+fn a_value_that_is_not_zero_may_be_any_other_number() {
+    let is_not_one = [0x60, 1, EQ, ISZERO];
+    assert!(tested_twice(&[X, DUP1], true, &is_not_one));
+    assert!(tested_twice(&[X, DUP1, ISZERO], false, &is_not_one));
+    assert!(tested_twice(&[X, DUP1], true, &[]));
+    // Neither is the result of arithmetic, such as `x & 3`: AND, OR, XOR, NOT, BYTE, SHR, SUB, MOD.
+    for op in [0x16, 0x17, 0x18, 0x19, 0x1a, 0x1c, 0x03, 0x06] {
+        let first = [X, 0x5a, op, DUP1];
+        assert!(tested_twice(&first, true, &is_not_one), "{op:#x}");
+    }
+    // A comparison or a negation is 0 or 1.
+    for flag in [&[X, 0x5a, LT][..], &[X, 0x5a, EQ], &[X, ISZERO]] {
+        let first = [flag, &[DUP1]].concat();
+        assert!(!tested_twice(&first, true, &is_not_one), "{flag:x?}");
+        assert!(!tested_twice(&first, true, &[ISZERO]), "{flag:x?}");
+        assert!(!tested_twice(&first, false, &[]), "{flag:x?}");
+    }
+}
+
+#[test]
+fn a_test_says_nothing_about_other_values() {
+    // The tested value is gone, and the one below it is another one.
+    assert!(tested_twice(&[X, 0x5a, ISZERO], true, &[]));
+    assert!(tested_twice(&[X, 0x5a], false, &[]));
+    // `x + 1` was tested, or `x == 7`, and the copy is `x`.
+    assert!(tested_twice(&[X, DUP1, 0x60, 1, 0x01, ISZERO], true, &[]));
+    assert!(tested_twice(&[X, DUP1, 0x60, 7, EQ, ISZERO], true, &[]));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -280,6 +382,46 @@ fn unknown_length_or_offset_is_treated_as_possible_overwrite() {
     assert!(branch_after_writer(&[0x37]));
 }
 
+/// The start of a via-IR contract with one variable in memory, at 0x80: `mstore(64, 160)` and a test of the length of
+/// the call data. Then `mstore(slot, value); mstore(calldatasize(), 7); mload(slot)`.
+fn unknown_write_beside_variable(slot: u8, value: u8) -> Vec<u8> {
+    let mut code = vec![0x60, 0xa0, 0x60, 0x40, 0x52, 0x60, 4, 0x36, 0x10];
+    let too_short = code.len() as u8 + 6;
+    code.extend([0x60, too_short, 0x57, 0x60, too_short + 2, 0x56]);
+    code.extend([JUMPDEST, 0x00, JUMPDEST]);
+    code.extend([0x60, value, 0x60, slot, 0x52, 0x60, 7, 0x36, 0x52]);
+    code.extend([0x60, slot, 0x51]);
+    code
+}
+
+const BESIDE_VARIABLES: [u8; 9] = [0, 0x20, 0x60, 0x70, 0x7f, 0x81, 0x90, 0xa0, 0xc0];
+
+#[test]
+fn an_unknown_write_may_reach_all_memory() {
+    // solc would not write to its variables like this, but only the beginning looks like solc.
+    for slot in [&[0x80], &BESIDE_VARIABLES[..]].concat() {
+        let (code, pc) = with_target(&unknown_write_beside_variable(slot, 0), &[0x57]);
+        assert!(reaches(&code, pc), "{slot:#x}");
+    }
+}
+
+#[test]
+fn an_unknown_write_spares_only_variables_for_findings() {
+    // sstore(mload(slot), calldatasize())
+    let finds = |slot: u8| {
+        let mut code = unknown_write_beside_variable(slot, 5);
+        code.extend([0x36, 0x90, 0x55, 0]);
+        let analysis = analyze_bytecode(&code).0;
+        let mut slots = analysis.symbolic.storage_slots.iter();
+        slots.any(|s| s.slot == "0x5")
+    };
+    assert!(finds(0x80));
+    // Scratch space, words that begin or end in front of the heap, and the heap.
+    for slot in BESIDE_VARIABLES {
+        assert!(!finds(slot), "{slot:#x}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Constants in a data section
 // ---------------------------------------------------------------------------------------------
@@ -336,6 +478,25 @@ fn a_word_copied_from_the_code_never_prunes_a_branch() {
 }
 
 #[test]
+fn the_hash_of_a_word_copied_from_the_code_never_prunes_a_branch() {
+    // if (keccak256(0, 19) == 0x1111..) { sink }, with 31 bytes, because a longer word may be an immutable
+    let compare = [&[0x60, 19, 0x60, 0, 0x20, 0x7e][..], &[0x11; 31], &[0x14]].concat();
+    let program = |data: u8| {
+        let copy = [0x60, 0x20, 0x60, data, 0x60, 0, 0x39];
+        with_target(&[&copy[..], &compare].concat(), &[0x57])
+    };
+    let data = program(0).0.len() as u8;
+    let (mut code, pc) = program(data);
+    code.extend([0; 32]);
+    code.push(0xfe);
+    assert!(reaches(&code, pc));
+    // The same word as a literal has the same hash in every deployment.
+    let literal = [0x60, 0, 0x60, 0, 0x52];
+    let (code, pc) = with_target(&[&literal[..], &compare].concat(), &[0x57]);
+    assert!(!reaches(&code, pc));
+}
+
+#[test]
 fn padding_of_a_truncated_push_is_not_data() {
     // CODECOPY(0, 15, 32); LOG1(0, 0, mem[0]); STOP. The code ends inside the operand of a `PUSH32`,
     // which the disassembler pads with zeros up to 33 bytes.
@@ -365,14 +526,27 @@ fn immutable_conditions_keep_both_branches_but_literals_fold() {
     masked.extend([0x60, 0xff, 0x16, 0x15, 0x15]);
     let (code, pc) = with_target(&masked, &[0x57]);
     assert!(reaches(&code, pc));
-    // Negative: a literal zero, and a full-width literal compared with a different one.
+    // So does an immutable without a zero byte, such as a hash that is compared with another one.
+    let unequal = |len: usize| {
+        let push = |byte: u8| [vec![0x5f + len as u8], vec![byte; len]].concat();
+        [push(0xaa), push(0xbb), vec![0x14]].concat()
+    };
+    let (code, pc) = with_target(&unequal(32), &[0x57]);
+    assert!(reaches(&code, pc));
+    // Negative: a literal zero, and shorter literals that differ. An immutable always takes a whole word.
     let (code, pc) = with_target(&[0x60, 0], &[0x57]);
     assert!(!reaches(&code, pc));
-    let mut unequal = push32([0xaa; 32]);
-    unequal.extend(push32([0xbb; 32]));
-    unequal.push(0x14);
-    let (code, pc) = with_target(&unequal, &[0x57]);
-    assert!(!reaches(&code, pc));
+    for len in [1, 4, 20, 31] {
+        let (code, pc) = with_target(&unequal(len), &[0x57]);
+        assert!(!reaches(&code, pc), "{len} bytes");
+    }
+    // Nor do negative numbers and masks, which need 32 bytes as well: 1 - 1, and 31 & ~31.
+    let mut mask = [0xff; 32];
+    mask[31] = 0xe0;
+    for (word, other, op) in [([0xff; 32], 1, 0x01), (mask, 31, 0x16)] {
+        let (code, pc) = with_target(&[push32(word), vec![0x60, other, op]].concat(), &[0x57]);
+        assert!(!reaches(&code, pc), "{other}");
+    }
 }
 
 #[test]
@@ -444,7 +618,7 @@ fn widening_covers_every_caller_of_a_shared_block() {
 #[test]
 fn nested_calls_of_one_helper_are_separate_contexts() {
     // The helper `JUMPDEST; JUMP` returns to itself several times before it returns to the sink.
-    for nesting in 1..=7u8 {
+    for nesting in 1..=11u8 {
         let helper = 3 + usize::from(nesting) * 2 + 1;
         let sink = helper + 2;
         let mut code = vec![0x61, 0, sink as u8];
@@ -496,6 +670,269 @@ fn computed_words_do_not_multiply_contexts() {
     assert_eq!(pc, usize::from(header) + 15, "test bug");
     code.extend(sink_block());
     assert!(reaches(&code, pc));
+    let insns = disassemble(&code);
+    let cfa = run_rc_cfa(&insns, &ControlFlowGraph::build(&insns), &[]);
+    assert!(cfa.states_explored < 20, "{} states", cfa.states_explored);
+}
+
+/// Saves one word per turn on top of a return address, as Vyper 0.2 does with the variables of a
+/// caller, drops `restored` of them in a second loop, and returns. The sink is the return address.
+fn save_and_restore(saved: &[u8], restored: &[u8]) -> (Vec<u8>, usize) {
+    // for (mem[0x40] = 0; ; ) { <body>; mem[0x40] += 1; if (mem[0x40] >= <turns>) break; }
+    let count = |pc: usize, body: u8, turns: &[u8]| {
+        let mut code = vec![0x60, 0, 0x60, 0x40, 0x52];
+        let head = (pc + code.len()) as u8;
+        code.extend([JUMPDEST, body, 0x60, 0x40, 0x51, 0x60, 1, 0x01]);
+        code.extend([0x60, 0x40, 0x52]);
+        code.extend(turns);
+        code.extend([0x60, 0x40, 0x51, 0x10, 0x60, head, 0x57]);
+        code
+    };
+    let (gas, pop) = (0x5a, 0x50);
+    let mut loops = count(3, gas, saved);
+    loops.extend(count(3 + loops.len(), pop, restored));
+    let sink = 3 + loops.len() + 1;
+    let mut code = vec![0x61, 0, sink as u8];
+    code.extend(loops);
+    code.push(0x56);
+    code.extend(sink_block());
+    (code, sink)
+}
+
+#[test]
+fn a_return_address_survives_words_saved_in_a_loop() {
+    for words in [1, 3, 4, 12, 90] {
+        let (code, sink) = save_and_restore(&[0x60, words], &[0x60, words]);
+        assert!(reaches(&code, sink), "{words} words");
+        assert!(!has_unresolved_jump(&code), "{words} words");
+    }
+}
+
+#[test]
+fn a_loop_that_leaves_saved_words_does_not_return() {
+    // One word too many is on top of the return address, or the address itself was dropped.
+    for (saved, restored) in [(12, 11), (4, 3), (12, 13)] {
+        let (code, sink) = save_and_restore(&[0x60, saved], &[0x60, restored]);
+        assert!(!reaches(&code, sink), "{saved} saved, {restored} restored");
+        assert!(has_unresolved_jump(&code));
+    }
+    // Nothing relates two unknown numbers, so every height is possible.
+    let (code, _) = save_and_restore(&[0x36], &[0x3d]);
+    assert!(has_unresolved_jump(&code));
+}
+
+/// Saves `words` words of memory from 0xc0 on, one of which is the return address at 0x100, overwrites
+/// that one, and restores all of them, each `shift` bytes higher than it was.
+fn return_address_saved_from_memory(words: u16, shift: u8) -> (Vec<u8>, usize) {
+    // The counter is at 0x40.
+    let end = (0xc0 + words * 0x20).to_be_bytes();
+    let mut body = vec![0x61, 0x01, 0x00, 0x52, 0x60, 0xc0, 0x60, 0x40, 0x52];
+    let save = 3 + body.len() as u8;
+    body.extend([JUMPDEST, 0x60, 0x40, 0x51, 0x51]);
+    body.extend([0x60, 0x20, 0x60, 0x40, 0x51, 0x01, 0x60, 0x40, 0x52]);
+    body.extend([
+        0x61, end[0], end[1], 0x60, 0x40, 0x51, 0x10, 0x60, save, 0x57,
+    ]);
+    body.extend([0x60, 0, 0x61, 0x01, 0x00, 0x52]);
+    body.extend([0x60, shift, 0x60, 0x40, 0x51, 0x01, 0x60, 0x40, 0x52]);
+    let restore = 3 + body.len() as u8;
+    body.extend([
+        JUMPDEST, 0x60, 0x20, 0x60, 0x40, 0x51, 0x03, 0x60, 0x40, 0x52,
+    ]);
+    body.extend([0x60, 0x40, 0x51, 0x52]);
+    body.extend([
+        0x60,
+        0xc0 + shift,
+        0x60,
+        0x40,
+        0x51,
+        0x11,
+        0x60,
+        restore,
+        0x57,
+    ]);
+    body.extend([0x61, 0x01, 0x00, 0x51, 0x56]);
+    with_target(&[], &body)
+}
+
+#[test]
+fn a_return_address_in_memory_survives_being_saved_in_a_loop() {
+    for words in [3, 5, 6, 12, 30] {
+        let (code, sink) = return_address_saved_from_memory(words, 0);
+        assert!(reaches(&code, sink), "{words} words");
+        assert!(!has_unresolved_jump(&code), "{words} words");
+        // The word before it, which is unknown, takes its place.
+        let (code, sink) = return_address_saved_from_memory(words, 0x20);
+        assert!(!reaches(&code, sink), "{words} words, shifted");
+        assert!(has_unresolved_jump(&code), "{words} words, shifted");
+    }
+}
+
+#[test]
+fn callers_that_keep_their_return_address_at_different_depths_are_separate() {
+    // Six callers of one helper. Below its return address, even ones have the sink and then an unknown
+    // word, odd ones the other way round, and mem[0x40] tells which. mem[0x60] differs for all.
+    const CALLER: usize = 28;
+    let helper = 6 * CALLER + 2;
+    let (back, drop_one) = (helper + 2, helper + 10);
+    let sink = drop_one + 3;
+    let mut code = Vec::new();
+    for i in 0..6u8 {
+        let next = (usize::from(i) + 1) * CALLER;
+        code.extend([JUMPDEST, 0x36, 0x60, i, 0x18, 0x60, next as u8, 0x57]);
+        code.extend([0x60, i, 0x60, 0x60, 0x52, 0x60, i % 2, 0x60, 0x40, 0x52]);
+        let words = [0x5a, 0x60, sink as u8, 0x60, sink as u8, 0x5a];
+        code.extend(&words[usize::from(i % 2) * 3..][..3]);
+        code.extend([0x60, back as u8, 0x60, helper as u8, 0x56]);
+        code.resize(next, 0x00);
+    }
+    code.extend([JUMPDEST, 0x00, JUMPDEST, 0x56]);
+    code.extend([JUMPDEST, 0x60, 0x40, 0x51, 0x60, drop_one as u8, 0x57, 0x56]);
+    code.extend([JUMPDEST, 0x50, 0x56]);
+    assert_eq!(code.len(), sink, "test bug");
+    code.extend(sink_block());
+    assert!(reaches(&code, sink));
+    assert!(!has_unresolved_jump(&code));
+}
+
+#[test]
+fn a_loop_that_only_pushes_ends_with_the_stack() {
+    // while (true) { push GAS }, with a return address below: a new height on every turn.
+    let insns = disassemble(&[0x60, 5, 0x60, 5, 0x5a, JUMPDEST, 0x5a, 0x60, 5, 0x56]);
+    let cfa = run_rc_cfa(&insns, &ControlFlowGraph::build(&insns), &[]);
+    assert!(cfa.states_explored < 500, "{} states", cfa.states_explored);
+}
+
+/// `f() { if (..) return; else if (..) f(); else { <words> f() } .. }`, where both calls return to the
+/// same address, after which the function may call itself again. The sink follows the first call.
+fn recursion_at_several_depths(words: &[u8]) -> (Vec<u8>, usize) {
+    let function = 3 + 3;
+    let deeper = function + 14;
+    let back = deeper + 1 + words.len() + 5;
+    let mut body = vec![0x60, function as u8, 0x56, JUMPDEST];
+    let exit = back + 5;
+    body.extend([0x5a, 0x60, exit as u8, 0x57, 0x5a, 0x60, deeper as u8, 0x57]);
+    body.extend([0x60, back as u8, 0x60, function as u8, 0x56, JUMPDEST]);
+    body.extend(words);
+    body.extend([0x60, back as u8, 0x60, function as u8, 0x56]);
+    body.extend([JUMPDEST, 0x5a, 0x60, function as u8, 0x57]);
+    body.extend([JUMPDEST, 0x56]);
+    with_target(&[], &body)
+}
+
+#[test]
+fn recursion_at_several_depths_stays_within_the_budget() {
+    for words in 0..4 {
+        let (code, sink) = recursion_at_several_depths(&vec![0x5a; words]);
+        assert!(reaches(&code, sink), "{words} words");
+        let insns = disassemble(&code);
+        let cfa = run_rc_cfa(&insns, &ControlFlowGraph::build(&insns), &[]);
+        eprintln!("{words} words: {} states", cfa.states_explored);
+        assert!(!cfa.hit_state_cap, "{words} words");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Memory writes through a bounded address
+// ---------------------------------------------------------------------------------------------
+
+/// `mem[0x80] = <sink>; <index>; <check>; mem[base + index * 32] = 7; goto mem[0x80]`, where a check
+/// is a condition on the index and stops the program if it does not hold.
+fn write_beside_return_address(index: &[u8], check: &[u8], base: u8) -> (Vec<u8>, usize) {
+    let mut body = vec![0x60, 0x80, 0x52];
+    body.extend(index);
+    if !check.is_empty() {
+        body.extend(check);
+        let ok = 3 + body.len() + 4;
+        body.extend([0x60, ok as u8, 0x57, 0x00, JUMPDEST]);
+    }
+    body.extend([0x60, 0x20, 0x02, 0x60, base, 0x01, 0x60, 7, 0x90, 0x52]);
+    body.extend([0x60, 0x80, 0x51, 0x56]);
+    with_target(&[], &body)
+}
+
+const ARGUMENT: [u8; 3] = [0x60, 4, 0x35];
+/// `index < 3`.
+const BELOW_3: [u8; 4] = [0x60, 3, 0x81, 0x10];
+
+#[test]
+fn a_checked_index_writes_only_within_its_array() {
+    let survives = |check: &[u8], base: u8| {
+        let (code, sink) = write_beside_return_address(&ARGUMENT, check, base);
+        let survives = reaches(&code, sink);
+        assert_eq!(survives, !has_unresolved_jump(&code));
+        survives
+    };
+    // Three words that end right before the return address, or start right behind it.
+    assert!(survives(&BELOW_3, 0x20));
+    assert!(survives(&BELOW_3, 0xa0));
+    // One byte further, or with the address as last, second, or first element.
+    for base in [0x21, 0x40, 0x60, 0x80, 0x9f] {
+        assert!(!survives(&BELOW_3, base), "array at {base:#x}");
+    }
+    // No check, the opposite one, one that allows one more element, one of another number, and one that allows one more
+    // and is followed by one of another number whose result is dropped.
+    for check in [
+        &[][..],
+        &[0x60, 3, 0x81, 0x11],
+        &[0x60, 4, 0x81, 0x10],
+        &[0x60, 3, 0x36, 0x10],
+        &[0x60, 4, 0x81, 0x10, 0x60, 3, 0x36, 0x10, 0x50],
+    ] {
+        assert!(!survives(check, 0x20), "check {check:x?}");
+    }
+    // Without a bound the address may even wrap around to one before the array.
+    assert!(!survives(&[], 0xa0));
+}
+
+#[test]
+fn numbers_of_different_paths_form_a_range() {
+    // index = CALLDATASIZE ? <a> : <b>, without a check. Both paths meet before the write.
+    let survives = |a: u8, b: u8| {
+        // PUSH2 sink; PUSH1 0x80; MSTORE takes six bytes.
+        let index = [0x60, a, 0x36, 0x60, 6 + 9, 0x57, 0x50, 0x60, b, JUMPDEST];
+        let (code, sink) = write_beside_return_address(&index, &[], 0x20);
+        let (blocks, unresolved) = reach_within(&code, 2_048);
+        assert_eq!(blocks.contains(&sink), !(unresolved && a > 2 && b > 2));
+        !unresolved
+    };
+    assert!(survives(0, 2) && survives(2, 1));
+    // Word 3 is the return address, and 4 the one behind it.
+    assert!(!survives(0, 3) && !survives(3, 3));
+    assert!(survives(4, 9));
+}
+
+#[test]
+fn a_loop_over_an_array_keeps_the_return_address() {
+    // mem[0x80] = <sink>; mem[0x40] = 0;
+    // do { i = mem[0x40]; <check>; mem[0xa0 + i * 32] = 7; mem[0x40] = i + 1 } while (i + 1 != 10);
+    // goto mem[0x80]
+    let program = |check: &[u8]| {
+        let mut body = vec![0x60, 0x80, 0x52, 0x60, 0, 0x60, 0x40, 0x52];
+        let head = 3 + body.len() as u8;
+        body.extend([JUMPDEST, 0x60, 0x40, 0x51]);
+        if !check.is_empty() {
+            body.extend(check);
+            let ok = 3 + body.len() + 4;
+            body.extend([0x60, ok as u8, 0x57, 0x00, JUMPDEST]);
+        }
+        body.extend([0x60, 0x20, 0x02, 0x60, 0xa0, 0x01, 0x60, 7, 0x90, 0x52]);
+        body.extend([0x60, 0x40, 0x51, 0x60, 1, 0x01, 0x60, 0x40, 0x52]);
+        body.extend([0x60, 0x40, 0x51, 0x60, 10, 0x18, 0x60, head, 0x57]);
+        body.extend([0x60, 0x80, 0x51, 0x56]);
+        with_target(&[], &body)
+    };
+    let (code, sink) = program(&[0x60, 10, 0x81, 0x10]);
+    assert!(reaches(&code, sink));
+    assert!(!has_unresolved_jump(&code));
+    let (code, _) = program(&[]);
+    assert!(has_unresolved_jump(&code), "nothing bounds the index");
+}
+
+#[test]
+fn a_range_does_not_follow_a_loop_turn_by_turn() {
+    let (code, sink) = counted_loop(200, 1);
+    assert!(reaches(&code, sink));
     let insns = disassemble(&code);
     let cfa = run_rc_cfa(&insns, &ControlFlowGraph::build(&insns), &[]);
     assert!(cfa.states_explored < 20, "{} states", cfa.states_explored);
@@ -653,9 +1090,7 @@ fn diverging_memory_joins_stay_bounded() {
     code.extend([JUMPDEST, 0x00]);
     let insns = disassemble(&code);
     let cfg = ControlFlowGraph::build(&insns);
-    let started = Instant::now();
-    let cfa = run_rc_cfa(&insns, &cfg, &[]);
-    let elapsed = started.elapsed();
+    let (cfa, elapsed) = timing::timed(|| run_rc_cfa(&insns, &cfg, &[]));
     eprintln!("{} states in {elapsed:?}", cfa.states_explored);
     assert!(!cfa.hit_state_cap, "joins must converge");
     assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");

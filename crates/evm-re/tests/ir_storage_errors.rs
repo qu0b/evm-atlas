@@ -55,14 +55,17 @@ fn legacy_symbolic_summary_json_remains_compatible() {
     assert_eq!(summary.selfdestruct_count, 5);
     assert!(summary.revert_selectors.is_empty());
     assert!(summary.erc7201_slots.is_empty());
+    assert_eq!(summary.unresolved_storage_writes, 0);
 
     let serialized = serde_json::to_string(&summary).expect("serialize summary");
     assert!(!serialized.contains("revert_selectors"));
     assert!(!serialized.contains("erc7201_slots"));
+    assert!(!serialized.contains("unresolved_storage_writes"));
 
     let mut populated = summary;
     populated.revert_selectors = vec!["0x08c379a0".to_string()];
     populated.erc7201_slots = vec!["0xdeadbeef".to_string()];
+    populated.unresolved_storage_writes = 2;
     let roundtrip: SymbolicSummary =
         serde_json::from_str(&serde_json::to_string(&populated).expect("serialize populated"))
             .expect("roundtrip");
@@ -193,9 +196,21 @@ fn recovers_erc7201_namespaced_storage_bases() {
 
     let sym = analyze(&code);
     assert_eq!(sym.erc7201_slots, vec![base_hex.clone()]);
-    let namespaced = slot(&sym, &base_hex).expect("namespaced storage base recorded");
-    assert!(!namespaced.is_mapping);
-    assert_eq!(namespaced.access, StorageAccessKind::ReadWrite);
+    // Each member has its own access: the write to the one at 2 does not write the base.
+    let members = [
+        (0x00, StorageAccessKind::Read),
+        (0x02, StorageAccessKind::Write),
+        (0x04, StorageAccessKind::Read),
+        (0x60, StorageAccessKind::Read),
+    ];
+    for (offset, access) in &members {
+        base[31] = *offset;
+        let member = format!("0x{}", hex::encode(base));
+        let found = slot(&sym, &member).expect("member recorded");
+        assert!(!found.is_mapping);
+        assert_eq!(found.access, *access, "{member}");
+    }
+    assert_eq!(sym.storage_slots.len(), members.len() + 1);
 }
 
 #[test]
@@ -291,14 +306,17 @@ fn does_not_extract_selectors_not_feeding_nonempty_revert() {
     no_revert.extend([0x60, 0xe0, 0x1b, 0x5f, 0x52, 0x00]);
     assert!(analyze(&no_revert).revert_selectors.is_empty());
 
-    // Right-padded form is required for PUSH32 selectors (non-zero payload bytes fail).
+    // A selector is followed by whole words, so this is other data. If only four bytes of it are returned,
+    // they are what the caller sees as the selector.
     let mut not_selector_word = [0u8; 32];
     not_selector_word[..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
     not_selector_word[4] = 0x01;
     let mut bad_word = Vec::new();
     push32(&mut bad_word, not_selector_word);
-    bad_word.extend([0x5f, 0x52, 0x60, 0x04, 0x5f, 0xfd]);
-    assert!(analyze(&bad_word).revert_selectors.is_empty());
+    bad_word.extend([0x5f, 0x52]);
+    let returned = |len: u8| [&bad_word[..], &[0x60, len, 0x5f, 0xfd]].concat();
+    assert!(analyze(&returned(0x24)).revert_selectors.is_empty());
+    assert_eq!(analyze(&returned(4)).revert_selectors, ["0x11223344"]);
 }
 
 #[test]
@@ -443,7 +461,8 @@ fn rejects_ordinary_32_byte_constants_as_erc7201_namespaces() {
 
 #[test]
 fn extracts_selectors_from_symbolic_free_memory_pointer_stores() {
-    let mut code = Vec::new();
+    // mstore(0x40, 0x80), as at the start of each contract by solc, and then another block.
+    let mut code = vec![0x60, 0x80, 0x60, 0x40, 0x52, 0x5b];
     // ptr = mload(0x40); mstore(ptr, shl(224, 0x12345678)); revert(ptr, 4)
     code.extend([0x60, 0x40, 0x51]);
     push4(&mut code, [0x12, 0x34, 0x56, 0x78]);
@@ -566,6 +585,8 @@ fn exponential_dup_add_bomb_is_bounded_and_fast() {
     }
 }
 
+mod timing;
+
 #[test]
 fn quadratic_mload_add_mstore_chain_is_linear_and_fast() {
     // PR #54 reproducer: repeating the 7-byte sequence
@@ -580,9 +601,7 @@ fn quadratic_mload_add_mstore_chain_is_linear_and_fast() {
     }
     code.resize(TARGET_LEN, 0x00); // STOP padding to exactly 24 KiB
 
-    let started = Instant::now();
-    let sym = analyze(&code);
-    let elapsed = started.elapsed();
+    let (sym, elapsed) = timing::timed(|| analyze(&code));
 
     assert!(sym.storage_slots.is_empty());
     assert!(sym.revert_selectors.is_empty());
