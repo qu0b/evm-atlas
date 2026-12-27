@@ -135,6 +135,10 @@ pub(super) fn solar_version(version: &str) -> Option<&str> {
 /// Tools write the same prerelease as `0.1.0-beta.17` (Sourcify, GitHub), `0.1.0beta17` (Vyper
 /// itself), and `0.1.0b17` (PyPI).
 pub(super) fn is_release(printed: &str, wants: &str) -> bool {
+    // Records and published bundles take the name of the compiler from this part of the version.
+    if solar_version(printed) != solar_version(wants) {
+        return false;
+    }
     // solc before 0.4.0 prints `0.3.5-48238c9f/Release-Linux/g++/Interpreter`, also if it is a
     // nightly. Then only the commit tells which one it is.
     let old = printed.split_once('/').and_then(|(v, _)| v.split_once('-'));
@@ -159,7 +163,7 @@ pub(super) fn is_release(printed: &str, wants: &str) -> bool {
         let parts = parts.filter(|part| part[0].is_ascii_alphanumeric());
         parts.map(<[u8]>::to_vec).collect()
     };
-    parts(printed) == parts(wants) && solar_version(printed) == solar_version(wants)
+    parts(printed) == parts(wants)
 }
 
 /// Find the compiler `name`: `path` itself, or the binary for `version` in a directory laid out like
