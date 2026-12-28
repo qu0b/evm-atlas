@@ -171,24 +171,29 @@ def other_answers(
     return [(rank, changed) for changed, rank in found.items()]
 
 
-def failing(answers: Sequence[Answer], *without: str) -> list[tuple[Answer, ...]]:
+def failing(answers: Sequence[Answer], caller: str, account: str) -> list[tuple[Answer, ...]]:
     """Return the answers with one kind of question after the other that fails, see `new_answers`.
 
     First it is refused, then answered with nothing at all, and then nobody stands at the address. A
     high-level call reverts each time, but `address.call` goes on, and to it, the last two look like a
-    success. The accounts `without` are left out, as no stand-in is there.
+    success. The `caller` of the function can only refuse, and the `account` only looks at its own ether.
     """
-    asked = [a for a in answers if a.words and a.selector != PRESENT and a.address not in without]
-    kinds = dict.fromkeys(answer.selector for answer in asked)
+
+    def kind(answer: Answer) -> tuple[str, bool]:
+        return answer.selector, answer.address == caller
+
+    asked = [a for a in answers if a.words and a.selector != PRESENT and a.address != account]
+    kinds = dict.fromkeys(map(kind, asked))
+    others = [one for one in kinds if not one[1]]
     found = []
-    for new in ({"words": None}, {"size": 0}):
-        for kind in kinds:
-            changed = {a: a._replace(**new) for a in asked if a.selector == kind}
+    for new, failed in ({"words": None}, kinds), ({"size": 0}, others):
+        for one in failed:
+            changed = {answer: answer._replace(**new) for answer in asked if kind(answer) == one}
             found.append(tuple(changed.get(answer, answer) for answer in answers))
-    for kind in kinds:
-        nobody = {answer.address for answer in asked if answer.selector == kind}
-        others = [a for a in answers if a.selector != PRESENT or a.address not in nobody]
-        found.append((*others, *(Answer(address, PRESENT, None) for address in sorted(nobody))))
+    for one in others:
+        nobody = {answer.address for answer in asked if kind(answer) == one}
+        there = [a for a in answers if a.selector != PRESENT or a.address not in nobody]
+        found.append((*there, *(Answer(address, PRESENT, None) for address in sorted(nobody))))
     return list(dict.fromkeys(found))
 
 

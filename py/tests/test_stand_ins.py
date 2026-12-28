@@ -715,15 +715,16 @@ def test_each_kind_of_question_fails_in_three_ways():
     assert failing(given, OWNER, A) == [
         (held._replace(words=None), sent, looked, refused, paid),
         (held, sent._replace(words=None), looked, refused, paid),
+        (held, sent, looked, refused, paid._replace(words=None)),  # the caller can only refuse
         (held._replace(size=0), sent, looked, refused, paid),
         (held, sent._replace(size=0), looked, refused, paid),
         (held, sent, refused, paid, nobody),  # one address for both kinds
     ]
-    assert failing((held, held._replace(address=OTHER)))[0] == (
+    assert failing((held, held._replace(address=OTHER)), OWNER, A)[0] == (
         held._replace(words=None),
         held._replace(address=OTHER, words=None),
     ), "each of several calls can name its own contract"
-    assert failing((refused, looked, paid), OWNER) == [], "nothing is left that could fail"
+    assert failing((refused, looked, held._replace(address=A)), OWNER, A) == [], "nothing is left"
 
 
 def crowded(slot):
@@ -751,8 +752,27 @@ def sends_and_reads(ask, slot, _):
     return (7 if ask(TOKEN, SEND) else None), crowded(slot)
 
 
-@pytest.mark.parametrize("skeleton", [sends_blindly, sends])
-@pytest.mark.parametrize("original", [sends, sends_and_looks, sends_and_reads])
+def pays_back(ask, slot, _):
+    """`payable(msg.sender).transfer(..)` behind a question to another contract."""
+    ask(TOKEN, ASK)
+    return (None if ask(OWNER, PLAIN) is None else 7), crowded(slot)
+
+
+def pays_back_blindly(ask, slot, _):
+    ask(TOKEN, ASK)
+    ask(OWNER, PLAIN)
+    return 7, crowded(slot)
+
+
+@pytest.mark.parametrize(
+    ("original", "skeleton"),
+    [
+        (sends, sends_blindly),
+        (sends_and_looks, sends),
+        (sends_and_reads, sends),
+        (pays_back, pays_back_blindly),
+    ],
+)
 def test_a_body_that_ignores_a_call_that_failed_is_noticed(original, skeleton):
     calls = [Execution(9, A, OWNER, 0, bytes(4) + value.to_bytes(32, "big")) for value in (77, 78)]
     members = [shape({"type": "uint256"})]
@@ -769,6 +789,21 @@ def test_a_body_that_ignores_a_call_that_failed_is_noticed(original, skeleton):
         assert not {call for call, _ in found} & {call for call, _ in pairs}, "nothing twice"
     alone = [(call, [outcome("0x01")] * 2) for call in calls]
     assert replay_failing(None, alone, b"\x01", b"\x02") == [], "they ask nobody"
+
+
+def test_what_has_failed_already_does_not_fail_again():
+    """A small function gets to the refused calls in the usual rounds."""
+
+    def sends_alone(ask, *_):
+        return (None if ask(TOKEN, SEND) is None else 7), []
+
+    node = Market(sends_alone, sends_alone)
+    call = Execution(9, A, OWNER, 0, bytes(36))
+    pairs = replay_steered(node, [call], [shape({"type": "uint256"})], b"\x01", b"\x02")
+    tried = {call for call, _ in pairs}
+    assert any(answer.words is None for call in tried for answer in call.answers)
+    found = {call for call, _ in replay_failing(node, pairs, b"\x01", b"\x02")}
+    assert found and not found & tried
 
 
 @pytest.mark.parametrize(
