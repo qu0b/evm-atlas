@@ -79,11 +79,19 @@ fn builds(contract: &str) -> impl Iterator<Item = (&'static str, Vec<u8>)> {
 
 /// The bodies of the functions with these signatures.
 fn bodies(code: &[u8], signatures: &[&str]) -> Vec<String> {
-    let names: BTreeMap<String, Vec<String>> = (signatures.iter())
+    let names = (signatures.iter())
         .map(|signature| (selector(signature), vec![signature.to_string()]))
         .collect();
+    bodies_with(&names, code, signatures)
+}
+
+fn bodies_with(
+    names: &BTreeMap<String, Vec<String>>,
+    code: &[u8],
+    signatures: &[&str],
+) -> Vec<String> {
     let analysis = analyze_bytecode(code).0;
-    let skeleton = emit_solidity_skeleton_with_code(code, &analysis, &names, &BTreeMap::new());
+    let skeleton = emit_solidity_skeleton_with_code(code, &analysis, names, &BTreeMap::new());
     let body = |signature: &&str| {
         let selector = selector(signature);
         let line = skeleton.lines().find(|line| line.contains(&selector));
@@ -102,6 +110,21 @@ fn what_other_encodings_lead_to_is_not_left_out() {
         for (signature, body) in HIDDEN.iter().zip(bodies(&code, HIDDEN)) {
             if !body.is_empty() {
                 wrong.push(format!("{build}: {signature} has the body {body}"));
+            }
+        }
+        // Nor with the parameters that the code shows.
+        for (signature, body) in (HIDDEN.iter()).zip(bodies_with(&BTreeMap::new(), &code, HIDDEN)) {
+            if !body.is_empty() {
+                wrong.push(format!(
+                    "{build}: {signature} has the body {body} without a name"
+                ));
+            }
+        }
+        // The code does not show what is in a list that nothing reads.
+        let shown = (TWINS.iter()).zip(bodies_with(&BTreeMap::new(), &code, TWINS));
+        for (signature, body) in shown.filter(|(signature, _)| !signature.contains('[')) {
+            if body.is_empty() {
+                wrong.push(format!("{build}: {signature} has none without a name"));
             }
         }
         for (signature, body) in TWINS.iter().zip(bodies(&code, TWINS)) {

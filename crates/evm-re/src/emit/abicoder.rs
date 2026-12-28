@@ -7,7 +7,7 @@
 use super::types::AbiType;
 
 /// Most parameter stack slots the default ABI coder v2 decoder can handle.
-const V2_MAX_SLOTS: usize = 11;
+pub(super) const V2_MAX_SLOTS: usize = 11;
 /// Most parameter stack slots the ABI coder v1 decoder can handle.
 const V1_MAX_SLOTS: usize = 16;
 

@@ -775,18 +775,37 @@ fn conditions_that_a_body_cannot_say_give_none() {
     assert!(controls >= 9, "{controls}");
 }
 
-/// Without its signature, a call that lacks the arguments fails, which says nothing about the function.
+/// Without its name, a function has the parameters that the code shows. That gives the same body or none: if a call
+/// always fails, the code may want other parameters.
 #[test]
-fn unknown_signatures_only_get_bodies_without_arguments() {
+fn without_a_name_a_body_is_the_same_or_missing() {
+    let signatures: Vec<&str> = RETURNERS.iter().map(|(signature, _)| *signature).collect();
+    let (mut with, mut without) = (0, 0);
     for (compiler, code) in rows("Returners") {
-        let skeleton = skeleton(&code, &analyze_bytecode(&code).0, &[]);
-        assert!(!skeleton.contains("arg0"), "{compiler}");
-        assert!(!skeleton.contains("revert("), "{compiler}");
-        let body = |signature| function(&skeleton, &selector(signature)).1;
-        assert_eq!(body("owner()"), "return slot_0;", "{compiler}");
-        assert_eq!(body("balanceOf(address)"), "", "{compiler}");
-        assert_eq!(body("same(uint256,uint64)"), "", "{compiler}");
+        let analysis = analyze_bytecode(&code).0;
+        let named = skeleton(&code, &analysis, &signatures);
+        let unnamed = skeleton(&code, &analysis, &[]);
+        for signature in &signatures {
+            let [named, unnamed] =
+                [&named, &unnamed].map(|skeleton| function(skeleton, &selector(signature)));
+            with += usize::from(!named.1.is_empty());
+            without += usize::from(!unnamed.1.is_empty());
+            assert!(
+                unnamed.1.is_empty() || unnamed.1 == named.1,
+                "{compiler} {signature}: {} {}",
+                unnamed.0,
+                unnamed.1
+            );
+            let only_fails = ["disabled(address)", "never()"].contains(signature);
+            assert!(
+                !only_fails || unnamed.1.is_empty(),
+                "{compiler} {signature}"
+            );
+        }
+        let owner = function(&unnamed, &selector("owner()"));
+        assert_eq!(owner.1, "return slot_0;", "{compiler}");
     }
+    assert!(with > 0 && without * 10 >= with * 8, "{without} of {with}");
 }
 
 /// Each selector stands for many signatures. With one that has too few parameters, every call that seems

@@ -41,17 +41,30 @@ fn what_happens_with_data_at_another_place_is_not_left_out() {
         let (build, code) = line.split_once('|').unwrap();
         let code = hex::decode(code).unwrap();
         let analysis = analyze_bytecode(&code).0;
-        let skeleton = emit_solidity_skeleton_with_code(&code, &analysis, &names, &BTreeMap::new());
-        let has_body = |signature: &str| {
+        let none = BTreeMap::new();
+        let skeleton = emit_solidity_skeleton_with_code(&code, &analysis, &names, &none);
+        let without_names = emit_solidity_skeleton_with_code(&code, &analysis, &none, &none);
+        let has_body = |skeleton: &str, signature: &str| {
             let selector = keccak256_hex(signature.as_bytes())[..10].to_string();
             let line = skeleton.lines().find(|line| line.contains(&selector));
             let (_, body) = line.unwrap().split_once("*/").unwrap();
             !body.trim().trim_end_matches('}').trim().is_empty()
         };
-        let hidden = HIDDEN.iter().filter(|signature| has_body(signature));
-        wrong.extend(hidden.map(|signature| format!("{build}: {signature} has a body")));
-        let twins = TWINS.iter().filter(|signature| !has_body(signature));
+        // The second one has the parameters that the code shows.
+        for skeleton in [&skeleton, &without_names] {
+            let hidden = HIDDEN
+                .iter()
+                .filter(|signature| has_body(skeleton, signature));
+            wrong.extend(hidden.map(|signature| format!("{build}: {signature} has a body")));
+        }
+        let twins = TWINS
+            .iter()
+            .filter(|signature| !has_body(&skeleton, signature));
         wrong.extend(twins.map(|signature| format!("{build}: {signature} has none")));
+        // The code does not show the types in a list or a struct that nothing reads.
+        for signature in ["plain(bytes,bytes)", "plainMemory(bytes,string)"] {
+            assert!(has_body(&without_names, signature), "{build}: {signature}");
+        }
     }
     assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
 }

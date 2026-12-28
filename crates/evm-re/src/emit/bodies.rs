@@ -216,6 +216,8 @@ type Decided = Vec<(usize, Decision)>;
 /// A body, and whether it uses the parameters and results by name.
 pub(super) struct Body {
     pub(super) text: String,
+    /// Whether every call fails.
+    pub(super) only_fails: bool,
     pub(super) names_arguments: bool,
     pub(super) names_results: bool,
     /// Whether it needs [`Bodies::loader`].
@@ -790,6 +792,7 @@ impl<'a> Bodies<'a> {
         };
         Some(Body {
             text,
+            only_fails: end.as_ref().is_some_and(End::is_refusal),
             names_arguments: speller.uses_arguments,
             names_results: returns.len() > MAX_RETURNED_AT_ONCE,
             loads: speller.uses_loader,

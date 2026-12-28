@@ -1,14 +1,16 @@
-use super::abicoder::AbiCoder;
+use super::abicoder::{AbiCoder, V2_MAX_SLOTS};
 use super::bodies::{ARGUMENT, Bodies, RESULT};
 use super::returns::UNKNOWN;
 use super::structs::StructRegistry;
 use super::types::AbiType;
 use super::{ParsedSig, SigKind, parse_signature, sanitize_block_comment, selector_identifier};
 use crate::ContractAnalysis;
+use crate::ir::UNKNOWN_TYPE;
 use crate::selector::dispatcher::UnmatchedCalls;
 use crate::selector::{FunctionEntry, Mutability};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::ops::Deref;
 
 fn mutability_keyword(mutability: Mutability) -> &'static str {
     match mutability {
@@ -41,16 +43,46 @@ pub(crate) struct FunctionDecl<'a> {
     func: &'a FunctionEntry,
     /// Resolved name or `unresolved_<selector>`.
     pub(crate) name: String,
-    /// The resolved signature, if any.
+    /// The resolved signature, or the name with the parameters that the code shows.
     pub(crate) sig: Option<ParsedSig>,
     /// Other candidate signatures, for the trailing comment.
     alts: Vec<String>,
+    /// Whether the signature is a known one, whose hash is the selector.
+    is_named: bool,
+    /// The parameter types that the code shows, if no signature is known. Then `sig` has them, unless one of them
+    /// is unknown or they cannot be declared.
+    inferred: Vec<String>,
 }
 
-/// Pick a declaration for each recovered selector, in deterministic output order.
+impl FunctionDecl<'_> {
+    /// Whether the code shows something about the parameters. A single unknown type is also what
+    /// [`parameter_types`](crate::ir::parameter_types) says if it could not find out anything.
+    fn shows_parameters(&self) -> bool {
+        !self.inferred.is_empty() && self.inferred != [UNKNOWN_TYPE]
+    }
+}
+
+/// The declaration of a function without a known name, from the parameter types that the code shows.
+fn unnamed_signature(name: &str, types: &[String]) -> Option<ParsedSig> {
+    if types.iter().any(|ty| ty.contains(UNKNOWN_TYPE)) {
+        return None;
+    }
+    let mut list = types.join(",");
+    if types.len() > V2_MAX_SLOTS {
+        // A struct without references is encoded like its members, and takes one slot.
+        list = format!("({list})");
+    }
+    let sig = parse_signature(&format!("{name}({list})"), SigKind::Function)?;
+    let is_static = |ty: &String| !ty.ends_with(']') && !ty.starts_with('(') && ty != "bytes";
+    (types.len() <= V2_MAX_SLOTS || types.iter().all(is_static)).then_some(sig)
+}
+
+/// Pick a declaration for each recovered selector, in deterministic output order. `parameters` holds what
+/// [`parameter_types`](crate::ir::parameter_types) found, and is only read for functions without a known signature.
 pub(crate) fn plan<'a>(
     analysis: &'a ContractAnalysis,
     fn_names: &BTreeMap<String, Vec<String>>,
+    parameters: impl Deref<Target = BTreeMap<String, Vec<String>>>,
     contract_name: &str,
 ) -> Vec<FunctionDecl<'a>> {
     let mut rows: Vec<(&FunctionEntry, Vec<ParsedSig>)> = analysis
@@ -112,6 +144,8 @@ pub(crate) fn plan<'a>(
                     name: sig.name.clone(),
                     sig: Some(sig.clone()),
                     alts,
+                    is_named: true,
+                    inferred: Vec::new(),
                 };
             }
             let base = format!("unresolved_{}", selector_identifier(&func.selector));
@@ -121,11 +155,14 @@ pub(crate) fn plan<'a>(
                 name = format!("{base}_{counter}");
                 counter += 1;
             }
+            let inferred = parameters.get(&func.selector).cloned().unwrap_or_default();
             FunctionDecl {
                 func,
+                sig: unnamed_signature(&name, &inferred),
                 name,
-                sig: None,
                 alts: Vec::new(),
+                is_named: false,
+                inferred,
             }
         })
         .collect()
@@ -142,7 +179,15 @@ pub(crate) fn write_functions(
     if !rows.is_empty() {
         let _ = writeln!(out, "    // --- Recovered External Functions ---");
     }
-    if returns.values().any(|types| !types.is_empty()) {
+    if rows.iter().any(FunctionDecl::shows_parameters) {
+        let _ = writeln!(
+            out,
+            "    // Return types, and the parameters of functions without a known name, are read from the code, where some
+    // look the same: `uint256` can be `int256` or `bytes32`, `address` can be `uint160`, `bytes` can be `string`, an
+    // enum is a `uint8`, and a struct without arrays or texts is a list of its members. `params=` and `returns=` list
+    // types that are not all known or cannot be declared."
+        );
+    } else if returns.values().any(|types| !types.is_empty()) {
         let _ = writeln!(
             out,
             "    // Return types are read from the code, where some look the same: `uint256` can be `int256` or
@@ -199,7 +244,9 @@ pub(crate) fn write_functions(
                     coder.declarable_returns(sig_params, types.clone()).as_ref() == Some(types)
                 }
                 None => true,
-            });
+            })
+            // The code may refuse all calls that are encoded like this because its author declared other parameters.
+            .filter(|body| row.is_named || !body.only_fails);
         let found = body.as_ref().and_then(|body| body.returns.clone());
         let note = if found.is_some() { String::new() } else { note };
         declared = found.unwrap_or(declared);
@@ -237,6 +284,10 @@ pub(crate) fn write_functions(
         } else {
             format!(" | alts: {}", row.alts.join(", "))
         };
+        let shown = match &row.sig {
+            None if row.shows_parameters() => format!(" params={}", row.inferred.join(",")),
+            _ => String::new(),
+        };
         let jumps = if func.has_dynamic_jumps {
             " jumps=unresolved"
         } else {
@@ -244,7 +295,7 @@ pub(crate) fn write_functions(
         };
         let _ = writeln!(
             out,
-            "    function {}({}) external{}{results} {{ /* selector={} mutability={} entry=0x{:x} blocks={}{jumps}{note}{alts} */{text} }}",
+            "    function {}({}) external{}{results} {{ /* selector={} mutability={} entry=0x{:x} blocks={}{jumps}{shown}{note}{alts} */{text} }}",
             row.name,
             params.join(","),
             mutability_keyword(func.mutability),
@@ -382,7 +433,7 @@ mod tests {
             }];
             let types = types.iter().map(ToString::to_string).collect();
             let returns = BTreeMap::from([("0x12345678".to_string(), types)]);
-            let rows = plan(&analysis, &BTreeMap::new(), "Contract");
+            let rows = plan(&analysis, &BTreeMap::new(), &BTreeMap::new(), "Contract");
             let taken = BTreeSet::new();
             let names = BTreeMap::new();
             let (none, events) = (std::iter::empty(), BTreeMap::new());
@@ -408,5 +459,54 @@ mod tests {
         assert!(returned(7, &["address"; 7], AbiCoder::V1));
         assert!(!returned(8, &["?"; 8], AbiCoder::V1));
         assert!(!returned(8, &["address"; 8], AbiCoder::V1));
+    }
+
+    /// One unknown type is also what the analysis says if it has found out nothing.
+    #[test]
+    fn a_single_unknown_type_is_no_remark() {
+        let remark = |types: &[&str]| {
+            let code = hex::decode("5f3560e01c63123456781461001057005b00").unwrap();
+            let analysis = crate::analyze_bytecode(&code).0;
+            let types = types.iter().map(ToString::to_string).collect();
+            let parameters = BTreeMap::from([("0x12345678".to_string(), types)]);
+            let rows = plan(&analysis, &BTreeMap::new(), &parameters, "Contract");
+            let taken = BTreeSet::new();
+            let mut structs = StructRegistry::new(&taken);
+            let (returns, coder) = (BTreeMap::new(), AbiCoder::V2);
+            let mut out = String::new();
+            write_functions(&mut out, &rows, &returns, coder, &mut structs, None);
+            assert!(out.contains("unresolved_12345678("), "{out}");
+            out.contains(" params=")
+        };
+        assert!(!remark(&[]));
+        assert!(!remark(&["?"]));
+        assert!(remark(&["?", "?"]));
+        assert!(remark(&["address", "?"]));
+        assert!(remark(&["?[]"]));
+        // It is declared.
+        assert!(!remark(&["address"]));
+    }
+
+    fn declared(types: &[&str]) -> Option<String> {
+        let types: Vec<String> = types.iter().map(|ty| ty.to_string()).collect();
+        unnamed_signature("f", &types).map(|sig| sig.canonical)
+    }
+
+    #[test]
+    fn long_lists_become_one_struct() {
+        assert_eq!(
+            declared(&["uint8"; 11]),
+            Some(format!("f({})", ["uint8"; 11].join(",")))
+        );
+        assert_eq!(
+            declared(&["uint8"; 12]),
+            Some(format!("f(({}))", ["uint8"; 12].join(",")))
+        );
+        // An offset counts from the start of the struct, so that would be another encoding.
+        let mut types = ["uint8"; 12];
+        types[3] = "bytes";
+        assert_eq!(declared(&types), None);
+        assert_eq!(declared(&["uint8", "?[]"]), None);
+        assert_eq!(declared(&[]), Some("f()".to_string()));
     }
 }

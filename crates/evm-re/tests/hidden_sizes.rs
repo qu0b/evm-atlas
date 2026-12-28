@@ -43,21 +43,31 @@ fn what_happens_at_another_size_is_not_left_out() {
             names.insert(selector, vec![signature.to_string()]);
         }
         let analysis = analyze_bytecode(&code).0;
-        let skeleton = emit_solidity_skeleton_with_code(&code, &analysis, &names, &BTreeMap::new());
-        let body = |signature: &str| {
+        let none = BTreeMap::new();
+        let skeleton = emit_solidity_skeleton_with_code(&code, &analysis, &names, &none);
+        let without_names = emit_solidity_skeleton_with_code(&code, &analysis, &none, &none);
+        let body_in = |skeleton: &str, signature: &str| {
             let selector = keccak256_hex(signature.as_bytes())[..10].to_string();
             let line = skeleton.lines().find(|line| line.contains(&selector));
             let (_, body) = line.unwrap().split_once("*/").unwrap();
             body.trim().trim_end_matches('}').trim().to_string()
         };
         for signature in HIDDEN {
-            let body = body(signature);
-            if !body.is_empty() {
-                wrong.push(format!("{build}: {signature} {body}"));
+            // The second one has the parameters that the code shows.
+            for skeleton in [&skeleton, &without_names] {
+                let body = body_in(skeleton, signature);
+                if !body.is_empty() {
+                    wrong.push(format!("{build}: {signature} {body}"));
+                }
             }
         }
         for signature in TWINS {
-            assert!(!body(signature).is_empty(), "{build}: {signature}");
+            for skeleton in [&skeleton, &without_names] {
+                assert!(
+                    !body_in(skeleton, signature).is_empty(),
+                    "{build}: {signature}"
+                );
+            }
         }
     }
     assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));

@@ -1201,7 +1201,7 @@ impl End {
     }
 
     /// Whether nothing is left of a call that ends like this.
-    fn is_refusal(&self) -> bool {
+    pub(super) fn is_refusal(&self) -> bool {
         match self {
             Self::Revert(_) | Self::Forwarded(_) | Self::Invalid => true,
             Self::Return(_) => false,

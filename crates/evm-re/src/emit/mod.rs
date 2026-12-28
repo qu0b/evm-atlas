@@ -37,10 +37,12 @@ mod types;
 mod vyper;
 
 use crate::ContractAnalysis;
+use crate::ir::parameter_types;
 use crate::selector::{dispatcher::UnmatchedCalls, unmatched_calls};
 use abicoder::AbiCoder;
 use bodies::Bodies;
 pub use returns::return_types;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use storage_types::{StorageTypes, storage_types};
@@ -105,7 +107,10 @@ fn emit(
         "Contract_{}",
         header::contract_short_hash(&analysis.codehash)
     );
-    let functions = functions::plan(analysis, fn_names, &contract_name);
+    // Only asked for if a function has no known signature.
+    let parameters =
+        LazyCell::new(|| code.map_or_else(BTreeMap::new, |code| parameter_types(code, analysis)));
+    let functions = functions::plan(analysis, fn_names, parameters, &contract_name);
     let mut taken: BTreeSet<String> = functions.iter().map(|f| f.name.clone()).collect();
     taken.insert(contract_name.clone());
     let events = events::plan(analysis, ev_names, &mut taken);
