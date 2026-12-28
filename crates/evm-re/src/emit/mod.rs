@@ -8,6 +8,8 @@
 //! - [`events`]: resolved and unresolved event topic declarations
 //! - [`errors`]: resolved and unresolved custom error declarations
 //! - [`functions`]: resolved and unresolved external function stubs + fallback
+//! - [`bodies`] and [`follow`]: bodies of functions that return, write, emit, or fail
+//! - [`layout`] and [`lengths`]: what the caller chooses besides the values: where data lies, and sizes
 //! - [`returns`]: return types, read from how the code encodes its results
 //! - [`vyper`]: types of results and storage variables for Vyper, which cleans neither
 //! - [`types`] and [`abicoder`]: the ABI type tree and the parameter decoding plan
@@ -17,11 +19,15 @@
 //! rendered afterwards. Whatever cannot be declared is kept as a comment.
 
 mod abicoder;
+mod bodies;
 mod errors;
 mod events;
+mod follow;
 mod functions;
 mod header;
 mod immutables;
+mod layout;
+mod lengths;
 mod returns;
 mod solar;
 mod storage;
@@ -33,6 +39,7 @@ mod vyper;
 use crate::ContractAnalysis;
 use crate::selector::{dispatcher::UnmatchedCalls, unmatched_calls};
 use abicoder::AbiCoder;
+use bodies::Bodies;
 pub use returns::return_types;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -56,11 +63,12 @@ pub fn emit_solidity_skeleton(
     ev_names: &BTreeMap<String, Vec<String>>,
 ) -> String {
     let (returns, storage) = (BTreeMap::new(), StorageTypes::default());
-    emit(analysis, &returns, &storage, None, fn_names, ev_names)
+    emit(None, analysis, &returns, &storage, None, fn_names, ev_names)
 }
 
 /// Like [`emit_solidity_skeleton`], with the types of results and storage variables that the bytecode
-/// shows. `code` is the runtime that `analysis` describes.
+/// shows, and with the bodies of functions that are understood. `code` is the runtime that
+/// `analysis` describes.
 pub fn emit_solidity_skeleton_with_code(
     code: &[u8],
     analysis: &ContractAnalysis,
@@ -73,10 +81,19 @@ pub fn emit_solidity_skeleton_with_code(
     };
     let runtime = code.get(..analysis.exec_len).unwrap_or(code);
     let unmatched = unmatched_calls(runtime, &analysis.dispatch.functions);
-    emit(analysis, &returns, &storage, unmatched, fn_names, ev_names)
+    emit(
+        Some(code),
+        analysis,
+        &returns,
+        &storage,
+        unmatched,
+        fn_names,
+        ev_names,
+    )
 }
 
 fn emit(
+    code: Option<&[u8]>,
     analysis: &ContractAnalysis,
     returns: &BTreeMap<String, Vec<String>>,
     storage: &StorageTypes,
@@ -115,7 +132,20 @@ fn emit(
     let mut body = String::new();
     events::write_events(&mut body, &events, &mut structs);
     errors::write_errors(&mut body, &errors, &mut structs);
-    functions::write_functions(&mut body, &functions, returns, coder, &mut structs);
+    let mut slots = String::new();
+    let variables = storage::write_storage(&mut slots, analysis, storage, &taken);
+    let bodies = code.map(|code| {
+        Bodies::new(
+            code,
+            analysis,
+            &variables,
+            error_sigs.clone(),
+            events::declared(&events),
+            &taken,
+            fn_names,
+        )
+    });
+    functions::write_functions(&mut body, &functions, returns, coder, &mut structs, bodies);
     functions::write_fallbacks(&mut body, analysis, unmatched);
 
     let mut out = String::new();
@@ -138,7 +168,7 @@ fn emit(
     let _ = writeln!(out);
     header::write_header(&mut out, analysis);
     let _ = writeln!(out, "contract {contract_name} {{");
-    storage::write_storage(&mut out, analysis, storage, &taken);
+    out.push_str(&slots);
     structs.write(&mut out);
     out.push_str(&body);
     let _ = writeln!(out, "}}");
