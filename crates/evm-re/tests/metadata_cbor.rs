@@ -1,5 +1,8 @@
 use evm_re::metadata::{find_all_metadata, parse_metadata, strip_metadata};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+mod timing;
+use timing::timed;
 
 fn cbor_head(major: u8, n: u64) -> Vec<u8> {
     let base = major << 5;
@@ -206,14 +209,21 @@ fn extra_compiler_keys() {
             "0.3.0",
         ),
         ("huff", cbor_bytes(&[0, 3, 2]), "0.3.2"),
+        ("solar", cbor_bytes(&[0, 3, 1]), "0.3.1"),
     ];
     for (key, value, expected_version) in cases {
-        let cbor = cbor_map(&[(key, value)]);
+        let cbor = cbor_map(&[(key, value.clone())]);
         let meta =
             parse_metadata(&with_code(&[0x60, 0x00], &cbor)).expect("known key should parse");
         assert_eq!(meta.compiler.as_deref(), Some(key));
         assert_eq!(meta.compiler_version.as_deref(), Some(expected_version));
         assert_eq!(meta.keys, vec![key]);
+        // The digest of the source next to it does not make this solc.
+        let digest = cbor_bytes(&[0x11; 34]);
+        let cbor = cbor_map(&[("ipfs", digest), (key, value)]);
+        let meta = parse_metadata(&with_code(&[0x60, 0x00], &cbor)).expect("known keys");
+        assert_eq!(meta.compiler.as_deref(), Some(key));
+        assert_eq!(meta.compiler_version.as_deref(), Some(expected_version));
     }
 }
 
@@ -246,10 +256,10 @@ fn adversarial_huge_container_lengths_return_fast() {
     ];
     for cbor in candidates {
         let code = with_code(&[0x60, 0x00], &cbor);
-        let start = Instant::now();
-        assert!(parse_metadata(&code).is_none());
-        assert!(find_all_metadata(&code).is_empty());
-        assert!(start.elapsed() < Duration::from_millis(100));
+        let ((first, all), spent) = timed(|| (parse_metadata(&code), find_all_metadata(&code)));
+        assert!(first.is_none());
+        assert!(all.is_empty());
+        assert!(spent < Duration::from_millis(100));
     }
 }
 
@@ -514,9 +524,9 @@ fn find_all_metadata_24k_adversarial_is_fast_and_non_overlapping() {
     for i in 0..N {
         alternating.push(if i % 2 == 0 { 0x00 } else { 0x10 });
     }
-    let start = Instant::now();
-    assert!(find_all_metadata(&alternating).is_empty());
-    assert!(start.elapsed() < Duration::from_millis(500));
+    let (found, spent) = timed(|| find_all_metadata(&alternating));
+    assert!(found.is_empty());
+    assert!(spent < Duration::from_millis(500));
 
     // Repeated plausible 1024-byte length suffixes pointing at CBOR-ish headers.
     let mut nested_like = Vec::with_capacity(N);
@@ -525,9 +535,8 @@ fn find_all_metadata_24k_adversarial_is_fast_and_non_overlapping() {
         nested_like.extend_from_slice(&pattern);
     }
     nested_like.truncate(N);
-    let start = Instant::now();
-    let _ = find_all_metadata(&nested_like);
-    assert!(start.elapsed() < Duration::from_millis(500));
+    let (_, spent) = timed(|| find_all_metadata(&nested_like));
+    assert!(spent < Duration::from_millis(500));
 
     // Repeated complete metadata blocks: many valid hits must stay disjoint and sorted.
     let block_cbor = cbor_map(&[("solc", cbor_bytes(&[0, 8, 26]))]);
@@ -538,9 +547,8 @@ fn find_all_metadata_24k_adversarial_is_fast_and_non_overlapping() {
         repeated.extend_from_slice(&block);
     }
     repeated.resize(N, 0);
-    let start = Instant::now();
-    let found = find_all_metadata(&repeated);
-    assert!(start.elapsed() < Duration::from_millis(500));
+    let (found, spent) = timed(|| find_all_metadata(&repeated));
+    assert!(spent < Duration::from_millis(500));
     assert!(!found.is_empty());
     let mut prev_end = 0usize;
     for meta in &found {
@@ -714,4 +722,63 @@ fn contract_metadata_json_backward_compatible() {
     let roundtrip: evm_re::metadata::ContractMetadata =
         serde_json::from_str(&json).expect("deserialize metadata");
     assert_eq!(roundtrip, meta);
+}
+
+/// The end of a contract from solx 0.1.8, with the `INVALID` in front of its metadata. The version is a text of 22
+/// bytes, and its length has a byte of its own: `78 16`, where `76` is the shortest form.
+const SOLX_TAIL: &str = "fea2646970667358221220a106c8aa512addff8979da52a9dc94e4dfd0a27308b0daea5728ff724e225f3e64736f6c637816736f6c783a302e312e383b736f6c633a302e382e33340047";
+
+#[test]
+fn version_of_solx_has_a_longer_length_than_it_needs() {
+    let tail = hex::decode(SOLX_TAIL).expect("hex");
+    let (code, meta) = strip_metadata(&tail);
+    let meta = meta.expect("metadata of solx");
+    assert_eq!(code, [0xfe]);
+    assert_eq!(meta.compiler.as_deref(), Some("solx"));
+    assert_eq!(
+        meta.compiler_version.as_deref(),
+        Some("solx:0.1.8;solc:0.8.34")
+    );
+    assert!(
+        meta.ipfs_hex
+            .is_some_and(|hash| hash.starts_with("0x1220a106"))
+    );
+    assert_eq!(meta.keys, ["ipfs", "solc"]);
+
+    for end in 0..tail.len() {
+        assert!(parse_metadata(&tail[..end]).is_none(), "{end} bytes");
+    }
+}
+
+/// Only the version may be written like that, and it has to end where the metadata ends.
+#[test]
+fn other_lengths_have_to_be_the_shortest() {
+    let version = "solx:0.1.8;solc:0.8.34";
+    let long_text = |text: &str, len: u8| [&[0x78, len][..], text.as_bytes()].concat();
+    let entry = |key: Vec<u8>, value: Vec<u8>| [vec![0xa1], key, value].concat();
+    let is_metadata = |cbor: &[u8]| parse_metadata(&with_code(&[0xfe], cbor)).is_some();
+    assert!(is_metadata(&entry(
+        cbor_text("solc"),
+        long_text(version, 22)
+    )));
+    for (name, cbor) in [
+        (
+            "one byte less",
+            entry(cbor_text("solc"), long_text(version, 21)),
+        ),
+        (
+            "one byte more",
+            entry(cbor_text("solc"), long_text(version, 23)),
+        ),
+        ("a key", entry(long_text("solc", 4), cbor_text(version))),
+        (
+            "two bytes of length",
+            entry(
+                cbor_text("solc"),
+                [&[0x79, 0, 22], version.as_bytes()].concat(),
+            ),
+        ),
+    ] {
+        assert!(!is_metadata(&cbor), "{name}");
+    }
 }
