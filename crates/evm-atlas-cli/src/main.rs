@@ -3,6 +3,7 @@ mod util;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
@@ -26,6 +27,8 @@ enum Command {
     Fetch(cmd::fetch::Args),
     /// Bulk-ingest a JSONL dump of {"address": "0x...", "bytecode": "0x...", "block_number": 123} rows.
     IngestJsonl(cmd::ingest_jsonl::Args),
+    /// Add function, event, and custom error signatures to a signature database (`sigs.redb`).
+    ImportSignatures(cmd::import_signatures::Args),
     /// Re-run evm-re analysis on all stored bytecodes in the DB (useful after upgrading evm-re).
     Reanalyze(cmd::reanalyze::Args),
     /// Show library statistics (unique bytecodes, addresses, compression ratio, selectors).
@@ -33,6 +36,7 @@ enum Command {
     /// Query stored contracts implementing a 4-byte selector (e.g. 0xa9059cbb).
     QuerySelector(cmd::query_selector::Args),
     /// Deterministically verify a source/decompilation submission against target runtime bytecode.
+    /// The report lists what this does not check, such as the constructor.
     VerifySubmission(cmd::verify_submission::Args),
     /// Roll up or display overarching decompilation progress across indexed contracts.
     Progress(cmd::progress::Args),
@@ -40,14 +44,26 @@ enum Command {
     Dataset(cmd::dataset::Args),
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            // Errors quote files from others, for example a source line in a compiler message.
+            let err = util::printable(&format!("{err:?}"));
+            util::print_err(format_args!("Error: {err}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Command::Disasm(args) => cmd::disasm::run(args),
         Command::Analyze(args) => cmd::analyze::run(args),
         Command::Emit(args) => cmd::emit::run(args),
         Command::Fetch(args) => cmd::fetch::run(args),
         Command::IngestJsonl(args) => cmd::ingest_jsonl::run(args),
+        Command::ImportSignatures(args) => cmd::import_signatures::run(args),
         Command::Reanalyze(args) => cmd::reanalyze::run(args),
         Command::Stats(args) => cmd::stats::run(args),
         Command::QuerySelector(args) => cmd::query_selector::run(args),

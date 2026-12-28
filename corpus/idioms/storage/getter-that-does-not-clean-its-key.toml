@@ -1,0 +1,54 @@
+# Up to solc 0.4.6, the getter of a public mapping hashes its argument as it is, whatever type the key has.
+id = "getter-that-does-not-clean-its-key"
+license = "MIT"
+compilers = ["solc legacy"]
+
+mechanism = """
+`mapping(address => uint256) public balanceOf` has a getter that the compiler writes itself:
+
+    PUSH1 04 CALLDATALOAD .. PUSH1 00 MSTORE PUSH1 20 MSTORE PUSH1 40 PUSH1 00 KECCAK256 SLOAD
+
+From 0.4.7 on, `AND 0xff..ff` stands between `CALLDATALOAD` and `MSTORE` for an `address`, but not for a `uint256`. In
+older releases it stands there for neither. A function in the source that does the same, `return balanceOf[who];`,
+cleans the key in all releases.
+"""
+
+rule = """
+"This key uses all of its 256 bits, so it is a number" needs a release that cleans its arguments. In code of older ones,
+a word that goes from the calldata into the hash says nothing about the type. Any other key of the same mapping does:
+`CALLER`, or a word that was cleaned. Without one, the type is unknown, and `uint256` is a guess.
+
+These releases write no metadata that names them. Newer code shows itself by instructions that they do not have, such as
+`REVERT`. Count only those that can run: data behind the code can hold any byte.
+"""
+
+counterexamples = [
+  "`prices` has a `uint256` key. Its getter is the same code as that of `balanceOf`.",
+  "`mapping(uint256 => uint256) public m; function f() { m[uint256(msg.sender)] = 1; }` has an address as a key, and is no mapping of addresses.",
+]
+
+# Compiled with `--optimize`. The merge of 2026-12-26 declares `balanceOf` of the first two with a `uint256` key, and of the
+# third as it is. `spent` is right in all of them. On dev, 47 of 109 mappings of solc 0.1 to 0.3 had the right encoding.
+[reproduction]
+solc = "0.4.6"
+optimizer_runs = 200
+mappings = [0, 1, 2]
+values = []
+types = { "0.0" = "mapping(address => uint256)", "1.0" = "mapping(address => uint256)", "2.0" = "mapping(uint256 => uint256)" }
+source = """
+// SPDX-License-Identifier: MIT
+contract Token {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => uint256) internal spent;
+    mapping(uint256 => uint256) public prices;
+    function send(address to, uint256 value) {
+        balanceOf[msg.sender] -= value;
+        balanceOf[to] += value;
+        spent[msg.sender] += value;
+    }
+    function spentBy(address who) constant returns (uint256) { return spent[who]; }
+}
+"""
+runtime_0_3_6 = "0x606060405260e060020a600035046370a0823181146038578063862c450814604f578063bc31c1c114608a578063d0679d341460a1575b005b607860043560006020819052908152604090205481565b73ffffffffffffffffffffffffffffffffffffffff600435166000908152600160205260409020545b60408051918252519081900360200190f35b607860043560026020526000908152604090205481565b603660043560243573ffffffffffffffffffffffffffffffffffffffff338116600081815260208181526040808320805487900390559386168252838220805486019055918152600190915220805482019055505056"
+runtime_0_4_6 = "0x606060405260e060020a600035046370a08231811461003f578063862c450814610061578063bc31c1c114610083578063d0679d34146100a5575b610000565b346100005761004f6004356100ba565b60408051918252519081900360200190f35b346100005761004f6004356100cc565b60408051918252519081900360200190f35b346100005761004f6004356100f8565b60408051918252519081900360200190f35b34610000576100b860043560243561010a565b005b60006020819052908152604090205481565b73ffffffffffffffffffffffffffffffffffffffff81166000908152600160205260409020545b919050565b60026020526000908152604090205481565b73ffffffffffffffffffffffffffffffffffffffff3381166000818152602081815260408083208054879003905593861682528382208054860190559181526001909152208054820190555b505056"
+runtime_0_4_7 = "0x606060405263ffffffff60e060020a60003504166370a082318114610045578063862c450814610070578063bc31c1c11461009b578063d0679d34146100bd575b610000565b346100005761005e600160a060020a03600435166100db565b60408051918252519081900360200190f35b346100005761005e600160a060020a03600435166100ed565b60408051918252519081900360200190f35b346100005761005e60043561010c565b60408051918252519081900360200190f35b34610000576100d9600160a060020a036004351660243561011e565b005b60006020819052908152604090205481565b600160a060020a0381166000908152600160205260409020545b919050565b60026020526000908152604090205481565b600160a060020a033381166000818152602081815260408083208054879003905593861682528382208054860190559181526001909152208054820190555b50505600a165627a7a7230582039770bcbdf2fef33ac232574cd369706abffd967360b8bea2d53a50343b1755f0029"

@@ -211,7 +211,7 @@ fn build_erc20() -> Vec<u8> {
     let mut b = CodeBuilder::new();
 
     // CALLDATASIZE < 4 -> revert
-    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    b.raw(&[0x60, 0x04, 0x36, 0x10]);
     b.push_label("revert");
     b.op(0x57);
 
@@ -287,7 +287,7 @@ fn build_erc20() -> Vec<u8> {
 fn build_erc721() -> Vec<u8> {
     let mut b = CodeBuilder::new();
 
-    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    b.raw(&[0x60, 0x04, 0x36, 0x10]);
     b.push_label("revert");
     b.op(0x57);
 
@@ -342,7 +342,7 @@ fn build_erc721() -> Vec<u8> {
 fn build_erc4626_vault() -> Vec<u8> {
     let mut b = CodeBuilder::new();
 
-    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    b.raw(&[0x60, 0x04, 0x36, 0x10]);
     b.push_label("revert");
     b.op(0x57);
 
@@ -406,7 +406,7 @@ fn build_via_ir_binary_dispatch() -> Vec<u8> {
     let mut b = CodeBuilder::new();
 
     // CALLDATASIZE < 4 -> revert
-    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    b.raw(&[0x60, 0x04, 0x36, 0x10]);
     b.push_label("revert");
     b.op(0x57);
 
@@ -514,7 +514,8 @@ fn build_via_ir_binary_dispatch() -> Vec<u8> {
 fn build_mined_zero_xor_sub_dispatch() -> Vec<u8> {
     let mut b = CodeBuilder::new();
 
-    b.raw(&[0x36, 0x60, 0x04, 0x10]);
+    // calldatasize() < 4
+    b.raw(&[0x60, 0x04, 0x36, 0x10]);
     b.push_label("revert");
     b.op(0x57);
 
@@ -720,10 +721,10 @@ fn build_delegatecall_proxy(slot_hex: &str) -> Vec<u8> {
     code.extend_from_slice(&slot);
     code.extend_from_slice(&[
         0x54, // SLOAD
-        0x36, 0x5f, 0x37, // CALLDATASIZE PUSH0 ... CALLDATACOPY
-        0x36, 0x5f, 0x5f, // CALLDATASIZE PUSH0 PUSH0
-        0xf4, // DELEGATECALL
-        0x3d, 0x5f, 0x3e, // RETURNDATASIZE PUSH0 RETURNDATACOPY
+        0x36, 0x5f, 0x5f, 0x37, // CALLDATACOPY(0, 0, calldatasize)
+        0x5f, 0x5f, 0x36, 0x5f, 0x84, 0x5a,
+        0xf4, // DELEGATECALL(gas, impl, 0, calldatasize, 0, 0)
+        0x3d, 0x5f, 0x5f, 0x3e, // RETURNDATACOPY(0, 0, returndatasize)
         0x3d, 0x5f, 0xf3, // RETURNDATASIZE PUSH0 RETURN
     ]);
     code
@@ -744,10 +745,11 @@ fn build_diamond_proxy() -> Vec<u8> {
     }
     b.label("fallback");
     b.raw(&[
-        0x36, 0x5f, 0x5f, 0x37, // CALLDATACOPY
-        0x36, 0x5f, 0x5f, // CALLDATASIZE PUSH0 PUSH0
-        0xf4, // DELEGATECALL
-        0x3d, 0x5f, 0x3e, // RETURNDATACOPY
+        0x80, 0x54, // DUP1 SLOAD: facet stored at the slot named by the selector
+        0x36, 0x5f, 0x5f, 0x37, // CALLDATACOPY(0, 0, calldatasize)
+        0x5f, 0x5f, 0x36, 0x5f, 0x84, 0x5a,
+        0xf4, // DELEGATECALL(gas, facet, 0, calldatasize, 0, 0)
+        0x3d, 0x5f, 0x5f, 0x3e, // RETURNDATACOPY(0, 0, returndatasize)
         0x3d, 0x5f, 0xf3, // RETURN
     ]);
     b.label("facets");
@@ -1127,8 +1129,8 @@ fn signature_enriched_solidity_skeleton() {
     assert!(emitted.contains("function approve(address,uint256) external"));
     assert!(emitted.contains("function deposit() external payable"));
     assert!(emitted.contains("function add(uint256,uint256) external pure"));
-    assert!(emitted.contains("event Transfer(address,address,uint256);"));
-    assert!(emitted.contains("event Approval(address,address,uint256);"));
+    assert!(emitted.contains("event Transfer(address indexed,address indexed,uint256);"));
+    assert!(emitted.contains("event Approval(address indexed,address indexed,uint256);"));
     assert!(!emitted.contains("unresolved_"));
     assert!(!emitted.contains("UnknownEvent_"));
 }

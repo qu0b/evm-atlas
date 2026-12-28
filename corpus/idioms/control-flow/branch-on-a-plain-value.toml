@@ -1,0 +1,48 @@
+# Legacy solc tests a stored flag without any comparison: the branch takes the word itself.
+id = "branch-on-a-plain-value"
+license = "MIT"
+compilers = ["solc legacy"]
+
+mechanism = """
+Legacy solc compiles `require(isOpen)` to a branch on the value, here one that is packed above an address:
+
+    PUSH0 SLOAD PUSH1 1 PUSH1 160 SHL SWAP1 DIV PUSH1 0xff AND PUSH1 <next> JUMPI PUSH0 PUSH0 REVERT
+
+There is no `ISZERO`, `EQ`, or `LT` between the `SLOAD` and the `JUMPI`. The same holds for a flag in a mapping, as in
+`require(isAdmin[msg.sender])`. Seen in 0.5.17, 0.6.12, 0.7.6, 0.8.0, 0.8.19, and 0.8.28, with and without the optimizer.
+`require(count != 0)` gets this form only from the optimizer, in 0.5.17 to 0.8.0 but not in 0.8.19. `count > 0` and
+`owner != address(0)` were compared in all of them, and with via-IR a flag gets an `ISZERO`.
+"""
+
+rule = """
+A `JUMPI` whose condition is not the answer of a comparison, also not one combined by `AND` or `OR`, compares that
+value with zero. A tool that collects the operands of comparisons, to choose inputs or to recover conditions, has to
+list it.
+"""
+
+counterexamples = [
+  "`LT .. JUMPI`: the comparison has been seen, and its answer is no value of the contract.",
+  "`SUB .. JUMPI`: `a != b`, where the value compared with zero is a difference, not a variable.",
+]
+
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+selectors = ["0xe97dcb62", "0xd826f88f", "0x43d726d6"]
+values = [0, 1]
+mappings = [2]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.5.0 <0.9.0;
+contract Gate {
+    address owner;
+    bool isOpen;
+    uint256 count;
+    mapping(address => bool) isAdmin;
+    function enter() external { require(isOpen); count = 7; }
+    function reset() external { require(isAdmin[msg.sender]); count = 0; }
+    function close() external { require(msg.sender == owner); isOpen = false; }
+}
+"""
+runtime_legacy = "0x6080604052348015600e575f5ffd5b5060043610603a575f3560e01c806343d726d614603e578063d826f88f146046578063e97dcb6214604c575b5f5ffd5b60446052565b005b60446074565b60446093565b5f546001600160a01b031633146066575f5ffd5b5f805460ff60a01b19169055565b335f9081526002602052604090205460ff16608d575f5ffd5b5f600155565b5f54600160a01b900460ff1660a6575f5ffd5b600760015556fea2646970667358221220e8d5b0488b684e715bc9ec6248b7b4358a92e2a7b0f00f25db60fde90110c64d64736f6c634300081c0033"
+runtime_via_ir = "0x608060405260043610156010575f80fd5b5f3560e01c806343d726d6146083578063d826f88f14605b5763e97dcb62146036575f80fd5b346057575f36600319011260575760ff5f5460a01c16156057576007600155005b5f80fd5b346057575f366003190112605757335f52600260205260ff60405f205416156057575f600155005b346057575f3660031901126057575f546001600160a01b038116330360575760ff60a01b19165f5500fea2646970667358221220922ab331d542d9c992ba4dd8f135a99bfa28153b56359cc0d42304d31876067d64736f6c634300081c0033"
