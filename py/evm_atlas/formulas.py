@@ -6,6 +6,9 @@ tracer follows each word on the stack back to where it was read and writes down 
 `ADD(L(7),15180)` for a slot of storage and one day. All numbers are hexadecimal. Then no call has to be
 guessed: a formula is solved for the word or the size that somebody chooses, and its value is known before
 anybody runs the code.
+
+What another contract answers is like storage: it is written there before the call, and the code reads it.
+So these words have numbers behind those of all slots, see `answered_at`.
 """
 
 from __future__ import annotations
@@ -35,7 +38,8 @@ FOLLOW = """
   frames: {}, base: 0, input: '', call: -1, formulas: [],
   kinds: {
     CALLDATALOAD: 4, CALLDATASIZE: 5, MLOAD: 6, MSTORE: 7, CALLDATACOPY: 8, JUMPI: 9, SLOAD: 10,
-    ISZERO: 3, NOT: 3
+    ISZERO: 3, NOT: 3, RETURNDATACOPY: 40, STATICCALL: 44, CALL: 45, CALLCODE: 41, DELEGATECALL: 41,
+    CREATE: 41, CREATE2: 41
   },
   kindOf: function(name) {
     var many = /^(DUP|SWAP)([0-9]+)$/.exec(name);
@@ -44,13 +48,21 @@ FOLLOW = """
     // Whatever else puts nothing on the stack. All others leave one word.
     return /^(POP|JUMP|JUMPDEST|MSTORE8|SSTORE|TSTORE|LOG[0-4]|.*COPY)$/.test(name) ? 0 : 1;
   },
+  // A word, `true` for a part of the calldata, or the number of the question for a part of its answer.
+  write: function(frame, start, size, what, source) {
+    frame.writes.push([start, start + size, what, source]);
+    if (frame.writes.length > 80) frame.writes.splice(0, 20);
+  },
   loaded: function(writes, start) {
     for (var at = writes.length - 1; at >= 0; at--) {
-      var write = writes[at];
-      if (write[0] == start && !write[3]) return write[2];
-      if (write[3] && start >= write[0] && start < write[1]) {
-        var more = start - write[0];
-        return 'C(' + (more ? 'ADD(' + write[2] + ',' + more.toString(16) + ')' : write[2]) + ')';
+      var what = writes[at][2], source = writes[at][3], more = start - writes[at][0];
+      if (source === false) {
+        if (more == 0) return what;
+      } else if (more >= 0 && start < writes[at][1]) {
+        if (source === true) return 'C(' + (more ? 'ADD(' + what + ',' + more.toString(16) + ')' : what) + ')';
+        var place = (what + more).toString(16);
+        while (place.length < 64) place = '0' + place;
+        return 'L(' + source.toString(16) + place + ')';
       }
     }
     return null;
@@ -80,15 +92,26 @@ FOLLOW = """
       stack[other] = top;
       return;
     }
-    if (kind > 10) { frame.made = stack[size - (kind - 10)]; return; }
     var word = function(at) { return log.stack.peek(at).toString(16); };
     var place = function(at) { return parseInt(word(at), 16); };
+    if (kind == 40) {
+      if (frame.asked) this.write(frame, place(0), place(2), place(1), frame.asked);
+      return;
+    }
+    if (kind > 40) {
+      // What a stand-in answers is known by the question, but nobody follows what other code returns.
+      var at = kind - 40;
+      frame.asked = at > 1 ? this.question : 0;
+      frame.made = null;
+      if (frame.asked) this.write(frame, place(at), place(at + 1), 0, frame.asked);
+      return;
+    }
+    if (kind > 10) { frame.made = stack[size - (kind - 10)]; return; }
     var side = function(at) { return stack[size - 1 - at] || word(at); };
     var first = stack[size - 1], second = stack[size - 2];
     if (kind == 7 || kind == 8) {
-      if (kind == 8) frame.writes.push([place(0), place(0) + place(2), side(1), true]);
-      else if (second || frame.writes.length) frame.writes.push([place(0), place(0) + 32, second, false]);
-      if (frame.writes.length > 80) frame.writes.splice(0, 20);
+      if (kind == 8) this.write(frame, place(0), place(2), side(1), true);
+      else if (second || frame.writes.length) this.write(frame, place(0), 32, second, false);
       return;
     }
     if (kind == 9 ? second : /^(LT|GT|SLT|SGT|EQ|ISZERO)$/.test(name) && (first || kind == 2 && second)) {
@@ -108,12 +131,19 @@ FOLLOW = """
     if (kind == 10) frame.made = 'L(' + word(0) + ')';
     if (frame.made && frame.made.length > 500) frame.made = null;
   },"""
-"""The part of a tracer that lists the `formulas` of what is compared, if calldata or storage has a part in it.
+"""The part of a tracer that lists the `formulas` of what is compared, if calldata, storage, or an answer
+of another contract has a part in it.
 
 Each is `[call, pc, visit, opcode, left, right, value of left, value of right]`. A branch is listed as
 `JUMPI` with its condition, which shows what has to be true at once. A value in memory can have been
 overwritten in ways that nobody follows, so a formula is only right if it gives the value next to it.
+`question` is the number of what the code asks right now, from one.
 """
+
+
+def answered_at(question: int, place: int) -> int:
+    """Return the number that a formula has for a word in the answer to a question, as if it was a slot."""
+    return (question << 256) + place
 
 
 def parse(text: str) -> Formula:
@@ -156,7 +186,10 @@ _RESULTS: dict[str, Callable[..., int]] = {
 
 
 class State(NamedTuple):
-    """The calldata of a call, and the words of storage that it finds, as `(slot, word)`."""
+    """The calldata of a call, and the words of storage that it finds, as `(slot, word)`.
+
+    What stand-ins answer is among them, see `answered_at`.
+    """
 
     data: bytes
     storage: tuple[tuple[int, int], ...] = ()
@@ -266,9 +299,10 @@ class _Solver:
                 datas = made.resized(wanted) if at is None else made.with_word(at, wanted)
                 yield from (state._replace(data=data) for data in datas)
         elif name == "L":
-            if self.stores:
-                storage = {**dict(state.storage), value_of(parts[0], state): wanted}
-                yield state._replace(storage=tuple(sorted(storage.items())))
+            storage, slot = dict(state.storage), value_of(parts[0], state)
+            # Any slot can be written, but only a stand-in says something else.
+            if self.stores and (slot < _WORD or slot in storage):
+                yield state._replace(storage=tuple(sorted({**storage, slot: wanted}.items())))
         else:
             values = [value_of(part, state) for part in parts]
             for at, part in enumerate(parts):

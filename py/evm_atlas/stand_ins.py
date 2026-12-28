@@ -11,6 +11,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from .abi_calls import call_back
+from .formulas import answered_at
 from .steering import ASKED, MAX_CHANGES, other_values, with_value
 
 _WORDS = 8  # more than hardly any function returns; what is too much is ignored
@@ -138,6 +139,32 @@ def other_answers(
                 break
             found[changed] = min(rank, found.get(changed, rank))
     return [(rank, changed) for changed, rank in found.items()]
+
+
+def words_said(asked: Iterable[Sequence[str]], answers: Sequence[Answer]) -> dict[int, int]:
+    """Return the words of the answers to what was `asked`, by the numbers that formulas have for them."""
+    given = {answer[:2]: answer.words or () for answer in answers}
+    return {
+        answered_at(question, 32 * at): word
+        for question, asked_for in enumerate(asked, 1)
+        for at, word in enumerate(given.get(tuple(asked_for), ()))
+    }
+
+
+def saying(
+    asked: Sequence[Sequence[str]], answers: Sequence[Answer], words: Mapping[int, int]
+) -> tuple[Answer, ...]:
+    """Return the answers with other `words`, whose numbers are from `words_said`."""
+    said = {answer[:2]: answer for answer in answers}
+    for number, word in words.items():
+        question, place = divmod(number, 1 << 256)
+        address, selector = asked[question - 1]
+        answer = said[address, selector]
+        assert answer.words is not None
+        changed = [*answer.words]
+        changed[place // 32] = word
+        said[address, selector] = answer._replace(words=tuple(changed))
+    return tuple(said.values())
 
 
 def new_answers(

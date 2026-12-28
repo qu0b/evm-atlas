@@ -10,6 +10,7 @@ import subprocess
 import pytest
 from test_abi_calls import OWNER, run_driver, together
 from test_flow_truth import A
+from test_stand_ins import run_stand_in
 
 from evm_atlas import behavior_truth
 from evm_atlas import formulas as module
@@ -22,7 +23,7 @@ from evm_atlas.behavior_truth import (
     replay_unused_bits,
 )
 from evm_atlas.call_truth import shape
-from evm_atlas.formulas import _RESULTS, State, _operands, parse
+from evm_atlas.formulas import _RESULTS, State, _operands, answered_at, parse
 from evm_atlas.steering import comparison_tracer, stored_length
 
 HERE, OTHER = "0x" + "ab" * 20, "0x" + "cd" * 20
@@ -66,21 +67,23 @@ def solved(items, members, datas, most=99):
 class Machine:
     """Runs a list of instructions like a node, and notes the steps that it shows to a tracer.
 
-    The place of an instruction in the list is its program counter. A number is pushed.
+    The place of an instruction in the list is its program counter. A number is pushed. Whoever is
+    called says what `answer` returns for the address and the calldata.
     """
 
-    def __init__(self, storage=None) -> None:
+    def __init__(self, storage=None, answer=None) -> None:
         self.steps: list[list[object]] = []
-        self.storage = storage or {}
+        self.storage, self.answer = storage or {}, answer
 
     def run(self, code, data, *, account=HERE, depth=1, called=None):
         stack: list[int] = []
-        memory, pc = bytearray(4096), 0
+        memory, pc, returned = bytearray(4096), 0, b""
         while True:
             item = code[pc] if pc < len(code) else "STOP"
             name = f"PUSH{max(1, (item.bit_length() + 7) // 8)}" if isinstance(item, int) else item
             shown = [hex(word) for word in reversed(stack)]
-            self.steps.append([pc, name, depth, account, "0x" + data.hex(), shown])
+            seen = memory[:512].hex() if name in ("CALL", "STATICCALL") else ""
+            self.steps.append([pc, name, depth, account, "0x" + data.hex(), shown, seen])
             if name == "STOP":
                 return stack
             pc += 1
@@ -119,9 +122,23 @@ class Machine:
             elif name == "JUMPI":
                 to, condition = stack.pop(), stack.pop()
                 pc = to if condition else pc
+            elif name in ("CALL", "STATICCALL"):
+                _, address, *_, start, size, to, room = (
+                    stack.pop() for _ in range(7 if name == "CALL" else 6)
+                )
+                asked = bytes(memory[start : start + size])
+                done, returned = self.answer(f"0x{address:040x}", asked)
+                memory[to : to + min(room, len(returned))] = returned[:room]
+                stack.append(int(done))
+            elif name == "RETURNDATASIZE":
+                stack.append(len(returned))
+            elif name == "RETURNDATACOPY":
+                to, start, size = (stack.pop() for _ in range(3))
+                assert start + size <= len(returned), "the EVM fails here"
+                memory[to : to + size] = returned[start : start + size]
             elif name == "DELEGATECALL":
                 stack = stack[:-6]
-                called(self, depth + 1)
+                returned = called(self, depth + 1) or b""
                 stack.append(1)
             else:
                 operands = [stack.pop() for _ in range(1 if name in ("ISZERO", "NOT") else 2)]
@@ -147,7 +164,7 @@ class Machine:
                 peek: function(at) {{ return BigInt(step[5][at]); }},
                 length: function() {{ return step[5].length; }}
               }},
-              memory: {{ slice: function(from, to) {{ return '0x'; }} }},
+              memory: {{ slice: function(from, to) {{ return '0x' + step[6].slice(2 * from, 2 * to); }} }},
             }}, null);
           }});
           console.log(JSON.stringify(tracer.result(null, null)));"""
@@ -556,7 +573,13 @@ class Running:
             words = {slot: changes.get(slot, 0) for slot in self.slots}
             return {A: {"storage": {f"0x{at:064x}": f"0x{new:064x}" for at, new in words.items()}}}
         made = run_driver(bytes.fromhex(overrides[message["to"]]["code"][2:]), 1, 1)
-        machine, code = Machine(changes), overrides[A]["code"]
+
+        def answer(address, data):
+            """What the stand-in there says. Without one, the call reaches nobody."""
+            code = overrides.get(address, {}).get("code")
+            return run_stand_in(bytes.fromhex(code[2:]), data) if code else (True, b"")
+
+        machine, code = Machine(changes, answer), overrides[A]["code"]
         results = [machine.run(self.codes[code], data)[-1] for *_, data in made]
         if options["tracer"].startswith("{"):
             assert code == "0x01", "the skeleton must not choose its own tests"
@@ -776,3 +799,105 @@ def test_a_body_that_forgets_to_wait_is_noticed(wait):
     assert verdict(waits) == "same"
     assert verdict([0]) == "wrong", "never"
     assert verdict([wait + 1, *waits[1:]]) == "wrong", "one second too late"
+
+
+ASKED, TOLD = 0x5E1EC7ED, 0x5E1EC7AA
+TOKEN = 0x70 * ((1 << 160) // 255) & (1 << 160) - 1
+
+
+def ask(selector, *, kind="STATICCALL", to=64, room=64):
+    """Call the token with the selector at 0, and let what it answers be written at `to`."""
+    value = [0] if kind == "CALL" else []
+    return [selector << 224, 0, "MSTORE", room, to, 4, 0, *value, TOKEN, 99_999, kind, "POP"]
+
+
+def said(question, at):
+    """The word at a place in an answer, as a formula has it."""
+    return f"L({answered_at(question, at):x})"
+
+
+@needs_node
+@pytest.mark.parametrize("kind", ["CALL", "STATICCALL"])
+def test_what_others_answer_is_followed_into_the_memory(kind):
+    """Code asks one thing after the other, reads the answers, and compares what it makes of them."""
+    prices, reserves = range(0x100, 0x108), range(0x200, 0x208)
+    by_selector = {ASKED: prices, TOLD: reserves}
+
+    def answer(address, data):
+        assert int(address, 16) == TOKEN
+        words = by_selector[int.from_bytes(data[:4], "big")]
+        return True, b"".join(word.to_bytes(32, "big") for word in words)
+
+    machine = Machine(answer=answer)
+    code = [*ask(ASKED, kind=kind), 96, "MLOAD", 7, "MUL", 0x707, "EQ", "POP"]
+    code += [*ask(TOLD, kind=kind, room=0), 96, 32, 128, "RETURNDATACOPY"]
+    code += [192, "MLOAD", 64, "MLOAD", "ADD", 5, "LT", "POP"]
+    # The same question again is the same answer.
+    code += [*ask(ASKED, kind=kind, to=256, room=32), 256, "MLOAD", 6, "GT", "POP"]
+    # What it does not write there is not from there.
+    code += [288, "MLOAD", 6, "GT", "POP"]
+    machine.run(code, b"")
+    found = machine.result()
+    token = f"0x{TOKEN:040x}"
+    assert found["asked"] == [[token, f"0x{ASKED:x}"], [token, f"0x{TOLD:x}"]]
+    assert [item[3:6] for item in found["formulas"]] == [
+        ["EQ", "707", f"MUL(7,{said(1, 32)})"],
+        ["LT", "5", f"ADD({said(1, 0)},{said(2, 96)})"],
+        ["GT", "6", said(1, 0)],
+    ]
+    words = {answered_at(1, 32 * at): word for at, word in enumerate(prices)}
+    words |= {answered_at(2, 32 * at): word for at, word in enumerate(reserves)}
+    state = State(b"", tuple(sorted(words.items())))
+    for *_, left, right, value, other in found["formulas"]:
+        sides = [module.value_of(parse(side), state) for side in (left, right)]
+        assert sides == [int(value, 16), int(other, 16)]
+
+
+@needs_node
+def test_only_an_answer_that_a_stand_in_gives_is_followed():
+    """A library answers as well, and nobody can choose what it says."""
+    copies = [32, 0, 64, "RETURNDATACOPY", 64, "MLOAD", 5, "LT", "POP"]
+    word = (3).to_bytes(32, "big")
+    machine = Machine(answer=lambda *_: (True, word))
+    borrows = [0] * 6 + ["DELEGATECALL", "POP"]
+    machine.run([*ask(ASKED, room=0), *borrows, *copies], b"", called=lambda *_: word)
+    assert machine.traced() == []
+    machine = Machine(answer=lambda *_: (True, word))
+    machine.run([*borrows, *ask(ASKED, room=0), *copies], b"", called=lambda *_: word)
+    assert [item[3:6] for item in machine.traced()] == [["LT", "5", said(1, 0)]]
+
+
+def test_only_words_that_somebody_says_can_be_others():
+    price, amount = answered_at(1, 0), answered_at(2, 32)
+    state = State(b"", ((7, 1000), (price, 3)))
+
+    def found(text, wanted):
+        made = module.solutions(parse(text), wanted, [], state, stores=True)
+        return [dict(new.storage) for new in made]
+
+    assert found(f"DIV(MUL(L(7),L({price:x})),64)", 300) == [
+        {7: 10_000, price: 3},
+        {7: 1000, price: 30},
+    ]
+    assert found(f"L({price:x})", 9) == [{7: 1000, price: 9}]
+    assert found(f"L({amount:x})", 9) == [], "nobody has answered that"
+    assert found("L(8)", 9) == [{7: 1000, 8: 9, price: 3}], "a slot can be empty"
+
+
+@needs_node
+@pytest.mark.parametrize("room", [32, 0])
+def test_a_body_that_forgets_what_a_price_has_to_be_is_noticed(room):
+    """`require(price * amount / 1000 >= cost)`, where nobody says the product."""
+    copy = ["RETURNDATASIZE", 0, 64, "RETURNDATACOPY"] if not room else []
+    price = [*ask(ASKED, room=room), *copy, 64, "MLOAD"]
+    condition = [1000, *price, 4, "CALLDATALOAD", "MUL", "DIV", 123_456, "GT"]
+    call = Execution(9, A, OWNER, 0, calldata(["uint256"], 50))
+
+    def verdict(skeleton):
+        node = Running(condition, skeleton, lists=True)
+        pairs = replay_steered(node, [call], shapes("uint256"), b"\x01", b"\x02")
+        return judge(pair for _, pair in pairs)
+
+    assert verdict(condition) == "same"
+    assert verdict([*price, "POP", 1]) == "wrong", "never"
+    assert verdict([*condition[:-2], 123_457, "GT"]) == "wrong", "one more is enough"

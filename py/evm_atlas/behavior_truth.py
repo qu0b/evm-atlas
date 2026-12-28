@@ -59,7 +59,16 @@ from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
 from .small_numbers import Place, doubled, places_of_ones, tells_apart
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
-from .stand_ins import PRESENT, Answer, is_contract, new_answers, other_answers, stand_in
+from .stand_ins import (
+    PRESENT,
+    Answer,
+    is_contract,
+    new_answers,
+    other_answers,
+    saying,
+    stand_in,
+    words_said,
+)
 from .steering import (
     MAX_CHANGES,
     can_write,
@@ -78,7 +87,7 @@ _MAX_DATA = 1 << 15
 _MAX_SHOWN = 200
 _MAX_STATES = 8  # to which calls to a function with conditions are steered
 _MAX_ASKING = 6  # more of them, if the function calls other contracts
-_MAX_SOLVED = 4  # and more, for numbers that are computed from storage
+_MAX_SOLVED = 4  # and more, for numbers that are computed from storage or from answers
 _MAX_CALLED_BACK = 2  # states in which those who are called change the storage
 _MAX_REWRITTEN = 6  # slots
 # Ignores bits that belong to no value, as decoders did before solc 0.8.
@@ -565,7 +574,8 @@ def replay_steered(
 
     A place in the code that such a call is the first to reach leads further, until `_MAX_STATES`
     were tried. The first call to another contract puts a stand-in there. Words that only a formula finds
-    for storage come last, as each needs a state of its own, and others open more of a large function.
+    for storage or an answer come last, as each needs a state of its own, and others open more of a large
+    function.
     """
     tracers = ({"tracer": comparison_tracer(calls[0].account)}, {"tracer": "prestateTracer"})
     # The best change for each comparison first, and of those the one furthest into the function.
@@ -631,13 +641,15 @@ def replay_steered(
             if (item[1], item[2]) not in turned
             and not any(text in item[4] or text in item[5] for text in of_texts)
         ]
-        words = tuple(sorted((int(slot, 16), int(word, 16)) for slot, word in storage.items()))
+        readable = {int(slot, 16): int(word, 16) for slot, word in storage.items()}
+        readable |= words_said(found["asked"], first.answers)
+        words = tuple(sorted(readable.items()))
         states = [State(data, words) for data in datas]
         changed_slots = other_storage(compared, storage, texts)
-        storages = [
-            tuple(sorted({**dict(words), int(slot, 16): int(word, 16)}.items()))
-            for _, slot, word in changed_slots
-        ]
+        changed_answers = other_answers(compared, first.answers)
+        changed_words = [{int(slot, 16): int(word, 16)} for _, slot, word in changed_slots]
+        changed_words += [words_said(found["asked"], said) for _, said in changed_answers]
+        storages = [tuple(sorted({**readable, **changed}.items())) for changed in changed_words]
         turning, turned_anyway = solved(formulas, members, states, MAX_CHANGES, storages)
         turned.update(turned_anyway, *turning.values())
         exact = [state.data for state in turning if state.storage == words]
@@ -653,7 +665,7 @@ def replay_steered(
         # Those that a stand-in gave without being told are among them by now.
         changes += [
             (rank, [call._replace(answers=said) for call in group])
-            for rank, said in chain(enumerate(answered), other_answers(compared, first.answers))
+            for rank, said in chain(enumerate(answered), changed_answers)
         ]
         sent = max(call.value for call in group)
         if is_payable and sent:
@@ -675,12 +687,17 @@ def replay_steered(
             changes.append((int(not asks_nobody), [call._replace(stored=filled) for call in group]))
         only_solved = []
         for rank, state in enumerate(elsewhere):
-            new = {f"0x{slot:064x}": f"0x{word:064x}" for slot, word in {*state.storage} - {*words}}
+            solved_words = dict({*state.storage} - {*words})
+            is_slot = 1 << 256
+            new = {f"0x{s:064x}": f"0x{w:064x}" for s, w in solved_words.items() if s < is_slot}
+            said = {number: word for number, word in solved_words.items() if number >= is_slot}
+            answers = saying(found["asked"], first.answers, said)
             is_given = any(call.data == state.data for call in group)
             who = group if is_given else [first._replace(data=state.data)]
             for around in (empty, {}):
                 changed = tuple(sorted({**around, **stored, **new}.items()))
-                only_solved.append((rank, [call._replace(stored=changed) for call in who]))
+                told = [call._replace(stored=changed, answers=answers) for call in who]
+                only_solved.append((rank, told))
         for rank, slot, word in changed_slots:
             # A condition is easy to miss if what is returned then is empty.
             for around in (empty, {}):
