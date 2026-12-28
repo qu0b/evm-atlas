@@ -19,6 +19,13 @@ because every contract in them has a source of its own.
 in `--db`, and writes a submission for each match. The promoter is unchanged: it compiles and compares
 each of them again, so nobody has to trust the search.
 
+**A tool that chooses the names of its files must not replace any.** The first version wrote
+`<codehash>.json`, whatever was there. In a directory for submissions, that is a likely name for the
+original source of a contract, and a sibling proves the code, but not the comments. Whoever names a file
+(`--out`) expects it to be replaced. With `--siblings-out` nobody does, so a file that is there stays, and
+the output counts it. Those do not use up `--siblings-limit`, so the next run goes on where the last one
+stopped.
+
 **A shortcut for one contract was wrong for many.** The verifier compiles a second time, to learn which
 bytes are digests of embedded contracts, only if the target cannot be proven otherwise. The first version
 of the search reused that result. So a factory that matched at once hid every other build of it whose

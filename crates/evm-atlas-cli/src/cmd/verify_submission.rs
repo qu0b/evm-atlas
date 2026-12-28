@@ -1,7 +1,7 @@
 use crate::util::{load_bytecode_arg, print, print_err, printable};
 use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
-use evm_store::dataset::{read_bundle_json, write_json_atomic};
+use evm_store::dataset::{read_bundle_json, write_json_new};
 use evm_store::progress::VerifiedSubmissionRecord;
 use evm_store::verify::{
     Compilers, NotChecked, SubmissionBundle, VerificationReport, sha256_hex,
@@ -49,8 +49,9 @@ pub struct Args {
     pub record_out: Option<PathBuf>,
     /// Also find the contracts in --db that the same sources and settings prove at T0 or T1, for
     /// example with other immutables, and write a submission for each to this directory, named
-    /// after its codehash. They can be staged like the original. Needs --solc or --vyper. Not with
-    /// --creation-bytecode, which is about one contract.
+    /// after its codehash. They can be staged like the original. A file that is there already is not
+    /// replaced, it can be a better submission. Needs --solc or --vyper. Not with --creation-bytecode,
+    /// which is about one contract.
     #[arg(long, requires = "db", conflicts_with = "creation_bytecode")]
     pub siblings_out: Option<PathBuf>,
     /// Most submissions to write to --siblings-out. Each one has a copy of all sources.
@@ -66,8 +67,12 @@ pub struct Args {
 struct Output<'a> {
     #[serde(flatten)]
     report: &'a VerificationReport,
+    /// The codehashes that this run has written a submission for.
     #[serde(skip_serializing_if = "Option::is_none")]
     siblings: Option<&'a [String]>,
+    /// How many others already had a file in --siblings-out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    siblings_kept: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     siblings_omitted: Option<u64>,
 }
@@ -203,17 +208,24 @@ pub fn run(args: Args) -> Result<()> {
     };
     let (report, siblings) = match (&args.siblings_out, &catalog, &args.creation_bytecode) {
         (Some(dir), Some(store), _) => {
-            let (report, siblings) = verify_submission_and_siblings(
+            let path = |codehash: &str| dir.join(format!("{codehash}.json"));
+            let (report, mut siblings) = verify_submission_and_siblings(
                 &submission,
                 &target_runtime,
                 &compilers,
                 store,
                 args.siblings_limit,
+                // Whatever has the name, also a link that leads nowhere.
+                |codehash| path(codehash).symlink_metadata().is_ok(),
             )?;
             let used = submission.without(&report.unused_files);
-            for codehash in &siblings.codehashes {
-                let path = dir.join(format!("{codehash}.json"));
-                write_json_atomic(&path, &used.for_codehash(codehash))?;
+            for codehash in std::mem::take(&mut siblings.codehashes) {
+                if write_json_new(&path(&codehash), &used.for_codehash(&codehash))? {
+                    siblings.codehashes.push(codehash);
+                } else {
+                    // Another process was faster.
+                    siblings.known += 1;
+                }
             }
             (report, Some(siblings))
         }
@@ -273,6 +285,7 @@ pub fn run(args: Args) -> Result<()> {
         let output = Output {
             report: &report,
             siblings: siblings.as_ref().map(|s| s.codehashes.as_slice()),
+            siblings_kept: siblings.as_ref().map(|s| s.known),
             siblings_omitted: siblings.as_ref().map(|s| s.omitted),
         };
         format!("{}\n", serde_json::to_string_pretty(&output)?)
@@ -287,11 +300,15 @@ pub fn run(args: Args) -> Result<()> {
             .map(|t| format!("{t:?}"))
             .unwrap_or_else(|| "None".to_string());
         let siblings = siblings.as_ref().map_or_else(String::new, |s| {
+            let kept = match s.known {
+                0 => String::new(),
+                n => format!(", {n} already there and not changed (--siblings-out)"),
+            };
             let left_out = match s.omitted {
                 0 => String::new(),
                 more => format!(", {more} more left out (--siblings-limit)"),
             };
-            format!("siblings: {}{left_out}\n", s.codehashes.len())
+            format!("siblings: {}{kept}{left_out}\n", s.codehashes.len())
         });
         format!(
             "verify-submission: {status}\n\

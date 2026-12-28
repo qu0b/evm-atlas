@@ -18,19 +18,23 @@ use anyhow::{Result, ensure};
 pub struct Siblings {
     /// In rising order.
     pub codehashes: Vec<String>,
+    /// How many the caller has already.
+    pub known: u64,
     /// How many more there are.
     pub omitted: u64,
 }
 
 /// As [`verify_submission_with_compiler`](super::verify_submission_with_compiler), and find all
 /// contracts in `store` that the same sources and settings prove, at T0 or T1. Lists at most `limit`
-/// of them, and none if the submission does not prove its own target.
+/// of them, without those that `is_known` names, and none if the submission does not prove its own
+/// target.
 pub fn verify_submission_and_siblings(
     submission: &SubmissionBundle,
     target_runtime: &[u8],
     compilers: &Compilers,
     store: &AtlasStore,
     limit: usize,
+    is_known: impl Fn(&str) -> bool,
 ) -> Result<(VerificationReport, Siblings)> {
     ensure!(
         compilers.solc.is_some() || compilers.vyper.is_some(),
@@ -43,7 +47,7 @@ pub fn verify_submission_and_siblings(
         if let Some((codehash, code)) = needs_digests(store, &compiled)? {
             compiled = recompile(&submission.for_codehash(&codehash), &code, compilers)?;
         }
-        siblings = find(store, &compiled, &report.target_codehash, limit)?;
+        siblings = find(store, &compiled, &report.target_codehash, limit, is_known)?;
     }
     Ok((report, siblings))
 }
@@ -78,6 +82,7 @@ fn find(
     compiled: &CompiledRuntime,
     target_codehash: &str,
     limit: usize,
+    is_known: impl Fn(&str) -> bool,
 ) -> Result<Siblings> {
     let is_proven = proven_by(compiled)?;
     let mut found = Siblings::default();
@@ -85,7 +90,9 @@ fn find(
         if codehash == target_codehash || !is_proven(code) {
             return Ok(());
         }
-        if found.codehashes.len() < limit {
+        if is_known(&codehash) {
+            found.known += 1;
+        } else if found.codehashes.len() < limit {
             found.codehashes.push(codehash);
         } else {
             found.omitted += 1;

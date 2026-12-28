@@ -233,6 +233,7 @@ fn a_submission_for_one_contract_makes_those_for_its_siblings() {
     };
     let mut codehashes = siblings.each_ref().map(|code| keccak256_hex(code));
     codehashes.sort();
+    let files = codehashes.each_ref().map(|hash| format!("{hash}.json"));
 
     // Without a compiler the sources prove nothing.
     let out = verify(&submission, &[]);
@@ -255,16 +256,28 @@ fn a_submission_for_one_contract_makes_those_for_its_siblings() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let expected = "siblings: 1, 1 more left out (--siblings-limit)\n";
     assert!(stdout.ends_with(expected), "{stdout}");
-    assert_eq!(written(), [format!("{}.json", codehashes[0]).as_str()]);
+    assert_eq!(written(), [files[0].as_str()]);
 
-    let out = verify(&submission, &[&vyper[..], &["--json"]].concat());
+    // The next run goes on there. Whoever has a better submission for the first one keeps it.
+    let first = bundles.join(&files[0]);
+    let ours = fs::read(&first).unwrap();
+    fs::write(&first, "the original source").unwrap();
+    let options = [&vyper[..], &["--siblings-limit", "1", "--json"]].concat();
+    let out = verify(&submission, &options);
     assert!(out.status.success(), "{out:?}");
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["siblings"], json!(codehashes));
+    assert_eq!(report["siblings"], json!([codehashes[1]]));
+    assert_eq!(report["siblings_kept"], 1);
     assert_eq!(report["siblings_omitted"], 0);
     assert_eq!(report["tier"], "bytecode_exec_match");
-    let files = codehashes.each_ref().map(|hash| format!("{hash}.json"));
     assert_eq!(written(), files.each_ref().map(String::as_str));
+    assert_eq!(fs::read(&first).unwrap(), b"the original source");
+    fs::write(&first, ours).unwrap();
+
+    let out = verify(&submission, &vyper);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected = "siblings: 0, 2 already there and not changed (--siblings-out)\n";
+    assert!(stdout.ends_with(expected), "{stdout}");
     for (file, codehash) in files.iter().zip(&codehashes) {
         let json = fs::read(bundles.join(file)).unwrap();
         let sibling: serde_json::Value = serde_json::from_slice(&json).unwrap();

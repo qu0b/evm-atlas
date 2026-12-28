@@ -55,6 +55,11 @@ fn catalog(codes: &[Vec<u8>]) -> AtlasStore {
     store
 }
 
+/// The caller has no submission yet.
+fn none(_codehash: &str) -> bool {
+    false
+}
+
 fn sorted(codes: &[Vec<u8>]) -> Vec<String> {
     let codehashes: BTreeSet<String> = codes.iter().map(|code| keccak256_hex(code)).collect();
     codehashes.into_iter().collect()
@@ -87,13 +92,18 @@ fn siblings_differ_only_where_the_source_leaves_it_open() {
     let store = catalog(&everything);
     let target = keccak256_hex(&target);
 
-    let found = find(&store, &compiled, &target, 100).unwrap();
+    let found = find(&store, &compiled, &target, 100, none).unwrap();
     assert_eq!(found.codehashes, sorted(&siblings));
     assert_eq!(found.omitted, 0);
 
-    let first = find(&store, &compiled, &target, 2).unwrap();
+    let first = find(&store, &compiled, &target, 2, none).unwrap();
     assert_eq!(first.codehashes, sorted(&siblings)[..2]);
     assert_eq!(first.omitted, 3);
+    // Those that the caller has do not count towards the limit, so the next search goes on.
+    let has = |codehash: &str| first.codehashes.iter().any(|known| known == codehash);
+    let next = find(&store, &compiled, &target, 2, has).unwrap();
+    assert_eq!(next.codehashes, sorted(&siblings)[2..4]);
+    assert_eq!((next.known, next.omitted), (2, 1));
 
     // No child whose digest may differ, and no metadata at all.
     let strict = CompiledRuntime {
@@ -101,7 +111,7 @@ fn siblings_differ_only_where_the_source_leaves_it_open() {
         without_digest: true,
         ..compiled
     };
-    let found = find(&store, &strict, &target, 100).unwrap();
+    let found = find(&store, &strict, &target, 100, none).unwrap();
     let kept = [&siblings[..2], &siblings[4..]].concat();
     assert_eq!(found.codehashes, sorted(&kept));
 }
@@ -138,7 +148,7 @@ fn a_damaged_catalog_is_an_error_and_not_a_missing_sibling() {
         .conn
         .execute("UPDATE bytecodes SET bytecode_zstd = ?1", [other])
         .unwrap();
-    let err = find(&store, &compiled, "0x", 100).unwrap_err();
+    let err = find(&store, &compiled, "0x", 100, none).unwrap_err();
     assert!(format!("{err:#}").contains("damaged"), "{err:#}");
 }
 
@@ -181,7 +191,7 @@ fn siblings_with_another_embedded_digest_are_found_if_the_target_has_the_compile
     .unwrap();
     let search = |codes: &[Vec<u8>]| {
         let store = catalog(&[codes, std::slice::from_ref(&target)].concat());
-        verify_submission_and_siblings(&submission, &target, &compilers, &store, 100).unwrap()
+        verify_submission_and_siblings(&submission, &target, &compilers, &store, 100, none).unwrap()
     };
 
     let (report, found) = search(&[&siblings[..], &others].concat());

@@ -142,6 +142,15 @@ fn save_records(records: &mut Vec<VerifiedSubmissionRecord>, dest: &Path) -> Res
     Ok(1)
 }
 
+/// As [`write_json_atomic`], but never replace a file. Returns whether there was none.
+pub fn write_json_new<T: Serialize>(path: &Path, value: &T) -> Result<bool> {
+    let json = format!("{}\n", serde_json::to_string_pretty(value)?);
+    let (temp, mut file) = TempFile::create(parent_dir(path))?;
+    file.write_all(json.as_bytes())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    temp.rename_new(path)
+}
+
 /// Replace `path` with `value` as JSON. Readers and other writers never see an incomplete file.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let json = format!("{}\n", serde_json::to_string_pretty(value)?);
