@@ -623,14 +623,18 @@ def replay_steered(
         words = tuple(
             sorted((int(s, 16), int(word, 16)) for s, word in storage.items() if s not in texts)
         )
-        exact = solved(formulas, members, [State(data, words) for data in datas])
-        solved_datas = {state.data: how for state, how in exact.items() if state.storage == words}
-        others = {state: how for state, how in exact.items() if state.storage != words}
-        datas = other_arguments([*nobody, *compared], members, datas, exact=solved_datas)
-        turned.update(*(solved_datas[data][1] for data in datas if data in solved_datas))
+        states = [State(data, words) for data in datas]
+        turning = solved(formulas, members, states, MAX_CHANGES)
+        turned.update(*turning.values())
+        exact = [state.data for state in turning if state.storage == words]
+        elsewhere = [state for state in turning if state.storage != words]
+        # The guesses keep places of their own. Whatever is cut off here never comes back.
+        guessed = other_arguments([*nobody, *compared], members, datas)
+        guessed = [data for data in guessed if data not in exact]
         changes = [
-            (at, [first._replace(data=data) for data in datas[at : at + MAX_TOGETHER]])
-            for at in range(0, len(datas), MAX_TOGETHER)
+            (at, [first._replace(data=data) for data in found_datas[at : at + MAX_TOGETHER]])
+            for found_datas in ([*exact], guessed)
+            for at in range(0, len(found_datas), MAX_TOGETHER)
         ]
         # Those that a stand-in gave without being told are among them by now.
         changes += [
@@ -655,9 +659,7 @@ def replay_steered(
             # What it returns is in a slot that nobody has set, or whom it calls.
             filled = tuple(sorted({**empty, **stored}.items()))
             changes.append((int(not asks_nobody), [call._replace(stored=filled) for call in group]))
-        for state in sorted(others, key=lambda state: others[state][0])[:MAX_CHANGES]:
-            rank, places = others[state]
-            turned |= places
+        for rank, state in enumerate(elsewhere):
             new = {f"0x{slot:064x}": f"0x{word:064x}" for slot, word in {*state.storage} - {*words}}
             is_given = any(call.data == state.data for call in group)
             who = group if is_given else [first._replace(data=state.data)]
@@ -749,11 +751,12 @@ def replay_unused_bits(
             known.update((item[0], item[4]) for item in compared)
             datas = [call.data for call in group]
             formulas = [item for item in traces[1]["formulas"] if (item[1], item[2]) not in turned]
-            made = solved(formulas, wide, [State(data) for data in datas])
-            exact = {state.data: how for state, how in made.items() if not state.storage}
+            turning = solved(formulas, wide, [State(data) for data in datas], MAX_CHANGES)
+            turned.update(*turning.values())
+            exact = [state.data for state in turning if not state.storage]
             datas = [call.data for call in accepted or group]
-            datas = other_arguments(compared, wide, datas, in_parts=True, exact=exact)
-            turned.update(*(exact[data][1] for data in datas if data in exact))
+            guessed = other_arguments(compared, wide, datas, in_parts=True)
+            datas = [*exact, *(data for data in guessed if data not in exact)]
             waiting += [datas[at : at + MAX_TOGETHER] for at in range(0, len(datas), MAX_TOGETHER)]
     return found
 

@@ -9,12 +9,10 @@ Only the original code is asked. What the skeleton compares would hide the condi
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from contextlib import suppress
 from functools import partial
 from itertools import product
-from math import inf
-from types import MappingProxyType
 from typing import Any
 
 from .arguments import FILLING, LONGEST, Arguments, Path
@@ -374,12 +372,8 @@ def other_arguments(
     datas: Sequence[bytes],
     *,
     in_parts: bool = False,
-    exact: Mapping[bytes, tuple[int, Any]] = MappingProxyType({}),
 ) -> list[bytes]:
     """Return calldata with other arguments, which give comparisons another answer.
-
-    What is `exact` comes from `formulas.solved`, with its rank, and goes in front of a guess of the same
-    rank. The guesses are for what no formula describes.
 
     Words change, or the lengths of texts and lists, or what follows the arguments. The first result
     is the first calldata with all that `_joined` finds, and then the best changes for each side of each
@@ -409,11 +403,8 @@ def other_arguments(
                     if changed not in (None, arguments.data) and changed not in found:
                         found[changed] = better[at, pc, time, value]
                         better[at, pc, time, value] += 1
-    ranks: dict[bytes, float] = {data: rank for data, (rank, _) in exact.items()}
-    for data, rank in found.items():
-        if data is not None and data not in datas:
-            ranks[data] = min(rank, ranks.get(data, inf))
-    return sorted(ranks, key=lambda data: ranks[data])[:MAX_CHANGES]
+    kept = [data for data in found if data is not None and data not in datas]
+    return sorted(kept, key=lambda data: found[data])[:MAX_CHANGES]
 
 
 def other_amounts(comparisons: Iterable[Sequence[Any]], sent: int, most: int) -> list[int]:

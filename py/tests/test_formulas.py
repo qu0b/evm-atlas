@@ -57,8 +57,8 @@ def solutions(formula, wanted, members, data):
     return [state.data for state in module.solutions(formula, wanted, members, State(data))]
 
 
-def solved(items, members, datas):
-    found = module.solved(items, members, [State(data) for data in datas])
+def solved(items, members, datas, most=99):
+    found = module.solved(items, members, [State(data) for data in datas], most)
     return {state.data: how for state, how in found.items()}
 
 
@@ -472,13 +472,31 @@ def item(left, right, data, name="EQ", *, call=0, at=(7, 1)):
 def test_a_comparison_is_turned_and_led_to_its_limits():
     data = calldata(["uint256"], 5)
     found = solved([item("C(4)", "7", data, "LT")], shapes("uint256"), [data])
-    words = {Arguments(shapes("uint256"), new).values[0]: seen for new, seen in found.items()}
+    words = [(Arguments(shapes("uint256"), new).values[0], seen) for new, seen in found.items()]
     # Seven is the first that is not below seven. The next one tells `<` from `<=` as well.
-    assert words == {7: (0, {(7, 1)}), 8: (1, {(7, 1)}), 6: (5, set())}
+    assert words == [(7, {(7, 1)}), (8, {(7, 1)}), (6, set())]
     # An answer is turned to the other one, and then no limit is left.
     for name in ("ISZERO", "JUMPI"):
         found = solved([item("C(4)", "0", data, name)], shapes("uint256"), [data])
-        assert [(new[4:], seen) for new, seen in found.items()] == [(bytes(32), (0, {(7, 1)}))]
+        assert [(new[4:], seen) for new, seen in found.items()] == [(bytes(32), {(7, 1)})]
+
+
+def test_each_place_is_turned_once_before_any_is_turned_again():
+    data, members = calldata(["uint256"], 5), shapes("uint256")
+    asked = [item("C(4)", f"{at:x}", data, "LT", at=(at, 1)) for at in (20, 40, 60)]
+    found = [int.from_bytes(new[4:], "big") for new in solved(asked, members, [data])]
+    assert found[:6] == [20, 40, 60, 21, 41, 61] and {*found[6:]} == {19, 39, 59}
+    assert len(solved(asked, members, [data], most=2)) == 2
+
+
+def test_what_nothing_turns_has_no_limits():
+    """Most checks of a decoder are like that. Calls at their limits would fill each round again."""
+    data, members = calldata(["uint256"], 5), shapes("uint256")
+    assert solved([item("C(4)", "0", data, "LT")], members, [data]) == {}, "never below zero"
+    assert solved([item("S()", "4", data, "LT")], members, [data]) == {}, (
+        "too short for the argument"
+    )
+    assert len(solved([item("C(4)", "1", data, "LT")], members, [data])) == 3, "zero, one, and two"
 
 
 def test_a_formula_that_is_not_true_is_no_guide():
@@ -494,10 +512,10 @@ def test_a_formula_that_is_not_true_is_no_guide():
 
 def test_another_call_helps_if_the_first_one_cannot_be_changed():
     kinds = ["uint256", "uint256"]
-    datas = [calldata(kinds, *words) for words in ((2, 4), (3, 4), (3, 8))]
+    datas = [calldata(kinds, *words) for words in ((2, 4), (3, 4), (7, 9))]
     asked = [item("MUL(C(4),C(24))", "15", data, call=at) for at, data in enumerate(datas)]
     found = solved(asked, shapes(*kinds), datas)
-    turned = [new for new, (_, places) in found.items() if places]
+    turned = [new for new, places in found.items() if places]
     assert turned == [calldata(kinds, 3, 7)], "neither 2 nor 4 divides 21, and one call is enough"
 
 
@@ -508,8 +526,8 @@ def test_each_place_gets_its_own_calldata():
     found = solved(asked, members, datas)
     # The same calldata turns both, whichever call it is made from, and none is asked for twice.
     assert found == {
-        calldata(["uint256"], 9): (0, {(7, 1), (20, 1)}),
-        calldata(["uint256"], 3): (0, {(20, 2)}),
+        calldata(["uint256"], 9): {(7, 1), (20, 1)},
+        calldata(["uint256"], 3): {(20, 2)},
     }
     assert not solved([item("C(4)", "6", datas[0])], members, datas), "one of them has it"
 

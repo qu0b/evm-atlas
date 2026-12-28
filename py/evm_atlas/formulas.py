@@ -330,12 +330,13 @@ def _targets(item: Sequence[Any], state: State) -> Iterator[tuple[Formula, int]]
 
 
 def solved(
-    formulas: Iterable[Sequence[Any]], members: Sequence[Shape], states: Sequence[State]
-) -> dict[State, tuple[int, set[Spot]]]:
-    """Return states that turn comparisons, with their rank and the places that they turn.
+    formulas: Iterable[Sequence[Any]], members: Sequence[Shape], states: Sequence[State], most: int
+) -> dict[State, set[Spot]]:
+    """Return states that turn comparisons, the best first, with the places that they turn.
 
-    The rank counts the better ones for the same place. Those that only reach the limits of a comparison
-    turn nothing.
+    At first comes one for each place. Those that only reach the limits of a comparison turn nothing, and
+    are left out if nothing else does, like at most checks of a decoder: then its limits make no difference
+    either, and there would be new ones in each round.
     """
     found: dict[State, tuple[int, set[Spot]]] = {}
     at_spot: dict[Spot, list[Sequence[Any]]] = {}
@@ -350,6 +351,8 @@ def solved(
                 break
             state = states[item[0]]
             for number, (formula, wanted) in enumerate(_targets(item, state)):
+                if number and not turns:
+                    break
                 made = solutions(formula, wanted, members, state)
                 (limits if number else turns).update(
                     (new, None) for new in made if new not in states
@@ -358,4 +361,5 @@ def solved(
         for rank, new in ranked:
             best, places = found.get(new, (rank, set()))
             found[new] = min(rank, best), places | ({spot} if new in turns else set())
-    return found
+    best_first = sorted(found.items(), key=lambda item: item[1][0])
+    return {new: places for new, (_, places) in best_first[:most]}
