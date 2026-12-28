@@ -350,6 +350,7 @@ fn written_addresses(
     // The next instruction uses these up, as an address in calldata, memory, or storage.
     let used_up = |next: &Instruction| matches!(next.opcode.byte, 0x35 | 0x50..=0x55);
     let literals = (0..block.len())
+        .filter(move |&at| block[at].opcode.is_push())
         .filter(move |&at| block[at].immediate.len() >= address_width)
         .filter(move |&at| !block.get(at + 1).is_some_and(used_up))
         .map(move |at| low_bytes(&block[at]));
@@ -480,5 +481,14 @@ mod tests {
         assert_eq!(dispatch.functions[0].entry_pc, 0x19);
         assert!(dispatch.functions[0].has_nonpayable_guard);
         assert_eq!(dispatch.functions[0].mutability, Mutability::View);
+    }
+
+    #[test]
+    fn the_depth_of_a_stack_instruction_is_no_address() {
+        // PUSH1 0x21; DUPN 17; SWAPN 17; EXCHANGE 1 2; STOP
+        let insns = disassemble(&[0x60, 0x21, 0xe6, 0x80, 0xe7, 0x80, 0xe8, 0x8e, 0x00]);
+        assert_eq!(insns.len(), 5);
+        let written: Vec<usize> = written_addresses(&insns, address_width(&insns)).collect();
+        assert_eq!(written, [0x21]);
     }
 }
