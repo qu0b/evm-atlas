@@ -1012,8 +1012,19 @@ fn encoder_program(rng: &mut Rng) -> Vec<u8> {
             asm.code
                 .extend([0x60, 3, 0x60, 4 + 32 * rng.below(3) as u8, 0x35, 0x16]);
             asm.code.push(0x11);
-            asm.push(again);
-            asm.code.push(0x57);
+            // Which way out of the block is found first differs between the two.
+            if rng.below(2) == 0 {
+                asm.push(again);
+                asm.code.push(0x57);
+            } else {
+                let end = asm.label();
+                asm.code.push(0x15);
+                asm.push(end);
+                asm.code.push(0x57);
+                asm.push(again);
+                asm.code.push(0x56);
+                asm.place(end);
+            }
         }
         // It returns one of its two items and a constant, or once in a while something else.
         let by = rng.pick(&[0x20, 0x20, 0x40, 0x41]);

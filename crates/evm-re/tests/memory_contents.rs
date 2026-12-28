@@ -21,6 +21,7 @@ const MSTORE8: u8 = 0x53;
 const SSTORE: u8 = 0x55;
 const JUMPI: u8 = 0x57;
 const PUSH0: u8 = 0x5f;
+const GAS: u8 = 0x5a;
 const MCOPY: u8 = 0x5e;
 const RETURN: u8 = 0xf3;
 const DELEGATECALL: u8 = 0xf4;
@@ -582,6 +583,59 @@ fn what_is_known_about_a_function_has_a_limit() {
     assert_eq!(many(200), "log a0");
 }
 
+/// A function that writes to more places than its caller keeps apart may have written anywhere.
+#[test]
+fn a_caller_forgets_what_one_of_many_writes_may_have_hit() {
+    // [return address, p]: mstore(p + 32 * n, gas()) for the numbers from 1 on
+    let found = |count: u16, at: u16| {
+        let write = |n: u16| {
+            let [high, low] = (32 * n).to_be_bytes();
+            [GAS, 0x81, 0x61, high, low, ADD, MSTORE]
+        };
+        let body = [(1..=count).flat_map(write).collect(), vec![0x50]].concat();
+        told_with(&[&body], |function| {
+            let [high, low] = at.to_be_bytes();
+            let set = [&argument(0)[..], &[0x61, high, low, MSTORE]].concat();
+            let call = called(function[0], &[0x61, 0x10, 0]);
+            [&set[..], &call, &[0x61, high, low], &LOG_WORD].concat()
+        })
+    };
+    for count in [1, 64, 65, 200] {
+        // The first and the last one that it writes.
+        for n in [1, count] {
+            let at = 0x1000 + 32 * n;
+            assert_eq!(found(count, at), ["log unknown"], "{n} of {count}");
+        }
+        // Next to them, which only a caller that knows all places can tell.
+        let is_listed = count <= 64;
+        let expected = if is_listed { "log a0" } else { "log unknown" };
+        for at in [0x1000, 0x1000 + 32 * (count + 1)] {
+            assert_eq!(found(count, at), [expected], "{at:#x} with {count}");
+        }
+    }
+}
+
+/// A write to an address that a function returned leaves what is certainly somewhere else.
+#[test]
+fn an_address_that_was_returned_is_as_good_as_any_other() {
+    // 0x200 + (argument 1 & 0xff)
+    let other = [&argument(1)[..], &[0x60, 0xff, 0x16, 0x61, 2, 0, ADD]].concat();
+    // mstore(other, argument 0); mstore(f(), argument 2); log0(other, 32)
+    let found = |returned: &[u8]| {
+        let body = [returned, &[0x90]].concat();
+        told_with(&[&body], |function| {
+            let set = [&argument(0)[..], &other, &[MSTORE]].concat();
+            let write = [&argument(2)[..], &[0x90, MSTORE]].concat();
+            let call = called(function[0], &[]);
+            [&set[..], &call, &write, &other, &LOG_WORD].concat()
+        })
+    };
+    assert_eq!(found(&[0x60, 0x80]), ["log a0"]);
+    // This word would end behind the first byte that the other one can have.
+    assert_eq!(found(&[0x61, 1, 0xe1]), ["log unknown"]);
+    assert_eq!(found(&argument(3)), ["log unknown"]);
+}
+
 /// Calls the function at `at`. `args` pushes what it is called with, the first one last.
 fn called(at: usize, args: &[u8]) -> Vec<u8> {
     // From `PC` to the last byte.
@@ -623,25 +677,42 @@ fn a_function_returns_what_was_in_memory_only_if_it_loads_first() {
         });
         told.remove(0)
     };
-    let (load, write, leave) = ([PUSH0, MLOAD], put_byte(0, 0x60), [0x90]);
-    assert_eq!(found(&[&load[..], &leave].concat()), "log a0");
+    let (load, write, swap) = ([PUSH0, MLOAD], put_byte(0, 0x60), [0x90]);
+    assert_eq!(found(&[&load[..], &swap].concat()), "log a0");
     // What it writes later does not matter, and what it wrote before does.
-    let later = [&load[..], &write, &leave].concat();
+    let later = [&load[..], &write, &swap].concat();
     assert_eq!(found(&later), "log a0");
-    let before = [&write[..], &load, &leave].concat();
+    let before = [&write[..], &load, &swap].concat();
     assert_eq!(found(&before), "log unknown");
-    let maybe = [&skip_if_argument_3(&write)[..], &load, &leave].concat();
+    let maybe = [&skip_if_argument_3(&write)[..], &load, &swap].concat();
     assert_eq!(found(&maybe), "log unknown");
-    // [return address] do { x = mload(0); mstore(0, 0x60) } while (argument 3); return x
+    // [return address] do { x = mload(0); mstore(0, 0x60) } while (..argument 3..); return x
     let turn = [&[0x5b][..], &load, &write, &argument(3)].concat();
-    // From `PC` over `return x` to where `x` is dropped.
-    let jump = [0x60, 5, 0x58, ADD, JUMPI, 0x90, 0x56, 0x5b, 0x50];
-    // From `PC` back to the start.
-    let back = [0x60, (turn.len() + jump.len() + 2) as u8, 0x58, 0x03];
-    assert_eq!(found(&[&turn[..], &jump, &back].concat()), "log unknown");
-    // With one turn only, which is the same code without the way back.
-    let once = [&turn[..], &jump, &[PUSH0, PUSH0, REVERT]].concat();
-    assert_eq!(found(&once), "log a0");
+    let (leave, drop) = ([0x90, 0x56], [0x50]);
+    // The branch leads to the next turn and goes on with `return x`, or the other way around. Which one is looked at first
+    // must not matter. Relative jumps: `PC` is the third byte of each.
+    for jumps_to_return in [false, true] {
+        let back = |at: usize| vec![0x60, at as u8 + 2, 0x58, 0x03, 0x56];
+        let next = |at: usize| [&drop[..], &back(at + 1)].concat();
+        let skip = |len: usize| [0x60, len as u8 + 3, 0x58, ADD, JUMPI];
+        let start = turn.len() + 5;
+        let looped = if jumps_to_return {
+            let next = next(start);
+            [&turn[..], &skip(next.len()), &next, &[0x5b], &leave].concat()
+        } else {
+            let next = next(start + leave.len() + 1);
+            [&turn[..], &skip(leave.len()), &leave, &[0x5b], &next].concat()
+        };
+        assert_eq!(found(&looped), "log unknown", "{jumps_to_return}");
+        // The same code with one turn only.
+        let end = [PUSH0, PUSH0, REVERT];
+        let once = if jumps_to_return {
+            [&turn[..], &skip(end.len()), &end, &[0x5b], &leave].concat()
+        } else {
+            [&turn[..], &skip(leave.len()), &leave, &[0x5b], &end].concat()
+        };
+        assert_eq!(found(&once), "log a0", "{jumps_to_return}");
+    }
 }
 
 /// Which argument was written behind, and which result is the end of it, matters.
