@@ -15,6 +15,7 @@ pub use analysis::ContractAnalysis;
 
 use crate::pipeline::{Cx, Pipeline, assert_usable};
 use analysis::ANALYSIS_VERSION;
+use cfa::{Word, fold_binary};
 use cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use disasm::{Instruction, disassemble};
 use ir::{SymbolicSummary, analyze_symbolic};
@@ -274,48 +275,6 @@ fn successors<'a>(
     (block.edges.iter().map(|edge| edge.target_pc)).chain(next)
 }
 
-/// For each `CODECOPY` in `block` of one entry of a table, its position, the address of the table, and the end
-/// of the last entry. The code states it: compilers bound the index with `MOD` or `AND`, multiply it by the size of an
-/// entry, and add the address.
-fn table_copies(block: &[Instruction]) -> Vec<(usize, usize, usize)> {
-    let mut tables = Vec::new();
-    if !block.iter().any(|insn| insn.opcode.byte == 0x39) {
-        return tables;
-    }
-    // The largest value that each instruction can compute, and the terms of each sum.
-    let mut largest: Vec<Option<usize>> = vec![None; block.len()];
-    let mut sums = vec![[Err(0); 2]; block.len()];
-    trace_operands(block, |at, operands| {
-        let of = |operand: Source| largest[operand.ok()?];
-        let constant = |operand: Source| {
-            (operand.ok().filter(|&at| block[at].opcode.is_push())).and_then(|at| largest[at])
-        };
-        let both = |a, b| of(a).zip(of(b));
-        let value = match (block[at].opcode.byte, operands) {
-            (0x01, &[a, b]) => {
-                sums[at] = [a, b];
-                both(a, b).and_then(|(a, b)| a.checked_add(b))
-            }
-            (0x02, &[a, b]) => both(a, b).and_then(|(a, b)| a.checked_mul(b)),
-            (0x06, &[divisor, _]) => of(divisor).map(|n| n.saturating_sub(1)),
-            (0x16, &[a, b]) => of(a).into_iter().chain(of(b)).min(),
-            (0x1b, &[value, shift]) => both(value, shift).and_then(|(value, shift)| {
-                value.checked_mul(1usize.checked_shl(shift.try_into().ok()?)?)
-            }),
-            (0x39, &[length, Ok(offset), _]) => {
-                if let Some((length, last)) = constant(length).zip(largest[offset]) {
-                    let starts = sums[offset].into_iter().filter_map(constant);
-                    tables.extend(starts.map(|start| (at, start, last.saturating_add(length))));
-                }
-                None
-            }
-            _ => block[at].imm_as_u64().and_then(|n| n.try_into().ok()),
-        };
-        largest[at] = value;
-    });
-    tables
-}
-
 /// Where a value on the stack comes from: the position of the instruction in the block that computed it, or
 /// its depth on the stack before the block.
 type Source = Result<usize, usize>;
@@ -356,67 +315,74 @@ fn trace_operands(
 ///
 /// Compilers push the address of a `JUMPDEST` and pass it on as a return address, so
 /// [`gets_to`] follows the stack from PC 0. Vyper jumps to an entry of a table in the code, see
-/// [`TableLoads`]. If a target can be anything else, such as calldata or another word in memory, the jump may
+/// [`Tables`]. If a target can be anything else, such as calldata or another word in memory, the jump may
 /// land anywhere. So may a jump to a function pointer in storage: the constructor can have stored any address,
 /// and it is not part of this code.
 fn landings(insns: &[Instruction], cfg: &ControlFlowGraph, bytecode: &[u8]) -> Option<Vec<usize>> {
     let mut masks = BTreeSet::new();
-    let mut entries = 0;
     let mut targets = BTreeMap::new();
     for block in cfg.blocks.values().filter(|block| block.has_dynamic_jump) {
+        let first = block.insn_start;
         let insns = block_insns(insns, block);
-        // The operands of each `AND`. solc masks function pointers before it jumps to them.
-        let mut masked = BTreeMap::new();
+        // The operands of each `AND` and `SHR`. solc masks function pointers before it jumps to them, and an entry of a
+        // table can hold more than an address.
+        let mut parts = BTreeMap::new();
         let mut target = None;
-        let mut tables = TableLoads::default();
-        let Constants { values, .. } = constants(insns, |at, values, operands| {
-            tables.visit(insns[at].opcode.byte, at, values, operands);
+        let c = constants(insns, |at, _, operands| {
             match (insns[at].opcode.byte, operands) {
-                (0x16, &[a, b]) => {
-                    masked.insert(at, [a, b]);
+                (op @ (0x16 | 0x1c), &[b, a]) => {
+                    parts.insert(at, (op, a, b));
                 }
                 (0x56 | 0x57, &[.., to]) => target = Some(to),
                 _ => {}
             }
         });
-        let Some(mut target) = target else {
+        let Some(mut value) = target else {
             continue;
         };
-        let mut mask = usize::MAX;
-        let target = loop {
-            if let Some(known) = constant_or_depth(&values, target) {
-                masks.insert(mask);
-                break Some(Target::Value(known, mask));
-            }
-            let operands = target.ok().and_then(|at| masked.get(&at));
-            let constant = |operand: Source| values[operand.ok()?];
-            (target, mask) = match operands.map(|&[a, b]| (a, constant(a), b, constant(b))) {
-                Some((_, Some(bits), of, _) | (of, _, _, Some(bits))) => (of, mask & bits),
-                _ => {
-                    let left = MAX_ENTRIES - entries;
-                    let table = tables.entries(insns, bytecode, target, left);
-                    let table = table.or_else(|| computed_entries(insns, target));
-                    let table = table.filter(|table| table.len() <= left);
-                    break table.map(|table| {
-                        entries += table.len();
-                        let valid = |to: &usize| cfg.valid_jumpdests.contains(to);
-                        let table = table.into_iter().map(|to| to & mask).filter(valid);
-                        Target::Entries(table.collect())
-                    });
-                }
+        let (mut shift, mut mask) = (0usize, usize::MAX);
+        let value = loop {
+            let at = match value {
+                Ok(at) => at,
+                Err(depth) => break Err(depth),
             };
+            if let Some(constant) = c.values[at] {
+                break Ok(Value::Known(constant));
+            }
+            let next = parts.get(&at).and_then(|&(op, a, b)| {
+                // Of a mask, only the low bits count, unless they come from further up.
+                let constant = |of: Source| {
+                    let at = of.ok()?;
+                    c.values[at].filter(|_| c.exact[at] || op == 0x16 && shift == 0)
+                };
+                let other = || constant(b).filter(|_| op == 0x16).map(|n| (n, a));
+                let (n, of) = constant(a).map(|n| (n, b)).or_else(other)?;
+                if op == 0x16 {
+                    mask &= n.checked_shr(shift as u32).unwrap_or(0);
+                } else {
+                    shift = shift.saturating_add(n).min(256);
+                }
+                Some(of)
+            });
+            match next {
+                Some(next) => value = next,
+                None => break Ok(Value::Computed(first + at)),
+            }
         };
-        targets.extend(target.map(|target| (block.start_pc, target)));
+        if shift == 0 && !matches!(value, Ok(Value::Computed(_))) {
+            masks.insert(mask);
+        }
+        targets.insert(block.start_pc, Target { value, shift, mask });
     }
-    gets_to(insns, cfg, &targets, &masks)
+    gets_to(insns, cfg, bytecode, &targets, &masks)
 }
 
-/// Where the computed jump at the end of a block goes.
-enum Target {
-    /// To a value, of which only the bits of a mask count.
-    Value(Source, usize),
-    /// To one of these `JUMPDEST`s.
-    Entries(BTreeSet<usize>),
+/// Where the computed jump at the end of a block goes: to `(value >> shift) & mask`.
+struct Target {
+    /// The value, or its depth on the stack before the block.
+    value: Result<Value, usize>,
+    shift: usize,
+    mask: usize,
 }
 
 /// What is known about a value on the stack while [`gets_to`] walks.
@@ -431,6 +397,8 @@ enum Value {
     Deployed(Option<usize>),
     /// Not zero, because a branch was taken.
     NonZero,
+    /// What the instruction at this position of the listing computes, see [`Tables`].
+    Computed(usize),
     Any,
 }
 
@@ -459,6 +427,7 @@ struct Left {
 fn gets_to(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
+    bytecode: &[u8],
     targets: &BTreeMap<usize, Target>,
     masks: &BTreeSet<usize>,
 ) -> Option<Vec<usize>> {
@@ -472,11 +441,15 @@ fn gets_to(
         }
     };
     let effect = |block: &BasicBlock| {
+        let first = block.insn_start;
         let block = block_insns(insns, block);
         // For each `ISZERO`, what a chain of them started with, and how many there are.
         let mut negations: BTreeMap<usize, (Source, usize)> = BTreeMap::new();
         let mut tested = None;
-        let c = constants(block, |at, _, operands| {
+        // What comes from an entry of a table: what is loaded after a copy from an address that is no constant.
+        let mut entries = BTreeSet::new();
+        let mut is_entry = false;
+        let c = constants(block, |at, values, operands| {
             match (block[at].opcode.byte, operands) {
                 (0x15, &[of]) => {
                     let before = of.ok().and_then(|of| negations.get(&of));
@@ -484,6 +457,14 @@ fn gets_to(
                     negations.insert(at, (root, negated + 1));
                 }
                 (0x57, &[condition, _]) => tested = Some(condition),
+                (0x39, &[_, start, _]) => is_entry = start.ok().and_then(|at| values[at]).is_none(),
+                (0x51, _) if is_entry => {
+                    entries.insert(at);
+                }
+                (op, _) if writes_memory(op) => is_entry = false,
+                (0x01..=0x1c, _) if operands.iter().flatten().any(|of| entries.contains(of)) => {
+                    entries.insert(at);
+                }
                 _ => {}
             };
         });
@@ -499,7 +480,14 @@ fn gets_to(
                 Value::Number if c.deployed[at] => Value::Deployed(None),
                 value => value,
             };
-            let value = value.map(|value| value.map(known));
+            let entry = || {
+                (source.ok())
+                    .filter(|at| entries.contains(at))
+                    .map(|at| Value::Computed(first + at))
+            };
+            let value = value
+                .map(|value| value.map(known))
+                .or_else(|| entry().map(Ok));
             Left {
                 value,
                 root,
@@ -518,13 +506,20 @@ fn gets_to(
     let truth = |value: Value| match value {
         Value::Known(value) => Some(value != 0),
         Value::Number | Value::NonZero => Some(true),
-        Value::Deployed(_) | Value::Any => None,
+        Value::Deployed(_) | Value::Computed(_) | Value::Any => None,
     };
 
     let mut landed = BTreeSet::new();
     let mut effects = BTreeMap::new();
     let len = insns.last().map_or(0, |last| last.pc + 1);
     let mut stacks = Stacks::new(MAX_WALK.max(MAX_WALK_PER_BYTE * len.min(MAX_CODE_LEN)));
+    let mut tables = Tables {
+        insns,
+        cfg,
+        bytecode,
+        known: HashMap::new(),
+        budget: MAX_EVALUATED,
+    };
     let mut seen = HashSet::new();
     // What a block does depends only on what it takes, and on the stack below that.
     let mut done = HashSet::new();
@@ -575,6 +570,35 @@ fn gets_to(
                 });
                 left.collect::<Vec<Value>>()
             };
+            let (mut jumps, mut goes_on) = (true, true);
+            let mut branches = [None; 2];
+            if let Some((value, if_zero)) = effect.tested {
+                let is = value.err().and_then(|depth| truth(taken[depth]));
+                (jumps, goes_on) = (is != Some(if_zero), is != Some(!if_zero));
+                branches = [Some((value, !if_zero)), Some((value, if_zero))];
+            }
+            let mut lands_at = BTreeSet::new();
+            if jumps {
+                lands_at.extend(edges(true));
+                if block.has_dynamic_jump {
+                    let &Target { value, shift, mask } = targets.get(&pc)?;
+                    match value.unwrap_or_else(|depth| taken[depth]) {
+                        Value::Computed(at) => {
+                            let values = tables.values(at)?;
+                            stacks.charge(values.len())?;
+                            for value in values {
+                                lands_at.insert(value.address(shift, mask, bytecode.len())?);
+                            }
+                        }
+                        _ if shift > 0 => return None,
+                        Value::Known(address) | Value::Deployed(Some(address)) => {
+                            lands_at.insert(address & mask);
+                        }
+                        Value::Number | Value::Deployed(None) => {}
+                        Value::NonZero | Value::Any => return None,
+                    }
+                }
+            }
             let mut go = |to: usize, left: Vec<Value>| {
                 let top = stacks.push(to, rest, left, &mut work)?;
                 if seen.insert((to, top)) {
@@ -583,34 +607,9 @@ fn gets_to(
                 }
                 Some(())
             };
-            let (mut jumps, mut goes_on) = (true, true);
-            let mut branches = [None; 2];
-            if let Some((value, if_zero)) = effect.tested {
-                let is = value.err().and_then(|depth| truth(taken[depth]));
-                (jumps, goes_on) = (is != Some(if_zero), is != Some(!if_zero));
-                branches = [Some((value, !if_zero)), Some((value, if_zero))];
-            }
-            if jumps {
-                let mut to: Vec<usize> = edges(true).collect();
-                if block.has_dynamic_jump {
-                    match targets.get(&pc) {
-                        None => return None,
-                        Some(Target::Entries(entries)) => to.extend(entries),
-                        Some(&Target::Value(value, mask)) => {
-                            match value.map_or_else(|depth| taken[depth], Value::Known) {
-                                Value::Known(address) | Value::Deployed(Some(address)) => {
-                                    to.push(address & mask);
-                                }
-                                Value::Number | Value::Deployed(None) => {}
-                                Value::NonZero | Value::Any => return None,
-                            }
-                        }
-                    }
-                }
-                for to in to {
-                    if cfg.valid_jumpdests.contains(&to) {
-                        go(to, after(branches[0]))?;
-                    }
+            for to in lands_at {
+                if cfg.valid_jumpdests.contains(&to) {
+                    go(to, after(branches[0]))?;
                 }
             }
             if goes_on {
@@ -777,145 +776,211 @@ const STEP: usize = 32;
 const MAX_WALK_PER_BYTE: usize = 42;
 const MAX_CODE_LEN: usize = 65_536;
 
-/// The `MLOAD`s of a block that load an entry of a table in the code. Vyper jumps to such an entry:
-/// `CODECOPY(30, table + 2 * (selector % n), 2); JUMP(MLOAD(0))`.
-#[derive(Default)]
-struct TableLoads {
-    /// If the last write to memory was a `CODECOPY`: its position, the end of what it wrote, and the length.
-    written: Option<(usize, usize, usize)>,
-    /// For each `MLOAD` whose word ends where such a copy does, the position and the length of that copy.
-    loads: BTreeMap<usize, (usize, usize)>,
+/// What the code computes from constants, from tables in it, and from indices with a bound. Such an index is replaced
+/// by each value that it can have, so an entry of one table can say where the next table is. Compilers write:
+///
+/// - Vyper: `CODECOPY(30, table + 2 * (selector % n), 2); JUMP(MLOAD(0))`
+/// - Vyper, for less code: the first entry holds the address of a second table and how many entries that one has. One
+///   there holds a selector, an address, and flags. It stays on the stack for two branches, and then the
+///   code jumps to `(entry >> 8) & 65535`.
+/// - Solar: `JUMP(row + 5 * (selector & 15))`, into a row of code that jumps on, and
+///   `JUMP(base + BYTE(selector % 15, word))`, mostly without a base
+struct Tables<'a> {
+    insns: &'a [Instruction],
+    cfg: &'a ControlFlowGraph,
+    bytecode: &'a [u8],
+    /// All values that an instruction can compute, by its position in `insns`.
+    known: HashMap<usize, BTreeSet<LowBits>>,
+    /// Counts down the instructions that are evaluated.
+    budget: usize,
 }
 
-impl TableLoads {
-    /// For [`constants`].
-    fn visit(&mut self, op: u8, at: usize, values: &[Option<usize>], operands: &[Source]) {
-        let constant = |operand: Source| values[operand.ok()?];
-        match (op, operands) {
-            (0x39, &[length, _, to]) => {
-                let ends = constant(length).zip(constant(to));
-                self.written = ends.and_then(|(n, to)| Some((at, to.checked_add(n)?, n)));
-            }
-            (0x51, &[from]) => {
-                let end = constant(from).and_then(|from| from.checked_add(32));
-                if let Some((copy, _, length)) = self.written.filter(|w| Some(w.1) == end) {
-                    self.loads.insert(at, (copy, length));
+impl Tables<'_> {
+    /// All values that the instruction `at` can compute. `None` if there are too many.
+    fn values(&mut self, at: usize) -> Option<&BTreeSet<LowBits>> {
+        if !self.known.contains_key(&at) {
+            let values = self.evaluate(at)?;
+            self.known.insert(at, values);
+        }
+        self.known.get(&at)
+    }
+
+    fn evaluate(&mut self, at: usize) -> Option<BTreeSet<LowBits>> {
+        let (_, block) = self.cfg.blocks.range(..=self.insns[at].pc).next_back()?;
+        let block = &self.insns[block.insn_start..=at];
+        self.budget = self.budget.checked_sub(block.len())?;
+        // The operands of each instruction, the top of the stack first. An `MLOAD` also needs those of the `CODECOPY`
+        // before it.
+        let mut operands_of = vec![Vec::new(); block.len()];
+        let mut copy = Vec::new();
+        trace_operands(block, |at, operands| {
+            let mut operands: Vec<Source> = operands.iter().rev().copied().collect();
+            match block[at].opcode.byte {
+                0x39 => copy = operands,
+                op => {
+                    if op == 0x51 {
+                        operands.extend(&copy);
+                    } else if writes_memory(op) {
+                        copy.clear();
+                    }
+                    operands_of[at] = operands;
                 }
             }
-            // The other copies, `MSTORE`, `MSTORE8`, and what a call returns.
-            (0x37 | 0x3c | 0x3e | 0x52 | 0x53 | 0x5e | 0xf1 | 0xf2 | 0xf4 | 0xfa, _) => {
-                self.written = None;
-            }
-            _ => {}
+        });
+        // What the last one depends on.
+        let mut steps = Vec::new();
+        let mut needed = BTreeSet::from([block.len() - 1]);
+        while let Some(at) = needed.pop_last() {
+            needed.extend(operands_of[at].iter().flatten());
+            steps.push(at);
         }
+        steps.reverse();
+
+        let mut values = vec![LowBits::UNKNOWN; block.len()];
+        let mut found = BTreeSet::new();
+        // The indices that are chosen so far, in the order of `steps`.
+        let mut open = vec![Vec::new()];
+        'open: while let Some(chosen) = open.pop() {
+            let mut indices = chosen.iter();
+            for &at in &steps {
+                let mut x = [LowBits::UNKNOWN; 4];
+                for (x, operand) in x.iter_mut().zip(&operands_of[at]) {
+                    *x = operand.map_or(LowBits::UNKNOWN, |at| values[at]);
+                }
+                let insn = &block[at];
+                let op = insn.opcode.byte;
+                if let Some((operand, count)) = LowBits::index(op, &x) {
+                    let Some(&index) = indices.next() else {
+                        // Pay before copying.
+                        let cost = count.checked_mul(steps.len())?;
+                        self.budget = self.budget.checked_sub(cost)?;
+                        open.extend((0..count).map(|index| [&chosen[..], &[index]].concat()));
+                        continue 'open;
+                    };
+                    x[operand] = LowBits::exact(index);
+                }
+                values[at] = match insn.imm_as_word32() {
+                    Some(word) => LowBits::new(word, 256),
+                    None if op == 0x51 => self.load(&x),
+                    None if op == 0x58 => LowBits::exact(insn.pc),
+                    None => LowBits::compute(op, &x[0], &x[1]),
+                };
+            }
+            found.extend(values.last());
+        }
+        Some(found)
     }
 
-    /// The low 64 bits of all entries that `target` can be, if a valid jump target has no more bytes than an
-    /// entry. Then what is in memory before the entry does not matter: the jump fails if that is not zero.
-    /// The index is only known to be below the end, so this reads an entry at each address of the table. If
-    /// these are more than `limit`, it reads none.
-    fn entries(
-        &self,
-        block: &[Instruction],
-        bytecode: &[u8],
-        target: Source,
-        limit: usize,
-    ) -> Option<Vec<usize>> {
-        let &(copy, length) = self.loads.get(&target.ok()?)?;
-        if length == 0 || length < 8 && bytecode.len() > 1 << (8 * length) {
-            return None;
-        }
-        let tables = table_copies(block);
-        let &(_, start, end) = tables.iter().find(|table| table.0 == copy)?;
-        let entries = bytecode.get(start..end)?.windows(length);
-        if entries.len() > limit {
-            return None;
-        }
-        let low = |entry: &[u8]| {
-            let last = &entry[length.saturating_sub(8)..];
-            (last.iter()).fold(0, |low, &byte| low << 8 | usize::from(byte))
+    /// What an `MLOAD` loads if its word ends where a `CODECOPY` does. `x` is the operand of the one and those of the other.
+    fn load(&self, x: &[LowBits; 4]) -> LowBits {
+        let copied = || {
+            let [from, to, start, length] = x.each_ref().map(LowBits::known);
+            let bytes = self.bytecode.get(start?..start?.checked_add(length?)?)?;
+            (from?.checked_add(32)? == to?.checked_add(length?)?).then_some(bytes)
         };
-        Some(entries.map(low).collect())
+        let bytes = copied().unwrap_or_default();
+        let bytes = &bytes[bytes.len().saturating_sub(32)..];
+        let mut word = [0; 32];
+        word[32 - bytes.len()..].copy_from_slice(bytes);
+        LowBits::new(word, 8 * bytes.len() as u32)
     }
 }
 
-/// All values that `target` can have if the block computes it from an index with a bound. Solar has two tables
-/// like this. The row holds a piece of code for each entry, which jumps on, and the word one byte for each:
-///
-/// - `JUMP(row + 5 * (selector & 15))`
-/// - `JUMP(base + BYTE(selector % 15, word))`, mostly without a base
-///
-/// This can return more values than occur, because not every index has to.
-fn computed_entries(block: &[Instruction], target: Source) -> Option<Vec<usize>> {
-    // Whatever value the code computes it from, the result is `plus + times * index`.
-    #[derive(Clone, Copy)]
-    struct Entry {
-        index: Index,
-        times: usize,
-        plus: usize,
-    }
-    #[derive(Clone, Copy)]
-    enum Index {
-        UpTo(usize),
-        /// Any byte of the constant that this instruction pushes, or 0.
-        ByteOf(usize),
-    }
-    let any = |index| Entry {
-        index,
-        times: 1,
-        plus: 0,
+/// Opcodes that write to memory: the copies, `MSTORE`, `MSTORE8`, and the calls, which write what they return.
+fn writes_memory(op: u8) -> bool {
+    matches!(
+        op,
+        0x37 | 0x39 | 0x3c | 0x3e | 0x52 | 0x53 | 0x5e | 0xf1 | 0xf2 | 0xf4 | 0xfa
+    )
+}
+
+/// What is known about a word: so many of its low bits. In `word`, the others are zero.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LowBits {
+    word: Word,
+    bits: u32,
+}
+
+impl LowBits {
+    const UNKNOWN: Self = Self {
+        word: [0; 32],
+        bits: 0,
     };
-    let mut known: Vec<Option<Entry>> = vec![None; block.len()];
-    trace_operands(block, |at, operands| {
-        let of = |operand: Source| known[operand.ok()?];
-        let constant = |operand| of(operand).filter(|e| e.times == 0).map(|e| e.plus);
-        let either = |a, b| (constant(a).map(|n| (n, b))).or_else(|| constant(b).map(|n| (n, a)));
-        let multiply = |entry: Entry, by| {
-            Some(Entry {
-                times: entry.times.checked_mul(by)?,
-                plus: entry.plus.checked_mul(by)?,
-                ..entry
-            })
+
+    fn new(word: Word, bits: u32) -> Self {
+        let above = Self::exact(256 - bits as usize).word;
+        let cleared = fold_binary(0x1b, &above, &word).and_then(|w| fold_binary(0x1c, &above, &w));
+        Self {
+            word: cleared.unwrap_or_default(),
+            bits,
+        }
+    }
+
+    fn exact(n: usize) -> Self {
+        let mut word = [0; 32];
+        word[24..].copy_from_slice(&(n as u64).to_be_bytes());
+        Self { word, bits: 256 }
+    }
+
+    /// The number, if all of it is known and it is not too large to count with.
+    fn known(&self) -> Option<usize> {
+        (self.bits == 256 && self.word[..24] == [0; 24]).then(|| self.low())
+    }
+
+    fn low(&self) -> usize {
+        (self.word[24..].iter()).fold(0, |low, &byte| low << 8 | usize::from(byte))
+    }
+
+    /// Whether `self & other` is known, because `self` has zeros where `other` is not.
+    fn hides_unknown_of(&self, other: &Self) -> bool {
+        let first = self.word.iter().position(|&byte| byte != 0);
+        let len = first.map_or(0, |at| 256 - 8 * at as u32 - self.word[at].leading_zeros());
+        self.bits == 256 && len <= other.bits
+    }
+
+    /// The operand of an instruction that is not known, and how many values from 0 on give all results.
+    fn index(op: u8, [a, b, ..]: &[Self; 4]) -> Option<(usize, usize)> {
+        let (operand, count) = match (op, a.known(), b.known()) {
+            (0x06, None, Some(n)) => (0, n.max(1)),
+            (0x16, Some(mask), _) if !a.hides_unknown_of(b) => (1, mask.checked_add(1)?),
+            (0x16, _, Some(mask)) if !b.hides_unknown_of(a) => (0, mask.checked_add(1)?),
+            // `BYTE` gives 0 from 32 on.
+            (0x1a, None, _) if b.bits == 256 => (0, 33),
+            _ => return None,
         };
-        // The top of the stack is the first operand, and the last one here.
-        known[at] = match (block[at].opcode.byte, operands) {
-            (0x01, &[a, b]) => either(a, b).and_then(|(n, entry)| {
-                let entry = of(entry)?;
-                let plus = entry.plus.checked_add(n)?;
-                Some(Entry { plus, ..entry })
-            }),
-            (0x02, &[a, b]) => either(a, b).and_then(|(n, entry)| multiply(of(entry)?, n)),
-            (0x06, &[n, _]) => constant(n).map(|n| any(Index::UpTo(n.saturating_sub(1)))),
-            (0x16, &[a, b]) => either(a, b).map(|(mask, _)| any(Index::UpTo(mask))),
-            (0x1a, &[Ok(word), _]) => {
-                (block[word].imm_as_word32()).map(|_| any(Index::ByteOf(word)))
-            }
-            (0x1b, &[entry, shift]) => constant(shift).and_then(|shift| {
-                multiply(of(entry)?, 1usize.checked_shl(shift.try_into().ok()?)?)
-            }),
-            _ => block[at].imm_as_u64().and_then(|value| {
-                Some(Entry {
-                    index: Index::UpTo(0),
-                    times: 0,
-                    plus: value.try_into().ok()?,
-                })
-            }),
+        (count <= MAX_ENTRIES).then_some((operand, count))
+    }
+
+    /// What an instruction computes from `a`, the top of the stack, and `b`.
+    fn compute(op: u8, a: &Self, b: &Self) -> Self {
+        let bits = match (op, a.known()) {
+            // The low bits of a sum, a difference, or a product depend on no higher ones.
+            (0x01..=0x03 | 0x17 | 0x18, _) => a.bits.min(b.bits),
+            (0x16, _) if a.hides_unknown_of(b) || b.hides_unknown_of(a) => 256,
+            (0x16, _) => a.bits.min(b.bits),
+            (0x1b, Some(shift)) => b.bits.saturating_add(shift.min(256) as u32).min(256),
+            (0x1c, Some(shift)) if b.bits < 256 => b.bits.saturating_sub(shift.min(256) as u32),
+            _ if a.bits == 256 && b.bits == 256 => 256,
+            _ => 0,
         };
-    });
-    let Entry { index, times, plus } = known[target.ok()?]?;
-    let value = |index: usize| index.checked_mul(times)?.checked_add(plus);
-    match index {
-        Index::UpTo(last) if last < MAX_ROW => (0..=last).map(value).collect(),
-        Index::UpTo(_) => None,
-        // An index of 32 or more gives 0.
-        Index::ByteOf(word) => ([0].into_iter().chain(block[word].imm_as_word32()?))
-            .map(|byte| value(byte.into()))
-            .collect(),
+        let word = fold_binary(op, &a.word, &b.word);
+        word.map_or(Self::UNKNOWN, |word| Self::new(word, bits))
+    }
+
+    /// Where a jump to `(self >> shift) & mask` lands in code of `len` bytes. `None` if that is not known.
+    fn address(&self, shift: usize, mask: usize, len: usize) -> Option<usize> {
+        let shifted = Self::compute(0x1c, &Self::exact(shift), self);
+        let address = Self::compute(0x16, &Self::exact(mask), &shifted);
+        // If the bits that are not known are too high for an address, the jump lands there or fails.
+        (address.bits >= 64 || len <= 1 << address.bits).then(|| address.low())
     }
 }
 
-/// Limits the entries of a table, see [`computed_entries`]. Solar writes up to 128.
-const MAX_ROW: usize = 256;
+/// An index with more values than this counts as unknown.
+const MAX_ENTRIES: usize = 16_384;
+
+/// Limits the instructions that [`Tables`] evaluates. A table of Vyper takes about 40 for each function.
+const MAX_EVALUATED: usize = 1 << 18;
 
 /// What [`constants`] knows about a block.
 struct Constants {
@@ -1030,9 +1095,6 @@ fn constant_or_depth(values: &[Option<usize>], source: Source) -> Option<Source>
 /// If the code masks jump targets in more ways, [`gets_to`] does not try all of them for each constant. That a
 /// constant is no address only saves work. solc has one mask, or two.
 const MAX_MASKS: usize = 16;
-
-/// Limits the entries of all tables that [`landings`] reads.
-const MAX_ENTRIES: usize = 16_384;
 
 /// The instructions of the blocks in `cfg`. Data mostly lies behind them, and then nothing is copied.
 fn running_insns<'a>(insns: &'a [Instruction], cfg: &ControlFlowGraph) -> Cow<'a, [Instruction]> {
