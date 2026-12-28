@@ -6,7 +6,7 @@
 //! `known-errors.json`, and any other error fails the gate. A score over all contracts would let a
 //! new error hide behind a fixed one.
 
-use crate::abi::{AbiItem, function_selector};
+use crate::abi::{AbiItem, function_selector, members};
 use crate::corpus::{ALLOWED_LICENSES, validate_abi};
 use crate::parallel::on_threads;
 use crate::score::evaluate_contract;
@@ -399,21 +399,32 @@ impl Comparison {
     }
 }
 
+/// Whether `list`, the known problem with a function whose number of words is wrong, already has the type
+/// at this `place` that the `problem` is about.
+fn has_same_word(list: &str, place: &str, problem: &str) -> bool {
+    let list = list.strip_prefix("predicted (");
+    let words = list.and_then(|list| list.split_once("), expected ("));
+    let word = words.and_then(|(words, _)| members(words).nth(place.parse().ok()?));
+    word.is_some_and(|word| problem.starts_with(&format!("predicted {word}, ")))
+}
+
 /// Whether `problem` with `item` is no worse than what is known.
 ///
 /// Any problem with an item is better than not finding it. Types are the exception: whoever reads a
 /// wrong one believes it, so not knowing a type is better than any other error about it. It is also
 /// better than a wrong number of words, which is about all words of a function, and than not finding the
-/// variable at all.
+/// variable at all. Once the number is right, a wrong word that was in the list before is not new.
 fn is_known(known: &Errors, item: &str, problem: &str) -> bool {
     let before = known.get(item);
     let is_same = before.is_some_and(|before| before == problem);
     let was_missed = |item: &str| known.get(item).is_some_and(|p| p.starts_with(MISSED));
     for start in Words::ALL.map(item_of) {
         if let Some(word) = item.strip_prefix(start) {
-            let function = word.split_once(' ').map_or("", |(_, function)| function);
-            let had_other_words = known.contains_key(&format!("{start}{function}"));
-            return is_same || problem.starts_with(MISSED) && (before.is_some() || had_other_words);
+            let (place, function) = word.split_once(' ').unwrap_or((word, ""));
+            let list = known.get(&format!("{start}{function}"));
+            return is_same
+                || list.is_some_and(|list| has_same_word(list, place, problem))
+                || problem.starts_with(MISSED) && (before.is_some() || list.is_some());
         }
     }
     if let Some(value) = item.strip_prefix(VARIABLE_TYPE) {

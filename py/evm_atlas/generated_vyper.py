@@ -25,6 +25,8 @@ OLDEST_VYPER: Version = (0, 2, 4)
 _FIRST_IMMUTABLE: Version = (0, 3, 1)
 _FIRST_DYNARRAY: Version = (0, 3, 2)
 _FIRST_UNSAFE: Version = (0, 3, 3)
+# From then on, internal functions can read `msg.data`, too.
+_FIRST_DATA_EVERYWHERE: Version = (0, 3, 3)
 _FIRST_XOR_SIGN: Version = (0, 3, 8)
 _FIRST_OPTIMIZE_MODE: Version = (0, 3, 10)
 _FIRST_VENOM: Version = (0, 4, 1)
@@ -49,6 +51,7 @@ _TEXT = "String[20]"  # of every parameter and literal; storage strings are at l
 _RECORD = {"count": "uint256", "owner": "address", "open": "bool"}
 _KEY_TYPES = ("address", "address", "uint256", "bytes32", "bool", "int128", _TEXT)
 _CALLER = "by_whom"  # old releases refuse names of opcodes, such as `caller`
+_END = "END_OF_ARGUMENTS"  # where it is shows once a function has all of them
 _DECORATORS = {"write": "", "payable": "@payable\n", "view": "@view\n", "pure": "@pure\n"}
 
 
@@ -395,6 +398,10 @@ class Generator:
         value = self.expression("uint256", 1)
         return [f"{self.keep('uint256', 'address')}[{_CALLER}] = {value}"]
 
+    def store_from_calldata(self, place: str) -> list[str]:
+        """Store a word that callers append to the arguments, which no declaration mentions."""
+        return [f"{self.keep('bytes32')} = convert(slice(msg.data, {place}, 32), bytes32)"]
+
     def log(self, event: tuple[str, list[str]]) -> list[str]:
         values = [self.expression(kind, 1) for kind in event[1]]
         if self.version >= (0, 4, 1):
@@ -476,6 +483,7 @@ class Generator:
         optional = rng.randint(0, len(parameters)) if rng.random() < 0.4 else 0
         optional = max(optional, int(by_caller))
         parameters = [("uint256", name) for name in self.free] + parameters
+        lines = [line.replace(_END, str(4 + 32 * len(parameters))) for line in lines]
         name = f"function{len(self.functions)}_{rng.getrandbits(32):x}"
         declared = [f"{name}: {kind}" for kind, name in parameters]
         # Vyper gives a function one selector for each number of optional arguments.
@@ -552,6 +560,8 @@ class Generator:
             self.function("write", lambda k=kind: self.store_twice(k))
         self.function("write", self.store_pair)
         self.function("write", self.store_by_caller, by_caller=True)
+        for place in (_END, "len(msg.data) - 32") * (self.version >= _FIRST_DATA_EVERYWHERE):
+            self.function("write", lambda p=place: self.store_from_calldata(p))
         declarations += self.results
         helpers = [
             f"@internal\n@pure\ndef {name}(a: uint256, b: uint256) -> uint256:\n"

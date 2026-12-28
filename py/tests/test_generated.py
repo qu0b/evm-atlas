@@ -270,7 +270,7 @@ def test_some_rare_contracts_read_slots_at_the_hash_of_a_text():
 
 def test_rare_contracts_have_keys_of_whole_words():
     keys = []
-    for seed in range(60):
+    for seed in range(300):  # about 0.43 keys each, in any draw of the generator
         assert "string(abi.encode(" not in body_of(source(seed))
         rare = body_of(rare_generator(seed).source())
         for line in rare.splitlines():
@@ -284,7 +284,7 @@ def test_rare_contracts_have_keys_of_whole_words():
                     at += 1
                 assert line[at : at + 2] == ")]"
                 keys.append(commas + 1)
-    assert set(keys) == {1, 2, 3} and len(keys) > 20
+    assert set(keys) == {1, 2, 3} and len(keys) > 100
 
 
 def test_hand_written_logs_have_the_topics_of_the_event():
@@ -791,3 +791,20 @@ def test_ground_truth_from_a_real_compiler():
         assert len({f["name"] for f in functions}) == len(functions) > 0
     results = {r["type"] for c in contracts for f in c.abi for r in f.get("outputs", ())}
     assert len(results) > 5
+
+
+@pytest.mark.parametrize("version", [(0, 5, 17), (0, 6, 8), (0, 6, 9), (0, 8, 28)])
+def test_each_contract_with_structs_reads_behind_two_offsets(version):
+    """Types are read off other code there than for a struct alone, and hardly any random function has it."""
+    newest, places, members = "calldata" if version >= (0, 6, 9) else "memory", set(), set()
+    for seed in range(40):
+        text = source(seed, version)
+        found = set()
+        for line in text.splitlines():
+            for place, name in re.findall(r"Note\[\] (memory|calldata) (free\d+)[,)]", line):
+                members |= set(re.findall(name + r"\[[^;]* % \d\]\.(text|tags)\)?\.length", line))
+                found.add(place)
+        has_structs = "ABIEncoderV2" in text or (version >= (0, 8, 0) and "abicoder v1" not in text)
+        assert (newest in found) == bool(found) == has_structs
+        places |= found
+    assert places == {"memory", newest} and members == {"text", "tags"}

@@ -62,7 +62,7 @@ fn the_engine_makes_only_known_errors() {
 #[test]
 fn every_contract_has_a_source_and_judges_more_than_the_abi() {
     let names: Vec<_> = read_known(&suite_dir()).into_keys().collect();
-    assert_eq!(names.len(), 39);
+    assert_eq!(names.len(), 45);
     let mut with_storage = 0;
     let (mut taken, mut returned, mut stored) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     for name in names {
@@ -92,6 +92,8 @@ fn every_contract_has_a_source_and_judges_more_than_the_abi() {
     assert!(with_storage >= 15, "only {with_storage} have storage truth");
     assert!(returned.len() >= 20, "few types of results: {returned:?}");
     assert!(taken.len() >= 20, "few types of parameters: {taken:?}");
+    // Its members are behind two offsets, like those of each call in a batch.
+    assert!(taken.contains("(int24,bytes,uint256[])[]"));
     let kinds: BTreeSet<_> = stored.iter().map(|(_, name)| name).collect();
     assert!(stored.len() >= 500, "only {} stored values", stored.len());
     assert!(kinds.len() >= 10, "few types of variables: {kinds:?}");
@@ -437,6 +439,26 @@ fn wrong_types_are_worse_than_unknown_ones(of: &str) {
         assert_eq!(compare(&number, &worse).new, worse);
     }
     assert_eq!(compare(&elsewhere, &number).new, number);
+
+    // The type that a list with one word too many had in the same place is no new one.
+    let list = "predicted ((bool,uint8)[],uint8,bytes), expected (bytes,bool)";
+    let list = suite(&[("result of 0x01", list)]);
+    for (item, problem, is_known) in [
+        ("result 1 of 0x01", "predicted uint8, expected bool", true),
+        (
+            "result 0 of 0x01",
+            "predicted (bool,uint8)[], expected bytes",
+            true,
+        ),
+        ("result 1 of 0x01", "predicted uint, expected bool", false),
+        ("result 1 of 0x01", "predicted uint80, expected bool", false),
+        ("result 0 of 0x01", "predicted uint8, expected bytes", false),
+        ("result 1 of 0x02", "predicted uint8, expected bool", false),
+        ("result 3 of 0x01", "predicted uint8, expected bool", false),
+    ] {
+        let found = compare(&list, &suite(&[(item, problem)]));
+        assert_eq!(found.new.is_empty(), is_known, "{item}: {problem}");
+    }
 }
 
 /// What is wrong about the `lines` of a skeleton if the analysis has all of the `slots`.

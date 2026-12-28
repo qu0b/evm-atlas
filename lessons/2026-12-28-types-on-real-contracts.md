@@ -22,3 +22,11 @@ judges with the same code. Both have now seen the same engine (`main` at f1cc7da
   counted the words of all functions by the rule of 0.4. Twins with this form go wrong from 0.3.7 to 0.3.10, as predicted.
 - **Try the smallest form before you look at an odd contract.** Every `bytes` member of a struct in a calldata list was missed,
   in 42 of 42 builds with seven uses. The score called it a rare mistake, because few contracts take such lists.
+- **Give the gate the forms that it lacked, and let the sources say when it has them.** After the first change of the generator,
+  one of five new contracts read a member of a list element, and none did so in calldata. A form that has to be there needs
+  a function of its own in each contract. In the six new contracts (45 in all), `main` is wrong about each of the five lists
+  of such structs in calldata, knows nothing about the four in memory, and sees a word too many in each of the 12 functions
+  of Vyper that take a text.
+- **An improvement can uncover an older mistake.** The gate has one line for a list with a wrong number of words. A repair made
+  three of these lists as long as they should be, and the wrong `uint8` that each had all along looked like a new error. What
+  the old list said about a place is known now.

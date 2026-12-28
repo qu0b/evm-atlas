@@ -5,7 +5,7 @@
 | Golden | `corpus/golden/` (in git, CI gate) | everyone |
 | Dev | off-git catalog | everyone: diagnose failures here |
 | Blind holdout | off-git catalog marked `holdout` | nobody: aggregate scores only |
-| Generated | made on demand by `generate-catalog`, and 39 contracts in `corpus/generated/` (in git, CI gate) | everyone |
+| Generated | made on demand by `generate-catalog`, and 45 contracts in `corpus/generated/` (in git, CI gate) | everyone |
 
 An engine change generalizes when dev **and** holdout improve. If golden or dev improves while the
 holdout stays flat or loses precision, treat the change as overfit.
@@ -183,19 +183,6 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     this shows few events: read the counts, not only the rates.
     An empty text as a key makes `keccak(key . slot)` the start of an array at that slot, so a mapping with `string` keys
     can be listed under missed `values`.
-- `type-eval` scores the types that the engine infers for parameters and results against the ABIs. The emitter
-  needs them for functions whose signature is in no database, and no report contains them. `compile-rate` sees the
-  results in skeletons, but parameters only where a function has no name, which are few.
-  - `right` and `wrong` count functions. One wrong type makes a list wrong, and so does a wrong number of words.
-    The rest is not known. `precision` is `right` over both, and `recall` is `right` over `declared`. Functions that
-    neither take nor return anything do not count, unless the engine claims something about them.
-  - `words_*` count single words, in functions with the right number of them. Types that no code tells apart are
-    equal, by the same rules as in `known-errors`, so a perfect score is possible for them.
-  - Some types leave no trace. A member of a struct in the calldata that nobody reads is not known, and Vyper before
-    0.3.4 does not show parameters at the end that nobody reads. So do not aim for a `recall` of 1.0.
-  - **On dev, `patterns` counts equal differences of one compiler, those in most contracts first.** Many contracts
-    with one pattern have one cause: `versions` shows since when, and `example` is a function to start with.
-  - Like `flow-eval`, it scores the `evm-re` that `evm-eval` was built with.
 - `flow-eval` compares the code that the engine reaches from each function's entry with the jumps that
   traced calls took. Everything else is recovered from reached code only, so look here first when several
   scores drop together. `trace-flow` records the jumps, in seconds for 60 blocks.
@@ -211,6 +198,19 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     tables that only the dispatcher analysis reads count as unresolved here.
   - It scores the `evm-re` that `evm-eval` was built with: `EVM_EVAL_BIN`, or the one next to the
     `evm-atlas` in use. Blocks that no traced call ran are unknown, so there is no precision.
+- `type-eval` scores the types that the engine infers for parameters and results against the ABIs. The emitter
+  needs them for functions whose signature is in no database, and no report contains them. `compile-rate` sees the
+  results in skeletons, but parameters only where a function has no name, which are few.
+  - `right` and `wrong` count functions. One wrong type makes a list wrong, and so does a wrong number of words.
+    The rest is not known. `precision` is `right` over both, and `recall` is `right` over `declared`. Functions that
+    neither take nor return anything do not count, unless the engine claims something about them.
+  - `words_*` count single words, in functions with the right number of them. Types that no code tells apart are
+    equal, by the same rules as in `known-errors`, so a perfect score is possible for them.
+  - Some types leave no trace. A member of a struct in the calldata that nobody reads is not known, and Vyper before
+    0.3.4 does not show parameters at the end that nobody reads. So do not aim for a `recall` of 1.0.
+  - **On dev, `patterns` counts equal differences of one compiler, those in most contracts first.** Many contracts
+    with one pattern have one cause: `versions` shows since when, and `example` is a function to start with.
+  - Like `flow-eval`, it scores the `evm-re` that `evm-eval` was built with.
 - `call-eval` checks the parameter and return types that skeletons declare against the data of calls that
   succeeded. This needs no ABI, so it also judges types on code that nobody verified. `trace-calls` records up to
   16 distinct calls per function, in seconds for 60 blocks. Each list of types gets the worst result of its calls:
@@ -584,7 +584,7 @@ and most of them use a few common settings. With Solar alone, 404 of 409 contrac
 
 ### Known errors
 
-`corpus/generated/` holds 39 of these contracts, with their sources, for CI: `cargo test` compares what the
+`corpus/generated/` holds 45 of these contracts, with their sources, for CI: `cargo test` compares what the
 engine reports about them with `known-errors.json`, which lists every error that it still makes. Any other
 error fails, whatever else improves. See the list, or shorten it after an improvement, from the root:
 
@@ -598,7 +598,8 @@ cargo run --release -p evm-eval -- known-errors --record
 - Items named `parameter` and `result` are words of what a function takes and returns, compared up to types that no
   code tells apart, such as `uint256` and `bytes32`; `(uint8*2)[]` is a list of pairs. For them it is the other way
   around: a wrong type or a wrong number of words may become `missed`, and a `missed` one must not become wrong,
-  because whoever reads the emitted source believes the type.
+  because whoever reads the emitted source believes the type. Once the number of words is right, a wrong type that
+  the wrong list already had in the same place is not new.
 - Items named `type of` are the values in storage, by the same rules and by their place: `type of value 0x5.16` is
   byte 16 of slot 5, and `type of mapping 0x2/value+1.20` is byte 20 of the second word behind a key. `/key` and
   `/element` (of a list) work alike. They are read from the text of the skeleton, which says `uint256` where it does
@@ -627,6 +628,12 @@ uv run evm-atlas-py generate-suite --seed 20261225 --solc /path/to/solc-0.4.26 .
   every kind of narrow value in a public variable of its own: a loop counter, one word as it is and converted, a number
   for two addresses (`a ^ b`), and an entry whose key is a default argument. Vyper 0.2.4 returns a hash that was
   converted to an `address` as it is, so the engine is right about four words of that contract that count as wrong.
+- Six more are from the first draw of seed 20261230 with solc 0.7.6 (twice), 0.8.12, and 0.8.28 (twice), Solar 0.3.1,
+  and Vyper 0.3.7 and 0.3.10. `type-eval` had shown two mistakes on real contracts whose forms no contract here had:
+  a function that reads a text or a list that belongs to an element of a list, as each batch of calls does, and one
+  that reads a word behind its arguments (`slice(msg.data, 36, 32)`). The generator writes the first into every
+  contract with structs now, and the second into every one for Vyper 0.3.3 and later. The two of solc 0.7.6 are left
+  out: they drew the older ABI coder, which knows no structs.
 
 Totals weight strata by quota, not by mainnet frequency; compare strata, or the same catalog across
 engine versions.

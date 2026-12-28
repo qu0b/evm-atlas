@@ -185,6 +185,19 @@ def test_every_contract_stores_narrow_values_that_nothing_else_shows(version):
         assert text.count("by_whom: address = msg.sender)") == 1
 
 
+@pytest.mark.parametrize("version", VERSIONS)
+def test_each_contract_reads_words_behind_the_arguments(version):
+    """One such function made an engine see another parameter in every function that takes a text."""
+    for seed in range(40):
+        found = []
+        for _, _, parameters, body in functions(source(seed, version)):
+            end = 4 + 32 * len(re.findall(r"\w+: ", parameters))
+            for place in re.findall(r"slice\(msg\.data, (.+), 32\)", body):
+                found.append("behind all" if place == str(end) else place)
+        expected = ["behind all", "len(msg.data) - 32"] if version >= (0, 3, 3) else []
+        assert sorted(found) == expected
+
+
 def test_default_functions_accept_everything():
     text = "\n\n".join(source(seed) for seed in range(40))
     defaults = re.findall(r"@external\n(@payable\n)?def __default__\(\):\n    (\w+)", text)
