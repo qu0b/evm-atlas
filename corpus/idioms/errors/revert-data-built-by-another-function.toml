@@ -1,0 +1,76 @@
+# An error is encoded by one function, returned as `bytes memory`, and thrown by a helper that all share.
+id = "revert-data-built-by-another-function"
+license = "MIT"
+compilers = ["solc legacy", "solc via-ir"]
+
+mechanism = """
+Before Solidity had `error`, libraries built the data of an error themselves and passed it on:
+
+    fail(abi.encodeWithSelector(<selector>, ..))        fail: revert(add(data, 32), mload(data))
+
+Legacy solc writes the arguments first. It then puts the selector in front of them, in a word whose
+other 28 bytes are argument data by now:
+
+    DUP1 MLOAD PUSH28 ff..ff AND PUSH4 <selector> PUSH1 e0 SHL OR SWAP1 MSTORE
+
+The selector can also be the whole 32-byte hash of the signature, which is cut to four bytes only when it
+is used. The function that encodes the error returns to each caller, and all callers jump to one block:
+
+    JUMPDEST DUP1 MLOAD PUSH1 20 DUP3 ADD REVERT
+
+via-IR writes the selector before the arguments, and inlines small functions like these.
+"""
+
+rule = """
+`x AND 00000000ff..ff` starts with four zero bytes, and `selector OR` that starts with the selector. A
+word whose first four bytes are known is enough at the start of the revert data, whatever follows. If the
+return address is unknown, because several callers are possible, follow the return to each caller that
+the control-flow analysis found.
+"""
+
+counterexamples = [
+  "`send` below builds the data of a call in the same way. Its selector, 0xa9059cbb, is not an error.",
+  "`forward` passes the revert data of a call to the same helper. That is no error of this contract.",
+  "If the bytes behind the selector are masked with anything that leaves one of the first four bytes, the selector is unknown.",
+  "The ABI does not list such errors, and solc before 0.8.4 has no way to declare any. An extra error there is not a wrong one.",
+]
+
+# 0x3d6f3de5 and 0x7a5b3f6c are made up. Standard panics are not listed.
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+errors = ["0x3d6f3de5", "0x7a5b3f6c"]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.5.0;
+contract Shared {
+    mapping(address => uint256) balances;
+    uint256 limit;
+    function tooMuch(uint256 asked, uint256 has) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(0x3d6f3de5, asked, has);
+    }
+    function notAllowed(address who) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(0x7a5b3f6c, who);
+    }
+    function fail(bytes memory data) internal pure {
+        assembly { revert(add(data, 32), mload(data)) }
+    }
+    function take(uint256 amount) external {
+        if (amount > balances[msg.sender]) fail(tooMuch(amount, balances[msg.sender]));
+        balances[msg.sender] -= amount;
+    }
+    function set(uint256 x) external {
+        if (msg.sender != address(0x1234)) fail(notAllowed(msg.sender));
+        limit = x;
+    }
+    function forward(address to, bytes calldata data) external {
+        (bool ok, bytes memory result) = to.call(data);
+        if (!ok) fail(result);
+    }
+    function send(address token, uint256 amount) external returns (bool ok) {
+        (ok, ) = token.call(abi.encodeWithSelector(0xa9059cbb, msg.sender, amount));
+    }
+}
+"""
+runtime_legacy = "0x608060405234801561000f575f5ffd5b506004361061004a575f3560e01c80634fd9efc41461004e57806360fe47b1146100635780636fadcf7214610076578063d0679d3414610089575b5f5ffd5b61006161005c3660046102c0565b6100b0565b005b6100616100713660046102c0565b61010f565b6100616100843660046102f2565b610160565b61009c610097366004610370565b6101d4565b604051901515815260200160405180910390f35b335f908152602081905260409020548111156100e957335f908152602081905260409020546100e9906100e4908390610272565b6102b8565b335f9081526020819052604081208054839290610107908490610398565b909155505050565b336112341461015b5760408051336024808301919091528251808303909101815260449091019091526020810180516001600160e01b0316631e96cfdb60e21b17905261015b906102b8565b600155565b5f5f846001600160a01b0316848460405161017c9291906103b7565b5f604051808303815f865af19150503d805f81146101b5576040519150601f19603f3d011682016040523d82523d5f602084013e6101ba565b606091505b5091509150816101cd576101cd816102b8565b5050505050565b60408051336024820152604480820184905282518083039091018152606490910182526020810180516001600160e01b031663a9059cbb60e01b17905290515f916001600160a01b0385169161022a91906103c6565b5f604051808303815f865af19150503d805f8114610263576040519150601f19603f3d011682016040523d82523d5f602084013e610268565b606091505b5090949350505050565b604080516024810184905260448082018490528251808303909101815260649091019091526020810180516001600160e01b0316633d6f3de560e01b1790525b92915050565b805160208201fd5b5f602082840312156102d0575f5ffd5b5035919050565b80356001600160a01b03811681146102ed575f5ffd5b919050565b5f5f5f60408486031215610304575f5ffd5b61030d846102d7565b9250602084013567ffffffffffffffff811115610328575f5ffd5b8401601f81018613610338575f5ffd5b803567ffffffffffffffff81111561034e575f5ffd5b86602082840101111561035f575f5ffd5b939660209190910195509293505050565b5f5f60408385031215610381575f5ffd5b61038a836102d7565b946020939093013593505050565b818103818111156102b257634e487b7160e01b5f52601160045260245ffd5b818382375f9101908152919050565b5f82518060208501845e5f92019182525091905056"
+runtime_via_ir = "0x60806040526004361015610011575f80fd5b5f3560e01c80634fd9efc41461005457806360fe47b11461004f5780636fadcf721461004a5763d0679d3414610045575f80fd5b610198565b610131565b6100ce565b346100ca5760203660031901126100ca57600435335f525f60205260405f2054811161009857335f908152602081905260409020610094909182546101fd565b9055005b335f525f60205260405f205490633d6f3de560e01b60a05260a45260c45260446080526100c56064610232565b6102eb565b5f80fd5b346100ca5760203660031901126100ca5760043561123433036100f057600155005b6040516020810190631e96cfdb60e21b82523360248201526024815261011760448261025a565b5190fd5b600435906001600160a01b03821682036100ca57565b346100ca5760403660031901126100ca5761014a61011b565b6024359067ffffffffffffffff82116100ca57366023830112156100ca5781600401359067ffffffffffffffff82116100ca5736602483850101116100ca5760246101969301906102bb565b005b346100ca5760403660031901126100ca575f806101b361011b565b60243582604051602081019263a9059cbb60e01b84523360248301526044820152604481526101e360648261025a565b51925af16101ef61027c565b506040519015158152602090f35b9190820391821161020a57565b634e487b7160e01b5f52601160045260245ffd5b634e487b7160e01b5f52604160045260245ffd5b601f80199101166080016080811067ffffffffffffffff82111761025557604052565b61021e565b90601f8019910116810190811067ffffffffffffffff82111761025557604052565b3d156102b6573d9067ffffffffffffffff821161025557604051916102ab601f8201601f19166020018461025a565b82523d5f602084013e565b606090565b5f92838093826040519384928337810182815203925af16102da61027c565b90156102e35750565b602081519101fd5b60805160a0fd"

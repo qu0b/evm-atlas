@@ -1,0 +1,50 @@
+# Solar pushes an immutable with as many bytes as its type has and does not mask it. The width is the only sign of the type.
+id = "immutable-as-mapping-key"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+The constructor writes the values of immutables into the code. solc leaves 32 bytes for each, and masks the word where it
+is used, so the type shows. Solar leaves as many bytes as the type has and uses the word as it is:
+
+    solc      PUSH32 <value>  PUSH20 0xffff..ff  AND  ...  KECCAK256
+    solar     PUSH20 <value>  PUSH0 MSTORE  <slot>  PUSH1 0x20 MSTORE  ...  KECCAK256
+
+So `paid[keeper]` with `address immutable keeper` hashes a word that looks like any other number. If nothing else in the
+contract uses the mapping, its key is declared as `uint256`.
+"""
+
+rule = """
+In code of Solar, a literal that is pushed with 20 bytes and hashed as the key of a mapping has 20 bytes. Read the width
+from the instruction, not from the value: an address may start with zero bytes, which only an immutable keeps. The other
+widths follow the same rule for `uintN` and `bool`. This needs the optimizer: without it, a constant looks the same.
+"""
+
+counterexamples = [
+  "`uint160 immutable` is pushed with 20 bytes as well. It cannot be told from an address, and is encoded like one.",
+  "`bytes20 immutable` is pushed with 32 bytes, as every `bytesN` is. A width of 32 proves nothing.",
+  "A `uint256` constant of 20 bytes gives the same code if the optimizer is off. With it, the compiler works out the hash, and no such constant is hashed at run time.",
+  "solc pushes 32 bytes for each immutable, whatever its type is.",
+]
+
+# Compiled by Solar 0.3.1. The compiler lists immutables of 20 and 32 bytes; they are zero before the constructor ran.
+[reproduction]
+solar = "0.3.1"
+evm = "shanghai"
+optimizer_runs = 200
+metadata = "none"
+mappings = [0, 1]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0 <0.9.0;
+contract Vault {
+    address immutable keeper;
+    uint256 immutable round;
+    mapping(address => uint256) paid;
+    mapping(uint256 => uint256) sums;
+    constructor(address who, uint256 first) { keeper = who; round = first; }
+    function pay(uint256 amount) external { paid[keeper] = amount; }
+    function close(uint256 sum) external { sums[round] = sum; }
+}
+"""
+runtime = "0x6024361034176046575f3560e01c80630aebeb4e14604a578063c290d691036046577300000000000000000000000000000000000000005f525f60205260043560405f2055005b5f5ffd5b7f00000000000000000000000000000000000000000000000000000000000000005f52600160205260043560405f2055"

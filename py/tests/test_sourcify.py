@@ -391,6 +391,21 @@ def test_extract_sourcify_record_full_payload() -> None:
     assert gt["match_type"] == "exact_match"
 
 
+@pytest.mark.parametrize(
+    ("compiler", "source_map", "expected"),
+    [("solc", "1:2:0:-:0;;3:4", 3), ("solc", "", None), ("vyper", "1:2:0:-:0;;3:4", None)],
+)
+def test_extract_sourcify_record_counts_own_instructions(compiler, source_map, expected) -> None:
+    payload = {
+        "runtimeBytecode": {"onchainBytecode": "0x6000", "sourceMap": source_map},
+        "abi": [],
+        "compilation": {"compiler": compiler},
+    }
+    _, gt = sourcify.extract_sourcify_record(payload)
+    assert gt is not None
+    assert json.loads(gt["sources_json"]).get("ownInstructions") == expected
+
+
 def test_extract_sourcify_record_recompiled_fallback() -> None:
     payload = {
         "runtimeBytecode": {"recompiledBytecode": "0x6002"},
@@ -426,6 +441,44 @@ def test_extract_sourcify_record_empty_bytecode() -> None:
     assert runtime_hex == "0x"
     assert gt is not None
     assert json.loads(gt["abi_json"]) == []
+
+
+def _with(**changes: object) -> dict[str, object]:
+    request = {"language": "Vyper", "sources": {"a.vy": {"content": "x: uint256"}}, "settings": {}}
+    given = {"stdJsonInput": request, "compilation": {"compilerVersion": "0.4.0"}}
+    return given | {"stdJsonInput": request | changes}
+
+
+def test_compiler_input_is_returned_as_it_is() -> None:
+    for given in (_with(), _with(settings=None), _with(settings={"evmVersion": "paris"})):
+        assert sourcify.compiler_input(given) == (given["stdJsonInput"], given["compilation"])
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        None,
+        [],
+        "text",
+        {},
+        _with() | {"stdJsonInput": None},
+        _with() | {"stdJsonInput": ["x"]},
+        _with() | {"compilation": None},
+        _with() | {"compilation": ["x"]},
+        _with(sources=None),
+        _with(sources={}),
+        _with(sources=["a.vy"]),
+        _with(sources={"a.vy": None}),
+        _with(sources={"a.vy": "x: uint256"}),
+        _with(sources={"a.vy": {"urls": ["ipfs://x"]}}),
+        _with(sources={"a.vy": {"content": None}}),
+        _with(sources={"a.vy": {"content": ["x"]}}),
+        _with(sources={"a.vy": {"content": "ok"}, "b.vy": {"content": "\ud800"}}),
+        _with(settings=["paris"]),
+    ],
+)
+def test_compiler_input_of_another_form_is_none(given: object) -> None:
+    assert sourcify.compiler_input(given) == ({}, {})
 
 
 def test_extract_sourcify_record_malformed_dicts() -> None:
@@ -667,6 +720,16 @@ def test_bootstrap_from_sourcify_invalid_and_duplicate_addresses(
         conn.close()
     assert addr_count == 1
     assert gt_count == 1
+
+
+def test_the_engine_does_not_write_into_the_report(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    engine = tmp_path / "engine"
+    engine.write_text("#!/bin/sh\necho Ingested 1 rows\n", encoding="utf-8")
+    engine.chmod(0o755)
+    sourcify.ingest_verified_contracts([{"address": ADDR}], {}, tmp_path / "atlas.db", engine)
+    assert capfd.readouterr() == ("", "Ingested 1 rows\n")
 
 
 @pytest.mark.parametrize("bad_chain_id", [0, -1, True, "1"])

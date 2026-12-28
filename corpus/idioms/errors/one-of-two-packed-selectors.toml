@@ -1,0 +1,52 @@
+# Gas-saving libraries keep two error selectors in one constant and choose one by where they store it.
+id = "one-of-two-packed-selectors"
+license = "MIT"
+compilers = ["solc legacy", "solc via-ir"]
+
+mechanism = """
+The constant holds selectors A and B in its last eight bytes. A condition moves the word by four bytes:
+
+    mstore(shl(2, condition), 0x<A><B>)
+    revert(0x1c, 4)
+
+    PUSH8 <A><B> ... ISZERO PUSH1 02 SHL MSTORE PUSH1 04 PUSH1 1c REVERT
+
+At address 0 the bytes from 0x1c on are B. At address 4 they are A. No branch separates the two errors, so
+an analysis that takes the address for unknown finds neither.
+"""
+
+rule = """
+A comparison is 0 or 1, and shifted by a constant it is 0 or that power of two. If the last store before the
+revert went to such an address, read the returned four bytes for both. Both errors can be thrown.
+"""
+
+counterexamples = [
+  "`shl(2, x)` for any other x can be every multiple of four.",
+  "A store between the two instructions can replace the selector.",
+  "Four returned bytes that are zero for one address are no error.",
+]
+
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+errors = ["0xa1148100", "0xceea21b6"]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.6.0;
+contract Packed {
+    mapping(uint256 => address) owners;
+    // 0xceea21b6 if owner is zero, else 0xa1148100
+    function check(uint256 id, address from) external {
+        address owner = owners[id];
+        assembly {
+            if iszero(eq(owner, from)) {
+                mstore(shl(2, iszero(owner)), 0xceea21b6a1148100)
+                revert(0x1c, 0x04)
+            }
+        }
+        owners[id] = msg.sender;
+    }
+}
+"""
+runtime_legacy = "0x6080604052348015600e575f5ffd5b50600436106025575f3560e01c80627f1f88146029575b5f5ffd5b60386034366004608d565b603a565b005b5f828152602081905260409020546001600160a01b0316818114606c5767ceea21b6a1148100811560021b526004601cfd5b50505f90815260208190526040902080546001600160a01b03191633179055565b5f5f60408385031215609d575f5ffd5b8235915060208301356001600160a01b038116811460b9575f5ffd5b80915050925092905056"
+runtime_via_ir = "0x608060405260043610156010575f80fd5b5f3560e01c627f1f88146021575f80fd5b3460975760403660031901126097576004356024356001600160a01b03811681036097575f828152602081905260409020546001600160a01b0316908103608257505f90815260208190526040902080546001600160a01b03191633179055005b67ceea21b6a1148100901560021b526004601cfd5b5f80fd"

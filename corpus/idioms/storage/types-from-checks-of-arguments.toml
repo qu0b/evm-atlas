@@ -1,0 +1,86 @@
+# Vyper checks an argument once and then uses it as it is. Nothing in its code cleans a key or a stored value.
+id = "types-from-checks-of-arguments"
+license = "MIT"
+compilers = ["vyper"]
+
+mechanism = """
+solc cuts each value down to its type where it uses it: `AND 0xff..ff` in front of `SSTORE` and of the hash of a key.
+Vyper gives each value a slot of its own and never cuts anything down. The type shows where an argument comes in, and
+only there. In front of `self.owner = to`, or of the hash of `self.balances[to]`:
+
+    address  up to 0.2.4    PUSH1 04 CALLDATALOAD PUSH1 20 MLOAD DUP2 LT PUSH2 ok JUMPI .. REVERT   (memory 0x20 holds 2**160)
+    address  from 0.2.5 on  PUSH1 04 CALLDATALOAD PUSH1 a0 SHR ISZERO PUSH2 ok JUMPI .. REVERT
+    address  0.3.7          PUSH1 04 CALLDATALOAD DUP1 PUSH1 a0 SHR PUSH2 fail JUMPI
+    bool     up to 0.2.4    PUSH1 04 CALLDATALOAD PUSH1 02 DUP2 LT PUSH2 ok JUMPI .. REVERT
+    bool     from 0.2.5 on  PUSH1 04 CALLDATALOAD PUSH1 01 SHR ISZERO PUSH2 ok JUMPI .. REVERT
+    bool     0.3.7          PUSH1 04 CALLDATALOAD DUP1 PUSH1 01 SHR PUSH2 fail JUMPI
+    uint256  all            no check
+
+The hash takes the slot before the key, see `slot-first-mapping-keys`.
+"""
+
+rule = """
+A word that passed such a check has the type of the check, on every path behind it: the one that jumps, or the one that
+does not. So has the key that it is, and the
+variable that it is stored in. `CALLER` is an address without a check. An argument without a check uses all of its bits.
+Reading a slot says nothing: a `bool` and a `uint256` are both loaded as they are.
+
+Do not take the missing mask for a number. That is right for solc, and wrong for almost each `address` of Vyper.
+"""
+
+counterexamples = [
+  "`fee` and `prices` are numbers. No check stands in front of them, and the code that stores and hashes them is otherwise the same.",
+  "`assert amount < 2**160` in the source is an `LT` with the same limit as the check of an `address` up to 0.2.4. What passes it is a number all the same.",
+]
+
+# From the layouts that the releases print (up to 0.2.12 there is none, and each variable has one slot).
+# The merge of 2026-12-27 declares all three variables as `uint256` and all three mappings as `mapping(uint256 => uint256)`.
+[reproduction]
+vyper = ["0.2.4", "0.2.8", "0.3.7", "0.4.3"]
+mappings = [3, 4, 5]
+values = [0, 1, 2]
+types = { "0.0" = "address", "1.0" = "bool", "2.0" = "uint256", "3.0" = "mapping(address => uint256)", "4.0" = "mapping(uint256 => uint256)", "5.0" = "mapping(address => mapping(address => bool))" }
+source = """
+# SPDX-License-Identifier: MIT
+owner: address
+open: bool
+fee: uint256
+balances: HashMap[address, uint256]
+prices: HashMap[uint256, uint256]
+allowed: HashMap[address, HashMap[address, bool]]
+
+
+@external
+def set_owner(to: address):
+    assert msg.sender == self.owner
+    self.owner = to
+
+
+@external
+def set_open(to: bool):
+    self.open = to
+
+
+@external
+def set_fee(to: uint256):
+    self.fee = to
+
+
+@external
+def pay(to: address, amount: uint256):
+    self.balances[to] += amount
+
+
+@external
+def set_price(item: uint256, price: uint256):
+    self.prices[item] = price
+
+
+@external
+def allow(whom: address, is_allowed: bool):
+    self.allowed[msg.sender][whom] = is_allowed
+"""
+runtime_024 = "0x600436101561000d5761021e565b600035601c52740100000000000000000000000000000000000000006020526f7fffffffffffffffffffffffffffffff6040527fffffffffffffffffffffffffffffffff8000000000000000000000000000000060605274012a05f1fffffffffffffffffffffffffdabf41c006080527ffffffffffffffffffffffffed5fa0e000000000000000000000000000000000060a052637cb97b2b60005114156100e25734156100ba57600080fd5b60043560205181106100cb57600080fd5b5060005433146100da57600080fd5b600435600055005b632ac4179a60005114156101145734156100fb57600080fd5b6004356002811061010b57600080fd5b50600435600155005b631aa02d59600051141561013557341561012d57600080fd5b600435600255005b63c4076876600051141561019057341561014e57600080fd5b600435602051811061015f57600080fd5b50600360043560e05260c052604060c020805460243581818301101561018457600080fd5b80820190509050815550005b63abbcb08260005114156101bf5734156101a957600080fd5b602435600460043560e05260c052604060c02055005b63110496e5600051141561021d5734156101d857600080fd5b60043560205181106101e957600080fd5b50602435600281106101fa57600080fd5b5060243560053360e05260c052604060c02060043560e05260c052604060c02055005b5b60006000fd"
+runtime_028 = "0x341561000a57600080fd5b600436101561001857610151565b600035601c52637cb97b2b60005114156100525760043560a01c1561003c57600080fd5b600054331461004a57600080fd5b600435600055005b632ac4179a60005114156100785760043560011c1561007057600080fd5b600435600155005b631aa02d59600051141561008e57600435600255005b63c407687660005114156100dc5760043560a01c156100ac57600080fd5b600360043560e05260c052604060c02080546024358181830110156100d057600080fd5b80820190509050815550005b63abbcb082600051141561010057602435600460043560e05260c052604060c02055005b63110496e560005114156101505760043560a01c1561011e57600080fd5b60243560011c1561012e57600080fd5b60243560053360e05260c052604060c02060043560e05260c052604060c02055005b5b60006000fd"
+runtime_037 = "0x6003361161000c57610155565b60003560e01c3461015b57637cb97b2b8118610049576024361061015b576004358060a01c61015b57604052600054331861015b57604051600055005b632ac4179a8118610072576024361061015b576004358060011c61015b57604052604051600155005b631aa02d59811861008d576024361061015b57600435600255005b63c407687681186100d6576044361061015b576004358060a01c61015b5760405260036040516020526000526040600020805460243580820182811061015b5790509050815550005b63abbcb08281186100ff576044361061015b576024356004600435602052600052604060002055005b63110496e58118610153576044361061015b576004358060a01c61015b576040526024358060011c61015b576060526060516005336020526000526040600020806040516020526000526040600020905055005b505b60006000fd5b600080fda165767970657283000307000b"
+runtime_043 = "0x5f3560e01c60026006820660011b61015e01601e395f51565b637cb97b2b811861004a5760243610341761015a576004358060a01c61015a576040525f54331861015a576040515f55005b63110496e581186101565760443610341761015a576004358060a01c61015a576040526024358060011c61015a576060526060516005336020525f5260405f20806040516020525f5260405f20905055005b632ac4179a81186101565760243610341761015a576004358060011c61015a57604052604051600155005b631aa02d5981186101565760243610341761015a57600435600255005b63c4076876811861012d5760443610341761015a576004358060a01c61015a5760405260036040516020525f5260405f20805460243580820182811061015a5790509050815550005b63abbcb08281186101565760443610341761015a5760243560046004356020525f5260405f2055005b5f5ffd5b5f80fd0156001800e40156009c00c7"

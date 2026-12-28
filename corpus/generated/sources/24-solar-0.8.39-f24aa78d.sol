@@ -1,0 +1,141 @@
+pragma solidity >=0.4.22;
+interface ICallee {
+function notify0(uint256) external; function notify1(uint256) external;
+function peek() external view returns (uint256);
+}
+library Sets {
+struct Set { bytes32[] items; mapping(bytes32 => uint256) places; }
+function add(Set storage set, bytes32 item) internal {
+if (set.places[item] != 0) return;
+set.items.push(item); set.places[item] = set.items.length;
+}
+function remove(Set storage set, bytes32 item) internal {
+uint256 place = set.places[item]; if (place == 0) return;
+bytes32 last = set.items[set.items.length - 1];
+set.items[place - 1] = last; set.places[last] = place; delete set.places[item];
+}
+function rank(Set storage set, bytes32 item) internal view returns (uint256) {
+return set.items.length - set.places[item];
+}
+}
+library Ledgers {
+struct Ledger { mapping(address => uint256) balances; }
+function move(Ledger storage ledger, address to, uint256 amount) internal {
+ledger.balances[msg.sender] -= amount; ledger.balances[to] += amount;
+}
+}
+contract NamespaceLayout { Generated.Namespace0 internal namespace0; }
+contract GeneratedChild0 {
+struct Record { uint256 count; address owner; bool open; }
+struct Note { int24 level; string text; bytes32[] tags; }
+enum Phase { Idle, Open, Closed }
+using Sets for Sets.Set; using Ledgers for Ledgers.Ledger;
+struct Namespace0 { Record var4; mapping(uint256 => int256) var5; bytes32[] var6; }
+bytes32 private constant Namespace0_SLOT = keccak256("generated.namespace0.4935656c");
+function namespace0() private pure returns (Namespace0 storage s) { bytes32 slot = Namespace0_SLOT; assembly { s.slot := slot } }
+struct Namespace1 { mapping(bool => Ledgers.Ledger) var7; mapping(uint8 => uint256) var8; }
+bytes32 private constant Namespace1_SLOT = keccak256("generated.namespace1.73e14de5");
+function namespace1() private pure returns (Namespace1 storage s) { bytes32 slot = Namespace1_SLOT; assembly { s.slot := slot } }
+uint8 internal var0;
+mapping(string => Record[]) internal var1;
+uint8 public var2;
+uint8 public var3;
+event Event0_253775ce(int256, uint8 indexed);
+event Event1_3c478f7e(uint8, bool, uint128, bool);
+event Event2_fd3e1747(uint8, address, uint64 indexed);
+error Error0_e5669abe(string);
+bytes32 constant CONSTANT0 = bytes32(uint256(0));
+bytes32 constant CONSTANT1 = bytes32(uint256(70232921444262365470735333489694060808008740998389157217019355471802356534267));
+address immutable IMMUTABLE0 = address(uint160(2125294621335503052277631538276819416660585915));
+uint256 transient internal lock;
+modifier locked() { require(lock == 0, "locked"); lock = 1; _; lock = 0; }
+constructor() public { emit Event1_3c478f7e(uint8(block.timestamp), (uint256(uint160(msg.sender)) > 7), uint128(uint256(uint160(address(ripemd160(abi.encode(uint256(15874244277916724993618346972924902389905696204927535466734053602425394894851), uint256(44604867062280415956419898738686237209443544816571673437504710249420357726251))))))), true); }
+receive() external payable { emit Event0_253775ce(int256(uint256(var3)), uint8(uint256(uint160(IMMUTABLE0)))); }
+fallback() external payable {  }
+function function5_84cb2738(uint112 argument0, uint256[2][] memory free0, uint256[] memory free1) public { int24 local1 = int24(int256((uint256(uint160(IMMUTABLE0)) | uint256(argument0)))); uint256 local2 = free0.length; for (uint256 i = 0; i < free1.length; i++) { namespace0().var5[uint256(argument0)] = int256(local2); } }
+function function10_d8954529(address argument0, int256 argument1, uint112 argument2, uint256[] memory free0, uint256 free1) public {  inner_function10_d8954529(argument0, argument1, argument2, free0, free1); }
+function inner_function10_d8954529(address argument0, int256 argument1, uint112 argument2, uint256[] memory free0, uint256 free1) internal { if (free1 != 0) { free1--;  inner_function10_d8954529(argument0, argument1, argument2, free0, free1); } unchecked { uint256 local3 = uint256(uint160(argument0)); for (uint256 i = 0; i < free0.length; i++) { emit Event1_3c478f7e(var2, true, uint128((uint256(3) & local3)), (block.timestamp > 7)); } } }
+function function6_3e432d26(address argument0, uint96 argument1, uint256 argument2, Phase argument3, uint256 free0, uint256 free1, uint256 free2) public locked { uint256 local4 = uint256(uint160(argument0)); uint128 local5 = uint128(argument2); if (free0 == uint256(argument1)) revert Error0_e5669abe("text 1843399185375486873655285598481079934195272907703371373592718970647268770542199049136353218572535947931866704017814878155"); if (free1 < 9795415929380273611) revert Error0_e5669abe("text 921902307682700924565851632943793362386825977724511732286569343370187313330891502732945419625733913495136062939807935231"); try ICallee(address(uint160(uint256(argument3)))).peek() returns (uint256) { namespace0().var6.push(bytes32(uint256(argument3))); } catch { if (free2 != uint256(10)) revert Error0_e5669abe("text 182"); } }
+function function8_de3e755a(address argument0, int8 argument1, bytes32[] memory free0) public view returns (bytes1) { return inner_function8_de3e755a(argument0, argument1, free0); }
+function inner_function8_de3e755a(address argument0, int8 argument1, bytes32[] memory free0) internal view returns (bytes1) { uint256 local2 = free0.length; return (bytes1(uint8(namespace1().var8[var2]))); }
+function function7_37627a88(int256 argument0, uint256 free0, uint256 free1, uint256 free2, uint256 free3, uint256 free4) public {  inner_function7_37627a88(argument0, free0, free1, free2, free3, free4); }
+function inner_function7_37627a88(int256 argument0, uint256 free0, uint256 free1, uint256 free2, uint256 free3, uint256 free4) internal { address local1 = address(uint160(uint256(argument0))); if (free0 == uint256(uint160(address(ripemd160(abi.encode(uint256(12302021130626778663740679277827651054561943659317720884141720245883406880364), uint256(uint160(local1)))))))) revert Error0_e5669abe("text 1234992151686844719877011669075345998697744883996620582112671764512076289536259056548280269706518875547033027206499941700"); uint256 step = 0; while (step < free2) { step++; if (free3 < 13271584151594063062) continue; namespace1().var7[(uint256(var0) > 7)].move(address(uint160(uint256(argument0))), free1); if (free4 == uint256(uint160(msg.sender))) break; } }
+function function9_a52bd227(uint256 argument0, bool[2][] calldata free0, uint256 free1, uint256[] calldata free2, uint256 free3) public { function(uint256, bool[2][] calldata, uint256, uint256[] calldata, uint256) internal target = inner_function9_a52bd227; if (free3 == argument0) target = other_function9_a52bd227;  target(argument0, free0, free1, free2, free3); }
+function inner_function9_a52bd227(uint256 argument0, bool[2][] calldata free0, uint256 free1, uint256[] calldata free2, uint256 free3) internal { uint128 local1 = uint128(block.timestamp); uint256 local2 = free0.length; if (free1 < 1591960310224194600) revert Error0_e5669abe("text 907962921398016572479265201278943046019302227133879112989011918025228673895078994694430126595382954737227093876845528375"); for (uint256 i = 0; i < free2.length; i++) { emit Event0_253775ce(int256(uint256(uint160(IMMUTABLE0))), uint8(argument0)); } }
+function other_function9_a52bd227(uint256 argument0, bool[2][] calldata free0, uint256 free1, uint256[] calldata free2, uint256 free3) internal { emit Event0_253775ce(int256((argument0 | argument0)), uint8(argument0)); }
+function function14_c4320a1e(uint128 argument0, bytes4 argument1, address argument2) public {  inner_function14_c4320a1e(argument0, argument1, argument2); }
+function inner_function14_c4320a1e(uint128 argument0, bytes4 argument1, address argument2) internal { ICallee(argument2).notify0(uint256(uint32(argument1))); }
+function function0_c108e3d8(uint16 argument0) public payable { var0 = uint8(uint256(argument0)); }
+function function13_d6c63169(uint256 argument0, bool argument1, uint32 argument2, address argument3, uint256 free0) public { try ICallee(address(uint160(uint256(argument2)))).peek() returns (uint256) { ICallee(address(uint160(argument0))).notify1(uint256(uint160(argument3))); } catch { if (free0 < 17594419242868857778) revert Error0_e5669abe("text 184"); } }
+function function3_cc65e94f(bytes20 argument0, bytes16 argument1, uint256 argument2, uint256 free0, uint256 free1) public payable { if (free0 != uint256(keccak256(abi.encode(uint256(uint128(argument1)), uint256(25667509806584413554824546361349685715267779421013314164457307294840903804773))))) revert Error0_e5669abe("text 251"); require(free1 == uint256(uint128(argument1)), "text 9"); var3 = uint8(argument2); }
+function function12_caf7dfeb(uint256 argument0, address argument1, int24 argument2, uint256 argument3, uint256 free0, uint256 free1, uint256 free2, uint256 free3, uint256 free4, uint256 free5) public view { int256 local4 = int256(uint256(var3)); bytes32 local5 = bytes32((argument3 ^ uint256(CONSTANT1))); require(free0 != argument3, "text 2195611334051359588471965106799763438334930483304906651717263426378184915972562430702677015332077761734951102424886315707"); if (free1 != (argument0 | uint256(uint160(argument1)))) revert Error0_e5669abe("text 2180328038093530057015636477739203108646530134671272238481392703896950163089097857975101554166067366614475283106070933245"); if (free2 > 8929933905192238828 && (free3 != uint256(local4) || free4 != uint256(sha256(abi.encode(uint256(1), argument3))))) { if ((uint256(var0) > 7)) revert Error0_e5669abe("text 469979172845854905790555299975922184449543595879617943471337494041690055794677687155669068303409061987279026489130003922"); } else { if (free5 < 2823954661582102896) revert Error0_e5669abe("text 2132067993979152594369786596090283929332372210205907396058175067582445252601400463554317417759196762726399685735617209308"); } }
+function function4_809650aa(bytes32 argument0, int128 argument1, int128 argument2, address argument3, uint256 free0, uint8 free1) public payable {  inner_function4_809650aa(argument0, argument1, argument2, argument3, free0, free1); }
+function inner_function4_809650aa(bytes32 argument0, int128 argument1, int128 argument2, address argument3, uint256 free0, uint8 free1) internal { uint256 local4 = (uint256(int256(argument2)) * uint256(0)); if (free0 < 15165151790135716179) revert Error0_e5669abe("text 15513140040816591997079991693078058114013150524178221009979525948433174606655153951087176202632473343504813333426435334"); for (uint256 i = 0; i < free1; i++) { { Record storage record = namespace0().var4; record.count = uint256(int256(argument2)); record.open = (uint256(var0) > 7); } } }
+function function2_62b8aa14(uint96 argument0, uint24 argument1, uint256 free0, uint256 free1) public { function(uint96, uint24, uint256, uint256) internal target = inner_function2_62b8aa14; if (free1 != uint256(argument0)) target = other_function2_62b8aa14;  target(argument0, argument1, free0, free1); }
+function inner_function2_62b8aa14(uint96 argument0, uint24 argument1, uint256 free0, uint256 free1) internal { try ICallee(address(uint160(uint256(argument1)))).peek() returns (uint256) { var2 = uint8(uint256(keccak256(abi.encode(uint256(argument0), uint256(argument0))))); } catch { require(free0 < 11735665231718127266, "text 299385942505046641268767826326030818351781803367246650980635217569184181356357839932565407158895320229853462509370472698"); } }
+function other_function2_62b8aa14(uint96 argument0, uint24 argument1, uint256 free0, uint256 free1) internal { var2 = uint8((namespace0().var4.open ? 7 : namespace0().var4.count ^ uint256(uint160(namespace0().var4.owner)))); }
+function function1_9d2ed3a0(uint256 argument0, address argument1, Record[] calldata free0, uint256 free1) public view returns (Record[] memory) { function(uint256, address, Record[] calldata, uint256) internal view returns (Record[] memory) target = inner_function1_9d2ed3a0; if (free1 != argument0) target = other_function1_9d2ed3a0; return target(argument0, argument1, free0, free1); }
+function inner_function1_9d2ed3a0(uint256 argument0, address argument1, Record[] calldata free0, uint256 free1) internal view returns (Record[] memory) { uint256 local2 = free0.length; return (var1["text 1398300988762250003799275895689243197391564813221306260099043984206046265293924015510767552270970934629092531691915209325"]); }
+function other_function1_9d2ed3a0(uint256 argument0, address argument1, Record[] calldata free0, uint256 free1) internal view returns (Record[] memory) { return (var1["text 1992944301264173736894839546299420440877656502673813831609729951797216522318914883305606894783495425529463899740820791142"]); }
+function function11_aaaa1eba(Phase argument0, uint96 argument1, uint256 free0, uint256 free1, uint256[] memory free2) public { unchecked { bool local2 = true; if (free0 != uint256(argument0)) revert Error0_e5669abe("text 102781258757865823601313771365357413865798792797600894760372301649918461613791867177672054937230254860100732964651878349"); require(free1 == uint256(var2), "text 463382666773123060173217256656020787193450604848174866109234353149524863936020378425151953406126889320818100796327415380"); for (uint256 i = 0; i < free2.length; i++) { emit Event2_fd3e1747(uint8((uint256(26824067930229321167539311257374214010256894347278976969577635427827131421498) + uint256(0))), address(uint160(uint256(local2 ? 1 : 0))), uint64((uint256(43574685043112716660490218580882922821460575903844956733573633110255104616440) & uint256(argument1)))); } } }
+}
+contract Generated {
+struct Record { uint256 count; address owner; bool open; }
+struct Note { int24 level; string text; bytes32[] tags; }
+enum Phase { Idle, Open, Closed }
+using Sets for Sets.Set; using Ledgers for Ledgers.Ledger;
+struct Namespace0 { mapping(bool => uint128) var4; Ledgers.Ledger var5; mapping(uint256 => Record[3]) var6; }
+bytes32 private constant Namespace0_SLOT = 0xbff93e03c846e03d8ccc42b59b64db1bcf435e728fc6e2b350b2f075c8fa5500;
+function namespace0() private pure returns (Namespace0 storage s) { bytes32 slot = Namespace0_SLOT; assembly { s.slot := slot } }
+mapping(address => uint256) internal var0;
+int256 internal var1;
+int256 internal var2;
+address[4] public var3;
+event Event0_67b141fb(uint256 indexed, bytes32, bytes4);
+event Event1_24dbb6a2(address indexed, uint256, uint64);
+event Event2_b92fc31(bytes4 indexed, int24 indexed);
+event Event3_19fc6698();
+error Error0_82e1d43(bytes32, address, uint128, int256);
+error Error1_40c3a6(int256, uint8, int24, uint256);
+error Error2_b13b78e(string);
+error Error3_19abf340(uint128, uint64, address, bytes4);
+error Error4_5349ce0f();
+uint256 immutable IMMUTABLE0 = uint256(29229058197604725783302918153903667963438872801331203348727329206657776666346);
+uint256 immutable IMMUTABLE1 = uint256(41176682168209254055186186209403760177620363101887084264737825449881789188380);
+address immutable IMMUTABLE2 = address(uint160(2305276923801729460275160357234363271127527560));
+uint256 internal lock;
+modifier locked() { require(lock == 0, "locked"); lock = 1; _; lock = 0; }
+constructor() public { emit Event0_67b141fb(uint256(44512045208331067843814389418251760567135447033970976197335871937640171740827), sha256(abi.encode(uint256(8), uint256(14))), bytes4(uint32(uint256(var2)))); }
+fallback() external {  }
+function function11_61376572(uint8 free0, uint256 free1) public view { function(uint8, uint256) internal view target = inner_function11_61376572; if (free1 < 684215902471278991) target = other_function11_61376572;  target(free0, free1); }
+function inner_function11_61376572(uint8 free0, uint256 free1) internal view { int256 local0 = int256(namespace0().var5.balances[address(uint160(IMMUTABLE0))]); bytes32 local1 = bytes32((uint256(local0) * uint256(0))); for (uint256 i = 0; i < free0; i++) { if ((IMMUTABLE1 > 7)) revert Error0_82e1d43(bytes32(uint256(uint160(msg.sender))), address(uint160(namespace0().var5.balances[address(uint160(uint256(var2)))])), uint128(uint256(local1)), int256((uint256(local1) ^ uint256(local0)))); } }
+function other_function11_61376572(uint8 free0, uint256 free1) internal view { if ((uint256(uint160(msg.sender)) > 7)) revert Error0_82e1d43(bytes32(block.timestamp), address(uint160((uint256(15) >> uint256(22523122316732390760151687983209940655864922135814681797456916670192007366974)))), uint128(uint256(var1)), var2); }
+function function14_2f50a07(string[] memory free0, uint256 free1, uint256 free2, uint256 free3, uint256 free4) public view {  inner_function14_2f50a07(free0, free1, free2, free3, free4); }
+function inner_function14_2f50a07(string[] memory free0, uint256 free1, uint256 free2, uint256 free3, uint256 free4) internal view { uint256 local0 = free0.length; if (free1 == local0 && (free2 == local0 || free3 == local0)) { if ((uint256(uint160(msg.sender)) > 7)) revert Error3_19abf340(uint128(namespace0().var5.balances[IMMUTABLE2]), uint64(local0), address(uint160(local0)), bytes4(uint32(local0))); } else { require(free4 > 2647466387957363947, "text 14"); } }
+function function17_a0de4c63(int128 argument0, uint256 argument1, uint8 free0) public pure returns (int8, Record[] memory) { Record[] memory made1 = new Record[](free0); for (uint256 at_made1 = 0; at_made1 < made1.length; at_made1++) { made1[at_made1] = Record((uint256(11172543768227052352337521515401653953960201862368390456386250695979973808345) | uint256(9873234767316338723427237181492660200813556252885903909877960767544489622127)), address(uint160((uint256(32317155038112329608556615420526475873911589969644389914346694158890879535451) - argument1))), true); } return (int8(int256(uint256(int256(argument0)))), made1); }
+function function4_5246230f(uint256 argument0, Record[] calldata free0, uint256 free1, uint256 free2, uint8 free3) public { bool local1 = (uint256(var2) > 7); int256 local2 = int256(15028863130963084671844507646365239208920442945207281283284896695151587459570); uint256 local3 = free0.length; require(free1 == local3, "text 2050473638496191184711704654999972512946339498836105295503111932498309660041936637078109858657599171343578385267337675933"); require(free2 != uint256(2487271267602689332044456579541047499945839807927095073429934963049346398853), "text 160"); for (uint256 i = 0; i < free3; i++) { namespace0().var4[(argument0 > 7)] = uint128(uint256(local1 ? 1 : 0)); } }
+function function5_4ca9ea1(uint32 argument0) public view returns (uint128) { uint64 local1 = uint64(uint256(argument0)); bool local2 = (uint256(argument0) > 7); return (uint128(namespace0().var5.balances[address(uint160(uint256(argument0)))])); }
+function function9_5b89c505(uint16 argument0, uint64 argument1, int128 argument2, uint64 argument3, uint256 free0, uint256 free1, uint256 free2, uint256 free3) public { address local4 = address(uint160(uint256(int256(argument2)))); int24 local5 = int24(6893460); if (free0 < 10650011369566684463) revert Error0_82e1d43(bytes32(uint256(argument1)), local4, uint128(uint256(argument3)), int256(uint256(int256(local5)))); uint256 step = 0; while (step < free1) { step++; if (free2 > 5489127381271589535) continue; emit Event2_b92fc31(bytes4(uint32(uint256(sha256(abi.encode(uint256(uint160(local4)), uint256(5)))))), local5); if (free3 < 11897141508042370107) break; } }
+function function2_2624aad8(string[] memory free0, uint256 free1, uint256 free2, uint256 free3) public payable {  inner_function2_2624aad8(free0, free1, free2, free3); }
+function inner_function2_2624aad8(string[] memory free0, uint256 free1, uint256 free2, uint256 free3) internal { bool local0 = (uint256(var1) > 7); uint256 local1 = free0.length; uint256 step = 0; while (step < free1) { step++; if (free2 == uint256(local0 ? 1 : 0)) continue; var2 = int256(local1); if (free3 != uint256(41541420696389505540582357823034548534712104603827590057686238480732623984381)) break; } }
+function function16_4555e3c0(int24 argument0, uint64 argument1, Note calldata free0) public {  inner_function16_4555e3c0(argument0, argument1, free0); }
+function inner_function16_4555e3c0(int24 argument0, uint64 argument1, Note calldata free0) internal { uint256 local2 = free0.tags.length; new GeneratedChild0(); }
+function function1_1e529342(int128 argument0, uint24 argument1, uint256 free0, uint256 free1, uint256 free2, uint256 free3, uint256 free4, uint256 free5, uint256 free6) public { function(int128, uint24, uint256, uint256, uint256, uint256, uint256, uint256, uint256) internal target = inner_function1_1e529342; if (free6 != uint256(argument1)) target = other_function1_1e529342;  target(argument0, argument1, free0, free1, free2, free3, free4, free5, free6); }
+function inner_function1_1e529342(int128 argument0, uint24 argument1, uint256 free0, uint256 free1, uint256 free2, uint256 free3, uint256 free4, uint256 free5, uint256 free6) internal { uint128 local2 = uint128(uint256(argument1)); if (free0 < 10611233114580764583) revert Error3_19abf340(uint128(uint256(int256(argument0))), uint64(uint256(local2)), address(uint160(uint256(local2))), bytes4(uint32(uint256(argument1)))); require(free1 != uint256(int256(argument0)), "text 2275496538707210814421481809939990383011728327557974473182347386989784499294680919101624789591699798088805742970798704373"); if (free2 == uint256(argument1) && (free3 != (uint256(3) >> uint256(55622300192807018027573638593169720516889843929224847312644450723175310228449)) || free4 > 10829617520909936381)) { delete var1; } else { require(free5 < 2612877746944861676, "text 785029899846000926714072089194966312039455948144472674305767360594500400460847996563205488757270453545449424296211865290"); } }
+function other_function1_1e529342(int128 argument0, uint24 argument1, uint256 free0, uint256 free1, uint256 free2, uint256 free3, uint256 free4, uint256 free5, uint256 free6) internal { var1 = int256(uint256(argument1)); }
+function function3_3b302f89(uint24 argument0, uint256 argument1, uint256 free0, uint8 free1) public locked { if (free0 != block.timestamp) revert Error3_19abf340(uint128((uint256(23072176892253899200478470326400574390764118564119742073974719798245449977971) - argument1)), uint64(uint256(var2)), address(uint160(argument1)), bytes4(uint32(argument1))); for (uint256 i = 0; i < free1; i++) { var3[uint256(argument0) % 4] = address(uint160(argument1)); } }
+function function8_8c23e4fc(Phase argument0, bytes20 argument1, uint256 argument2, string[] memory free0, uint256 free1, uint256[] memory free2, uint256 free3) public { function(Phase, bytes20, uint256, string[] memory, uint256, uint256[] memory, uint256) internal target = inner_function8_8c23e4fc; if (free3 > 11085151999886193085) target = other_function8_8c23e4fc;  target(argument0, argument1, argument2, free0, free1, free2, free3); }
+function inner_function8_8c23e4fc(Phase argument0, bytes20 argument1, uint256 argument2, string[] memory free0, uint256 free1, uint256[] memory free2, uint256 free3) internal { uint256 local3 = free0.length; require(free1 > 9536105319088240414, "text 618006320358706686273841167639735642696074246147270720398697347820782037116310522143004711087714732935110199837588316278"); for (uint256 i = 0; i < free2.length; i++) { emit Event1_24dbb6a2(address(uint160(uint256(var2))), (uint256(21030254179667731741727220580681716205233075076661144249523501870923542476054) >> argument2), uint64(uint256(uint160(msg.sender)))); } }
+function other_function8_8c23e4fc(Phase argument0, bytes20 argument1, uint256 argument2, string[] memory free0, uint256 free1, uint256[] memory free2, uint256 free3) internal { emit Event1_24dbb6a2(address(uint160(uint256(uint160(argument1)))), uint256(argument0), uint64(uint256(uint160(argument1)))); }
+function function15_fcf315af(uint256 free0, uint256 free1, uint8 free2, uint256 free3) public view {  inner_function15_fcf315af(free0, free1, free2, free3); }
+function inner_function15_fcf315af(uint256 free0, uint256 free1, uint8 free2, uint256 free3) internal view { if (free3 != 0) { free3--;  inner_function15_fcf315af(free0, free1, free2, free3); } unchecked { bytes32 local0 = bytes32(IMMUTABLE1); bytes32 local1 = local0; if (free0 != uint256(13)) revert Error3_19abf340(uint128(uint256(local1)), uint64((uint256(local1) - uint256(0))), address(uint160(2038580356306315497346283547568148454104984422)), bytes4(uint32((uint256(23025396829807973360008007210165961962303819899658272771174093525702449857327) & uint256(7))))); require(free1 == uint256(local0), "text 193302807061106490532644317707702149467104545297166869448617466025406205802645971115154567757070304356239526043054427704"); for (uint256 i = 0; i < free2; i++) { if ((uint256(var2) > 7)) revert Error4_5349ce0f(); } } }
+function function6_879de560(bytes1 argument0, bytes32 argument1, uint8 argument2, uint256 free0, uint8 free1) public view returns (Record[] memory, uint64) { require(free0 == uint256(argument2), "text 25"); Record[] memory made0 = new Record[](free1); for (uint256 at_made0 = 0; at_made0 < made0.length; at_made0++) { made0[at_made0] = Record(uint256(uint8(argument0)), address(uint160(uint256(argument2))), false); } return (made0, uint64((namespace0().var6[uint256(uint8(argument0))][uint256(uint8(argument0)) % 3].open ? 7 : namespace0().var6[uint256(uint8(argument0))][uint256(uint8(argument0)) % 3].count ^ uint256(uint160(namespace0().var6[uint256(uint8(argument0))][uint256(uint8(argument0)) % 3].owner))))); }
+function function10_6b047e23(address argument0, uint8 free0) public {  inner_function10_6b047e23(argument0, free0); }
+function inner_function10_6b047e23(address argument0, uint8 free0) internal { for (uint256 i = 0; i < free0; i++) { emit Event3_19fc6698(); } }
+function function0_8ee85ced(uint16 argument0, uint256 free0) public locked {  inner_function0_8ee85ced(argument0, free0); }
+function inner_function0_8ee85ced(uint16 argument0, uint256 free0) internal { if (free0 != 0) { free0--;  inner_function0_8ee85ced(argument0, free0); } var0[address(uint160(uint256(argument0)))] = uint256(var1); }
+function function13_e46ab389(uint16 argument0, int24 argument1, bytes32 argument2, uint256 free0, uint256 free1) public view { if (free0 == uint256(keccak256(abi.encode(uint256(4), uint256(2))))) revert Error1_40c3a6(int256((uint256(206745450294657267285080216395874287476500346505879363803138852006512368991) & uint256(5))), uint8(uint256(uint160(address(ripemd160(abi.encode(uint256(int256(argument1)), uint256(int256(argument1)))))))), int24(int256((uint256(3) >> uint256(argument2)))), uint256(uint160(msg.sender))); require(free1 > 9124085318370885933, "text 233020661585338959353659320213311425594459531743314355461806295117390122108000716137713250575780804898600547344746482591"); if ((block.timestamp > 7)) revert Error2_b13b78e("text 114"); }
+function function7_1c4ed9(int24 argument0, string memory argument1, int24 argument2, uint256 free0, uint256 free1, uint8 free2) public locked {  inner_function7_1c4ed9(argument0, argument1, argument2, free0, free1, free2); }
+function inner_function7_1c4ed9(int24 argument0, string memory argument1, int24 argument2, uint256 free0, uint256 free1, uint8 free2) internal { uint64 local3 = uint64(uint256(int256(argument0))); uint8 local4 = uint8((uint256(6606377704726967711731481606863119328007436306344798880768260879309520582471) ^ (uint256(6488505973976780273666767781779312475922204197468149290867743842550117632970) - uint256(0)))); if (free0 < 10510686148965256900) revert Error1_40c3a6(int256(uint256(local3)), uint8(uint256(int256(argument2))), int24(int256((uint256(7392950775890473650262156294342179944526058754687169849896125379069998738136) * uint256(0)))), uint256(int256(argument2))); require(free1 != IMMUTABLE1, "text 114"); for (uint256 i = 0; i < free2; i++) { emit Event0_67b141fb(uint256(local3), bytes32((uint256(local4) + uint256(0))), bytes4(uint32((uint256(int256(argument0)) ^ uint256(local4))))); } }
+function function12_9fe4965b(address argument0, int128 argument1, bytes20[2][] memory free0, uint256[] memory free1) public view { int256 local2 = int256(uint256(int256(argument1))); uint256 local3 = free0.length; for (uint256 i = 0; i < free1.length; i++) { if ((uint256(var1) > 7)) revert Error1_40c3a6(int256(uint256(sha256(abi.encode(uint256(29171826853008108213121500662490653488444039005288386310641690447519247336793), uint256(int256(argument1)))))), uint8(3), int24(int256(local3)), (uint256(6) | uint256(3))); } }
+}

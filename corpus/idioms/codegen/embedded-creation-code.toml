@@ -1,0 +1,67 @@
+# A contract that deploys another one carries that contract's whole creation code as data.
+id = "embedded-creation-code"
+license = "MIT"
+compilers = ["solc legacy", "solc via-ir"]
+
+mechanism = """
+For `new C(..)` solc appends the creation code of C, which contains the runtime code of C, behind the
+last instruction of the deploying contract, and copies it to memory before CREATE or CREATE2:
+
+    PUSH2 <size> PUSH2 <offset> DUP4 CODECOPY ... CREATE        offset is no JUMPDEST
+
+It disassembles into regular blocks with JUMPDESTs, reverts, logs, and storage accesses. All of them
+belong to C. C can contain the creation code of further contracts.
+"""
+
+rule = """
+A constant, error, event, storage access, or operation such as SELFDESTRUCT counts for a contract only if
+a call to that contract can execute it. Take blocks that were not reached, which are read when a jump target is unknown, only from
+before the first address that reached code uses as data.
+"""
+
+counterexamples = [
+  "Unreached code before that address can be live: `note` below runs only through a function pointer in storage.",
+  "Both contracts can declare the same error or use the same slot. Then it does belong to the deployer.",
+  "Constants and metadata hashes are data as well, and their bytes can decode to a SELFDESTRUCT or a CREATE.",
+  "Constants of the deployer can equal the address of a JUMPDEST in the creation code by chance, among them the size of a second contract.",
+  "The second of two contracts need not start at an instruction: read as code, the end of the first one can be a PUSH that reaches across.",
+  "Data can begin with 0x5b, by chance or because solc was told to keep unused JUMPDESTs. If a CODECOPY takes the address and nothing else uses it, it is no jump target.",
+]
+
+# `0xa72660fd` is FactoryFailed(uint256). ChildFailed(uint256), 0xc28a8b1c, and the mapping at slot 3 and
+# the value at slot 4 belong to Child. `last` and `hook` share slot 0.
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+errors = ["0xa72660fd"]
+mappings = []
+values = [0]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+contract Child {
+    error ChildFailed(uint256 code);
+    uint256[3] gap;
+    mapping(address => uint256) balances;
+    uint256 total;
+    function add(uint256 x) external {
+        if (x == 0) revert ChildFailed(7);
+        balances[msg.sender] += x;
+        total += x;
+    }
+}
+contract Factory {
+    error FactoryFailed(uint256 code);
+    address last;
+    function() internal hook;
+    function on() external { hook = note; }
+    function note() internal { last = msg.sender; }
+    function deploy(uint256 x) external {
+        if (x == 0) revert FactoryFailed(9);
+        last = address(new Child());
+        hook();
+    }
+}
+"""
+runtime_legacy = "0x608060405234801561000f575f5ffd5b5060043610610034575f3560e01c806367b7c03414610038578063a5e3875114610058575b5f5ffd5b5f805467ffffffffffffffff60a01b1916600160a01b6100f1021790555b005b61005661006636600461011a565b805f0361008d5760405163a72660fd60e01b81526009600482015260240160405180910390fd5b60405161009990610104565b604051809103905ff0801580156100b2573d5f5f3e3d5ffd5b505f80546001600160a01b0319166001600160a01b039290921691909117908190556100ee90600160a01b90048015610110021763ffffffff16565b50565b5f80546001600160a01b03191633179055565b60ef8061014683390190565b610118610131565b565b5f6020828403121561012a575f5ffd5b5035919050565b634e487b7160e01b5f52605160045260245ffdfe6080604052348015600e575f5ffd5b5060d580601a5f395ff3fe6080604052348015600e575f5ffd5b50600436106026575f3560e01c80631003e2d214602a575b5f5ffd5b60396035366004609b565b603b565b005b805f036061576040516330a2a2c760e21b81526007600482015260240160405180910390fd5b335f9081526003602052604081208054839290607d90849060b1565b925050819055508060045f8282546093919060b1565b909155505050565b5f6020828403121560aa575f5ffd5b5035919050565b8082018082111560cf57634e487b7160e01b5f52601160045260245ffd5b9291505056"
+runtime_via_ir = "0x6080806040526004361015610012575f80fd5b5f3560e01c806367b7c034146100ef5763a5e3875114610030575f80fd5b346100eb5760203660031901126100eb57600435156100d75760af80820182811067ffffffffffffffff8211176100c357829161011b833903905ff080156100b8575f546001600160a01b031916906001600160a01b0316811760a01c67ffffffffffffffff166001146100b257634e487b7160e01b5f52605160045260245ffd5b33175f55005b6040513d5f823e3d90fd5b634e487b7160e01b5f52604160045260245ffd5b63a72660fd60e01b5f52600960045260245ffd5b5f80fd5b346100eb575f3660031901126100eb575f805467ffffffffffffffff60a01b1916600160a01b17905500fe608080604052346013576097908160188239f35b5f80fdfe608060405260043610156010575f80fd5b5f3560e01c631003e2d2146022575f80fd5b3460735760203660031901126073576004358015605f57605a90335f52600360205260405f2060518282546077565b90556004546077565b600455005b6330a2a2c760e21b5f52600760045260245ffd5b5f80fd5b91908201809211608357565b634e487b7160e01b5f52601160045260245ffd"

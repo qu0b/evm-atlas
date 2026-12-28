@@ -1,0 +1,43 @@
+{
+  "compiler_version": "0.8.28",
+  "settings": {
+    "optimizer": {
+      "enabled": true,
+      "runs": 200
+    }
+  },
+  "source": "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.28;\n\ncontract Child {\n    uint256 public value = 7;\n}\n\ncontract Vault {\n    // Looks like the metadata of an embedded contract, but contains the address of the owner.\n    bytes internal constant CONFIG =\n        hex\"a2646970667358221220000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa64736f6c634300081c0033\";\n\n    function owner() public pure returns (address result) {\n        bytes memory config = CONFIG;\n        assembly {\n            result := mload(add(config, 42))\n        }\n    }\n\n    function make() external returns (address) {\n        require(msg.sender == owner());\n        return address(new Child());\n    }\n}\n",
+  "output": {
+    "contracts": {
+      "src/Vault.sol": {
+        "Child": {
+          "evm": {
+            "deployedBytecode": {
+              "immutableReferences": {},
+              "linkReferences": {},
+              "object": "6080604052348015600e575f5ffd5b50600436106026575f3560e01c80633fa4f24514602a575b5f5ffd5b60315f5481565b60405190815260200160405180910390f3fea2646970667358221220a5485fbcebddc83b450d89702caf2dc5fbb86af790db475ab00675a326ba9ad264736f6c634300081c0033"
+            }
+          },
+          "metadata": "{\"compiler\":{\"version\":\"0.8.28+commit.7893614a\"},\"language\":\"Solidity\",\"output\":{\"abi\":[{\"inputs\":[],\"name\":\"value\",\"outputs\":[{\"internalType\":\"uint256\",\"name\":\"\",\"type\":\"uint256\"}],\"stateMutability\":\"view\",\"type\":\"function\"}],\"devdoc\":{\"kind\":\"dev\",\"methods\":{},\"version\":1},\"userdoc\":{\"kind\":\"user\",\"methods\":{},\"version\":1}},\"settings\":{\"compilationTarget\":{\"src/Vault.sol\":\"Child\"},\"evmVersion\":\"cancun\",\"libraries\":{},\"metadata\":{\"bytecodeHash\":\"ipfs\"},\"optimizer\":{\"enabled\":true,\"runs\":200},\"remappings\":[]},\"sources\":{\"src/Vault.sol\":{\"keccak256\":\"0xe67348fd3380f646a2f28653e16f9a92a5582394ff584c9003910b553b2208b4\",\"license\":\"MIT\",\"urls\":[\"bzz-raw://2c03dbfa02361abd119b1f2197528a956c76307a7cd3513241776ad306e2cfd8\",\"dweb:/ipfs/QmR3fpzTKsBHo1czPwLdC5YmgQh7Xbp5bpaZLVR5ZqeSME\"]}},\"version\":1}"
+        },
+        "Vault": {
+          "evm": {
+            "deployedBytecode": {
+              "immutableReferences": {},
+              "linkReferences": {},
+              "object": "608060405234801561000f575f5ffd5b5060043610610034575f3560e01c80638da5cb5b14610038578063c6dad0821461005c575b5f5ffd5b610040610064565b6040516001600160a01b03909116815260200160405180910390f35b610040610089565b5f5f60405180606001604052806035815260200161017d60359139602a015192915050565b5f610092610064565b6001600160a01b0316336001600160a01b0316146100ae575f5ffd5b6040516100ba906100d9565b604051809103905ff0801580156100d3573d5f5f3e3d5ffd5b50905090565b6097806100e68339019056fe608060405260075f553480156012575f5ffd5b50607980601e5f395ff3fe6080604052348015600e575f5ffd5b50600436106026575f3560e01c80633fa4f24514602a575b5f5ffd5b60315f5481565b60405190815260200160405180910390f3fea2646970667358221220a5485fbcebddc83b450d89702caf2dc5fbb86af790db475ab00675a326ba9ad264736f6c634300081c0033a2646970667358221220000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa64736f6c634300081c0033a26469706673582212209d90270601e1353d493e46d35c51f3bafc13475db5fa68d6431b5cd45c9c33e364736f6c634300081c0033"
+            }
+          },
+          "metadata": "{\"compiler\":{\"version\":\"0.8.28+commit.7893614a\"},\"language\":\"Solidity\",\"output\":{\"abi\":[{\"inputs\":[],\"name\":\"make\",\"outputs\":[{\"internalType\":\"address\",\"name\":\"\",\"type\":\"address\"}],\"stateMutability\":\"nonpayable\",\"type\":\"function\"},{\"inputs\":[],\"name\":\"owner\",\"outputs\":[{\"internalType\":\"address\",\"name\":\"result\",\"type\":\"address\"}],\"stateMutability\":\"pure\",\"type\":\"function\"}],\"devdoc\":{\"kind\":\"dev\",\"methods\":{},\"version\":1},\"userdoc\":{\"kind\":\"user\",\"methods\":{},\"version\":1}},\"settings\":{\"compilationTarget\":{\"src/Vault.sol\":\"Vault\"},\"evmVersion\":\"cancun\",\"libraries\":{},\"metadata\":{\"bytecodeHash\":\"ipfs\"},\"optimizer\":{\"enabled\":true,\"runs\":200},\"remappings\":[]},\"sources\":{\"src/Vault.sol\":{\"keccak256\":\"0xe67348fd3380f646a2f28653e16f9a92a5582394ff584c9003910b553b2208b4\",\"license\":\"MIT\",\"urls\":[\"bzz-raw://2c03dbfa02361abd119b1f2197528a956c76307a7cd3513241776ad306e2cfd8\",\"dweb:/ipfs/QmR3fpzTKsBHo1czPwLdC5YmgQh7Xbp5bpaZLVR5ZqeSME\"]}},\"version\":1}"
+        }
+      }
+    },
+    "sources": {
+      "src/Vault.sol": {
+        "id": 0
+      }
+    }
+  },
+  "with_newline": "608060405234801561000f575f5ffd5b5060043610610034575f3560e01c80638da5cb5b14610038578063c6dad0821461005c575b5f5ffd5b610040610064565b6040516001600160a01b03909116815260200160405180910390f35b610040610089565b5f5f60405180606001604052806035815260200161017d60359139602a015192915050565b5f610092610064565b6001600160a01b0316336001600160a01b0316146100ae575f5ffd5b6040516100ba906100d9565b604051809103905ff0801580156100d3573d5f5f3e3d5ffd5b50905090565b6097806100e68339019056fe608060405260075f553480156012575f5ffd5b50607980601e5f395ff3fe6080604052348015600e575f5ffd5b50600436106026575f3560e01c80633fa4f24514602a575b5f5ffd5b60315f5481565b60405190815260200160405180910390f3fea264697066735822122059c2b276f8835ce3c42ea0a3142f41297cf3cd0bd9b54915ff8f9ec4261f6f8864736f6c634300081c0033a2646970667358221220000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa64736f6c634300081c0033a26469706673582212202e98b83dbc8284c88f3a527fe76939766f40bdfe6921f39fa7d78153bf915c9664736f6c634300081c0033",
+  "other_owner": "608060405234801561000f575f5ffd5b5060043610610034575f3560e01c80638da5cb5b14610038578063c6dad0821461005c575b5f5ffd5b610040610064565b6040516001600160a01b03909116815260200160405180910390f35b610040610089565b5f5f60405180606001604052806035815260200161017d60359139602a015192915050565b5f610092610064565b6001600160a01b0316336001600160a01b0316146100ae575f5ffd5b6040516100ba906100d9565b604051809103905ff0801580156100d3573d5f5f3e3d5ffd5b50905090565b6097806100e68339019056fe608060405260075f553480156012575f5ffd5b50607980601e5f395ff3fe6080604052348015600e575f5ffd5b50600436106026575f3560e01c80633fa4f24514602a575b5f5ffd5b60315f5481565b60405190815260200160405180910390f3fea2646970667358221220149770d0f937c154275f42cc9f41b429528208935be3824f60d67ae869468e6f64736f6c634300081c0033a2646970667358221220000000000000000000000000bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb64736f6c634300081c0033a2646970667358221220cc7bba79f2f9c0d3cb55b4a07996f2f793011a866f5941170dc1f047736c121c64736f6c634300081c0033"
+}
