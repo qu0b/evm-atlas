@@ -808,6 +808,26 @@ def test_what_has_failed_already_does_not_fail_again():
     assert found and not found & tried
 
 
+def test_states_that_become_the_same_fail_only_once():
+    """Two states that differ in an answer are one as soon as this answer fails."""
+
+    def asks_two(ask, *_):
+        return (None if ask(OTHER, ASK) is None else 7), []
+
+    call = Execution(9, A, OWNER, 0, bytes(36))
+    said = [(Answer(TOKEN, SEND, (n,)), Answer(OTHER, ASK, (1,))) for n in range(1, 20)]
+    pairs = [
+        (call._replace(answers=answers), [outcome(word(answers[0].words[0]))] * 2)
+        for answers in said
+    ]
+    found = [
+        call for call, _ in replay_failing(Market(asks_two, asks_two), pairs, b"\x01", b"\x02")
+    ]
+    assert len(found) == len(set(found)) == behavior_truth._MAX_FAILING
+    refused = {answer.address for call in found for answer in call.answers if answer.words is None}
+    assert refused == {TOKEN, OTHER}
+
+
 @pytest.mark.parametrize(
     ("original", "skeleton"),
     [(twice, once), (once, twice), (twice_the_same, once_the_same)],
