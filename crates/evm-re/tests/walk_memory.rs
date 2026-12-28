@@ -51,7 +51,6 @@ fn many_stacks_below_many_stacks(callers: usize) -> Vec<u8> {
     let dispatch = first + 8 * callers;
     let table = dispatch + 2 + 5 * callers;
 
-    // The walk goes from the back of the code to the front, so it comes to C when all stacks are known.
     let mut code = hex(format!("61{dispatch:04x}56"));
     code.extend(c);
     // JUMPDEST; PUSH0; PUSH2 C; JUMP
@@ -78,19 +77,84 @@ fn many_stacks_below_many_stacks(callers: usize) -> Vec<u8> {
     code
 }
 
+/// A block that takes `pops` values. The walk enters it last, when a loop has found all of the 1024 stacks below the
+/// top one, and below each of them are the same 1024 again.
+fn a_block_behind_a_loop(pops: usize, size: usize) -> Vec<u8> {
+    const ENTRIES: usize = 1024;
+    let hex = |code: String| hex::decode(code).unwrap();
+    let (again, push) = (1, 28);
+    let entries = push + 6;
+    let last = entries + 8 * ENTRIES;
+    let table = last + pops + 3;
+    // PUSH0; again: JUMPDEST; CALLVALUE; PUSH2 last; JUMPI
+    let mut code = hex(format!("5f5b3461{last:04x}57"));
+    // CODECOPY(30, table + 2 * (CALLDATALOAD(0) & 1023), 2); JUMP(MLOAD(0))
+    code.extend(hex(format!(
+        "60025f356103ff1660011b61{table:04x}01601e395f5156"
+    )));
+    // push: JUMPDEST; CALLVALUE; PUSH2 again; JUMP
+    assert_eq!(code.len(), push);
+    code.extend(hex(format!("5b3461{again:04x}56")));
+    for entry in (0..ENTRIES).map(|i| entries + 8 * i) {
+        code.extend(hex(format!("5b61{entry:04x}61{push:04x}56")));
+    }
+    assert_eq!(code.len(), last);
+    code.push(0x5b);
+    code.resize(code.len() + pops, 0x50);
+    code.extend([0x56, 0x00]);
+    assert_eq!(code.len(), table);
+    for entry in (0..ENTRIES).map(|i| entries + 8 * i) {
+        code.extend((entry as u16).to_be_bytes());
+    }
+    end_with_a_jumpdest_that_nothing_names(code, size)
+}
+
+/// Each of `forks` branches pushes an address or does not. Then a block takes half as many values.
+fn many_depths(forks: usize, size: usize) -> Vec<u8> {
+    let mut code = Vec::new();
+    for _ in 0..forks {
+        // CALLVALUE; PUSH2 next; JUMPI; PUSH2 next; next: JUMPDEST
+        let next = code.len() + 8;
+        code.extend(hex::decode(format!("3461{next:04x}5761{next:04x}5b")).unwrap());
+    }
+    code.resize(code.len() + forks / 2, 0x50);
+    code.push(0x56);
+    end_with_a_jumpdest_that_nothing_names(code, size)
+}
+
+fn end_with_a_jumpdest_that_nothing_names(mut code: Vec<u8>, size: usize) -> Vec<u8> {
+    assert!(code.len() + 3 <= size);
+    code.resize(size - 3, 0x00);
+    code.extend([0x00, 0x5b, 0x00]);
+    code
+}
+
 #[test]
 fn paths_are_counted_before_they_are_copied() {
-    for callers in [1, 300, 400] {
-        let insns = disassemble(&many_stacks_below_many_stacks(callers));
+    let shapes = [
+        // With one caller, the walk gets to the end. Otherwise it gives up, and everything counts as code.
+        (many_stacks_below_many_stacks(1), false),
+        (many_stacks_below_many_stacks(300), true),
+        // 650 MB when the copies were counted afterwards.
+        (many_stacks_below_many_stacks(400), true),
+        // Its last block takes few enough values to jump back into the loop.
+        (a_block_behind_a_loop(39, 24_576), true),
+        // 4 GiB if nobody pays for a copy for each stack below.
+        (a_block_behind_a_loop(899, 24_576), true),
+        (a_block_behind_a_loop(899, 65_536), true),
+        // 280 MiB if nobody pays for the values that a block has taken.
+        (many_depths(100, 24_576), true),
+        (many_depths(100, 65_536), true),
+    ];
+    for (i, (code, gives_up)) in shapes.into_iter().enumerate() {
+        let insns = disassemble(&code);
         let cfg = ControlFlowGraph::build(&insns);
         let before = NOW.load(Relaxed);
         PEAK.store(before, Relaxed);
         let runnable = runnable_cfg(&insns, &cfg);
         let peak = PEAK.load(Relaxed) - before;
-        // With one caller, the walk gets to the end. Otherwise it gives up, and everything counts as code.
         let all = runnable.valid_jumpdests.len() == cfg.valid_jumpdests.len();
-        assert_eq!(all, callers > 1, "{callers}");
-        // 400 callers took 650 MB when the copies were counted afterwards.
-        assert!(peak < 64 << 20, "{callers}: {peak} bytes");
+        assert_eq!(all, gives_up, "{i}");
+        assert!(peak < 64 << 20, "{i}: {peak} bytes");
     }
 }
