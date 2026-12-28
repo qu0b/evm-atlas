@@ -197,7 +197,7 @@ pub enum LiftError {
     /// does not always return as many items. `lift_with_calls` copies such code and does not fail with this.
     NoFunction(usize),
     /// The instruction at this address leaves several items on the stack, and this module does not know what they are.
-    /// A later fork can add such instructions, like EXCHANGE of EIP-8024.
+    /// A later fork can add such instructions.
     UnknownInstruction(usize),
     TooLarge,
     /// The functions of this contract are too large together. All that are lifted after this one fail as well.
@@ -1101,11 +1101,10 @@ impl Lifter<'_> {
                     let word = insn.imm_as_word32().unwrap_or_default();
                     stack.push(self.values.constant(word));
                 }
-                // Not by their bytes: EIP-8024 adds DUPN and SWAPN to them.
                 _ if insn.opcode.dup_depth().is_some() => stack.push(stack[bottom]),
-                _ if insn.opcode.swap_depth().is_some() => {
+                _ if let Some((upper, lower)) = insn.swapped_depths() => {
                     let top = stack.len() - 1;
-                    stack.swap(bottom, top);
+                    stack.swap(top - upper, top - lower);
                 }
                 // Whatever else ends a call fails: INVALID, and bytes that are no instruction.
                 _ if insn.opcode.is_terminator
