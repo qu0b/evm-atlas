@@ -4,6 +4,9 @@ mod errors;
 mod expr;
 mod storage;
 
+pub mod ssa;
+pub mod structure;
+
 pub use expr::SymExpr;
 pub use storage::{StorageAccessKind, StorageSlotSummary};
 
