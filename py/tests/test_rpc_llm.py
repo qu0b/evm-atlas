@@ -115,6 +115,24 @@ def test_failed_requests_do_not_show_the_url_of_the_node(status):
     assert str(status) in shown and "node.example" not in shown
 
 
+def test_a_request_that_is_too_large_is_refused_and_not_repeated():
+    """Whoever asked can ask for less at once. Nothing is wrong with the node."""
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return httpx.Response(413, text=f"too large for {_KEYED_URL}")
+
+    transport = httpx.MockTransport(handler)
+    with ArchiveRpcClient(url=_KEYED_URL, transport=transport) as client:
+        for ask in (client.chain_id, lambda: client.call_batch([("eth_chainId", [])])):
+            with pytest.raises(RpcError) as excinfo:
+                ask()
+            assert excinfo.value.code == 413
+            assert "node.example" not in "".join(traceback.format_exception(excinfo.value))
+    assert len(asked) == 2
+
+
 def test_malformed_url_is_not_shown():
     for url in ("http://node.example:pathkey123/", "http://node.example/pathkey123\n"):
         with ArchiveRpcClient(url=url, max_retries=0) as client:
