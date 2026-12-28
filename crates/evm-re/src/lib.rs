@@ -110,40 +110,35 @@ pub fn analyze_bytecode(
     let runnable = runnable_blocks(&insns, &cfg, raw_bytecode);
     let running = running_insns(&insns, &runnable);
     let proxy = detect_proxy(raw_bytecode, &running);
-    // These two may read the data that the code loads, so they get all instructions.
+    // These two may read the data that the code loads, so they get all instructions. They only enter
+    // the blocks that can run.
     let mut dispatch = analyze_dispatch_and_events(&insns, &runnable);
-    // It also finds each `LOG` with a constant next to it, whether or not a block of the CFG holds it.
-    let events = &mut dispatch.events;
-    let found = events.len();
-    events.retain(|event| runnable.block_containing_pc(event.pc).is_some());
-    if events.len() < found {
-        // It keeps one `LOG` per topic. Another one with the same topic may run, so search without the rest.
-        let mut known: BTreeSet<String> = events.iter().map(|e| e.topic0.clone()).collect();
-        let again = analyze_dispatch_and_events(&running, &ControlFlowGraph::build(&[])).events;
-        events.extend((again.into_iter()).filter(|event| known.insert(event.topic0.clone())));
-    }
     let (symbolic, topics) = symbolic_and_topics(&insns, &runnable);
-    // The exploration for `dispatch` has a lower limit, which large contracts reach.
-    // Respect the same appended-data/creation-code boundary as `selector::events`.
-    if !topics.is_empty() {
-        let entry_pcs: Vec<usize> = dispatch.functions.iter().map(|f| f.entry_pc).collect();
-        let data_start = data_start_pc(&insns, &runnable, &entry_pcs);
-        for (_, topic) in topics {
-            let ResolvedLogTopic {
+    // The exploration for `dispatch` has a lower limit, which large contracts reach. If this one cannot
+    // follow a jump, it enters the rest of the code as well, even that of contracts to deploy.
+    let mut data_start = None;
+    for (entered_at, topic) in topics {
+        let ResolvedLogTopic {
+            topic0,
+            log_arity,
+            pc,
+        } = topic;
+        if (dispatch.events.iter()).any(|known| known.topic0 == topic0) {
+            continue;
+        }
+        let is_of_this_contract = entered_at == 0 || {
+            let start = data_start.get_or_insert_with(|| {
+                let entry_pcs: Vec<usize> = dispatch.functions.iter().map(|f| f.entry_pc).collect();
+                data_start_pc(&insns, &runnable, &entry_pcs)
+            });
+            entered_at < *start
+        };
+        if is_of_this_contract {
+            dispatch.events.push(EventTopic {
                 topic0,
                 log_arity,
                 pc,
-            } = topic;
-            if pc < data_start
-                && runnable.block_containing_pc(pc).is_some()
-                && dispatch.events.iter().all(|known| known.topic0 != topic0)
-            {
-                dispatch.events.push(EventTopic {
-                    topic0,
-                    log_arity,
-                    pc,
-                });
-            }
+            });
         }
     }
 

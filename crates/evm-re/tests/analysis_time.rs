@@ -8,7 +8,7 @@
 mod hostile;
 
 use evm_re::analyze_bytecode;
-use evm_re::emit::emit_solidity_skeleton;
+use evm_re::emit::emit_solidity_skeleton_with_code;
 use evm_re::opcode::{OpcodeInfo, decode_opcode};
 use hostile::{
     MAX_CODE_LEN, one_type_behind_many_slots, push2, shifting_stacks, tables_behind_a_table,
@@ -55,7 +55,9 @@ fn time_of(code: &[u8]) -> Duration {
     let before = cpu_time(start);
     let names = BTreeMap::new();
     let analysis = analyze_bytecode(code).0;
-    drop(emit_solidity_skeleton(&analysis, &names, &names));
+    drop(emit_solidity_skeleton_with_code(
+        code, &analysis, &names, &names,
+    ));
     cpu_time(start).saturating_sub(before)
 }
 
