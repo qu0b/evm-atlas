@@ -11,6 +11,7 @@ import pytest
 from test_abi_calls import OWNER, run_driver, together
 from test_flow_truth import A
 
+from evm_atlas import behavior_truth
 from evm_atlas import formulas as module
 from evm_atlas.arguments import LONGEST, Arguments, encode
 from evm_atlas.behavior_truth import (
@@ -58,7 +59,7 @@ def solutions(formula, wanted, members, data):
 
 
 def solved(items, members, datas, most=99):
-    found = module.solved(items, members, [State(data) for data in datas], most)
+    found, _ = module.solved(items, members, [State(data) for data in datas], most)
     return {state.data: how for state, how in found.items()}
 
 
@@ -127,7 +128,10 @@ class Machine:
                 stack.append(int(_RESULTS[name](*operands)) % WORD)
 
     def traced(self):
-        """What the tracer returns for all of these steps."""
+        """The formulas that the tracer returns for all of these steps."""
+        return self.result()["formulas"]
+
+    def result(self):
         script = f"""
           function toHex(data) {{ return data; }}
           var tracer = {comparison_tracer(HERE)};
@@ -151,7 +155,7 @@ class Machine:
         done = subprocess.run(
             ["node", "-e", script], input=steps, capture_output=True, text=True, check=True
         )
-        return json.loads(done.stdout)["formulas"]
+        return json.loads(done.stdout)
 
 
 def loaded(data, at):
@@ -533,10 +537,14 @@ def test_each_place_gets_its_own_calldata():
 
 
 class Running:
-    """A node that runs the `Machine`: `0x01` is the original code, and `0x02` a skeleton."""
+    """A node that runs the `Machine`: `0x01` is the original code, and `0x02` a skeleton.
 
-    def __init__(self, original, skeleton, slots=()):
+    It only tells what is compared if it `lists` that, so that nothing is found by guessing.
+    """
+
+    def __init__(self, original, skeleton, slots=(), *, lists=False):
         self.codes, self.datas, self.slots = {"0x01": original, "0x02": skeleton}, [], slots
+        self.lists = lists
 
     def call_batch(self, requests):
         return [self.run(*params) for _, params in requests]
@@ -552,7 +560,8 @@ class Running:
         results = [machine.run(self.codes[code], data)[-1] for *_, data in made]
         if options["tracer"].startswith("{"):
             assert code == "0x01", "the skeleton must not choose its own tests"
-            return {"compared": [], "asked": [], "texts": [], "formulas": machine.traced()}
+            found = machine.result()
+            return found if self.lists else {**found, "compared": [], "asked": [], "texts": []}
         self.datas += [data for *_, data in made]
         return together(*((f"0x{word:064x}", {}) for word in results))
 
@@ -669,7 +678,8 @@ def test_a_slot_gets_what_the_code_asks_for():
     state = State(b"", ((7, 0x1122 << 160 | 0x77), (8, 5)))
 
     def found(text, wanted):
-        made = list(module.solutions(parse(text), wanted, [], state))
+        assert list(module.solutions(parse(text), wanted, [], state)) == [], "unless it is allowed"
+        made = list(module.solutions(parse(text), wanted, [], state, stores=True))
         assert all(module.value_of(parse(text), new) == wanted for new in made)
         assert all(new.data == b"" for new in made)
         return [dict(new.storage) for new in made]
@@ -680,6 +690,56 @@ def test_a_slot_gets_what_the_code_asks_for():
     both = found("EQ(L(8),AND(L(7),ff))", 1)
     assert {8: 5, 7: 0x1122 << 160 | 5} in both and {8: 0x77, 7: 0x1122 << 160 | 0x77} in both
     assert found("EQ(L(8),5)", 0)[0][8] == 0, "valid for each type, unlike four or six"
+
+
+def test_a_slot_only_changes_if_nothing_else_helps():
+    """Each change of storage needs a run of its own, and six calls with other arguments share one."""
+    data, words = calldata(["uint256"], 5), ((7, 6),)
+    given = State(data, words)
+
+    def found(text, value, storages):
+        asked = [item(text, "64", data, "LT")[:6] + [f"{value:x}", "64"]]
+        made, anyway = module.solved(asked, shapes("uint256"), [given], 9, storages)
+        assert anyway | set().union(*made.values()) == ({(7, 1)} if storages is not None else set())
+        assert not (anyway and made)
+        return {(new.data != data, new.storage != words) for new in made}
+
+    # slot < 100, and slot + argument < 100
+    assert found("L(7)", 6, []) == {(False, True)}
+    assert found("ADD(L(7),C(4))", 11, []) == {(True, False)}
+    # Somebody tries another word there anyway. It helps, or it does not.
+    assert found("L(7)", 6, [((7, 100),)]) == set()
+    assert found("L(7)", 6, [((7, 99),), ((8, 100),)]) == {(False, True)}
+    assert found("L(7)", 6, None) == set(), "storage stays as it is"
+
+
+@needs_node
+def test_solved_storage_takes_no_round_from_anything_else(monkeypatch):
+    """The usual rounds are as before, and then come some for numbers that code computes from storage."""
+    # Three sums of a slot with a day, and twelve slots, each compared with a number of its own.
+    code = []
+    for number in range(3):
+        code += [86400, number, "SLOAD", "ADD", 1_700_000_000 + number, "LT", "POP"]
+    for number in range(12):
+        code += [number, "SLOAD", 1000 + 7 * number, "EQ", "POP"]
+    slots = range(12)
+    call = Execution(9, A, OWNER, 0, bytes(4))
+
+    def states(most):
+        monkeypatch.setattr(behavior_truth, "_MAX_SOLVED", most)
+        node = Running([*code, 1], [1], slots=slots, lists=True)
+        pairs = replay_steered(node, [call], [], b"\x01", b"\x02")
+        return list(dict.fromkeys(call.stored for call, _ in pairs))
+
+    def is_near(state):
+        """Whether one of the three sums is next to what the code compares it with."""
+        words = {int(slot, 16): int(word, 16) for slot, word in state}
+        return any(abs(words.get(n, 0) + 86400 - 1_700_000_000 - n) < 2 for n in range(3))
+
+    usual, more = states(0), states(4)
+    assert len(usual) == behavior_truth._MAX_STATES and not any(map(is_near, usual))
+    assert more[: len(usual)] == usual and len(more) == len(usual) + 4
+    assert all(map(is_near, more[len(usual) :]))
 
 
 @needs_node

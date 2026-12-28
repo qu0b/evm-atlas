@@ -277,7 +277,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     `ADD(L(7),15180)` is slot 7 plus one day. This formula is then solved for the word, length, place, or size that
     the caller chooses, or for the slot, and only calldata that every decoder can read is sent. A formula counts
     only if it gives the number that the code compared. Numbers that no formula describes, such as the answers of
-    other contracts, are found by their value.
+    other contracts, are found by their value. A slot is only solved for if no argument turns the condition, and no
+    value that is tried anyway. These states come last, in up to 4 more rounds, so that they take none from the others.
   - The same is done for sizes, where a body is easily right for the few that somebody tried: the lengths of texts
     and lists in the arguments, also if the code compares a multiple or a sum of them, the size of all calldata, the
     length of a text in storage (as solc stores it), and how much a call returned. The first call gives each text and

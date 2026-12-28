@@ -78,6 +78,7 @@ _MAX_DATA = 1 << 15
 _MAX_SHOWN = 200
 _MAX_STATES = 8  # to which calls to a function with conditions are steered
 _MAX_ASKING = 6  # more of them, if the function calls other contracts
+_MAX_SOLVED = 4  # and more, for numbers that are computed from storage
 _MAX_CALLED_BACK = 2  # states in which those who are called change the storage
 _MAX_REWRITTEN = 6  # slots
 # Ignores bits that belong to no value, as decoders did before solc 0.8.
@@ -563,26 +564,29 @@ def replay_steered(
     """Repeat calls with other arguments, storage, answers, or callers, to lead the code other ways.
 
     A place in the code that such a call is the first to reach leads further, until `_MAX_STATES`
-    were tried. The first call to another contract puts a stand-in there.
+    were tried. The first call to another contract puts a stand-in there. Words that only a formula finds
+    for storage come last, as each needs a state of its own, and others open more of a large function.
     """
     tracers = ({"tracer": comparison_tracer(calls[0].account)}, {"tracer": "prestateTracer"})
     # The best change for each comparison first, and of those the one furthest into the function.
     waiting = [(0, 0, 0, list(calls))]
+    later: list[tuple[int, int, int, list[Execution]]] = []
     seen, known, known_asked = {tuple(calls)}, set(), set()
     turned: set[Spot] = set()  # where a formula was solved
     named: set[str] = set()  # by arguments, although nothing can stand there
     texts: set[str] = set()  # slots
     pairs: Pairs = []
     limit = _MAX_STATES
-    for tried in range(_MAX_STATES + _MAX_ASKING + 1):
-        if not waiting:
+    for tried in range(_MAX_STATES + _MAX_ASKING + _MAX_SOLVED + 1):
+        queue = waiting if waiting and tried <= limit else later
+        if not queue:
             break
-        _, depth, _, group = heappop(waiting)
+        _, depth, _, group = heappop(queue)
         made: Pairs = []
         if tried:  # the calls that were given have been replayed
             made = _compare(rpc, group, code, other)
             pairs += made
-        if tried == limit:
+        if tried == limit + _MAX_SOLVED or tried >= limit and not later:
             break
         traces = trace_together(rpc, group, [code], *tracers)
         if not traces:
@@ -624,8 +628,13 @@ def replay_steered(
             sorted((int(s, 16), int(word, 16)) for s, word in storage.items() if s not in texts)
         )
         states = [State(data, words) for data in datas]
-        turning = solved(formulas, members, states, MAX_CHANGES)
-        turned.update(*turning.values())
+        changed_slots = other_storage(compared, storage, texts)
+        storages = [
+            tuple(sorted({**dict(words), int(slot, 16): int(word, 16)}.items()))
+            for _, slot, word in changed_slots
+        ]
+        turning, turned_anyway = solved(formulas, members, states, MAX_CHANGES, storages)
+        turned.update(turned_anyway, *turning.values())
         exact = [state.data for state in turning if state.storage == words]
         elsewhere = [state for state in turning if state.storage != words]
         # Neither pushes out the other, as what is cut off here never comes back. They share the rounds.
@@ -659,22 +668,24 @@ def replay_steered(
             # What it returns is in a slot that nobody has set, or whom it calls.
             filled = tuple(sorted({**empty, **stored}.items()))
             changes.append((int(not asks_nobody), [call._replace(stored=filled) for call in group]))
+        only_solved = []
         for rank, state in enumerate(elsewhere):
             new = {f"0x{slot:064x}": f"0x{word:064x}" for slot, word in {*state.storage} - {*words}}
             is_given = any(call.data == state.data for call in group)
             who = group if is_given else [first._replace(data=state.data)]
             for around in (empty, {}):
                 changed = tuple(sorted({**around, **stored, **new}.items()))
-                changes.append((rank, [call._replace(stored=changed) for call in who]))
-        for rank, slot, word in other_storage(compared, storage, texts):
+                only_solved.append((rank, [call._replace(stored=changed) for call in who]))
+        for rank, slot, word in changed_slots:
             # A condition is easy to miss if what is returned then is empty.
             for around in (empty, {}):
                 changed = tuple(sorted({**around, **stored, slot: word}.items()))
                 changes.append((rank, [call._replace(stored=changed) for call in group]))
-        for rank, changed_group in changes:
-            if tuple(changed_group) not in seen:
-                seen.add(tuple(changed_group))
-                heappush(waiting, (rank, depth - 1, len(seen), changed_group))
+        for queue, found_changes in (waiting, changes), (later, only_solved):
+            for rank, changed_group in found_changes:
+                if tuple(changed_group) not in seen:
+                    seen.add(tuple(changed_group))
+                    heappush(queue, (rank, depth - 1, len(seen), changed_group))
     return pairs
 
 
@@ -751,9 +762,7 @@ def replay_unused_bits(
             known.update((item[0], item[4]) for item in compared)
             datas = [call.data for call in group]
             formulas = [item for item in traces[1]["formulas"] if (item[1], item[2]) not in turned]
-            turning = solved(formulas, wide, [State(data) for data in datas], MAX_CHANGES)
-            # Storage stays as it is here.
-            turning = {state: spots for state, spots in turning.items() if not state.storage}
+            turning, _ = solved(formulas, wide, [State(data) for data in datas], MAX_CHANGES)
             turned.update(*turning.values())
             exact = [state.data for state in turning]
             datas = [call.data for call in accepted or group]

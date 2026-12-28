@@ -245,10 +245,10 @@ def _growing(tried: dict[State, int]) -> Iterator[tuple[State, int]]:
 
 
 class _Solver:
-    """Looks for storage, and for calldata with the same kinds of arguments."""
+    """Looks for calldata with the same kinds of arguments, and for storage if it `stores`."""
 
-    def __init__(self, members: Sequence[Shape]) -> None:
-        self.members, self.left = members, _MAX_STEPS
+    def __init__(self, members: Sequence[Shape], *, stores: bool) -> None:
+        self.members, self.stores, self.left = members, stores, _MAX_STEPS
 
     def find(self, formula: Formula, wanted: int, state: State) -> Iterator[State]:
         """Yield states that may give the formula this value. Words that it needs can have moved."""
@@ -266,8 +266,9 @@ class _Solver:
                 datas = made.resized(wanted) if at is None else made.with_word(at, wanted)
                 yield from (state._replace(data=data) for data in datas)
         elif name == "L":
-            storage = {**dict(state.storage), value_of(parts[0], state): wanted}
-            yield state._replace(storage=tuple(sorted(storage.items())))
+            if self.stores:
+                storage = {**dict(state.storage), value_of(parts[0], state): wanted}
+                yield state._replace(storage=tuple(sorted(storage.items())))
         else:
             values = [value_of(part, state) for part in parts]
             for at, part in enumerate(parts):
@@ -285,15 +286,21 @@ def _with_room(members: Sequence[Shape], state: State) -> Iterator[State]:
 
 
 def solutions(
-    formula: Formula, wanted: int, members: Sequence[Shape], state: State
+    formula: Formula,
+    wanted: int,
+    members: Sequence[Shape],
+    state: State,
+    *,
+    stores: bool = False,
 ) -> Iterator[State]:
     """Yield valid states for which the formula has the `wanted` value, made from this one.
 
+    They have other calldata, and also other words in storage if somebody `stores` them.
     A change can move what the formula reads: the call has to be longer once a text stands further
     behind. So what misses the value is changed again. If that does not help, a text goes behind all
     others, where nothing limits what follows it, or all of them become empty.
     """
-    solver, tried = _Solver(members), {state: 0}
+    solver, tried = _Solver(members, stores=stores), {state: 0}
     left = _MAX_FOUND
     for more in ((), _with_room(members, state)):
         tried.update((made, 0) for made in more if made not in tried)
@@ -329,37 +336,72 @@ def _targets(item: Sequence[Any], state: State) -> Iterator[tuple[Formula, int]]
             yield from ((side[0], other[0] + by) for by in (0, 1, -1))
 
 
+def _is_turned(
+    items: Iterable[Sequence[Any]],
+    states: Sequence[State],
+    storages: Sequence[tuple[tuple[int, int], ...]],
+) -> bool:
+    """Return whether one of the `storages` turns this place."""
+    for item in items:
+        state = states[item[0]]
+        for formula, wanted in islice(_targets(item, state), 1):
+            if any(value_of(formula, state._replace(storage=s)) == wanted for s in storages):
+                return True
+    return False
+
+
+def _found_at(
+    items: Iterable[Sequence[Any]], members: Sequence[Shape], states: Sequence[State], stores: bool
+) -> tuple[dict[State, None], dict[State, None]]:
+    """Return states that turn one place, and those at the limits of what is compared there."""
+    turns: dict[State, None] = {}
+    limits: dict[State, None] = {}
+    for item in items:
+        state = states[item[0]]
+        for number, (formula, wanted) in enumerate(_targets(item, state)):
+            if number and not turns:
+                break
+            made = solutions(formula, wanted, members, state, stores=stores)
+            (limits if number else turns).update((new, None) for new in made if new not in states)
+        if turns:
+            break
+    return turns, limits
+
+
 def solved(
-    formulas: Iterable[Sequence[Any]], members: Sequence[Shape], states: Sequence[State], most: int
-) -> dict[State, set[Spot]]:
+    formulas: Iterable[Sequence[Any]],
+    members: Sequence[Shape],
+    states: Sequence[State],
+    most: int,
+    storages: Sequence[tuple[tuple[int, int], ...]] | None = None,
+) -> tuple[dict[State, set[Spot]], set[Spot]]:
     """Return states that turn comparisons, the best first, with the places that they turn.
 
     At first comes one for each place. Those that only reach the limits of a comparison turn nothing, and
     are left out if nothing else does, like at most checks of a decoder: then its limits make no difference
     either, and there would be new ones in each round.
+
+    Calls with other arguments run together, but each change of storage needs a run of its own. So a slot
+    only changes where no argument helps, and none of the `storages` that are tried anyway. Without
+    them, none changes. The places that they turn are returned as well.
     """
+    turned_anyway: set[Spot] = set()
     found: dict[State, tuple[int, set[Spot]]] = {}
     at_spot: dict[Spot, list[Sequence[Any]]] = {}
     for item in formulas:
         if item[0] < len(states):
             at_spot.setdefault((item[1], item[2]), []).append(item)
     for spot, items in at_spot.items():
-        turns: dict[State, None] = {}
-        limits: dict[State, None] = {}
-        for item in items[:_MAX_CALLS]:
-            if turns:
-                break
-            state = states[item[0]]
-            for number, (formula, wanted) in enumerate(_targets(item, state)):
-                if number and not turns:
-                    break
-                made = solutions(formula, wanted, members, state)
-                (limits if number else turns).update(
-                    (new, None) for new in made if new not in states
-                )
+        tried = items[:_MAX_CALLS]
+        turns, limits = _found_at(tried, members, states, stores=False)
+        if not turns and storages is not None:
+            if _is_turned(tried, states, storages):
+                turned_anyway.add(spot)
+                continue
+            turns, limits = _found_at(tried, members, states, stores=True)
         ranked = [*enumerate(turns), *enumerate(limits, _MAX_FOUND)]
         for rank, new in ranked:
             best, places = found.get(new, (rank, set()))
             found[new] = min(rank, best), places | ({spot} if new in turns else set())
     best_first = sorted(found.items(), key=lambda item: item[1][0])
-    return {new: places for new, (_, places) in best_first[:most]}
+    return {new: places for new, (_, places) in best_first[:most]}, turned_anyway
