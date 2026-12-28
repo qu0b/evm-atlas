@@ -31,7 +31,8 @@ pub struct FunctionEntry {
     pub selector: String,
     /// Byte offset (`JUMPDEST` or fallthrough PC) of the function's entry block.
     pub entry_pc: usize,
-    /// Inferred state mutability from reachable CFG blocks.
+    /// Inferred state mutability: what a call with this selector can do, also where code in front of the function ends
+    /// it, or sends it somewhere else.
     pub mutability: Mutability,
     /// True if a `CALLVALUE` non-zero revert guard was detected at the function prologue.
     pub has_nonpayable_guard: bool,
@@ -202,7 +203,8 @@ fn describe_functions(
             });
             let effects = body.effects.or(entry.before);
             // A library cannot declare `payable`, so solc emits no call-value check for it.
-            let mutability = if !has_nonpayable_guard && !library {
+            let takes_value = !has_nonpayable_guard || entry.takes_value_elsewhere;
+            let mutability = if takes_value && !library {
                 Mutability::Payable
             } else if effects.writes {
                 Mutability::Nonpayable
@@ -231,6 +233,11 @@ struct Effects {
 }
 
 impl Effects {
+    const ANY: Self = Self {
+        writes: true,
+        reads: true,
+    };
+
     fn or(self, other: Self) -> Self {
         Self {
             writes: self.writes || other.writes,

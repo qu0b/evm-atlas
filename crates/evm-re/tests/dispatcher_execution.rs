@@ -720,18 +720,25 @@ fn check(
             says("never runs");
         }
         let is = |kinds: &[Mutability]| kinds.contains(&claim.mutability);
+        // The label is about all calls with this selector, also those that end before they get there.
         let does = |ops: &[u8]| {
-            let mut ran = in_body()
+            let mut ran = (seen.iter())
                 .filter(|call| call.success)
                 .flat_map(|call| &call.ran);
             ran.any(|&pc| ops.contains(&code[pc]))
         };
-        let succeeds = |with: bool| in_body().any(|call| call.success && call.has_value == with);
+        let succeeds =
+            |with: bool| (seen.iter()).any(|call| call.success && call.has_value == with);
         if succeeds(true) && !is(&[Mutability::Payable]) {
             says("takes value");
         }
         if succeeds(false) && !succeeds(true) && is(&[Mutability::Payable]) {
-            says("payable without need");
+            // A way that takes a value may ask for one certain word, so look for longer.
+            let runs = 64 * runs;
+            let mut more = calls(code, &selector.to_be_bytes(), &pool, runs, seed).into_iter();
+            if !more.any(|call| call.success && call.has_value) {
+                says("payable without need");
+            }
         }
         if does(&[SSTORE, LOG0]) && is(&[Mutability::View, Mutability::Pure]) {
             says("writes");
