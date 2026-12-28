@@ -57,6 +57,8 @@ const FREE_POINTER: usize = 0x40;
 const MAX_STACK: usize = 1024;
 /// Stack items that take as long to copy as one instruction.
 const ITEMS_PER_STEP: usize = 8;
+/// Known words of the calldata that take as long to search as one instruction. Each word that is copied is looked up.
+const KNOWN_PER_STEP: usize = 32;
 /// Words of calldata that one function is described with.
 const MAX_WORDS: usize = 512;
 /// solc cannot compile a function with more parameters than fit on the stack; structs and arrays of
@@ -1753,7 +1755,7 @@ impl<'a> Runner<'a> {
                     }
                 }
                 let words = self.copied_words(&machine);
-                steps = steps.saturating_sub(words);
+                steps = steps.saturating_sub(words * (1 + calldata.words.len() / KNOWN_PER_STEP));
                 let Some(branch) = self.step(&mut machine, &mut calldata, head) else {
                     break;
                 };
