@@ -9,6 +9,7 @@
   - 2 were created by code that only copies other code, so the constructor in the source never ran.
   - 2 were compiled with another `evmVersion` than the published one, which only the constructor shows.
 - What may differ: arguments follow the code. Immutables are zero in it, because the constructor writes them into what it returns. A digest of the source counts only if it changes with the white space of the source. Vyper has one since 0.4.1, in a list at the end of the creation code, whose length includes its own two bytes.
+- What it confirms besides the constructor: Vyper's digest covers all files that the contract uses, so since 0.4.1 a matching creation code also confirms names and comments. A second compilation of the same source with other line ends tells whether the end of the code is such a digest, because it can also be a constant.
 - Two mistakes of mine: a contract can be created by the constructor of another one, so the input of a creation transaction is not always the creation code of the address (28 of 2,682). And from the T0 cases I first concluded that somebody had published the source of another token. The names were the same; only a comparison of the instructions showed the additional line.
 - Retry of: 2026-12-26-an-exact-match-says-nothing-about-the-constructor.md
 - Killed by: nothing. The result belongs to an address, so it is not in the records of `dataset promote`, which belong to a `codehash`.
