@@ -7,7 +7,7 @@ pub struct ContractMetadata {
     pub offset: usize,
     /// Total stripped tail length including the trailing 2-byte big-endian length field.
     pub tail_len: usize,
-    /// Compiler family if recognized ("solc", "vyper", "fe", "solang", or "huff").
+    /// Compiler family if recognized ("solc", "solx", "solar", "vyper", "fe", "solang", or "huff").
     pub compiler: Option<String>,
     /// Compiler version string if present (e.g., "0.8.26").
     pub compiler_version: Option<String>,
@@ -31,7 +31,7 @@ const MAX_IMMUTABLE_TRAILER: usize = 2048;
 /// Detect and parse trailing Solidity/Vyper CBOR metadata.
 /// Handles:
 /// - Standard Solidity/Vyper trailing CBOR maps (`major == 5`), including `solc`, `ipfs`,
-///   `bzzr0`, `bzzr1`, `experimental`, and known alternative compiler keys (`fe`, `solang`, `huff`)
+///   `bzzr0`, `bzzr1`, `experimental`, and known alternative compiler keys (`solar`, `fe`, `solang`, `huff`)
 /// - Vyper 0.2.x–0.3.x trailing CBOR arrays (`major == 4`, e.g. `[0, 2, 4]` or `[{"vyper": ...}]`)
 /// - Vyper >=0.3.10 post-CBOR immutable trailers (32-byte word steps and bounded non-aligned
 ///   trailing data)
@@ -199,7 +199,7 @@ fn parse_vyper_array_metadata(
 /// integers (e.g. Vyper's `[0, 3, 10]`), or skip any other well-formed CBOR value.
 fn read_version_value(cur: &mut CborCursor<'_>, depth: usize) -> Option<Option<String>> {
     match cur.peek_major()? {
-        3 => Some(Some(cur.read_text_string()?)),
+        3 => Some(Some(cur.read_version_text()?)),
         2 => {
             let b = cur.read_byte_string()?;
             if b.len() == 3 {
@@ -284,8 +284,10 @@ fn parse_metadata_at_end(bytecode: &[u8], end: usize) -> Option<ContractMetadata
             }
             "solc" => {
                 has_known_key = true;
-                compiler = Some("solc".to_string());
                 compiler_version = read_version_value(&mut cur, 2)?;
+                // solx has the frontend of solc, and names itself in front of its version.
+                let is_solx = (compiler_version.as_deref()).is_some_and(|v| v.starts_with("solx:"));
+                compiler = Some(if is_solx { "solx" } else { "solc" }.to_string());
             }
             "vyper" => {
                 has_known_key = true;
@@ -296,7 +298,7 @@ fn parse_metadata_at_end(bytecode: &[u8], end: usize) -> Option<ContractMetadata
                 has_known_key = true;
                 experimental = cur.read_bool()?;
             }
-            "fe" | "solang" | "huff" => {
+            "solar" | "fe" | "solang" | "huff" => {
                 has_known_key = true;
                 compiler = Some(key.clone());
                 compiler_version = read_version_value(&mut cur, 2)?;
@@ -461,7 +463,23 @@ impl<'a> CborCursor<'a> {
         if major != 3 {
             return None;
         }
-        let len = usize::try_from(len).ok()?;
+        self.read_utf8(usize::try_from(len).ok()?)
+    }
+
+    /// Read a text whose length may have a byte of its own although it is below 24.
+    ///
+    /// solx writes every version like that, also `solx:0.1.8;solc:0.8.34` with its 22 bytes.
+    /// CBOR allows it (RFC 8949, section 4.1), only the preferred form is shorter.
+    fn read_version_text(&mut self) -> Option<String> {
+        if self.data.get(self.pos) != Some(&0x78) {
+            return self.read_text_string();
+        }
+        self.pos += 1;
+        let len = self.read_byte()?;
+        self.read_utf8(len.into())
+    }
+
+    fn read_utf8(&mut self, len: usize) -> Option<String> {
         let end = self.pos.checked_add(len)?;
         let out = std::str::from_utf8(self.data.get(self.pos..end)?)
             .ok()?

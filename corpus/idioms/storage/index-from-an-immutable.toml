@@ -1,0 +1,51 @@
+# An immutable is a large constant in the runtime code, and an index computed from it is known.
+id = "index-from-an-immutable"
+license = "MIT"
+compilers = ["solc", "solar"]
+
+mechanism = """
+`shares[OWNER % 5]` divides an immutable that fills more than 128 bits, such as an address or a hash. Solar knows that
+the remainder is in bounds and drops the check, so the slot is only the result of the arithmetic:
+
+    PUSH1 05 PUSH32 <OWNER> MOD PUSH1 02 ADD SSTORE
+
+solc keeps the check, `PUSH1 05 DUP2 LT`, which shows an index even if the remainder is unknown.
+"""
+
+rule = """
+Fold DIV and MOD exactly for all 256 bits. An analysis that divides only numbers below 2^128 loses the slot, and with
+it the whole access. The EVM defines both as zero if the divisor is zero.
+"""
+
+counterexamples = [
+  "The result is the slot of one element, not the slot at which the array starts. Nothing in this code shows where that is.",
+]
+
+[reproduction]
+solar = "0.3.1"
+optimizer_runs = 200
+values = [2, 11]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0;
+contract ImmutableIndex {
+    uint256[2] internal gap; // 0x0
+    uint256[5] internal shares; // 0x2
+    uint256[9] internal parts; // 0x7
+    uint256 internal immutable OWNER;
+
+    constructor(uint256 owner) {
+        OWNER = owner;
+    }
+
+    function share(uint256 value) external {
+        shares[OWNER % 5] = value;
+    }
+
+    function part() external view returns (uint256) {
+        return parts[OWNER / (1 << 253)];
+    }
+}
+"""
+# With OWNER = 2^255 + 7.
+runtime = "0x346050575f3560e01c8063627cf930146054578063c3d9c4b4036050576024361060505760043560057f80000000000000000000000000000000000000000000000000000000000000070660020155005b5f5ffd5b7f800000000000000000000000000000000000000000000000000000000000000760fd1c600701545f5260205ff3fea26469706673582212208f0a4a2050df90918b5ebfc41e84e268a2935bd006d11ea8cfc9b86f8598f54165736f6c6172430003010034"

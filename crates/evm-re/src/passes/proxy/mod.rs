@@ -14,7 +14,8 @@ impl Pass for ProxyPass {
         1
     }
     fn run(&self, cx: &mut Cx<'_>) -> Result<(), PassError> {
-        cx.analysis.proxy = crate::proxy::detect_proxy(cx.raw_bytecode, &crate::running_insns(cx.code, cx.runnable));
+        let running = crate::running_insns(cx.insns, cx.runnable);
+        cx.analysis.proxy = crate::proxy::detect_proxy(cx.raw_bytecode, &running);
         Ok(())
     }
 }

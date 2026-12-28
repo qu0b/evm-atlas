@@ -14,10 +14,8 @@ impl Pass for DispatchPass {
         1
     }
     fn run(&self, cx: &mut Cx<'_>) -> Result<(), PassError> {
-        let mut dispatch = crate::selector::analyze_dispatch_and_events(cx.code, cx.runnable);
-        // It also finds each `LOG` with a constant next to it, whether or not a call can run it.
-        (dispatch.events).retain(|event| cx.runnable.block_containing_pc(event.pc).is_some());
-        cx.analysis.dispatch = dispatch;
+        cx.analysis.dispatch =
+            crate::selector::analyze_dispatch_and_events(cx.insns, cx.runnable);
         Ok(())
     }
 }

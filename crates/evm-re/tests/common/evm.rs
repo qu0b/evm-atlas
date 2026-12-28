@@ -38,7 +38,7 @@ impl Rng {
 }
 
 /// 256 bits, lowest limb first.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Word([u64; 4]);
 
 impl Word {
@@ -60,11 +60,6 @@ impl Word {
     fn small(self) -> Option<usize> {
         let fits = self.0[1..] == [0; 3] && self.0[0] <= u32::MAX.into();
         fits.then_some(self.0[0] as usize)
-    }
-
-    fn low_half(self) -> Option<u128> {
-        let [a, b, c, d] = self.0;
-        (c == 0 && d == 0).then_some(u128::from(b) << 64 | u128::from(a))
     }
 
     fn is_negative(self) -> bool {
@@ -105,10 +100,36 @@ impl Word {
         Self(out)
     }
 
+    /// The highest bit first.
+    fn bits(self) -> impl Iterator<Item = u64> {
+        let limbs = self.0.into_iter().rev();
+        limbs.flat_map(|limb| (0..64).rev().map(move |i| limb >> i & 1))
+    }
+
+    /// Quotient and remainder, both 0 for a divisor of 0.
+    fn divide(self, by: Self) -> (Self, Self) {
+        let zero = Self::default();
+        if by == zero {
+            return (zero, zero);
+        }
+        if by.0[1..] == [0; 3] && self.0[1..] == [0; 3] {
+            return ((self.0[0] / by.0[0]).into(), (self.0[0] % by.0[0]).into());
+        }
+        let leading = self.0.iter().rev().take_while(|&&limb| limb == 0).count();
+        (self.bits().skip(64 * leading)).fold((zero, zero), |(quotient, rest), bit| {
+            // Doubling loses the highest bit, but then the rest is larger than any divisor.
+            let is_long = rest.is_negative();
+            let (quotient, rest) = (quotient.add(quotient), rest.add(rest).add(bit.into()));
+            if is_long || rest >= by {
+                (quotient.add(1.into()), rest.sub(by))
+            } else {
+                (quotient, rest)
+            }
+        })
+    }
+
     fn pow(self, exponent: Self) -> Self {
-        let bits = (exponent.bytes().into_iter())
-            .flat_map(|byte| (0..8).rev().map(move |i| byte >> i & 1));
-        bits.fold(1u64.into(), |power: Self, bit| {
+        exponent.bits().fold(1u64.into(), |power: Self, bit| {
             let square = power.mul(power);
             if bit == 1 { square.mul(self) } else { square }
         })
@@ -140,13 +161,22 @@ impl Word {
         }
     }
 
-    fn compare(self, other: Self) -> Ordering {
-        self.0.iter().rev().cmp(other.0.iter().rev())
-    }
-
     fn compare_signed(self, other: Self) -> Ordering {
         let sign = other.is_negative().cmp(&self.is_negative());
-        sign.then(self.compare(other))
+        sign.then(self.cmp(&other))
+    }
+}
+
+/// Deriving this would compare the lowest limb first.
+impl Ord for Word {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.iter().rev().cmp(other.0.iter().rev())
+    }
+}
+
+impl PartialOrd for Word {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -161,23 +191,19 @@ pub fn compute(opcode: u8, x: &[Word]) -> Option<Word> {
     let flag = |is_set: bool| Word::from(u64::from(is_set));
     // A shift by more than 32 bits shifts everything out, like one by 256.
     let shift = |by: Word| by.small().unwrap_or(256);
-    let divide = |f: fn(u128, u128) -> Option<u128>| {
-        let result = f(x[0].low_half()?, x[1].low_half()?).unwrap_or(0);
-        Some(Word([result as u64, (result >> 64) as u64, 0, 0]))
-    };
     Some(match opcode {
         0x01 => x[0].add(x[1]),
         0x02 => x[0].mul(x[1]),
         0x03 => x[0].sub(x[1]),
-        0x04 => divide(u128::checked_div)?,
-        0x06 => divide(u128::checked_rem)?,
+        0x04 => x[0].divide(x[1]).0,
+        0x06 => x[0].divide(x[1]).1,
         0x0a => x[0].pow(x[1]),
         0x0b => match x[0].small() {
             Some(bytes) if bytes < 31 => x[1].shl(248 - 8 * bytes).sar(248 - 8 * bytes),
             _ => x[1],
         },
-        0x10 => flag(x[0].compare(x[1]).is_lt()),
-        0x11 => flag(x[0].compare(x[1]).is_gt()),
+        0x10 => flag(x[0] < x[1]),
+        0x11 => flag(x[0] > x[1]),
         0x12 => flag(x[0].compare_signed(x[1]).is_lt()),
         0x13 => flag(x[0].compare_signed(x[1]).is_gt()),
         0x14 => flag(x[0] == x[1]),
@@ -353,6 +379,13 @@ impl Frame<'_, '_> {
                 let from = if opcode == 0x37 { input } else { code };
                 let len = self.memory(x[0], x[2])?.len();
                 self.store(x[0], &padded(from, x[1], len))?;
+                none
+            }
+            // The code of another contract is a word.
+            0x3c => {
+                let len = self.memory(x[1], x[3])?.len();
+                let word = self.rng.pick(self.call.pool).bytes();
+                self.store(x[1], &padded(&word, x[2], len))?;
                 none
             }
             0x3d => size(self.returned.len()),

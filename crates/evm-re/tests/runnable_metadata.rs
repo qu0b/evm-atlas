@@ -107,6 +107,45 @@ fn metadata_that_the_code_runs_into_is_code() {
     }
 }
 
+/// If the code does not say where a jump goes, it may go into the metadata. The caller, the constructor, or
+/// a calculation can choose the first `JUMPDEST` there.
+#[test]
+fn metadata_that_a_jump_may_lead_to_is_code() {
+    let tail = solc_tail(&hidden_code());
+    let cases: [Case; 9] = [
+        ("CALLDATALOAD", |_| vec![0x5f, 0x35, 0x56]),
+        ("masked", |_| vec![0x5f, 0x35, 0x61, 0xff, 0xff, 0x16, 0x56]),
+        ("from the block before", |_| vec![0x5f, 0x35, 0x5b, 0x56]),
+        ("CALLVALUE", |_| vec![0x34, 0x56]),
+        ("SLOAD", |_| vec![0x5f, 0x54, 0x56]),
+        ("MSTORE; MLOAD", |len| {
+            vec![0x60, len + 10, 0x5f, 0x52, 0x5f, 0x51, 0x56]
+        }),
+        ("a sum", |len| vec![0x60, len + 9, 0x60, 0x01, 0x01, 0x56]),
+        ("a sum over two blocks", |len| {
+            vec![0x60, len + 9, 0x5b, 0x60, 0x01, 0x01, 0x56]
+        }),
+        ("a sum, stored with `MSTORE`", |len| {
+            vec![
+                0x60,
+                len + 9,
+                0x60,
+                0x01,
+                0x01,
+                0x5f,
+                0x52,
+                0x5f,
+                0x51,
+                0x56,
+            ]
+        }),
+    ];
+    for (what, code) in cases {
+        let len = code(0).len() as u8;
+        assert_is_code(&[code(len), tail.clone()].concat(), what);
+    }
+}
+
 /// Vyper writes the values of immutables behind the metadata, and they can be anything too.
 #[test]
 fn values_behind_vyper_metadata_that_run_are_code() {
@@ -125,13 +164,21 @@ fn values_behind_vyper_metadata_that_run_are_code() {
     assert_eq!(metadata.unwrap().compiler.as_deref(), Some("vyper"));
 }
 
-/// A digest often holds the byte of a `JUMPDEST`. That alone does not make it code.
+/// A digest often holds the byte of a `JUMPDEST`. That alone does not make it code. `PUSH0; JUMPDEST; JUMP` is
+/// a computed jump that always goes to 0, where it fails.
 #[test]
 fn metadata_that_nothing_leads_to_stays_metadata() {
     let tail = solc_tail(&hidden_code());
-    let cases: [Case; 10] = [
+    let cases: [Case; 12] = [
         ("no jump", |_| vec![0x5f, 0x5f, 0xfd]),
-        ("target from the calldata", |_| vec![0x5f, 0x35, 0x56]),
+        ("target from the block before", |_| vec![0x5f, 0x5b, 0x56]),
+        // PUSH1 back; PUSH1 f; JUMP; f: JUMPDEST; JUMP; back: JUMPDEST; STOP
+        ("return address", |_| {
+            vec![0x60, 0x07, 0x60, 0x05, 0x56, 0x5b, 0x56, 0x5b, 0x00]
+        }),
+        ("address that is dropped before a computed jump", |len| {
+            vec![0x60, len + 10, 0x5b, 0x50, 0x5f, 0x5b, 0x56]
+        }),
         ("address in code that never runs", |len| {
             vec![0x5f, 0x5f, 0xfd, 0x60, len + 10, 0x56]
         }),
@@ -139,23 +186,23 @@ fn metadata_that_nothing_leads_to_stays_metadata() {
             vec![0x00, 0x60, len + 10, 0x56]
         }),
         ("address of the metadata", |len| {
-            vec![0x60, len, 0x5f, 0x35, 0x56]
+            vec![0x60, len, 0x5f, 0x5b, 0x56]
         }),
         ("address of an operand byte", |len| {
             // The `0x01` that the code in the digest stores.
-            vec![0x60, len + 36, 0x5f, 0x35, 0x56]
+            vec![0x60, len + 36, 0x5f, 0x5b, 0x56]
         }),
         ("number in code with static jumps only", |len| {
             vec![0x60, len + 10, 0x60, 0x05, 0x56, 0x5b, 0x00]
         }),
         ("address in memory, before a computed jump", |len| {
-            vec![0x5f, 0x60, len + 10, 0x52, 0x5f, 0x35, 0x56]
+            vec![0x60, len + 10, 0x5f, 0x52, 0x5f, 0x5b, 0x56]
         }),
         ("address of data that a `CODECOPY` loads", |_| {
             // solc puts long constants behind the code. This one starts with the byte of a `JUMPDEST`
             // and is followed by the metadata, so as code it would run into it.
             vec![
-                0x60, 0x02, 0x60, 0x09, 0x5f, 0x39, 0x5f, 0x35, 0x56, 0x5b, 0x5f,
+                0x60, 0x02, 0x60, 0x09, 0x5f, 0x39, 0x5f, 0x5b, 0x56, 0x5b, 0x5f,
             ]
         }),
         ("code that never runs would run on", |_| {

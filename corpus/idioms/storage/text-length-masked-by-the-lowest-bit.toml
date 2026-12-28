@@ -1,0 +1,48 @@
+# Solar takes the length of a stored text out of its slot with a mask made from the lowest bit, not with a branch or 0x7f alone.
+id = "text-length-masked-by-the-lowest-bit"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+The slot of a `string` or `bytes` holds twice the length in its lowest byte if the text has up to 31 bytes, and twice
+the length plus one if it is longer. The lowest bit says which. solc has two ways to take the length out:
+
+    before 0.8:  div(and(w, sub(mul(0x100, iszero(and(w, 1))), 1)), 2)
+    since 0.8:   len := div(w, 2)   if iszero(and(w, 1)) { len := and(len, 0x7f) }
+
+Solar has a third one, without a branch, at every optimizer setting and fork (0.3.0 and 0.3.1):
+
+    and(shr(1, w), or(0x7f, sub(0, and(w, 1))))
+
+A long text reads its data at keccak256(slot) + i, as an array does. An analysis that does not know the third form takes
+each `string` and each `bytes` for a `uint256[]`, also as the value of a mapping or as a member of a struct.
+"""
+
+rule = """
+All of the steps have to use one word that was loaded from storage: half of it, and a mask of 0x7f and the negated lowest
+bit of the same word. That is the length of a text for any compiler, so the rule does not depend on the metadata.
+"""
+
+counterexamples = [
+  "The length of an array is the whole word. It is neither halved nor masked.",
+  "The lowest bit of another slot: `flags & 1` next to a halved number is no text.",
+  "`0x7f | (bit - 0)`, a mask of 0xff, a shift by 2, or XOR instead of OR: not the length of a text.",
+]
+
+[reproduction]
+solar = "0.3.1"
+evm = "shanghai"
+optimizer_runs = 200
+storage = { "0x0" = "string", "0x1" = "uint256[]" }
+selectors = { noteLength = "0xd2ff39d1", count = "0x06661abd" }
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract Notes {
+    string note;
+    uint256[] numbers;
+    function noteLength() external view returns (uint256) { return bytes(note).length; }
+    function count() external view returns (uint256) { return numbers.length; }
+}
+"""
+runtime = "0x346042575f3560e01c806306661abd146046578063d2ff39d1036042575f546001811660018114905f03607f17909160011c169060208210146050575f5260205ff35b5f5ffd5b6001545f5260205ff35b6022602052634e487b715f526024601cfdfea264697066735822122084dbf75d7adb99c78e8288b66765c7605efdf5f5772c2e0374914953a77e33cf65736f6c6172430003010034"

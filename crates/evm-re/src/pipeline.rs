@@ -18,9 +18,8 @@ pub struct Cx<'a> {
     /// The listing: all bytes, including data that the contract stores or that lies behind its code.
     pub insns: &'a [Instruction],
     pub cfg: &'a ControlFlowGraph,
-    /// What a call can run. Findings come from these two; `code` may still hold data behind the code,
-    /// so that a pass can read what a `CODECOPY` loads.
-    pub code: &'a [Instruction],
+    /// The blocks of `cfg` that a call can run. Findings come from these. The rest is data, which a pass may read
+    /// if the code does, but not take for code.
     pub runnable: &'a ControlFlowGraph,
     pub analysis: &'a mut ContractAnalysis,
 }

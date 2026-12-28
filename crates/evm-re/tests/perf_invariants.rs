@@ -3,7 +3,10 @@ use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::metadata::strip_metadata;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+mod timing;
+use timing::timed;
 
 const VYPER_CBOR: [u8; 11] = [
     0xA1, 0x65, b'v', b'y', b'p', b'e', b'r', 0x83, 0x00, 0x03, 0x0A,
@@ -224,9 +227,7 @@ fn dispatcher_scaling_is_linear_and_bounded() {
     let mut instruction_counts = Vec::new();
     for size in sizes {
         let raw = build_solidity_dispatcher(size, false, 0);
-        let started = Instant::now();
-        let (analysis, insns, cfg) = analyze_bytecode(&raw);
-        let elapsed = started.elapsed();
+        let ((analysis, insns, cfg), elapsed) = timed(|| analyze_bytecode(&raw));
 
         assert_eq!(analysis.dispatch.functions.len(), size);
         let recovered: BTreeSet<String> = analysis
@@ -249,7 +250,7 @@ fn dispatcher_scaling_is_linear_and_bounded() {
         assert_eq!(analysis.instruction_count, insns.len());
         assert!(analysis.instruction_count <= analysis.exec_len);
         assert!(analysis.block_count <= analysis.instruction_count);
-        // Generous wall-clock bound: catches super-linear blowups without flaking on loaded CI.
+        // Generous bound: catches super-linear blowups without flaking on loaded CI.
         assert!(
             elapsed < Duration::from_secs(2),
             "{size}-selector dispatcher took {elapsed:?}, expected well under 2s"
@@ -295,10 +296,8 @@ fn large_contract_pipeline_stays_bounded() {
         let cfg = ControlFlowGraph::build(&insns);
         assert!(cfg.blocks.len() <= insns.len());
 
-        let started = Instant::now();
-        let (analysis, analyzed_insns, analyzed_cfg) = analyze_bytecode(&raw);
-        let elapsed = started.elapsed();
-        // Generous wall-clock bound: catches catastrophic regressions without CI flakiness.
+        let ((analysis, analyzed_insns, analyzed_cfg), elapsed) = timed(|| analyze_bytecode(&raw));
+        // Generous bound: catches catastrophic regressions without CI flakiness.
         assert!(
             elapsed < Duration::from_secs(5),
             "16KB+ contract took {elapsed:?} in debug mode"

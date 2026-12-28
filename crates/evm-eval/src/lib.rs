@@ -1,8 +1,10 @@
-//! Offline golden-corpus ABI scoring and regression gate for `evm-atlas`.
+//! Offline golden-corpus ABI scoring and regression gates for `evm-atlas`.
 
 pub mod abi;
 pub mod corpus;
+pub mod flow;
 pub mod gate;
+pub mod known_errors;
 pub mod score;
 
 pub use abi::{
@@ -12,6 +14,7 @@ pub use abi::{
 pub use corpus::{
     ContractFile, GoldenContract, GoldenCorpus, Manifest, ManifestEntry, load_corpus,
 };
+pub use flow::{FlowCounts, FlowReport, Miss, MissKind, TracedCall, TracedContract, score_flow};
 pub use gate::{
     Baseline, BaselineMetrics, GateOutcome, Regression, check_regressions, render_markdown_summary,
     run_gate,
