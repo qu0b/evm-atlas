@@ -271,6 +271,15 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     traced, and the value on one side is written into the argument or slot where the other side came from, also
     one more and one less. Comparisons that nothing reached before are steered in turn. This does not depend on
     the body: one that lost its condition looks as if there was nothing to steer.
+  - Where the number came from is known if calldata, storage, or the answer of another contract has a part in it: the
+    tracer follows each word on the stack, and in memory, back to where it was read, and writes down how the code
+    computes it. In `SUB(S(),ADD(24,C(4)))`, `S` is the size of the calldata and `C` the word at a place in it, and
+    `ADD(L(7),15180)` is slot 7 plus one day. What a stand-in answers is written there before the call like a slot, so
+    its words are slots with numbers above 2**256. This formula is then solved for the word, length, place, or size that
+    the caller chooses, or for the slot or answer, and only calldata that every decoder can read is sent. A formula counts
+    only if it gives the number that the code compared. Numbers that no formula describes are found by their value. A
+    slot or answer is only solved for if no argument turns the condition, and no value that is tried anyway. These states
+    come last, in up to 4 more rounds, so that they take none from the others.
   - The same is done for sizes, where a body is easily right for the few that somebody tried: the lengths of texts
     and lists in the arguments, also if the code compares a multiple or a sum of them, the size of all calldata, the
     length of a text in storage (as solc stores it), and how much a call returned. The first call gives each text and
@@ -289,10 +298,10 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     others, where the first one is, and in the head, where other arguments are its length and data. Only data that
     every decoder can read is sent. `moved` counts these functions, and `wrong` ones are also in the total.
     The body has to do the same there: it is compiled with a decoder that takes such calls, too.
-    - Not noticed: a condition on the sum of two places, or on bytes between the values, which always hold
-      the same here. Traced calls stay as they were made.
-    - Code that computes with a place or a size before it compares it, as in `offset * 255 == x`, is mostly missed: of 90
-      random conditions on the encoding from another generator, about half are noticed.
+    - Traced calls stay as they were made.
+    - Not noticed: conditions on what an operation without a known way back makes of the calldata, of storage, or of an
+      answer, such as a hash or a signed division, those on what a library returns, and those that need two numbers to
+      change at once, which is only tried with empty texts and lists.
   - The same is done for the bits of a word that its type does not have, such as the upper 96 of an `address`. Decoders of
     solc before 0.8 ignore them, so code that reads the word can do something else at one value of them. Functions that
     are the `same` get calls with random bits there, in all words and in one at a time, also in lists. Then these
@@ -322,6 +331,12 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     slots change one at a time.
   - `called_back` counts these functions. `wrong` ones are also in the total. They are `unseen` if the call never
     went on after such a change, for example because `transfer` leaves no gas for it.
+  - A stand-in gives the same answer to the same question, so a body that asks once and uses the answer twice looks
+    right. Nobody promises that, not even for a `STATICCALL`: reading a slot costs less gas the second time in a
+    transaction, so whoever is asked can tell. Functions that are the `same` and call others run again in up to 4
+    states, and now everybody says something else when asked the same again: zero, or one in place of a zero.
+    `asked_again` counts these functions, `wrong` ones are also in the total, and `waver` in `failures` marks such a
+    call. Not noticed: a repeated question whose answer is a text, which stays the same.
   - `calling` counts the functions that are `same` or `wrong` and were seen calling others in a way that could
     change something.
   - `writing` counts functions whose body can emit an event or change a state. They are steered as well, and

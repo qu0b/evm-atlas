@@ -75,6 +75,9 @@ const MAX_WAYS_INSTRUCTIONS: usize = 100_000;
 /// so large functions cannot use up what the others need. Of 42,000 functions of verified contracts,
 /// 1.4% need more than the first limit, and seven more than the last.
 pub(super) const BODY_WORK_LIMITS: [usize; 3] = [20_000, 100_000, 400_000];
+/// Callers of the same code that pass different constants are told apart, up to so many. All others share one frame.
+/// Without a limit, a function that calls itself with one less each time would be followed for each number.
+const MAX_VARIANTS: usize = 8;
 /// Limits on the same two walks for all functions of a contract together. Entering a block costs extra
 /// for its state. Of 5,441 deployed contracts, none needs more than 29,000 for value checks.
 const MAX_CONTRACT_VALUE_CHECK_WORK: usize = 200_000;
@@ -1464,32 +1467,84 @@ pub(super) struct Body {
     pub builtin_calls: BTreeSet<usize>,
 }
 
-/// A block, and the return addresses on the stack when it is entered: `(depth, address)`.
-type CallSite = (usize, Vec<(usize, usize)>);
+/// A block, how much of the stack belongs to the [`Frame`] in which it is entered, and the return addresses in that
+/// part: `(depth, address)`.
+type CallSite = (usize, usize, Vec<(usize, usize)>);
+
+/// Code that works on the top of the stack, such as an internal function, until it goes on with what lies below.
+///
+/// What lies below makes no difference to it, so it is followed once for all its callers. That is what ends a
+/// recursion: a function that calls itself is a caller of the same frame.
+#[derive(Default)]
+struct Frame {
+    /// Frames that go on after this one, each with the part of its stack that waits below.
+    callers: Vec<(usize, Vec<Value>)>,
+    /// How they go on: a block, and what this frame leaves on the stack.
+    exits: Vec<(usize, Vec<Value>)>,
+}
+
+/// Frames that start with the same return addresses, by the constants between them.
+type Variants = Vec<(Vec<Option<Word>>, usize)>;
 
 /// Why some paths of a function were not followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Unfollowed {
     /// The first jump with an unknown target is in the block at this address.
     UnknownJump(usize),
+    /// More of the stack is in use than is kept.
+    DeepStack,
     OutOfWork,
 }
 
-/// Whether each address of the code is a `JUMPDEST`. Every constant on the stack is looked up at every
-/// block, and collecting them takes longer than following a small function.
-pub(super) struct Jumpdests(Vec<bool>);
+/// What following a function asks about the code at every block. Finding it out again each time would take longer
+/// than following a small function.
+pub(super) struct Blocks {
+    /// Whether each address is a `JUMPDEST`. Every constant on the stack is looked up.
+    is_jumpdest: Vec<bool>,
+    stack_use: HashMap<usize, StackUse>,
+}
 
-impl Jumpdests {
+/// How many entries of the stack a block reads or removes, and by how many the stack grows at most.
+#[derive(Debug, Clone, Copy, Default)]
+struct StackUse {
+    needed: usize,
+    growth: usize,
+}
+
+impl Blocks {
     pub(super) fn new(insns: &[Instruction], cfg: &ControlFlowGraph) -> Self {
-        let mut found = vec![false; insns.last().map_or(0, |insn| insn.pc + 1)];
+        let mut is_jumpdest = vec![false; insns.last().map_or(0, |insn| insn.pc + 1)];
         for pc in &cfg.valid_jumpdests {
-            found[*pc] = true;
+            is_jumpdest[*pc] = true;
         }
-        Self(found)
+        let stack_use = (cfg.blocks.values())
+            .map(|block| {
+                let insns = &insns[block.insn_start..block.insn_end];
+                (block.start_pc, StackUse::of(insns))
+            })
+            .collect();
+        Self {
+            is_jumpdest,
+            stack_use,
+        }
     }
 
-    fn contains(&self, pc: usize) -> bool {
-        self.0.get(pc) == Some(&true)
+    fn is_jumpdest(&self, pc: usize) -> bool {
+        self.is_jumpdest.get(pc) == Some(&true)
+    }
+}
+
+impl StackUse {
+    fn of(block: &[Instruction]) -> Self {
+        let (mut height, mut found) = (0, Self::default());
+        for insn in block {
+            // `height` counts from `needed` below the start, so it never is negative.
+            let inputs = usize::from(insn.opcode.inputs);
+            found.needed += inputs.saturating_sub(height);
+            height = height.max(inputs) - inputs + usize::from(insn.opcode.outputs);
+            found.growth = found.growth.max(height.saturating_sub(found.needed));
+        }
+        found
     }
 }
 
@@ -1497,46 +1552,106 @@ impl Jumpdests {
 /// nothing out.
 ///
 /// Immutables count as unknown, so that branches which this deployment never takes are included.
-/// States that will return to the same places are merged, and an entry on which they differ becomes
-/// unknown, so a loop ends after a few rounds.
+///
+/// A block that needs nothing below the topmost return address on the stack starts a [`Frame`], and the rest of the
+/// stack waits in the one that it came from. A block that needs more than its frame has goes on in all callers. So
+/// nothing gets lost wherever the stack is cut. Where that is only decides what callers share.
+///
+/// States of one frame that will return to the same places are merged, and an entry on which they differ becomes
+/// unknown, so a loop ends after a few rounds. The same goes for what the callers of one frame pass to it.
 pub(super) fn follow_all_paths(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
-    jumpdests: &Jumpdests,
+    blocks: &Blocks,
     (selector, entry_pc): ([u8; 4], usize),
     max_work: usize,
     limits: &mut Limits,
 ) -> Result<Body, Unfollowed> {
     let mut body = Body::default();
     let mut other_calls = BTreeSet::new();
-    let mut states: HashMap<CallSite, Vec<Value>> = HashMap::new();
-    let mut work = vec![(entry_pc, Machine::anywhere())];
+    let mut states: HashMap<(usize, CallSite), Vec<Value>> = HashMap::new();
+    // The first frame is the function itself. Nothing is known about the stack below it.
+    let mut frames = vec![Frame::default()];
+    let mut entered: HashMap<CallSite, Variants> = HashMap::new();
+    let mut known_callers = HashSet::new();
+    let mut work: Vec<(usize, usize, Vec<Value>)> = vec![(0, entry_pc, Vec::new())];
     let mut budget = max_work;
-    while let Some((pc, mut machine)) = work.pop() {
+    let mut pay = |cost| {
+        spend(&mut budget, cost).ok_or(Unfollowed::OutOfWork)?;
+        spend(&mut limits.bodies, cost).ok_or(Unfollowed::OutOfWork)
+    };
+    while let Some((frame, pc, mut stack)) = work.pop() {
         let Some(block) = cfg.blocks.get(&pc) else {
             continue; // Running off the end of the code is an implicit `STOP`.
         };
-        let addresses = (machine.stack.iter().rev().enumerate())
+        let insns = &insns[block.insn_start..block.insn_end];
+        let mut addresses: Vec<(usize, usize)> = (stack.iter().rev().enumerate())
             .filter_map(|(depth, value)| Some((depth, value.as_usize()?)))
-            .filter(|(_, address)| jumpdests.contains(*address))
+            .filter(|(_, address)| blocks.is_jumpdest(*address))
             .collect();
-        match states.entry((pc, addresses)) {
+        let StackUse { needed, growth } = blocks.stack_use.get(&pc).copied().unwrap_or_default();
+        let own = (addresses.iter().map(|(depth, _)| depth + 1)).find(|size| *size >= needed);
+        if let Some(size) = own.filter(|size| *size < stack.len()) {
+            let top = stack.split_off(stack.len() - size);
+            // The same call may run again before this part of the stack is read.
+            for value in &mut stack {
+                if matches!(value, Value::Returned { .. }) {
+                    *value = Value::Unknown;
+                }
+            }
+            addresses.retain(|(depth, _)| *depth < size);
+            let variants = entered.entry((pc, size, addresses)).or_default();
+            pay(stack.len() + size * (1 + variants.len()))?;
+            let passed: Vec<Option<Word>> = top.iter().map(Value::as_word).collect();
+            let variant = variants.iter().position(|(known, _)| *known == passed);
+            let variant = variant.unwrap_or(variants.len()).min(MAX_VARIANTS);
+            if variant == variants.len() {
+                variants.push((passed, frames.len()));
+                frames.push(Frame::default());
+            }
+            let next = variants[variant].1;
+            if known_callers.insert((next, frame, stack.clone())) {
+                for (pc, left) in &frames[next].exits {
+                    pay(stack.len() + left.len())?;
+                    work.push((frame, *pc, [&stack[..], left].concat()));
+                }
+                frames[next].callers.push((frame, stack));
+            }
+            work.push((next, pc, top));
+            continue;
+        }
+        let is_function = frame == 0;
+        let len = if is_function { 0 } else { stack.len() };
+        match states.entry((frame, (pc, len, addresses))) {
             hash_map::Entry::Vacant(entry) => {
-                entry.insert(machine.stack.clone());
-                body.blocks.insert(pc);
+                entry.insert(stack.clone());
             }
             hash_map::Entry::Occupied(mut entry) => {
-                merge_stacks(&mut machine.stack, entry.get());
-                if *entry.get() == machine.stack {
+                merge_stacks(&mut stack, entry.get());
+                if *entry.get() == stack {
                     continue;
                 }
-                entry.insert(machine.stack.clone());
+                entry.insert(stack.clone());
             }
         }
-        let insns = &insns[block.insn_start..block.insn_end];
-        let cost = insns.len() + machine.stack.len();
-        spend(&mut budget, cost).ok_or(Unfollowed::OutOfWork)?;
-        spend(&mut limits.bodies, cost).ok_or(Unfollowed::OutOfWork)?;
+        if own.is_none() && !is_function {
+            for (caller, below) in &frames[frame].callers {
+                pay(below.len() + stack.len())?;
+                work.push((*caller, pc, [below, &stack[..]].concat()));
+            }
+            frames[frame].exits.push((pc, stack));
+            continue;
+        }
+        pay(insns.len() + stack.len())?;
+        if !is_function && stack.len() + growth > MAX_STACK {
+            // The entries at the bottom would get lost, and those of a caller would take their place.
+            return Err(Unfollowed::DeepStack);
+        }
+        body.blocks.insert(pc);
+        let mut machine = Machine {
+            stack,
+            ..Machine::anywhere()
+        };
         let (mut goes_on, mut jumps_to, mut tested) = (true, None, Value::Unknown);
         for insn in insns {
             if matches!(insn.opcode.byte, 0xf1 | 0xfa) {
@@ -1567,7 +1682,7 @@ pub(super) fn follow_all_paths(
                 match target {
                     // A known target that is no `JUMPDEST` halts.
                     Value::Const { .. } => {
-                        jumps_to = target.as_usize().filter(|pc| jumpdests.contains(*pc));
+                        jumps_to = target.as_usize().filter(|pc| blocks.is_jumpdest(*pc));
                     }
                     // The calldata begins with the selector. If that is not zero, no address is as large.
                     Value::CalldataHead if selector != [0; 4] => {}
@@ -1580,11 +1695,11 @@ pub(super) fn follow_all_paths(
         if let Some((next, _)) = next.zip(jumps_to) {
             let mut machine = machine.clone();
             machine.learn(&tested, false);
-            work.push((next, machine));
+            work.push((frame, next, machine.stack));
         }
         if let Some(pc) = jumps_to.or(next) {
             machine.learn(&tested, jumps_to.is_some());
-            work.push((pc, machine));
+            work.push((frame, pc, machine.stack));
         }
     }
     body.builtin_calls.retain(|pc| !other_calls.contains(pc));

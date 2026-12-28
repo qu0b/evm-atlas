@@ -305,13 +305,13 @@ fn heap_start(insns: &[Instruction]) -> Option<u16> {
         let op = insn.opcode.byte;
         match op {
             0x5f..=0x7f => stack.push(Item::Literal(insn.imm_as_u64())),
-            0x80..=0x8f => {
-                let copied = stack.len().checked_sub(usize::from(op - 0x7f))?;
+            _ if let Some(depth) = insn.opcode.dup_depth() => {
+                let copied = stack.len().checked_sub(depth.into())?;
                 stack.push(stack[copied]);
             }
-            0x90..=0x9f => {
+            _ if let Some((upper, lower)) = insn.swapped_depths() => {
                 let top = stack.len().checked_sub(1)?;
-                stack.swap(top, top.checked_sub(usize::from(op - 0x8f))?);
+                stack.swap(top.checked_sub(upper)?, top.checked_sub(lower)?);
             }
             0x36 => stack.push(Item::CallDataSize),
             0x10 | 0x11 => {
@@ -391,21 +391,19 @@ pub(super) fn step_insn(
             });
             state.stack.push(pushed);
         }
-        0x80..=0x8f => {
-            let depth = usize::from(b - 0x7f);
-            let copied = state.stack.len().checked_sub(depth);
+        _ if let Some(depth) = insn.opcode.dup_depth() => {
+            let copied = state.stack.len().checked_sub(depth.into());
             let copied = copied.map_or(ValueId::TOP, |at| state.stack[at]);
             state.stack.push(copied);
         }
-        0x90..=0x9f => {
-            let depth = (b - 0x90 + 1) as usize;
-            // Items below the known stack are unknown, and one of them moves to the top.
-            let missing = (depth + 1).saturating_sub(state.stack.len());
+        _ if let Some((upper, lower)) = insn.swapped_depths() => {
+            // Items below the known stack are unknown, and one of them moves up.
+            let missing = (lower + 1).saturating_sub(state.stack.len());
             state
                 .stack
                 .splice(..0, std::iter::repeat_n(ValueId::TOP, missing));
             let top = state.stack.len() - 1;
-            state.stack.swap(top, top - depth);
+            state.stack.swap(top - upper, top - lower);
         }
         0x50 => {
             state.pop();
