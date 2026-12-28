@@ -963,7 +963,14 @@ impl LowBits {
             _ if a.bits == 256 && b.bits == 256 => 256,
             _ => 0,
         };
-        let word = fold_binary(op, &a.word, &b.word);
+        let word = match op {
+            // `fold_binary` has no `BYTE`. Behind the 32 bytes of a word, it gives 0.
+            0x1a => {
+                let byte = a.known().and_then(|at| b.word.get(at));
+                Some(Self::exact(byte.map_or(0, |&byte| byte.into())).word)
+            }
+            _ => fold_binary(op, &a.word, &b.word),
+        };
         word.map_or(Self::UNKNOWN, |word| Self::new(word, bits))
     }
 

@@ -537,9 +537,8 @@ fn all_values_of_a_computed_target_are_looked_at() {
             "610309901a600202600101".to_string(),
             vec![1, 7, 19],
         ),
-        // As many as are looked at, and one more, so that nothing is known.
         ("x & 255", "60ff16".to_string(), up_to(255)),
-        ("x & 256", "61010016".to_string(), up_to(300)),
+        ("x & 256", "61010016".to_string(), vec![0, 256]),
         // The caller chooses these.
         ("x * 5", "600502".to_string(), up_to(300)),
         ("4 % x", "600406".to_string(), up_to(300)),
@@ -547,19 +546,24 @@ fn all_values_of_a_computed_target_are_looked_at() {
         ("1 << x", "6001901b".to_string(), up_to(300)),
         ("(x & 3) + x", "6003165f3501".to_string(), up_to(300)),
     ];
-    let to = 402u16;
+    let lands = |code: &str, value: u16| {
+        // CODECOPY(0, 400, 5); PUSH0; CALLDATALOAD; `code`; PUSH2 (402 - value); ADD; JUMP
+        let [a, b] = (402 - value).to_be_bytes();
+        let code = hex::decode(code).unwrap();
+        let mut head = [&[0x60, 5, 0x61, 1, 144, 0x5f, 0x39, 0x5f, 0x35], &code[..]].concat();
+        head.extend([0x61, a, b, 0x01, 0x56]);
+        head.resize(400, 0x00);
+        tail_is_reported(&head, &[])
+    };
     for (name, code, values) in expressions {
         for value in 0..=300u16 {
-            // CODECOPY(0, 400, 5); PUSH0; CALLDATALOAD; `code`; PUSH2 (to - value); ADD; JUMP
-            let [a, b] = (to - value).to_be_bytes();
-            let code = hex::decode(&code).unwrap();
-            let mut head = [&[0x60, 5, 0x61, 1, 144, 0x5f, 0x39, 0x5f, 0x35], &code[..]].concat();
-            head.extend([0x61, a, b, 0x01, 0x56]);
-            head.resize(400, 0x00);
             let can_be = values.contains(&usize::from(value));
-            assert_eq!(tail_is_reported(&head, &[]), can_be, "{name}: {value}");
+            assert_eq!(lands(&code, value), can_be, "{name}: {value}");
         }
     }
+    // (x & 0x3fff) * 2: as many values as are looked at. With 0x4000 there is one more, and nothing is known.
+    assert!(lands("613fff16600202", 300) && !lands("613fff16600202", 299));
+    assert!(lands("61400016600202", 300) && lands("61400016600202", 299));
 }
 
 /// For few functions, Solar puts the table into a word: `JUMP(BYTE(selector % 3, word))`. The entries can also be
