@@ -7,14 +7,14 @@
 
 mod bounds;
 mod domain;
-mod hash;
+pub(crate) mod hash;
 mod hash_end;
 #[cfg(test)]
 mod lockstep;
 mod reachability;
 mod step;
 mod values;
-mod word;
+pub(crate) mod word;
 
 pub use domain::{CfaResult, ResolvedLogTopic};
 pub(crate) use domain::{EntryState, StorageAccess};
