@@ -8,10 +8,12 @@
 //! The last copy with an unknown length or unknown bytes is kept as a whole, until something may write to it.
 
 use super::{Copied, Data, Lifter, Piece, Rest, State, Value, ValueId, Values, number, word};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Pieces that are tracked.
 const MAX_PIECES: usize = 256;
+/// Places behind arguments that are kept apart.
+const MAX_BEHIND: usize = 64;
 /// Bytes that are listed for one instruction.
 const MAX_READ: usize = 8_192;
 /// Finding or storing a piece takes as long as eight other steps. An instruction of a few bytes can list hundreds of
@@ -23,22 +25,68 @@ const MAX_TERMS: usize = 32;
 const MAX_ADDRESS: i64 = 1 << 40;
 
 /// A value plus a constant, or only a constant.
-type Address = (Option<ValueId>, i64);
+pub(super) type Address = (Option<ValueId>, i64);
+
+/// A write behind this argument of the function: how far behind it, and how many bytes if that is known.
+pub(super) type Behind = (usize, i64, Option<usize>);
 
 /// Everything that was written is at the first address or behind it, and before the second one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Written(usize, usize);
+struct Written(usize, usize);
 
 impl Written {
     const NOTHING: Self = Self(usize::MAX, 0);
+    const ANYWHERE: Self = Self(0, usize::MAX);
 
-    pub(super) fn join(self, other: Self) -> Self {
+    fn join(self, other: Self) -> Self {
         Self(self.0.min(other.0), self.1.max(other.1))
     }
 
     /// Whether nothing was written in this range.
     fn spares(self, first: usize, end: usize) -> bool {
         end <= self.0 || first >= self.1
+    }
+}
+
+/// All that a function may have written, with the functions that it called.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Writes {
+    /// Everything that is not in `behind`.
+    range: Written,
+    /// What only a caller can tell more about. Nothing is listed here if the range is all of memory, so that joining
+    /// more and more of them comes to an end.
+    behind: BTreeSet<Behind>,
+}
+
+impl Writes {
+    fn new() -> Self {
+        Self {
+            range: Written::NOTHING,
+            behind: BTreeSet::new(),
+        }
+    }
+
+    fn is_nothing(&self) -> bool {
+        self.range == Written::NOTHING && self.behind.is_empty()
+    }
+
+    fn add(&mut self, range: Written, behind: impl IntoIterator<Item = Behind>) {
+        self.range = self.range.join(range);
+        self.behind.extend(behind);
+        if self.behind.len() > MAX_BEHIND {
+            self.range = Written::ANYWHERE;
+        }
+        if self.range == Written::ANYWHERE {
+            self.behind.clear();
+        }
+    }
+
+    pub(super) fn join(&mut self, other: &Self) {
+        self.add(other.range, other.behind.iter().copied());
+    }
+
+    pub(super) fn behind(&self) -> impl Iterator<Item = &Behind> {
+        self.behind.iter()
     }
 }
 
@@ -89,7 +137,7 @@ pub(super) struct Memory {
     /// The last one of these.
     region: Option<Region>,
     /// By this function and those that it called.
-    written: Written,
+    written: Writes,
 }
 
 /// A range that is written.
@@ -101,6 +149,8 @@ struct Target {
     range: (usize, usize),
     /// It does not start in front of this address.
     behind: Option<Address>,
+    /// The same for a caller, if `at` or `behind` is an argument and a constant.
+    argument: Option<Behind>,
 }
 
 impl Memory {
@@ -108,16 +158,25 @@ impl Memory {
         Self {
             entries: BTreeMap::new(),
             region: None,
-            written: Written::NOTHING,
+            written: Writes::new(),
         }
     }
 
-    pub(super) fn written(&self) -> Written {
-        self.written
+    pub(super) fn written(&self) -> &Writes {
+        &self.written
     }
 
     pub(super) fn size(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.written.behind.len()
+    }
+
+    /// Whether everything is still as it was when this function was called.
+    pub(super) fn is_untouched(&self) -> bool {
+        self.written.is_nothing()
+    }
+
+    pub(super) fn pieces(&self) -> impl Iterator<Item = (Address, Piece)> {
+        self.entries.iter().map(|(&at, entry)| (at, entry.piece))
     }
 
     /// Whole words at constant addresses.
@@ -153,12 +212,13 @@ impl Memory {
                 };
             is_same.then_some(own)
         });
-        self.written = self.written.join(other.written);
+        self.written.join(&other.written);
     }
 
-    /// Forget what another function may have written over.
-    pub(super) fn overwrite(&mut self, by: Written) {
-        self.written = self.written.join(by);
+    /// Forget what another function may have written over, except behind its arguments.
+    pub(super) fn overwrite(&mut self, by: &Writes) {
+        let by = by.range;
+        self.written.add(by, []);
         self.entries.retain(|&(base, _), entry| {
             by.1 <= entry.lowest || (base.is_none() && entry.lowest_end() <= by.0)
         });
@@ -169,7 +229,10 @@ impl Memory {
     fn erase(&mut self, target: &Target) -> usize {
         let (first, last) = target.range;
         let last_end = last.saturating_add(target.len.unwrap_or(usize::MAX));
-        self.written = self.written.join(Written(first, last_end));
+        match target.argument {
+            Some(behind) => self.written.add(Written::NOTHING, [behind]),
+            None => self.written.add(Written(first, last_end), []),
+        }
         // Where it starts and ends, seen from the value that an address is given by, if that is known.
         let seen_from = |base: Option<ValueId>| {
             if base == target.at.0 {
@@ -225,6 +288,13 @@ impl Memory {
         }
     }
 
+    /// Whether something is known about one of these bytes.
+    fn is_known(&self, at: Address, len: u8) -> bool {
+        let end = at.1 + i64::from(len);
+        let mut around = self.entries.range((at.0, at.1 - 31)..(at.0, end));
+        around.any(|(&from, entry)| entry.end(from) > at.1)
+    }
+
     /// Insert pieces that follow each other. All of them were written, so no address is too large for 256 bits.
     fn insert_all(&mut self, (base, start): Address, lowest: usize, pieces: &[Piece]) {
         let mut done = 0;
@@ -238,7 +308,7 @@ impl Memory {
     /// How many of the bytes between constant addresses were never written, from the first one on.
     fn untouched(&self, at: i64, stop: i64) -> i64 {
         let limit = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
-        let Written(first, end) = self.written;
+        let Written(first, end) = self.written.range;
         let end = if at >= limit(end) {
             stop
         } else {
@@ -307,6 +377,10 @@ impl Values {
                 }
                 Value::Op { op: 0x03, args } => match self.offset(args[1]) {
                     Some(by) => (args[0], -by),
+                    None => break,
+                },
+                Value::Returned { .. } => match self.same.get(&rest) {
+                    Some(&same) => (same, 0),
                     None => break,
                 },
                 _ => break,
@@ -475,23 +549,92 @@ impl Lifter<'_> {
         is_zero: &BTreeMap<ValueId, bool>,
         memory: &mut Memory,
     ) -> Option<ValueId> {
+        let known = self.word_at(at, memory);
         let (lowest, _) = self.range(at, is_zero);
         let at = self.values.address(at);
-        let zero = self.zero();
-        let (pieces, is_all) = memory.read(at, 32, zero, &mut self.work);
-        let known = match pieces[..] {
-            _ if !is_all => None,
-            [Piece { value, len: 32, .. }] => Some(value),
-            _ => self.values.join_constants(&pieces),
-        };
         // What is known about a part of it says more than `result`.
-        let around = (at.0, at.1 - 31)..(at.0, at.1 + 32);
-        let mut around = memory.entries.range(around);
-        if known.is_none() && !around.any(|(&from, entry)| entry.end(from) > at.1) {
+        if known.is_none() && !memory.is_known(at, 32) {
             let (value, skip, len) = (result, 0, 32);
             memory.insert(at, lowest, Piece { value, skip, len });
         }
         known
+    }
+
+    /// The word in memory at `at`, if it is one value.
+    pub(super) fn word_at(&mut self, at: ValueId, memory: &Memory) -> Option<ValueId> {
+        let zero = self.zero();
+        let at = self.values.address(at);
+        let (pieces, is_all) = memory.read(at, 32, zero, &mut self.work);
+        match pieces[..] {
+            _ if !is_all => None,
+            [Piece { value, len: 32, .. }] => Some(value),
+            _ => self.values.join_constants(&pieces),
+        }
+    }
+
+    /// Take into account what a function has written behind an argument, where that is `at` here.
+    pub(super) fn write_behind(
+        &mut self,
+        at: ValueId,
+        len: Option<usize>,
+        is_zero: &BTreeMap<ValueId, bool>,
+        memory: &mut Memory,
+    ) {
+        let target = self.target(at, len, is_zero, memory);
+        self.erase(&target, memory);
+    }
+
+    /// `piece` is at `at`, which nobody has to have written now. What is known already says as much.
+    pub(super) fn learn_piece(
+        &mut self,
+        at: ValueId,
+        piece: Piece,
+        is_zero: &BTreeMap<ValueId, bool>,
+        memory: &mut Memory,
+    ) {
+        let (lowest, _) = self.range(at, is_zero);
+        let at = self.values.address(at);
+        if !memory.is_known(at, piece.len) {
+            memory.insert(at, lowest, piece);
+        }
+    }
+
+    /// What a write of `len` bytes at `start` can hit. Code clears the word behind a string that it copied, and what comes
+    /// before that is not affected.
+    fn target(
+        &mut self,
+        start: ValueId,
+        len: Option<usize>,
+        is_zero: &BTreeMap<ValueId, bool>,
+        memory: &Memory,
+    ) -> Target {
+        let before = memory.region.as_ref();
+        let before = before.filter(|region| self.values.is_behind(start, region));
+        let (lowest, behind) = before.map_or((0, None), |region| (region.lowest, Some(region.at)));
+        let (first, last) = self.range(start, is_zero);
+        let at = self.values.address(start);
+        let ((base, offset), all) = behind.map_or((at, len), |behind| (behind, None));
+        let argument = base.and_then(|base| match self.values.get(base) {
+            Value::Argument(n) => Some((*n, offset, all)),
+            _ => None,
+        });
+        Target {
+            at,
+            len,
+            range: (first.max(lowest), last),
+            behind,
+            argument,
+        }
+    }
+
+    /// Forget what is written over. The last copy stays if it is in front of that.
+    fn erase(&mut self, target: &Target, memory: &mut Memory) {
+        let before = memory.region.clone().filter(|_| target.behind.is_some());
+        let looked_at = memory.erase(target);
+        self.work += 1 + looked_at / 4;
+        if before.is_some() {
+            memory.region = before;
+        }
     }
 
     /// Keep track of what the instruction writes. `read` is what it reads, and `by` where it is.
@@ -519,23 +662,10 @@ impl Lifter<'_> {
         if len == Some(0) {
             return;
         }
-        let written = memory.written;
-        // Code clears the word behind a string that it copied. What comes before is not affected.
-        let before = memory.region.clone();
-        let before = before.filter(|region| self.values.is_behind(start, region));
-        let (first, last) = self.range(start, is_zero);
-        let lowest = first.max(before.as_ref().map_or(0, |region| region.lowest));
-        let at = self.values.address(start);
-        let looked_at = memory.erase(&Target {
-            at,
-            len,
-            range: (lowest, last),
-            behind: before.as_ref().map(|region| region.at),
-        });
-        self.work += 1 + looked_at / 4;
-        if before.is_some() {
-            memory.region = before;
-        }
+        let written = memory.written.range;
+        let target = self.target(start, len, is_zero, memory);
+        self.erase(&target, memory);
+        let (at, lowest) = (target.at, target.range.0);
         let pieces = match op {
             0x52 => vec![Piece {
                 value: args[1],
@@ -587,6 +717,7 @@ impl Lifter<'_> {
                 len: Some(32),
                 range: (first, first),
                 behind: None,
+                argument: None,
             });
             let value = self.values.constant(selector);
             let (skip, len) = (0, 32);

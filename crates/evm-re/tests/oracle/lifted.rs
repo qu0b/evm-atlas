@@ -853,6 +853,214 @@ fn copies_are_only_known_while_nothing_changes_them() {
     );
 }
 
+/// Code with labels, each of which is one of the functions or a place to return to.
+#[derive(Default)]
+struct Assembler {
+    code: Vec<u8>,
+    labels: Vec<usize>,
+    uses: Vec<(usize, usize)>,
+}
+
+impl Assembler {
+    fn label(&mut self) -> usize {
+        self.labels.push(0);
+        self.labels.len() - 1
+    }
+
+    fn push(&mut self, label: usize) {
+        self.uses.push((self.code.len() + 1, label));
+        self.code.extend([0x61, 0, 0]);
+    }
+
+    fn place(&mut self, label: usize) {
+        self.labels[label] = self.code.len();
+        self.code.push(0x5b);
+    }
+
+    /// Calls `function` with what `args` pushes, and leaves its result.
+    fn call(&mut self, function: usize, args: &[&[u8]]) {
+        let back = self.label();
+        self.push(back);
+        self.code.extend(args.concat());
+        self.push(function);
+        self.code.push(0x56);
+        self.place(back);
+    }
+
+    /// Runs what `part` adds only if the item that `condition` pushes is not zero.
+    fn only_if(&mut self, condition: &[u8], part: impl FnOnce(&mut Self)) {
+        let end = self.label();
+        self.code.extend([condition, &[0x15]].concat());
+        self.push(end);
+        self.code.push(0x57);
+        part(self);
+        self.place(end);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for (at, label) in self.uses {
+            let target = self.labels[label] as u16;
+            self.code[at..at + 2].copy_from_slice(&target.to_be_bytes());
+        }
+        self.code
+    }
+}
+
+/// Functions that take an address and a value, load words, write behind the address or in front of it, to the value, or
+/// somewhere else, call each other, do some of that in a loop, and return where they stopped. The caller reads what lies
+/// between.
+fn encoder_program(rng: &mut Rng) -> Vec<u8> {
+    // [return address, address, value, result]: drop the two in the middle, and go back.
+    const LEAVE: [u8; 5] = [0x92, 0x91, 0x50, 0x50, 0x56];
+    let mut asm = Assembler::default();
+    let functions: Vec<usize> = (0..3).map(|_| asm.label()).collect();
+    let (scratch, words) = ([0, 0x20, 0x40, 0x60], [0, 0, 0x20, 0x40, 1]);
+    asm.code.extend([0x60, 0x80, 0x60, 0x40, 0x52]);
+    // How often this runs.
+    asm.code.extend([0x60, 1 + rng.below(2) as u8]);
+    let start = asm.label();
+    asm.place(start);
+    for _ in 0..2 + rng.below(4) {
+        let argument = [0x60, 4 + 32 * rng.below(3) as u8, 0x35];
+        let address = match rng.below(6) {
+            0 => vec![0x60, 0xa0],
+            1 => [&argument[..], &[0x60, 0xe0, 0x16]].concat(),
+            _ => vec![0x60, 0x40, 0x51],
+        };
+        // Something that the function may write over.
+        asm.code.extend([&argument[..], &address, &[0x52]].concat());
+        let value = match rng.below(3) {
+            0 => vec![0x60, rng.pick(&[0x80, 0xa0, 7])],
+            _ => vec![0x60, 4 + 32 * rng.below(3) as u8, 0x35],
+        };
+        // The address stays below the result: `end - address` bytes from `address` on.
+        let below = asm.label();
+        asm.code.extend(&address);
+        asm.push(below);
+        asm.code.extend([0x81, 0x60, rng.pick(&words), 0x01]);
+        asm.code.extend(value);
+        asm.push(rng.pick(&functions));
+        asm.code.push(0x56);
+        asm.place(below);
+        if rng.below(3) == 0 {
+            asm.code.extend([&argument[..], &[0x5f, 0x52]].concat());
+        }
+        match rng.below(4) {
+            // The next object starts behind this one.
+            0 => asm.code.extend([0x80, 0x60, 0x40, 0x52]),
+            1 => asm.code.extend([0x60, 0x20, 0x01]),
+            _ => {}
+        }
+        // [address, end]: log0(address, end - address)
+        asm.code.extend([0x81, 0x90, 0x03, 0x90, 0xa0]);
+    }
+    // while (--count)
+    asm.code.extend([0x60, 0x01, 0x90, 0x03, 0x80]);
+    asm.push(start);
+    asm.code.extend([0x57, 0x60, 0x40, 0x5f, 0xfd]);
+    for (n, &function) in functions.iter().enumerate() {
+        // [return address, address, value]
+        asm.place(function);
+        let again = asm.label();
+        asm.place(again);
+        for _ in 0..1 + rng.below(4) {
+            let offset = rng.pick(&words);
+            let kind = rng.below(13);
+            let to = rng.pick(&scratch);
+            let part = |asm: &mut Assembler| match kind {
+                0..=2 => asm.code.extend([0x80, 0x82, 0x60, offset, 0x01, 0x52]),
+                3 => asm.code.extend([0x81, 0x81, 0x60, 0xe0, 0x16, 0x52]),
+                4 => asm.code.extend([0x80, 0x60, to, 0x52]),
+                5 => asm.code.extend([0x80, 0x82, 0x60, offset, 0x01, 0x53]),
+                // calldatacopy(address + offset, 0, value & 0x3f)
+                6 => {
+                    let copy = [0x80, 0x60, 0x3f, 0x16, 0x5f, 0x83, 0x60, offset, 0x01, 0x37];
+                    asm.code.extend(copy);
+                }
+                // value = mload(address + offset), or of a word that everybody uses
+                7 => asm.code.extend([0x50, 0x80, 0x60, offset, 0x01, 0x51]),
+                8 | 9 => asm.code.extend([0x50, 0x60, to, 0x51]),
+                // mstore(address - 32, value)
+                10 => asm.code.extend([0x80, 0x60, 0x20, 0x83, 0x03, 0x52]),
+                _ if n == 0 => {}
+                _ => {
+                    // Below the arguments of the call is the address to return to.
+                    let args = [&[0x82, 0x60, offset, 0x01][..], &[0x82]];
+                    asm.call(functions[n - 1], &args);
+                    // Write the result, or drop it.
+                    let end = [&[0x82, 0x52][..], &[0x50]][usize::from(kind == 12)];
+                    asm.code.extend(end);
+                }
+            };
+            // Another way out, whose result can become known later than the one at the end.
+            let early = rng.pick(&[0x20, 0x40]);
+            match rng.below(6) {
+                0 => asm.only_if(&[0x80, 0x60, 1, 0x16], part),
+                1 => asm.only_if(&[0x80, 0x60, 1, 0x16], |asm| {
+                    part(asm);
+                    asm.code.extend([0x81, 0x60, early, 0x01]);
+                    asm.code.extend(LEAVE);
+                }),
+                _ => part(&mut asm),
+            }
+        }
+        // mstore(to, mload(to) + 1), and again as long as that is less than an argument
+        if rng.below(3) == 0 {
+            let to = rng.pick(&scratch);
+            asm.code
+                .extend([0x60, 1, 0x60, to, 0x51, 0x01, 0x80, 0x60, to, 0x52]);
+            asm.code
+                .extend([0x60, 3, 0x60, 4 + 32 * rng.below(3) as u8, 0x35, 0x16]);
+            asm.code.push(0x11);
+            asm.push(again);
+            asm.code.push(0x57);
+        }
+        // It returns one of its two items and a constant, or once in a while something else.
+        let by = rng.pick(&[0x20, 0x20, 0x40, 0x41]);
+        let item = rng.pick(&[0x81, 0x81, 0x80]);
+        asm.code.extend([item, 0x60, by, 0x01]);
+        match rng.below(8) {
+            0 => asm.only_if(&[0x81, 0x60, 1, 0x16], |asm| {
+                asm.code.extend([0x60, 0x20, 0x01]);
+            }),
+            1 => asm.code.extend([0x81, 0x60, 0x3f, 0x16, 0x01]),
+            _ => {}
+        }
+        asm.code.extend(LEAVE);
+    }
+    asm.finish()
+}
+
+#[test]
+fn what_a_function_did_is_known_to_its_caller() {
+    let seeds: Vec<u64> = (0..scaled(900)).collect();
+    let pool = [0, 1, 2, 7, 0x20, 0x21, 0x40, 0x7f, 0x80, 0xa0, 0xc0].map(|n: u64| U256::from(n));
+    let results = in_parallel(&seeds, |&seed| {
+        let mut rng = Rng(seed);
+        let code = encoder_program(&mut rng);
+        let mut tally = Tally::default();
+        for mode in MODES {
+            let Some(lifted) = tally.lift(&code, [0; 4], mode) else {
+                continue;
+            };
+            for _ in 0..16 {
+                let mut input = Input::random(&mut rng, &[[0; 4]], &pool);
+                input.calldata.resize(100, 0);
+                for at in [4, 36, 68] {
+                    input.calldata[at..at + 32].copy_from_slice(&rng.pick(&pool).to_be());
+                }
+                tally.compare(&code, &input, &lifted, GENERATED_STEPS);
+            }
+        }
+        tally
+    });
+    let total = Tally::sum(results);
+    println!("{total:?}");
+    assert_eq!(total.differences, [""; 0]);
+    assert!(total.runs > 18_000 && total.calls > 2_000, "{total:?}");
+    assert!(total.known_reads > 300, "{total:?}");
+}
+
 /// Programs with random jumps, whose first block can be a loop.
 #[test]
 fn lifted_programs_do_what_the_bytecode_does() {

@@ -174,6 +174,11 @@ fn put(at: u8, n: u8) -> Vec<u8> {
     [&argument(n)[..], &[0x60, at, MSTORE]].concat()
 }
 
+/// `mstore(at, value)`
+fn put_byte(at: u8, value: u8) -> [u8; 5] {
+    [0x60, value, 0x60, at, MSTORE]
+}
+
 /// `SSTORE(0, KECCAK256(at, len))`
 fn hash(at: u8, len: u8) -> [u8; 7] {
     [0x60, len, 0x60, at, KECCAK256, PUSH0, SSTORE]
@@ -488,12 +493,234 @@ fn a_function_between_a_copy_and_its_use_can_change_it() {
     let told_with_argument = |body: &[u8]| around(&argument(0), body);
     let known = "revert calldata(0x,a0)";
     assert_eq!(told_with_argument(&put(0x60, 0)), [known]);
-    assert_eq!(told_with_argument(&put(0x61, 0)), ["revert unknown"]);
+    // The caller knows what the function wrote there.
+    assert_eq!(
+        told_with_argument(&put(0x61, 0)),
+        ["revert a0[31..32],unknown"]
+    );
     let anywhere = [&argument(0)[..], &argument(1), &[MSTORE]].concat();
     assert_eq!(told_with_argument(&anywhere), ["revert unknown"]);
     // The function may have called something, so the size of the return data can be another one.
     let returned = around(&[RETURNDATASIZE], &call(&[PUSH0], &[PUSH0]));
     assert_eq!(returned, ["revert unknown"]);
+}
+
+/// `end = f(argument 1, argument 0); between; log0(argument 1, end - argument 1)`, where `body` finds the return
+/// address, `argument 1`, and `argument 0` on the stack and has to leave the first one and the result.
+fn encoded(body: &[u8], between: &[u8]) -> String {
+    let log = [&argument(1)[..], &[0x90, 0x03], &argument(1), &[0xa0, 0]].concat();
+    let back = 5 + argument(0).len() + argument(1).len();
+    let function = back + 1 + between.len() + log.len();
+    let code = [
+        &[0x61, 0, back as u8 + 2][..],
+        &argument(1),
+        &argument(0),
+        &[0x61, 0, function as u8 + 2, 0x56, 0x5b],
+        between,
+        &log,
+        &[0x5b],
+        body,
+        &[0x56],
+    ]
+    .concat();
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let program = lift_with_calls(&code, &insns, &cfg, [0; 4]).expect("lifts");
+    assert_eq!(program.functions.len(), 2);
+    facts(&program.functions[0]).remove(0)
+}
+
+#[test]
+fn a_caller_knows_what_an_encoding_function_wrote() {
+    // mstore(p, x); mstore(p + 32, 5); return p + 64
+    let encode = [
+        0x81, MSTORE, 0x60, 5, 0x81, 0x60, 32, ADD, MSTORE, 0x60, 64, ADD, 0x90,
+    ];
+    assert_eq!(encoded(&encode, &[]), "log a0,0x5");
+    // The end is not what it seems, or only sometimes.
+    let mut longer = encode;
+    longer[10] = 65;
+    assert_eq!(encoded(&longer, &[]), "log a0,0x5,unknown");
+    let maybe = [
+        &encode[..12],
+        &skip_if_argument_3(&[0x60, 32, 0x90, 0x03]),
+        &encode[12..],
+    ]
+    .concat();
+    assert_eq!(encoded(&maybe, &[]), "log a0,0x5,unknown");
+    // One of the words is only written sometimes.
+    let write = [0x60, 5, 0x81, 0x60, 32, ADD, MSTORE];
+    let partly = [&encode[..2], &skip_if_argument_3(&write), &encode[9..]].concat();
+    assert_eq!(encoded(&partly, &[]), "log a0,unknown");
+    // Something else is written over it, by the caller or by the function itself.
+    let anywhere = [&argument(2)[..], &argument(3), &[MSTORE]].concat();
+    assert_eq!(encoded(&encode, &anywhere), "log unknown");
+    let itself = [&encode[..9], &anywhere, &encode[9..]].concat();
+    assert_eq!(encoded(&itself, &[]), "log unknown");
+}
+
+/// Long expressions and many writes in a function are dropped.
+#[test]
+fn what_is_known_about_a_function_has_a_limit() {
+    // Drop the address, and add to the value again and again.
+    let deep = [
+        &[0x90, 0x50][..],
+        &[CALLDATASIZE, ADD].repeat(9_000),
+        &[0x90],
+    ]
+    .concat();
+    assert_eq!(encoded(&deep, &[]), "log unknown");
+    let write = |n: u8| [0x80, 0x82, 0x60, n, ADD, MSTORE];
+    let many = |count: u8| {
+        let writes: Vec<u8> = (1..=count).rev().flat_map(write).collect();
+        // mstore(p, x); return p + 32
+        let end = [0x81, MSTORE, 0x60, 32, ADD, 0x90];
+        encoded(&[&writes[..], &end].concat(), &[])
+    };
+    assert_eq!(many(40), "log a0");
+    // Whatever is behind any argument may have changed then, but what it holds in the end is still known.
+    assert_eq!(many(200), "log a0");
+}
+
+/// Calls the function at `at`. `args` pushes what it is called with, the first one last.
+fn called(at: usize, args: &[u8]) -> Vec<u8> {
+    // From `PC` to the last byte.
+    let back = args.len() as u8 + 6;
+    let jump = [0x61, (at >> 8) as u8, at as u8, 0x56, 0x5b];
+    [&[0x60, back, 0x58, ADD][..], args, &jump].concat()
+}
+
+/// What the code does that `main` makes of the addresses of these functions.
+fn told_with(functions: &[&[u8]], main: impl Fn(&[usize]) -> Vec<u8>) -> Vec<String> {
+    let mut code = vec![0x61, 0, 0, 0x56];
+    let mut at = Vec::new();
+    for body in functions {
+        at.push(code.len());
+        code.extend([&[0x5b][..], body, &[0x56]].concat());
+    }
+    let start = code.len() as u16;
+    code[1..3].copy_from_slice(&start.to_be_bytes());
+    code.extend([&[0x5b][..], &main(&at), &[0x00]].concat());
+    let insns = disassemble(&code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let program = lift_with_calls(&code, &insns, &cfg, [0; 4]).expect("lifts");
+    assert_eq!(program.functions.len(), functions.len() + 1);
+    facts(&program.functions[0])
+}
+
+/// `log0(at, 32)` for the address on the stack.
+const LOG_WORD: [u8; 4] = [0x60, 32, 0x90, 0xa0];
+
+/// A function that loads a word tells its caller where that was, but not if it may have been written over before. In the
+/// second turn of a loop it is what the first one wrote, and nothing else about the function looks different then.
+#[test]
+fn a_function_returns_what_was_in_memory_only_if_it_loads_first() {
+    // mstore(0x80, argument 0); mstore(0, 0x80); log0(f(), 32)
+    let found = |body: &[u8]| {
+        let start = [&argument(0)[..], &[0x60, 0x80, MSTORE], &put_byte(0, 0x80)].concat();
+        let mut told = told_with(&[body], |at| {
+            [&start[..], &called(at[0], &[]), &LOG_WORD].concat()
+        });
+        told.remove(0)
+    };
+    let (load, write, leave) = ([PUSH0, MLOAD], put_byte(0, 0x60), [0x90]);
+    assert_eq!(found(&[&load[..], &leave].concat()), "log a0");
+    // What it writes later does not matter, and what it wrote before does.
+    let later = [&load[..], &write, &leave].concat();
+    assert_eq!(found(&later), "log a0");
+    let before = [&write[..], &load, &leave].concat();
+    assert_eq!(found(&before), "log unknown");
+    let maybe = [&skip_if_argument_3(&write)[..], &load, &leave].concat();
+    assert_eq!(found(&maybe), "log unknown");
+    // [return address] do { x = mload(0); mstore(0, 0x60) } while (argument 3); return x
+    let turn = [&[0x5b][..], &load, &write, &argument(3)].concat();
+    // From `PC` over `return x` to where `x` is dropped.
+    let jump = [0x60, 5, 0x58, ADD, JUMPI, 0x90, 0x56, 0x5b, 0x50];
+    // From `PC` back to the start.
+    let back = [0x60, (turn.len() + jump.len() + 2) as u8, 0x58, 0x03];
+    assert_eq!(found(&[&turn[..], &jump, &back].concat()), "log unknown");
+    // With one turn only, which is the same code without the way back.
+    let once = [&turn[..], &jump, &[PUSH0, PUSH0, REVERT]].concat();
+    assert_eq!(found(&once), "log a0");
+}
+
+/// Which argument was written behind, and which result is the end of it, matters.
+#[test]
+fn arguments_and_results_of_a_function_are_told_apart() {
+    // [return address, p, q]: mstore(q, 5)
+    let write = [0x60, 5, 0x90, MSTORE, 0x50];
+    let found = |args: [u8; 2], at: u8| {
+        told_with(&[&write], |function| {
+            let set = [&argument(0)[..], &[0x60, 0x80, MSTORE]].concat();
+            let set = [&set[..], &argument(1), &[0x60, 0xa0, MSTORE]].concat();
+            let args = [0x60, args[0], 0x60, args[1]];
+            [
+                &set[..],
+                &called(function[0], &args),
+                &[0x60, at],
+                &LOG_WORD,
+            ]
+            .concat()
+        })
+    };
+    assert_eq!(found([0x80, 0xa0], 0x80), ["log a0"]);
+    assert_eq!(found([0x80, 0xa0], 0xa0), ["log 0x5"]);
+    assert_eq!(found([0xa0, 0x80], 0x80), ["log 0x5"]);
+    assert_eq!(found([0xa0, 0x80], 0xa0), ["log a1"]);
+    // Both are the same place.
+    assert_eq!(found([0x80, 0x80], 0x80), ["log 0x5"]);
+    // [return address, p]: return (p + 32, p)
+    let both = [0x80, 0x60, 32, ADD, 0x91];
+    let found = |kept: &[u8]| {
+        told_with(&[&both], |function| {
+            let set = [&argument(0)[..], &[0x60, 0x80, MSTORE]].concat();
+            let set = [&set[..], &argument(1), &[0x60, 0xa0, MSTORE]].concat();
+            let call = called(function[0], &[0x60, 0x80]);
+            [&set[..], &call, kept, &LOG_WORD].concat()
+        })
+    };
+    let (first, second) = (found(&[0x50]), found(&[0x90, 0x50]));
+    assert_eq!([first, second], [["log a1"], ["log a0"]]);
+}
+
+/// A function that calls another one tells its caller what both did. A write can also lie in front of an argument.
+#[test]
+fn what_a_function_calls_belongs_to_it() {
+    // [return address, p]: mstore(p + offset, 5); return p + 32
+    let inner = |offset: &[u8]| {
+        let at = [&[0x80][..], offset, &[ADD]].concat();
+        [
+            &[0x60, 5][..],
+            &[0x81],
+            &at[1..],
+            &[MSTORE, 0x60, 32, ADD, 0x90],
+        ]
+        .concat()
+    };
+    // [return address, p]: return inner(p + 32)
+    let outer = |inner: usize| {
+        let call = called(inner, &[0x81, 0x60, 32, ADD]);
+        [&call[..], &[0x90, 0x50, 0x90]].concat()
+    };
+    let found = |offset: &[u8]| {
+        let inner = inner(offset);
+        told_with(&[&inner, &outer(4)], |function| {
+            assert_eq!(function[0], 4);
+            let set = |n: u8, at: u8| [&argument(n)[..], &[0x60, at, MSTORE]].concat();
+            let call = called(function[1], &[0x60, 0x80]);
+            // log0(0x80, outer(0x80) - 0x80)
+            let log = [0x60, 0x80, 0x90, 0x03, 0x60, 0x80, 0xa0];
+            [&set(0, 0x80)[..], &set(1, 0xa0), &call, &log].concat()
+        })
+    };
+    assert_eq!(found(&[PUSH0]), ["log a0,0x5"]);
+    assert_eq!(found(&[0x60, 32]), ["log a0,a1"]);
+    // -32, which is the first word.
+    assert_eq!(found(&[0x60, 31, NOT]), ["log 0x5,a1"]);
+    let zeros = "00".repeat(31);
+    assert_eq!(found(&[0x60, 1]), [format!("log a0,a1[0..1],{zeros}")]);
+    // Anywhere.
+    assert_eq!(found(&argument(2)), ["log unknown"]);
 }
 
 /// `end - start` is what was written between them.
