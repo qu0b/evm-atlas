@@ -1,10 +1,12 @@
 use crate::util::{load_bytecode_arg, print, print_err, printable};
 use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
-use evm_store::dataset::read_bundle_json;
+use evm_store::dataset::{read_bundle_json, write_json_new};
 use evm_store::progress::VerifiedSubmissionRecord;
 use evm_store::verify::{
-    Compilers, SubmissionBundle, VerificationReport, sha256_hex, verify_submission_with_compiler,
+    Compilers, NotChecked, SubmissionBundle, VerificationReport, sha256_hex,
+    verify_submission_and_siblings, verify_submission_with_compiler,
+    verify_submission_with_creation,
 };
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -19,6 +21,13 @@ pub struct Args {
     /// with --db).
     #[arg(long)]
     pub bytecode: Option<String>,
+    /// Also check the constructor, which runtime bytecode does not show: the code that created the
+    /// contract with the arguments behind it, as hex (0x...) or @path/to/file.hex. This is the
+    /// `input` of the transaction, or what a factory gave to CREATE or CREATE2. If it does not match,
+    /// the submission is rejected. That it created this contract is not checked: compare the arguments
+    /// with the immutables in the report.
+    #[arg(long)]
+    pub creation_bytecode: Option<String>,
     /// SQLite atlas database used to look up target runtime bytecode by codehash or --address.
     #[arg(long)]
     pub db: Option<PathBuf>,
@@ -38,9 +47,34 @@ pub struct Args {
     /// record has no compiler_version unless --solc or --vyper compiled the sources.
     #[arg(long)]
     pub record_out: Option<PathBuf>,
+    /// Also find the contracts in --db that the same sources and settings prove at T0 or T1, for
+    /// example with other immutables, and write a submission for each to this directory, named
+    /// after its codehash. They can be staged like the original. A file that is there already is not
+    /// replaced, it can be a better submission. Needs --solc or --vyper. Not with --creation-bytecode,
+    /// which is about one contract.
+    #[arg(long, requires = "db", conflicts_with = "creation_bytecode")]
+    pub siblings_out: Option<PathBuf>,
+    /// Most submissions to write to --siblings-out. Each one has a copy of all sources.
+    #[arg(long, default_value_t = 1000, requires = "siblings_out")]
+    pub siblings_limit: usize,
     /// Print structured JSON verification report instead of a human-readable summary.
     #[arg(long, default_value_t = false)]
     pub json: bool,
+}
+
+/// The report, and with --siblings-out also what was found.
+#[derive(serde::Serialize)]
+struct Output<'a> {
+    #[serde(flatten)]
+    report: &'a VerificationReport,
+    /// The codehashes that this run has written a submission for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    siblings: Option<&'a [String]>,
+    /// How many others already had a file in --siblings-out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    siblings_kept: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    siblings_omitted: Option<u64>,
 }
 
 /// Add a line to a file. If the last one has no end, because its writer was killed or somebody edited
@@ -81,6 +115,27 @@ fn left_out(report: &VerificationReport) -> String {
     for (offset, digest) in &report.source_digests {
         lines += &format!("not_compared: digest of the source at offset {offset} = {digest}\n");
     }
+    if let Some(creation) = report.creation.as_ref().filter(|c| c.matches) {
+        for (label, value) in &creation.library_values {
+            if !report.immutable_values.contains_key(label) {
+                lines += &printable(&format!("not_compared: {label} = {value}\n"));
+            }
+        }
+        for (offset, digest) in &creation.source_digests {
+            lines += &format!(
+                "not_compared: digest of the source at offset {offset} of the creation code = {digest}\n"
+            );
+        }
+        let arguments = creation.constructor_arguments.as_str();
+        lines += &format!(
+            "constructor_arguments: {}\n",
+            if arguments.is_empty() {
+                "none"
+            } else {
+                arguments
+            }
+        );
+    }
     // Names of files are the submitter's, too.
     for file in report.unused_files.iter().take(UNUSED_SHOWN) {
         lines += &printable(&format!("not_used: {file}\n"));
@@ -89,7 +144,15 @@ fn left_out(report: &VerificationReport) -> String {
         lines += &format!("not_used: {more} more files\n");
     }
     for part in &report.not_checked {
-        lines += &format!("not_checked: {}\n", part.explain());
+        let how = match part {
+            NotChecked::Constructor => " (--creation-bytecode compares it)",
+            NotChecked::Sources
+            | NotChecked::Functions
+            | NotChecked::NamesAndComments
+            | NotChecked::Files
+            | NotChecked::FileNames => "",
+        };
+        lines += &format!("not_checked: {}{how}\n", part.explain());
     }
     lines
 }
@@ -115,6 +178,7 @@ pub fn run(args: Args) -> Result<()> {
             )
         })?;
 
+    let mut catalog = None;
     let target_runtime = match (&args.bytecode, &args.db) {
         (Some(_), Some(_)) => bail!("specify either --bytecode or --db, not both"),
         (Some(raw), None) => load_bytecode_arg(raw)?,
@@ -132,6 +196,7 @@ pub fn run(args: Args) -> Result<()> {
                     submission.codehash
                 );
             };
+            catalog = Some(store);
             code
         }
         (None, None) => bail!("must specify either --bytecode or --db to resolve target bytecode"),
@@ -141,7 +206,48 @@ pub fn run(args: Args) -> Result<()> {
         solc: args.solc,
         vyper: args.vyper,
     };
-    let report = verify_submission_with_compiler(&submission, &target_runtime, &compilers)?;
+    let (report, siblings) = match (&args.siblings_out, &catalog, &args.creation_bytecode) {
+        (Some(dir), Some(store), _) => {
+            let path = |codehash: &str| dir.join(format!("{codehash}.json"));
+            let (report, mut siblings) = verify_submission_and_siblings(
+                &submission,
+                &target_runtime,
+                &compilers,
+                store,
+                args.siblings_limit,
+                // Whatever has the name, also a link that leads nowhere.
+                |codehash| path(codehash).symlink_metadata().is_ok(),
+            )?;
+            let used = submission.without(&report.unused_files);
+            for codehash in std::mem::take(&mut siblings.codehashes) {
+                if write_json_new(&path(&codehash), &used.for_codehash(&codehash))? {
+                    siblings.codehashes.push(codehash);
+                } else {
+                    // Another process was faster.
+                    siblings.known += 1;
+                }
+            }
+            (report, Some(siblings))
+        }
+        (_, _, Some(raw)) => {
+            ensure!(
+                compilers.solc.is_some() || compilers.vyper.is_some(),
+                "--creation-bytecode needs --solc or --vyper: only the sources have a constructor"
+            );
+            let creation_code = load_bytecode_arg(raw).context("in --creation-bytecode")?;
+            let report = verify_submission_with_creation(
+                &submission,
+                &target_runtime,
+                &creation_code,
+                &compilers,
+            )?;
+            (report, None)
+        }
+        _ => {
+            let report = verify_submission_with_compiler(&submission, &target_runtime, &compilers)?;
+            (report, None)
+        }
+    };
 
     if report.accepted && report.recompiled_with.is_none() {
         print_err(format_args!(
@@ -169,14 +275,20 @@ pub fn run(args: Args) -> Result<()> {
             artifact_sha256: Some(sha256_hex(
                 &submission.without(&report.unused_files).published()?,
             )),
-            not_checked: Some(report.not_checked.clone()),
+            not_checked: Some(report.not_checked_for_codehash()),
         };
         append_line(record_out, &serde_json::to_string(&rec)?)
             .with_context(|| format!("failed to write {}", record_out.display()))?;
     }
 
     let output = if args.json {
-        format!("{}\n", serde_json::to_string_pretty(&report)?)
+        let output = Output {
+            report: &report,
+            siblings: siblings.as_ref().map(|s| s.codehashes.as_slice()),
+            siblings_kept: siblings.as_ref().map(|s| s.known),
+            siblings_omitted: siblings.as_ref().map(|s| s.omitted),
+        };
+        format!("{}\n", serde_json::to_string_pretty(&output)?)
     } else {
         let status = if report.accepted {
             "ACCEPTED"
@@ -187,6 +299,17 @@ pub fn run(args: Args) -> Result<()> {
             .tier
             .map(|t| format!("{t:?}"))
             .unwrap_or_else(|| "None".to_string());
+        let siblings = siblings.as_ref().map_or_else(String::new, |s| {
+            let kept = match s.known {
+                0 => String::new(),
+                n => format!(", {n} already there and not changed (--siblings-out)"),
+            };
+            let left_out = match s.omitted {
+                0 => String::new(),
+                more => format!(", {more} more left out (--siblings-limit)"),
+            };
+            format!("siblings: {}{kept}{left_out}\n", s.codehashes.len())
+        });
         format!(
             "verify-submission: {status}\n\
              tier: {tier_label}\n\
@@ -195,7 +318,7 @@ pub fn run(args: Args) -> Result<()> {
              exec_len: target={} compiled={} (masked={})\n\
              selector_f1: {:.4}\n\
              recompiled_with: {}\n\
-             reason: {}\n{}",
+             reason: {}\n{}{siblings}",
             report.target_codehash,
             report.compiled_codehash,
             report.target_exec_len,

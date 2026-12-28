@@ -23,14 +23,21 @@ const CONTRACT_STEPS: usize = 20_000;
 const GENERATED_STEPS: usize = 400;
 const FUNCTION_STATES: usize = 2_048;
 
+/// One flag for each byte of the code. An execution asks for every instruction, and a contract is executed
+/// thousands of times.
+type Flags = Vec<bool>;
+
 /// Blocks reached from an entry point, and whether some of them may be missing: a jump target is
 /// unknown, or there are as many blocks as the budget allows.
-type Reach = (BTreeSet<usize>, bool);
+type Reach = (Flags, bool);
 
 /// What the analysis says about a contract.
 struct Claims {
     insns: Vec<Instruction>,
     cfg: ControlFlowGraph,
+    /// Where blocks start, and which of them end with a jump to a computed address.
+    is_block: Flags,
+    jumps_anywhere: Flags,
     cfa: CfaResult,
     from_start: Reach,
     /// Per function, with the full state budget and with one that hardly exceeds the block count, so
@@ -44,14 +51,21 @@ struct Claims {
 impl Claims {
     fn new(code: &[u8]) -> Self {
         let (analysis, insns, cfg) = analyze_bytecode(code);
+        let flags = |pcs: &mut dyn Iterator<Item = usize>| {
+            let mut flags = vec![false; code.len()];
+            pcs.for_each(|pc| flags[pc] = true);
+            flags
+        };
         let reach =
             |pc, states| CfaResult::reachable_from_context_sensitive(&insns, &cfg, pc, states);
+        let with_flags =
+            |(blocks, partial): (BTreeSet<usize>, bool)| (flags(&mut blocks.into_iter()), partial);
         let functions = analysis.dispatch.functions.into_iter().map(|f| {
             let full = reach(f.entry_pc, FUNCTION_STATES);
             let budget = full.0.len() * 5 / 4;
             let mut cut = reach(f.entry_pc, budget);
             cut.1 |= full.1 || cut.0.len() == budget;
-            (f, full, cut)
+            (f, with_flags(full), with_flags(cut))
         });
         let events = analysis.dispatch.events.into_iter().map(|e| e.topic0);
         Self {
@@ -60,7 +74,9 @@ impl Claims {
             errors: analysis.symbolic.revert_selectors.into_iter().collect(),
             storage: analysis.symbolic.storage_slots,
             cfa: run_rc_cfa(&insns, &cfg, &[]),
-            from_start: reach(0, 24_000),
+            from_start: with_flags(reach(0, 24_000)),
+            is_block: flags(&mut cfg.blocks.keys().copied()),
+            jumps_anywhere: flags(&mut cfg.dynamic_jump_blocks.iter().copied()),
             insns,
             cfg,
         }
@@ -130,23 +146,26 @@ fn execute(code: &[u8], input: &Input, max_steps: usize) -> Run {
         if machine.pc < code.len() {
             run.path.push((machine.pc, op));
         }
-        if let (0xa1..=0xa4, Some(topic)) = (op, machine.peek(2)) {
-            run.logs.push((machine.pc, topic));
-        }
-        if let (0x54 | 0x55, Some(slot)) = (op, machine.peek(0)) {
-            run.storage.push(Access {
+        match op {
+            0xa1..=0xa4 => run
+                .logs
+                .extend(machine.peek(2).map(|topic| (machine.pc, topic))),
+            0x54 | 0x55 => run.storage.extend(machine.peek(0).map(|slot| Access {
                 pc: machine.pc,
                 address: slot,
                 constant_part: constants.peek(0).unwrap_or_default(),
                 is_write: op == 0x55,
-            });
-        }
-        if let (0x52, Some(word), Some(first)) = (op, machine.peek(1), constants.peek(1))
-            && !first.is_zero()
-            && first < word
-            && word.sub(first) < U256::from(1024)
-        {
-            run.elements.insert((word, first));
+            })),
+            0x52 => {
+                if let (Some(word), Some(first)) = (machine.peek(1), constants.peek(1))
+                    && !first.is_zero()
+                    && first < word
+                    && word.sub(first) < U256::from(1024)
+                {
+                    run.elements.insert((word, first));
+                }
+            }
+            _ => {}
         }
         if let Some(halt) = constants.step(&mut machine) {
             run.halt = halt;
@@ -195,54 +214,63 @@ fn reads_state(op: u8) -> bool {
 fn violations(claims: &Claims, input: &Input, run: &Run) -> Vec<String> {
     let mut out = Vec::new();
     let pays = !input.value.is_zero();
-    let is_block = |pc: &usize| claims.cfg.blocks.contains_key(pc);
-    let blocks = |path: &[(usize, u8)]| -> Vec<usize> {
-        path.iter().map(|&(pc, _)| pc).filter(is_block).collect()
+    // Blocks in the order of their execution, each with its position in the path.
+    let mut executed: Vec<(usize, usize)> = Vec::new();
+    for (at, &(pc, _)) in run.path.iter().enumerate() {
+        if claims.is_block[pc] {
+            executed.push((at, pc));
+        }
+    }
+    let missed = |reachable: &Flags, from: usize| {
+        let later = executed.iter().filter(|(at, _)| *at >= from);
+        later.map(|&(_, pc)| pc).find(|&pc| !reachable[pc])
     };
-    let executed = blocks(&run.path);
 
     let (reachable, partial) = &claims.from_start;
     if !partial && !claims.cfa.hit_state_cap {
-        let missed = executed.iter().find(|pc| !reachable.contains(pc));
+        let missed = missed(reachable, 0);
         out.extend(missed.map(|pc| format!("reachability: block {pc:#x}")));
         for step in executed.windows(2) {
+            let step = [step[0].1, step[1].1];
+            if !claims.jumps_anywhere[step[0]] {
+                continue;
+            }
             let from = &claims.cfg.blocks[&step[0]];
             let known = claims.cfa.resolved_dynamic_edges.get(&step[0]);
-            if from.has_dynamic_jump
-                && !from.edges.iter().any(|e| e.target_pc == step[1])
+            if !from.edges.iter().any(|e| e.target_pc == step[1])
                 && !known.is_some_and(|targets| targets.contains(&step[1]))
             {
                 out.push(format!("edge: {:#x} -> {:#x}", step[0], step[1]));
             }
         }
     }
-    if !partial {
-        let guarded = |pc: &&usize| claims.cfa.callvalue_guarded_blocks.contains(pc);
-        let entered = executed.iter().find(guarded).filter(|_| pays);
-        out.extend(entered.map(|pc| format!("callvalue guard: block {pc:#x}")));
+    if !partial && pays {
+        let guarded = |(_, pc): &&(usize, usize)| claims.cfa.callvalue_guarded_blocks.contains(pc);
+        let entered = executed.iter().find(guarded);
+        out.extend(entered.map(|(_, pc)| format!("callvalue guard: block {pc:#x}")));
     }
 
     for (function, full, cut) in &claims.functions {
         let entry = function.entry_pc;
-        let Some(start) = run.path.iter().position(|&(pc, _)| pc == entry) else {
+        assert!(claims.is_block[entry], "{entry:#x} starts no block");
+        let Some(&(start, _)) = executed.iter().find(|&&(_, pc)| pc == entry) else {
             continue;
         };
         let (name, mutability) = (&function.selector, function.mutability);
-        let path = &run.path[start..];
         for (label, (reachable, partial)) in [("full", full), ("cut", cut)] {
-            let missed = blocks(path).into_iter().find(|pc| !reachable.contains(pc));
-            if let Some(pc) = missed.filter(|_| !partial) {
+            if !partial && let Some(pc) = missed(reachable, start) {
                 out.push(format!("function reachability ({label}): {name} {pc:#x}"));
             }
         }
+        let path = &run.path[start..];
         let first = |effect: fn(u8) -> bool| path.iter().find(|&&(_, op)| effect(op));
-        if let Some((pc, _)) = first(modifies_state)
-            && matches!(mutability, Mutability::Pure | Mutability::View)
+        if matches!(mutability, Mutability::Pure | Mutability::View)
+            && let Some((pc, _)) = first(modifies_state)
         {
             out.push(format!("{mutability:?} {name} modifies state at {pc:#x}"));
         }
-        if let Some((pc, _)) = first(reads_state)
-            && mutability == Mutability::Pure
+        if mutability == Mutability::Pure
+            && let Some((pc, _)) = first(reads_state)
         {
             out.push(format!("{mutability:?} {name} reads state at {pc:#x}"));
         }
@@ -299,13 +327,7 @@ fn unlisted_storage(claims: &Claims, input: &Input, run: &Run) -> Vec<(U256, Str
             // An array in place is declared where its first element is.
             candidates = vec![(access.constant_part, false)];
         }
-        // A slot that occurs in the input may have been chosen by the caller, or belong to the key.
-        let given = |(slot, _): &(U256, bool)| {
-            let word = slot.to_be();
-            input.calldata.windows(32).any(|w| w == word)
-        };
-        let is_given = given(&(access.address, false)) || candidates.iter().any(given);
-        let checkable = !candidates.is_empty() && !is_given;
+        let declared = candidates.len();
         // An array of mappings in place is declared where its first element is, too.
         let of_array = |(slot, is_mapping): (U256, bool)| {
             let elements = run
@@ -316,7 +338,15 @@ fn unlisted_storage(claims: &Claims, input: &Input, run: &Run) -> Vec<(U256, Str
         };
         let arrays: Vec<_> = candidates.iter().copied().flat_map(of_array).collect();
         candidates.extend(arrays);
-        if checkable && !candidates.iter().any(listed) {
+        if candidates.is_empty() || candidates.iter().any(listed) {
+            continue;
+        }
+        // A slot that occurs in the input may have been chosen by the caller, or belong to the key.
+        let given = |(slot, _): &(U256, bool)| {
+            let word = slot.to_be();
+            input.calldata.windows(32).any(|w| w == word)
+        };
+        if !given(&(access.address, false)) && !candidates[..declared].iter().any(given) {
             let slots: Vec<_> = candidates.iter().map(|(s, m)| (s.as_usize(), *m)).collect();
             let description = format!("storage: {slots:x?} at {:#x}", access.pc);
             out.push((candidates[0].0, description));
@@ -368,7 +398,7 @@ fn check(code: &[u8], runs: usize) -> (BTreeSet<String>, f64) {
     let claims = Claims::new(code);
     let (selectors, pool) = (claims.selectors(), claims.pool());
     let mut rng = Rng(code.len() as u64);
-    let mut covered: BTreeSet<usize> = BTreeSet::new();
+    let mut covered = vec![false; code.len()];
     // Inputs that reached new code, to be varied further.
     let mut useful: Vec<Input> = Vec::new();
     let mut found = BTreeSet::new();
@@ -384,10 +414,14 @@ fn check(code: &[u8], runs: usize) -> (BTreeSet<String>, f64) {
         found.extend(violations(&claims, &input, &run));
         unlisted.extend(unlisted_storage(&claims, &input, &run));
         arrays.observe(&run);
-        let before = covered.len();
-        let reached = run.path.iter().map(|(pc, _)| pc);
-        covered.extend(reached.filter(|pc| claims.from_start.0.contains(pc)));
-        if covered.len() > before {
+        let mut is_useful = false;
+        for &(pc, _) in &run.path {
+            if claims.from_start.0[pc] && !covered[pc] {
+                covered[pc] = true;
+                is_useful = true;
+            }
+        }
+        if is_useful {
             useful.push(input);
         }
     }
@@ -397,7 +431,8 @@ fn check(code: &[u8], runs: usize) -> (BTreeSet<String>, f64) {
     let unlisted = unlisted.into_iter();
     let unlisted = unlisted.filter(|(slot, _)| !arrays.contain(*slot, &listed));
     found.extend(unlisted.map(|(_, description)| description));
-    let coverage = covered.len() as f64 / claims.from_start.0.len().max(1) as f64;
+    let count = |flags: &Flags| flags.iter().filter(|&&flag| flag).count();
+    let coverage = count(&covered) as f64 / count(&claims.from_start.0).max(1) as f64;
     (found, coverage)
 }
 
@@ -525,8 +560,8 @@ fn false_claims_are_detected() {
         let mut claims = Claims::new(&code);
         assert!(kinds(&code, &claims).is_empty());
         let entry = claims.functions[0].0.entry_pc;
-        claims.from_start.0.remove(&entry);
-        claims.functions[0].1.0.remove(&entry);
+        claims.from_start.0[entry] = false;
+        claims.functions[0].1.0[entry] = false;
         claims.cfa.resolved_dynamic_edges.clear();
         claims.cfa.callvalue_guarded_blocks.insert(0);
         claims.events.clear();
@@ -548,6 +583,37 @@ fn false_claims_are_detected() {
         "storage",
     ];
     assert_eq!(detected, expected.map(String::from).into());
+}
+
+/// The interpreter divides limb by limb where it can, and leaves out rounds that find nothing.
+#[test]
+fn quotients_and_remainders_are_exact() {
+    let long_division = |a: U256, b: U256| {
+        let (mut quotient, mut rest) = (U256::ZERO, U256::ZERO);
+        for i in (0..256).rev() {
+            let overflow = rest.bit(255);
+            rest = rest.add(rest);
+            rest.0[0] |= u64::from(a.bit(i));
+            if overflow || rest >= b {
+                rest = rest.sub(b);
+                quotient.0[i / 64] |= 1 << (i % 64);
+            }
+        }
+        (quotient, rest)
+    };
+    let mut rng = Rng(11);
+    let mut words = interesting_words();
+    for n in [1, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255] {
+        let power = U256::from(1).shl(n);
+        words.extend([power, power.sub(U256::from(1)), power.add(U256::from(1))]);
+        words.push(U256(std::array::from_fn(|_| rng.next())).shr(n));
+    }
+    words.retain(|word| !word.is_zero());
+    for &a in &words {
+        for &b in &words {
+            assert_eq!(a.div_rem(b), long_division(a, b), "{a:x?} by {b:x?}");
+        }
+    }
 }
 
 #[test]

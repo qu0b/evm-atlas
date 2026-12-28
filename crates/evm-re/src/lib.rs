@@ -13,7 +13,7 @@ use cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use disasm::{Instruction, disassemble};
 use ir::{SymbolicSummary, symbolic_and_topics};
 use metadata::{ContractMetadata, strip_metadata};
-use opcode::decode_opcode;
+use opcode::decode_first;
 use proxy::{ProxyInfo, detect_proxy};
 use selector::{DispatchAnalysis, EventTopic, analyze_dispatch_and_events, data_start_pc};
 use serde::{Deserialize, Serialize};
@@ -79,17 +79,16 @@ fn runs_past(bytecode: &[u8], end: usize) -> bool {
     // none of it gets past `end`.
     let (mut pc, mut runs) = (0, true);
     loop {
-        let Some(&byte) = bytecode.get(pc) else {
+        let Some(op) = bytecode.get(pc..).and_then(decode_first) else {
             return false;
         };
-        let op = decode_opcode(byte);
         let next = pc + 1 + usize::from(op.immediate_len);
-        runs |= byte == 0x5b;
+        runs |= op.byte == 0x5b;
         if runs && next > end {
             break; // Something might, so follow the paths from PC 0.
         }
         // A `JUMPI` (0x57) runs on, and a later fork may define an undefined opcode.
-        runs &= !op.is_terminator || op.is_unknown() || byte == 0x57;
+        runs &= !op.is_terminator || op.is_unknown() || op.byte == 0x57;
         pc = next;
     }
 
@@ -110,40 +109,35 @@ pub fn analyze_bytecode(
     let runnable = runnable_blocks(&insns, &cfg, raw_bytecode);
     let running = running_insns(&insns, &runnable);
     let proxy = detect_proxy(raw_bytecode, &running);
-    // These two may read the data that the code loads, so they get all instructions.
+    // These two may read the data that the code loads, so they get all instructions. They only enter
+    // the blocks that can run.
     let mut dispatch = analyze_dispatch_and_events(&insns, &runnable);
-    // It also finds each `LOG` with a constant next to it, whether or not a block of the CFG holds it.
-    let events = &mut dispatch.events;
-    let found = events.len();
-    events.retain(|event| runnable.block_containing_pc(event.pc).is_some());
-    if events.len() < found {
-        // It keeps one `LOG` per topic. Another one with the same topic may run, so search without the rest.
-        let mut known: BTreeSet<String> = events.iter().map(|e| e.topic0.clone()).collect();
-        let again = analyze_dispatch_and_events(&running, &ControlFlowGraph::build(&[])).events;
-        events.extend((again.into_iter()).filter(|event| known.insert(event.topic0.clone())));
-    }
     let (symbolic, topics) = symbolic_and_topics(&insns, &runnable);
-    // The exploration for `dispatch` has a lower limit, which large contracts reach.
-    // Respect the same appended-data/creation-code boundary as `selector::events`.
-    if !topics.is_empty() {
-        let entry_pcs: Vec<usize> = dispatch.functions.iter().map(|f| f.entry_pc).collect();
-        let data_start = data_start_pc(&insns, &runnable, &entry_pcs);
-        for (_, topic) in topics {
-            let ResolvedLogTopic {
+    // The exploration for `dispatch` has a lower limit, which large contracts reach. If this one cannot
+    // follow a jump, it enters the rest of the code as well, even that of contracts to deploy.
+    let mut data_start = None;
+    for (entered_at, topic) in topics {
+        let ResolvedLogTopic {
+            topic0,
+            log_arity,
+            pc,
+        } = topic;
+        if (dispatch.events.iter()).any(|known| known.topic0 == topic0) {
+            continue;
+        }
+        let is_of_this_contract = entered_at == 0 || {
+            let start = data_start.get_or_insert_with(|| {
+                let entry_pcs: Vec<usize> = dispatch.functions.iter().map(|f| f.entry_pc).collect();
+                data_start_pc(&insns, &runnable, &entry_pcs)
+            });
+            entered_at < *start
+        };
+        if is_of_this_contract {
+            dispatch.events.push(EventTopic {
                 topic0,
                 log_arity,
                 pc,
-            } = topic;
-            if pc < data_start
-                && runnable.block_containing_pc(pc).is_some()
-                && dispatch.events.iter().all(|known| known.topic0 != topic0)
-            {
-                dispatch.events.push(EventTopic {
-                    topic0,
-                    log_arity,
-                    pc,
-                });
-            }
+            });
         }
     }
 
@@ -328,7 +322,7 @@ fn table_copies(block: &[Instruction]) -> Vec<(usize, usize, usize)> {
 /// its depth on the stack before the block.
 type Source = Result<usize, usize>;
 
-/// Calls `visit` for each instruction of `block` that is no `DUP` or `SWAP`, with its position and those
+/// Calls `visit` for each instruction of `block` that does not just copy or swap values, with its position and those
 /// of the instructions that computed its operands, the top of the stack last. Returns the same for the
 /// stack at the end, and how many values from before the block it used.
 fn trace_operands(
@@ -348,9 +342,9 @@ fn trace_operands(
         let first = stack.len() - inputs;
         if op.is_dup() {
             stack.push(stack[first]);
-        } else if op.is_swap() {
+        } else if let Some((upper, _)) = insn.swapped_depths() {
             let top = stack.len() - 1;
-            stack.swap(first, top);
+            stack.swap(first, top - upper);
         } else {
             visit(at, &stack[first..]);
             stack.truncate(first);
@@ -1005,11 +999,8 @@ fn constants(
 
 /// The low 64 bits of a constant.
 fn low_word(insn: &Instruction) -> Option<usize> {
-    let bytes = match &insn.immediate[..] {
-        [] if insn.opcode.byte != 0x5f => return None,
-        bytes => &bytes[bytes.len().saturating_sub(8)..],
-    };
-    Some((bytes.iter()).fold(0, |low, &byte| low << 8 | usize::from(byte)))
+    let word = insn.imm_as_word32()?;
+    Some((word[24..].iter()).fold(0, |low, &byte| low << 8 | usize::from(byte)))
 }
 
 /// A constant, or its depth on the stack before the block. `None` if the block computes it from more.

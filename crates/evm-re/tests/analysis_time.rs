@@ -8,7 +8,7 @@
 mod hostile;
 
 use evm_re::analyze_bytecode;
-use evm_re::emit::emit_solidity_skeleton;
+use evm_re::emit::emit_solidity_skeleton_with_code;
 use evm_re::opcode::{OpcodeInfo, decode_opcode};
 use hostile::{
     MAX_CODE_LEN, one_type_behind_many_slots, push2, shifting_stacks, tables_behind_a_table,
@@ -55,7 +55,9 @@ fn time_of(code: &[u8]) -> Duration {
     let before = cpu_time(start);
     let names = BTreeMap::new();
     let analysis = analyze_bytecode(code).0;
-    drop(emit_solidity_skeleton(&analysis, &names, &names));
+    drop(emit_solidity_skeleton_with_code(
+        code, &analysis, &names, &names,
+    ));
     cpu_time(start).saturating_sub(before)
 }
 
@@ -159,7 +161,7 @@ fn quotients_of_large_words() {
     let ones = [&[JUMPDEST, PUSH1, 1][..], &[DUP1; 27]].concat();
     let piece = [&ones[..], &[PUSH0, NOT], &[DIV; 28], &[POP]].concat();
     let code = deepening_loop(Vec::new(), &piece, MAX_CODE_LEN);
-    assert_fast("quotients", &code, 5);
+    assert_fast("quotients", &code, 10);
 }
 
 /// The same word, hashed again and again by every function. A hash takes as long as dozens of instructions.

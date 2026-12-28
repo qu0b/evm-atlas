@@ -3,11 +3,14 @@
 //! `fixtures/event_topics/matrix.txt` holds runtimes compiled from the sources next to it. The
 //! expected events are the ones each contract emits outside its constructor.
 
+mod timing;
+
 use evm_re::analyze_bytecode;
 use evm_re::keccak256_hex;
 use evm_re::selector::EventTopic;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use timing::timed;
 
 const MATRIX: &str = include_str!("fixtures/event_topics/matrix.txt");
 
@@ -260,6 +263,24 @@ fn code_that_only_the_constructor_knew_counts() {
     assert_eq!(topics(&factory), [topic(1)].into());
 }
 
+/// Creation code jumps to addresses of its own. This contract has other code at such an address, so that is not where
+/// the jump leads. The stored function pointer makes the engine read all code, also behind the start of the data.
+#[test]
+fn creation_code_does_not_log_through_the_code_of_its_creator() {
+    let code = |copy: &str| {
+        asm(&format!(
+            "5f35 80 6001 14 @own 57 6002 14 @pointer 57 {copy} 6080 5f 5f f0 00
+             log: 5f 5f a1 56 own: @done 7f{} @log 56 done: 00 pointer: 5f 54 56
+             fe data= 6003 56 5b 7f{} @log 56",
+            word(1),
+            word(2)
+        ))
+    };
+    assert_eq!(topics(&code("6080 @data 5f 39")), [topic(1)].into());
+    // If nothing copies it, it is a function that the stored pointer may lead to.
+    assert_eq!(topics(&code("")), [topic(1), topic(2)].into());
+}
+
 /// Nine three-way branches that each leave a different code address on the stack use up the states of
 /// RC-CFA, so it never starts at the function behind the pointer.
 #[test]
@@ -311,9 +332,10 @@ fn work_is_bounded_when_everything_is_reachable() {
         .map(|i| format!("b{i}: @b{} @b{} 5f35 57 5f35 56 ", (i * 7) % 1_800, i / 2))
         .collect();
     let logs: String = (0..450).map(|i| format!("5b {} ", log(i as u8))).collect();
-    let started = Instant::now();
-    for source in [format!("5f35 56 {blocks} 00"), format!("5f35 56 {logs} 00")] {
-        events(&asm(&source));
-    }
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let ((), spent) = timed(|| {
+        for source in [format!("5f35 56 {blocks} 00"), format!("5f35 56 {logs} 00")] {
+            events(&asm(&source));
+        }
+    });
+    assert!(spent < Duration::from_secs(5), "{spent:?}");
 }
