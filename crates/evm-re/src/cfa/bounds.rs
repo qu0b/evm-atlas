@@ -68,12 +68,14 @@ impl Names {
     /// first two operands, or `usize::MAX` where it has none. Copying and swapping have none.
     pub(super) fn apply(&mut self, name: usize, insn: &Instruction) -> [usize; 2] {
         let mut operands = [usize::MAX; 2];
-        match insn.opcode.byte {
-            op @ 0x80..=0x8f => {
-                let copy = self.at(usize::from(op - 0x80));
+        match (insn.opcode.dup_depth(), insn.swapped_depths()) {
+            (Some(depth), _) => {
+                let copy = self.at(usize::from(depth) - 1);
                 self.stack.push(copy);
             }
-            op @ 0x90..=0x9f => self.swap(0, usize::from(op - 0x8f)),
+            (_, Some((upper, lower))) => {
+                self.swap(upper, lower);
+            }
             _ => {
                 for i in 0..usize::from(insn.opcode.inputs) {
                     let operand = self.pop();

@@ -1,6 +1,6 @@
 use crate::util::load_bytecode_arg;
 use anyhow::{Context, Result, bail};
-use evm_re::{ContractAnalysis, analyze_bytecode, emit::emit_solidity_skeleton};
+use evm_re::{ContractAnalysis, analyze_bytecode, emit::emit_solidity_skeleton_with_code};
 use evm_store::{
     AtlasStore,
     sigs::{
@@ -59,7 +59,7 @@ pub fn run(args: Args) -> Result<()> {
         resolve_names(&analysis, sigs_db.as_deref())?
     };
 
-    let skeleton = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
+    let skeleton = emit_solidity_skeleton_with_code(&code, &analysis, &fn_names, &ev_names);
     if let Some(path) = args.out {
         write_output_file(&path, &skeleton)?;
     } else {

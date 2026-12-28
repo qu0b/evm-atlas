@@ -6,7 +6,7 @@
 
 use super::SubmissionBundle;
 use super::compiler::{
-    CompiledRuntime, Limits, release, run_and_read, run_compiler, validate_source_path,
+    CompiledRuntime, Limits, Part, release, run_and_read, run_compiler, validate_source_path,
 };
 use super::solc::{read_solc_output, solc_settings};
 use anyhow::{Context, Result, bail};
@@ -46,11 +46,12 @@ pub(super) fn compiles_selected(version: &str) -> bool {
 
 /// The options for the settings of the bundle. A setting without an option is refused unless it is
 /// empty, because ignoring it would compile something else than what was submitted.
-fn options(submission: &SubmissionBundle) -> Result<Vec<String>> {
-    let mut options = vec![
-        "--combined-json".to_string(),
-        "bin-runtime,srcmap-runtime".to_string(),
-    ];
+pub(super) fn options(submission: &SubmissionBundle, part: Part) -> Result<Vec<String>> {
+    let outputs = match part {
+        Part::Runtime => "bin-runtime,srcmap-runtime",
+        Part::Creation => "bin,srcmap",
+    };
+    let mut options = vec!["--combined-json".to_string(), outputs.to_string()];
     for (key, value) in solc_settings(submission)? {
         let is_empty = match &value {
             Value::Null | Value::Bool(false) => true,
@@ -94,10 +95,13 @@ struct Output {
     contracts: BTreeMap<String, Artifact>,
 }
 
+/// Has the part that was asked for.
 #[derive(serde::Deserialize)]
 struct Artifact {
     #[serde(rename = "bin-runtime")]
-    runtime: String,
+    runtime: Option<String>,
+    #[serde(rename = "bin")]
+    creation: Option<String>,
 }
 
 /// Unlinked libraries in the form of `linkReferences`. An address is 40 characters, `__<name>___`.
@@ -122,7 +126,11 @@ fn link_references(object: &str) -> Result<Value> {
 }
 
 /// Read the output of `--combined-json`.
-fn read_output(submission: &SubmissionBundle, output: &[u8]) -> Result<CompiledRuntime> {
+pub(super) fn read_output(
+    submission: &SubmissionBundle,
+    output: &[u8],
+    part: Part,
+) -> Result<CompiledRuntime> {
     let output: Output =
         serde_json::from_slice(output).context("failed to parse solc combined-json stdout")?;
     if output.sources != [STDIN] {
@@ -137,18 +145,26 @@ fn read_output(submission: &SubmissionBundle, output: &[u8]) -> Result<CompiledR
     for (name, artifact) in &output.contracts {
         // 0.4.9 and 0.4.10 put the file before the name.
         let name = name.rsplit(':').next().unwrap_or(name);
-        let deployed = json!({
-            "object": artifact.runtime,
-            "linkReferences": { file: link_references(&artifact.runtime)? },
+        let object = match part {
+            Part::Runtime => &artifact.runtime,
+            Part::Creation => &artifact.creation,
+        };
+        let object = object
+            .as_deref()
+            .context("solc printed other code than it was asked for")?;
+        let code = json!({
+            "object": object,
+            "linkReferences": { file: link_references(object)? },
         });
         contracts.insert(
             name.to_string(),
-            json!({ "metadata": metadata, "evm": { "deployedBytecode": deployed } }),
+            json!({ "metadata": metadata, "evm": { part.key(): code } }),
         );
     }
     let mut compiled = read_solc_output(
         submission,
         &json!({ "sources": { file: {} }, "contracts": { file: contracts } }),
+        part,
     )?;
     compiled.without_digest = is_before(&compiled.compiler_version, FIRST_WITH_DIGEST);
     Ok(compiled)
@@ -157,6 +173,7 @@ fn read_output(submission: &SubmissionBundle, output: &[u8]) -> Result<CompiledR
 pub(super) fn compile(
     submission: &SubmissionBundle,
     solc: &Path,
+    part: Part,
     limits: Limits,
 ) -> Result<CompiledRuntime> {
     let mut sources = submission.sources.iter();
@@ -167,14 +184,14 @@ pub(super) fn compile(
         );
     };
     validate_source_path(file)?;
-    let options = options(submission)?;
+    let options = options(submission, part)?;
     let input = content.clone().into_bytes();
     run_and_read(
         "solc",
         solc,
         &submission.compiler_version,
         || run_compiler("solc", solc, &options, input, limits, |_| {}),
-        |output| read_output(submission, output),
+        |output| read_output(submission, output, part),
     )
 }
 

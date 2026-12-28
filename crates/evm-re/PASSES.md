@@ -30,12 +30,20 @@ build time:
 
 ### 2. Add a Stage 3/4 Analysis Pass
 1. Create `crates/evm-re/src/passes/<id>/mod.rs` implementing `pipeline::Pass` (`id() == "<id>"`,
-   declaring `requires()` dependencies, writing its typed output via `SectionData` into
-   `ContractAnalysis.sections["<id>"]`).
-2. Never panic on malformed/truncated bytecode; return `PassError` or emit a `Diagnostic`.
-3. Add fixtures under `crates/evm-re/tests/fixtures/passes/<slug>.toml` asserting JSON pointers into
-   `sections.<id>`.
-4. Promoting a section into a typed core field on `ContractAnalysis` is a deliberate `stream:re-core`
+   declaring `requires()` dependencies). In `run`, `cx.write_section(self, &output)?` stores the
+   output, any `Serialize` type, in `ContractAnalysis.sections["<id>"]` together with the pass's
+   `version()`.
+2. Look for code in `Cx::runnable`. `Cx::cfg` also has blocks of data and of contracts to deploy,
+   which no call runs.
+3. Never panic on malformed/truncated bytecode.
+   - Without a result, return a `PassError`. The pipeline undoes what the pass changed, records why,
+     and skips the passes that require it. In a release build only the section is missing then. In
+     debug builds `analyze_bytecode` panics, so that tests notice.
+   - With a result that a limit cut short, keep it, push a `Diagnostic` of the kind
+     `ExplorationCap`, and return `Ok(())`. Nothing is undone, and the passes that require it run.
+     The other kinds belong to the pipeline.
+4. Test it in `crates/evm-re/tests/`, on code from a compiler and on a counterexample.
+5. Promoting a section into a typed core field on `ContractAnalysis` is a deliberate `stream:re-core`
    task that bumps `ANALYSIS_VERSION`, adds a migration step, and commits a frozen schema sample.
 
 ### 3. Add a Regression Fixture

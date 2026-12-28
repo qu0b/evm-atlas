@@ -33,8 +33,14 @@ if sys.argv[1:] != ["--standard-json"] and sys.argv[1] != "--combined-json":
     sys.exit("unrecognised option")
 if os.listdir("."):
     sys.exit("working directory is not empty")
+
+
+def with_digest(content):
+    return content.replace("<digest>", hashlib.sha256(content.encode()).hexdigest())
+
+
 if sys.argv[1] == "--combined-json":
-    print(sys.stdin.read())
+    print(with_digest(sys.stdin.read()))
     sys.exit()
 sources = json.load(sys.stdin)["sources"]
 content = next(iter(sources.values()))["content"]
@@ -73,4 +79,4 @@ if content.startswith("{"):
         if time.monotonic() > deadline:
             sys.exit("nobody created the file")
         time.sleep(0.01)
-print(content.replace("<digest>", hashlib.sha256(content.encode()).hexdigest()))
+print(with_digest(content))
