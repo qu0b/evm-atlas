@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import cache, partial
 from heapq import heappop, heappush
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from threading import Lock
 from typing import Any, NamedTuple
@@ -58,7 +58,15 @@ from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
 from .small_numbers import Place, doubled, places_of_ones, tells_apart
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
-from .stand_ins import PRESENT, Answer, is_contract, new_answers, other_answers, stand_in
+from .stand_ins import (
+    PRESENT,
+    Answer,
+    failing,
+    is_contract,
+    new_answers,
+    other_answers,
+    stand_in,
+)
 from .steering import (
     can_write,
     comparison_tracer,
@@ -79,6 +87,7 @@ _MAX_ASKING = 6  # more of them, if the function calls other contracts
 _MAX_CALLED_BACK = 2  # states in which those who are called change the storage
 _MAX_REWRITTEN = 6  # slots
 _MAX_WAVERING = 4  # states in which those who are called answer the same question in two ways
+_MAX_FAILING = 12  # rounds in which a question fails that was answered before
 # Ignores bits that belong to no value, as decoders did before solc 0.8.
 _OLD_CODER = "pragma abicoder v1;\n"
 _MAX_UNUSED = 8  # rounds of calls with bits that belong to no value
@@ -835,6 +844,26 @@ def replay_asked_again(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: C
     return found
 
 
+def replay_failing(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code) -> Pairs:
+    """Repeat calls that asked others, and let one kind of question after the other fail.
+
+    `replay_steered` tries that behind everything else, so a function with many comparisons never gets
+    there, and a body that ignores a call that failed looks right. Here all other questions are answered
+    as in the state in which the function did the most.
+    """
+    asking = {state: calls for state, calls in _by_state(pairs).items() if state[2]}
+    known = {call for call, _ in pairs}
+    groups = (
+        [new for call in calls if (new := call._replace(answers=answers)) not in known]
+        for calls in _most_telling(asking, len(asking))
+        for answers in failing(calls[0].answers, calls[0].sender, calls[0].account)
+    )
+    found: Pairs = []
+    for group in islice(filter(None, groups), _MAX_FAILING):
+        found += _compare(rpc, group, code, other)
+    return found
+
+
 def _double(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code) -> Pairs:
     """Repeat accepted calls with a 2 for each 1 that they read.
 
@@ -1085,6 +1114,8 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
         # Of those that are the `same` and call others, how many still are if whoever is asked the same
         # again says something else.
         "asked_again": {name: counts[f"asked_again_{name}"] for name in names[:4]},
+        # The same if a question fails that was answered before.
+        "failing": {name: counts[f"failing_{name}"] for name in names[:4]},
         # Of the functions that are the `same` for good calls: what happens to malformed arguments.
         "malformed": {
             kind: {name: counts[f"{kind}_{name}"] for name in _DECODING}
@@ -1299,13 +1330,13 @@ def evaluate_behavior(
 
     def run(
         job: tuple[str, str, Body, list[Execution]],
-    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs, Pairs, Pairs]:
+    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs, Pairs, Pairs, Pairs]:
         codehash, selector, body, seen = job
         code = codes[codehash]
         other = Skeleton(skeletons[codehash].runtime, selector, body.selector, code)
         if not made_up:
             pairs = [(call, replay(rpc, call, code, other)) for call in seen]
-            return pairs, {}, [], [], [], [], []
+            return pairs, {}, [], [], [], [], [], []
         pairs = replay_together(rpc, seen, code, other)
         is_payable = selector in payable_functions(known[codehash][1])
         if any(call.value and pair and pair[0].succeeded for call, pair in pairs):
@@ -1317,7 +1348,7 @@ def evaluate_behavior(
         # Always: a body that lost its condition looks as if there was nothing to steer.
         pairs += replay_steered(rpc, seen, members, code, other, is_payable=is_payable)
         if judge(pair for _, pair in pairs) != "same":
-            return pairs, {}, [], [], [], [], []
+            return pairs, {}, [], [], [], [], [], []
         malformed = replay_malformed(rpc, pairs, members, code, other)
         is_clean = cleans_flags(strata[codehash], releases.get(codehash))
         twos = replay_doubled(rpc, pairs, code, other) if is_clean else []
@@ -1331,7 +1362,8 @@ def evaluate_behavior(
         unused = replay_unused_bits(rpc, pairs, members, code, taking_all)
         called_back = replay_called_back(rpc, pairs, code, other)
         again = replay_asked_again(rpc, pairs, code, other)
-        return pairs, malformed, called_back, twos, elsewhere, unused, again
+        fails = replay_failing(rpc, pairs, code, other)
+        return pairs, malformed, called_back, twos, elsewhere, unused, again, fails
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         results = list(zip(pending, pool.map(run, pending), strict=True))
@@ -1345,7 +1377,7 @@ def evaluate_behavior(
     misread = []
     for (codehash, selector, *_), (pairs, malformed, called_back, *more) in results:
         judged.setdefault((codehash, selector), []).extend(pairs)
-        kinds = ("doubled", "moved", "unused_bits", "asked_again")
+        kinds = ("doubled", "moved", "unused_bits", "asked_again", "failing")
         for kind, others in zip(kinds, more, strict=True):
             if others:
                 verdict = judge(pair for _, pair in others)

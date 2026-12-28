@@ -328,6 +328,11 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     states, and now everybody says something else when asked the same again: zero, or one in place of a zero.
     `asked_again` counts these functions, `wrong` ones are also in the total, and `waver` in `failures` marks such a
     call. Not noticed: a repeated question whose answer is a text, which stays the same.
+  - Calls can fail, and a body that ignores that looks right as long as every stand-in answers. The rounds above try it
+    last, so a function with many comparisons never gets there. Functions that are the `same` and call others run again
+    in the state in which they did the most, and one kind of question after the other fails: it is refused, then answered
+    with nothing at all, and then nobody stands at the address, up to 12 times. `address.call` takes the last two for a
+    success. `failing` counts these functions, and `wrong` ones are also in the total.
   - `calling` counts the functions that are `same` or `wrong` and were seen calling others in a way that could
     change something.
   - `writing` counts functions whose body can emit an event or change a state. They are steered as well, and

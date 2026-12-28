@@ -22,6 +22,7 @@ from evm_atlas.behavior_truth import (
     outcome_of,
     replay_asked_again,
     replay_called_back,
+    replay_failing,
     replay_steered,
     rewrites_shown,
 )
@@ -35,6 +36,7 @@ from evm_atlas.stand_ins import (
     PLAIN,
     PRESENT,
     Answer,
+    failing,
     is_contract,
     new_answers,
     numbers,
@@ -486,6 +488,8 @@ class Market:
                 return None if start[6] else 1
             if address == A or address not in overrides:
                 return None  # nobody there says anything useful on the chain
+            if overrides[address]["code"] == "0x":
+                return 0  # such a call succeeds
             answer = run_stand_in(
                 bytes.fromhex(overrides[address]["code"][2:]),
                 bytes.fromhex(selector[2:]) if selector != PLAIN else b"",
@@ -697,6 +701,74 @@ def once(ask, *_):
 
 def once_the_same(ask, *_):
     return (None if ask(TOKEN, ASK) is None else 7), []
+
+
+def test_each_kind_of_question_fails_in_three_ways():
+    held, sent, paid = (
+        Answer(TOKEN, ASK, (5,)),
+        Answer(TOKEN, SEND, (1,)),
+        Answer(OWNER, PLAIN, (1,)),
+    )
+    looked, refused = Answer(TOKEN, PRESENT, (1,)), Answer(OTHER, SEND, None)
+    given = (held, sent, looked, refused, paid)
+    nobody = Answer(TOKEN, PRESENT, None)
+    assert failing(given, OWNER, A) == [
+        (held._replace(words=None), sent, looked, refused, paid),
+        (held, sent._replace(words=None), looked, refused, paid),
+        (held._replace(size=0), sent, looked, refused, paid),
+        (held, sent._replace(size=0), looked, refused, paid),
+        (held, sent, refused, paid, nobody),  # one address for both kinds
+    ]
+    assert failing((held, held._replace(address=OTHER)))[0] == (
+        held._replace(words=None),
+        held._replace(address=OTHER, words=None),
+    ), "each of several calls can name its own contract"
+    assert failing((refused, looked, paid), OWNER) == [], "nothing is left that could fail"
+
+
+def crowded(slot):
+    """Comparisons that take all rounds of the steering."""
+    return [(pc, "EQ", slot, 1000 + 7 * pc) for pc in range(12)]
+
+
+def sends(ask, slot, _):
+    return (None if ask(TOKEN, SEND) is None else 7), crowded(slot)
+
+
+def sends_blindly(ask, slot, _):
+    ask(TOKEN, SEND)
+    return 7, crowded(slot)
+
+
+def sends_and_looks(ask, slot, _):
+    """`require(token.code.length > 0)` behind `token.call(..)`, which succeeds if nobody is there."""
+    done = ask(TOKEN, SEND)
+    return (None if done is None or ask.has_no_code(TOKEN) else 7), crowded(slot)
+
+
+def sends_and_reads(ask, slot, _):
+    """`abi.decode(answer, (bool))`, which fails if there is no answer."""
+    return (7 if ask(TOKEN, SEND) else None), crowded(slot)
+
+
+@pytest.mark.parametrize("skeleton", [sends_blindly, sends])
+@pytest.mark.parametrize("original", [sends, sends_and_looks, sends_and_reads])
+def test_a_body_that_ignores_a_call_that_failed_is_noticed(original, skeleton):
+    calls = [Execution(9, A, OWNER, 0, bytes(4) + value.to_bytes(32, "big")) for value in (77, 78)]
+    members = [shape({"type": "uint256"})]
+    for other in (original, skeleton):
+        node = Market(original, other)
+        pairs = replay_steered(node, calls, members, b"\x01", b"\x02")
+        assert judge(pair for _, pair in pairs) == "same", (
+            "no round is left in which the call fails"
+        )
+        found = replay_failing(node, pairs, b"\x01", b"\x02")
+        is_right = other is original
+        assert judge(pair for _, pair in found) in ({"same", "idle"} if is_right else {"wrong"})
+        assert 0 < len(found) <= len(calls) * behavior_truth._MAX_FAILING
+        assert not {call for call, _ in found} & {call for call, _ in pairs}, "nothing twice"
+    alone = [(call, [outcome("0x01")] * 2) for call in calls]
+    assert replay_failing(None, alone, b"\x01", b"\x02") == [], "they ask nobody"
 
 
 @pytest.mark.parametrize(

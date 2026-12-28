@@ -170,6 +170,27 @@ def other_answers(
     return [(rank, changed) for changed, rank in found.items()]
 
 
+def failing(answers: Sequence[Answer], *without: str) -> list[tuple[Answer, ...]]:
+    """Return the answers with one kind of question after the other that fails, see `new_answers`.
+
+    First it is refused, then answered with nothing at all, and then nobody stands at the address. A
+    high-level call reverts each time, but `address.call` goes on, and to it, the last two look like a
+    success. The accounts `without` are left out, as no stand-in is there.
+    """
+    asked = [a for a in answers if a.words and a.selector != PRESENT and a.address not in without]
+    kinds = dict.fromkeys(answer.selector for answer in asked)
+    found = []
+    for new in ({"words": None}, {"size": 0}):
+        for kind in kinds:
+            changed = {a: a._replace(**new) for a in asked if a.selector == kind}
+            found.append(tuple(changed.get(answer, answer) for answer in answers))
+    for kind in kinds:
+        nobody = {answer.address for answer in asked if answer.selector == kind}
+        others = [a for a in answers if a.selector != PRESENT or a.address not in nobody]
+        found.append((*others, *(Answer(address, PRESENT, None) for address in sorted(nobody))))
+    return list(dict.fromkeys(found))
+
+
 def new_answers(
     asked: Iterable[Sequence[str]], answers: Sequence[Answer], caller: str, account: str
 ) -> list[tuple[Answer, ...]]:
