@@ -171,6 +171,32 @@ def other_answers(
     return [(rank, changed) for changed, rank in found.items()]
 
 
+def failing(answers: Sequence[Answer], caller: str, account: str) -> list[tuple[Answer, ...]]:
+    """Return the answers with one kind of question after the other that fails, see `new_answers`.
+
+    First it is refused, then answered with nothing at all, and then nobody stands at the address. A
+    high-level call reverts each time, but `address.call` goes on, and to it, the last two look like a
+    success. The `caller` of the function can only refuse, and the `account` only looks at its own ether.
+    """
+
+    def kind(answer: Answer) -> tuple[str, bool]:
+        return answer.selector, answer.address == caller
+
+    asked = [a for a in answers if a.words and a.selector != PRESENT and a.address != account]
+    kinds = dict.fromkeys(map(kind, asked))
+    others = [one for one in kinds if not one[1]]
+    found = []
+    for new, failed in ({"words": None}, kinds), ({"size": 0}, others):
+        for one in failed:
+            changed = {answer: answer._replace(**new) for answer in asked if kind(answer) == one}
+            found.append(tuple(changed.get(answer, answer) for answer in answers))
+    for one in others:
+        nobody = {answer.address for answer in asked if kind(answer) == one}
+        there = [a for a in answers if a.selector != PRESENT or a.address not in nobody]
+        found.append((*there, *(Answer(address, PRESENT, None) for address in sorted(nobody))))
+    return list(dict.fromkeys(found))
+
+
 def words_said(asked: Iterable[Sequence[str]], answers: Sequence[Answer]) -> dict[int, int]:
     """Return the words of the answers to what was `asked`, by the numbers that formulas have for them."""
     given = {answer[:2]: answer.words or () for answer in answers}

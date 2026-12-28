@@ -488,6 +488,7 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         "moved": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
         "unused_bits": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
         "asked_again": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
+        "failing": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
         "calls": {"replayed": 3, "refused": {"no error code": 1}},
         **({"blind": True} if split == "holdout" else {}),
     }

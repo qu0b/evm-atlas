@@ -180,6 +180,11 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     `behavior-eval`, and stores what the code does. The engine under test only chooses the types of the arguments if
     there is no ABI. Another run adds to what is known. Most functions that change something refuse a stranger, so
     this shows few events: read the counts, not only the rates.
+  - **`trace-activity --steered` gets behind the conditions,** so use it if time allows. More calls lead each function
+    the other ways, as in `behavior-eval`: with other arguments, callers, and storage, with stand-ins in place of the contracts
+    that it asks, and with calls that fail. On 62 functions of 25 random dev contracts, 59 instead of 41 accepted a call,
+    26 instead of 9 were seen writing, and 20 instead of 8 events were logged. No state on the chain has to lead there, but
+    the code can do it, and an analysis claims no more than that. It takes several times as long.
     An empty text as a key makes `keccak(key . slot)` the start of an array at that slot, so a mapping with `string` keys
     can be listed under missed `values`.
 - `flow-eval` compares the code that the engine reaches from each function's entry with the jumps that
@@ -337,6 +342,11 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     states, and now everybody says something else when asked the same again: zero, or one in place of a zero.
     `asked_again` counts these functions, `wrong` ones are also in the total, and `waver` in `failures` marks such a
     call. Not noticed: a repeated question whose answer is a text, which stays the same.
+  - Calls can fail, and a body that ignores that looks right as long as every stand-in answers. The rounds above try it
+    last, so a function with many comparisons never gets there. Functions that are the `same` and call others run again
+    in the state in which they did the most, and one kind of question after the other fails: it is refused, then answered
+    with nothing at all, and then nobody stands at the address, up to 12 times. `address.call` takes the last two for a
+    success. The caller can only refuse ether. `failing` counts these functions, and `wrong` ones are also in the total.
   - `calling` counts the functions that are `same` or `wrong` and were seen calling others in a way that could
     change something.
   - `writing` counts functions whose body can emit an event or change a state. They are steered as well, and
