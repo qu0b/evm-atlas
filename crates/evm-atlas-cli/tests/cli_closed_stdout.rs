@@ -58,6 +58,7 @@ fn commands<'a>(db: &'a Path, rows: &'a Path) -> Vec<Vec<&'a str>> {
         vec!["emit", "--no-sigs", "--bytecode", CODE],
         vec!["query-selector", SELECTOR, "--db", db],
         vec!["stats", "--db", db],
+        vec!["export", "--db", db],
         vec!["stats", "--summary", "--db", db],
         vec!["progress", "show", "--db", db],
         vec!["reanalyze", "--db", db],

@@ -5,6 +5,9 @@
 //! `"type"`, starting with a [`Header`] and ending with a [`Summary`]. A stream without a trailing
 //! summary is truncated, whatever the exit code. Human-readable logs go to stderr.
 //!
+//! The records of items keep the order of the input. Each one comes as soon as it and all before it are done,
+//! without waiting for more input, so a client can send the next item after the answer to the last one.
+//!
 //! Split the stream at `\n` only. Strings can come from the bytecode, such as a compiler version, and
 //! contain U+2028 or U+0085, where some libraries end a line, too (`str.splitlines` in Python).
 //!
@@ -32,6 +35,8 @@ pub enum Record {
     Header(Header),
     Version(Version),
     Contract(Box<Contract>),
+    Catalog(Catalog),
+    Stored(Box<Stored>),
     Error(Error),
     Summary(Summary),
 }
@@ -155,6 +160,63 @@ pub struct Metadata {
     pub compiler_version: Option<String>,
 }
 
+/// What `export` says about a catalog before it lists the contracts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Catalog {
+    /// The chain of all addresses, null if there are none.
+    pub chain_id: Option<u64>,
+    /// `holdout` if the contracts are for total scores only, and nobody may look at a single one.
+    pub split: Option<String>,
+}
+
+/// A contract as a catalog has it (`export`), in the order of the codehash. There is no analysis here, because
+/// the one in a catalog can be from an older engine: send `bytecode` to `analyze`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Stored {
+    /// 0-based position in this stream.
+    pub index: u64,
+    /// `0x` + lowercase keccak256 of the raw runtime bytecode.
+    pub codehash: String,
+    pub raw_len: u64,
+    /// The address with this code that was added first, if there is one.
+    pub address: Option<Address>,
+    /// What is known about the source, if it is verified.
+    pub verified: Option<Verified>,
+    /// `0x` + lowercase hex (`--include bytecode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytecode: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Address {
+    /// `0x` + 40 lowercase hex chars.
+    pub address: String,
+    /// The block at which it had this code, if that is known.
+    pub block_number: Option<u64>,
+    /// Where the bytecode is from, such as `rpc` or `sourcify_export`.
+    pub source: String,
+}
+
+/// What a service that verifies sources says about a contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Verified {
+    /// Where this is from, such as `sourcify_v2`.
+    pub provider: String,
+    pub contract_name: Option<String>,
+    pub compiler: Option<String>,
+    pub compiler_version: Option<String>,
+    /// How well the source fits, in the words of `provider`.
+    pub match_type: Option<String>,
+    /// The ABI as the JSON text that was stored (`--include abi`). It is not a part of this record's own JSON,
+    /// because it can have numbers above 2^64, which many parsers round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi_json: Option<String>,
+    /// The files, settings, and whatever else was stored with them, also as a JSON text (`--include sources`).
+    /// Whoever adds a contract to the catalog decides what is in it, so its fields are not part of this contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources_json: Option<String>,
+}
+
 /// An item error (`index` set) or a fatal error for the whole run (`index` null).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Error {
@@ -245,7 +307,7 @@ impl<W: Write> Stream<W> {
     /// Writes a record, counting contracts as ok items and indexed errors as failed items.
     pub fn emit(&mut self, record: Record) -> io::Result<()> {
         match &record {
-            Record::Contract(_) => self.ok += 1,
+            Record::Contract(_) | Record::Stored(_) => self.ok += 1,
             Record::Error(Error { index: Some(_), .. }) => self.errors += 1,
             _ => {}
         }

@@ -40,6 +40,8 @@ enum Command {
     Reanalyze(cmd::reanalyze::Args),
     /// Show library statistics (unique bytecodes, addresses, compression ratio, selectors).
     Stats(cmd::stats::Args),
+    /// Print the contracts of the library as NDJSON records, for programs.
+    Export(cmd::export::Args),
     /// Query stored contracts implementing a 4-byte selector (e.g. 0xa9059cbb).
     QuerySelector(cmd::query_selector::Args),
     /// Turn a compiler input, a build of Foundry or Hardhat, or a source file into a submission for a
@@ -109,6 +111,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitCode> {
         Command::ImportSignatures(args) => cmd::import_signatures::run(args),
         Command::Reanalyze(args) => cmd::reanalyze::run(args),
         Command::Stats(args) => cmd::stats::run(args),
+        Command::Export(args) => return cmd::export::run(args),
         Command::QuerySelector(args) => cmd::query_selector::run(args),
         Command::NewSubmission(args) => cmd::new_submission::run(args),
         Command::VerifySubmission(args) => cmd::verify_submission::run(args),
