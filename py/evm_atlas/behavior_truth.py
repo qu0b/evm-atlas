@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import cache, partial
 from heapq import heappop, heappush
-from itertools import chain
+from itertools import chain, zip_longest
 from pathlib import Path
 from threading import Lock
 from typing import Any, NamedTuple
@@ -628,13 +628,13 @@ def replay_steered(
         turned.update(*turning.values())
         exact = [state.data for state in turning if state.storage == words]
         elsewhere = [state for state in turning if state.storage != words]
-        # The guesses keep places of their own. Whatever is cut off here never comes back.
+        # Neither pushes out the other, as what is cut off here never comes back. They share the rounds.
         guessed = other_arguments([*nobody, *compared], members, datas)
         guessed = [data for data in guessed if data not in exact]
+        datas = [data for pair in zip_longest(exact, guessed) for data in pair if data is not None]
         changes = [
-            (at, [first._replace(data=data) for data in found_datas[at : at + MAX_TOGETHER]])
-            for found_datas in ([*exact], guessed)
-            for at in range(0, len(found_datas), MAX_TOGETHER)
+            (at, [first._replace(data=data) for data in datas[at : at + MAX_TOGETHER]])
+            for at in range(0, len(datas), MAX_TOGETHER)
         ]
         # Those that a stand-in gave without being told are among them by now.
         changes += [
