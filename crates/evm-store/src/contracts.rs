@@ -43,6 +43,8 @@ pub struct AddressEntry {
     pub block_number: Option<u64>,
     /// Where the bytecode is from, such as `rpc`.
     pub source: String,
+    /// The contract that it forwarded calls to, if it is a proxy and somebody has looked that up.
+    pub proxy_impl_addr: Option<String>,
 }
 
 /// What a service such as Sourcify knows about the source.
@@ -185,7 +187,8 @@ SELECT b.codehash, b.raw_len,
     CASE WHEN ?1 THEN b.bytecode_zstd END,
     gt.source_provider, gt.contract_name, gt.compiler, gt.compiler_version, gt.match_type,
     CASE WHEN ?2 THEN gt.abi_json END,
-    CASE WHEN ?3 THEN gt.sources_json END
+    CASE WHEN ?3 THEN gt.sources_json END,
+    a.proxy_impl_addr
 FROM bytecodes b
 LEFT JOIN verified_ground_truth gt ON gt.codehash = b.codehash
 LEFT JOIN addresses a ON a.rowid =
@@ -302,6 +305,7 @@ impl AtlasStore {
                         .get::<_, Option<i64>>(3)?
                         .and_then(|block| u64::try_from(block).ok()),
                     source: row.get(4)?,
+                    proxy_impl_addr: row.get(13)?,
                 }),
             };
             let compressed: Option<Vec<u8>> = row.get(5)?;
@@ -377,9 +381,16 @@ mod tests {
                 n => vec![Some(n)],
             };
             for address in addresses {
+                let implementation = (address == Some(0xbb)).then(|| format!("0x{:040x}", 0xcc));
                 let address = address.map(|n| format!("0x{n:040x}"));
                 store
-                    .upsert_bytecode(&code(n), address.as_deref(), Some(1), "test", None)
+                    .upsert_bytecode(
+                        &code(n),
+                        address.as_deref(),
+                        Some(1),
+                        "test",
+                        implementation.as_deref(),
+                    )
                     .unwrap();
             }
         }
@@ -424,9 +435,11 @@ mod tests {
             address: format!("0x{:040x}", 0xbb),
             block_number: Some(1),
             source: "test".into(),
+            proxy_impl_addr: Some(format!("0x{:040x}", 0xcc)),
         };
         assert_eq!(of(0).address, Some(first));
         assert_eq!(of(1).address, None);
+        assert_eq!(of(2).address.as_ref().unwrap().proxy_impl_addr, None);
         let verified = VerifiedEntry {
             provider: "sourcify_v2".into(),
             contract_name: Some("A".into()),

@@ -143,6 +143,7 @@ fn what_export_prints_can_be_stored_again() {
     known["abi_json"] = json!("[\n  {\"gas\": 13211877381977778000000000000000000000001}\n]");
     known["sources_json"] =
         json!(r#"{"files": {"A.sol": {"content": "contract A {}\n"}}, "x": 1e400}"#);
+    let implementation = format!("0x{}", "2b".repeat(20));
     let pass = |pass: &str, model: &str| {
         json!({
             "pass_name": pass, "model": model, "source_code": format!("// {pass} {model}\ncontract A {{}}"),
@@ -151,7 +152,8 @@ fn what_export_prints_can_be_stored_again() {
         })
     };
     let rows = [
-        json!({"bytecode": "0x6001", "address": ADDRESS, "block_number": 5, "verified": known}),
+        json!({"bytecode": "0x6001", "address": ADDRESS, "block_number": 5, "proxy_impl_addr": implementation,
+            "verified": known}),
         // As small as it can be.
         json!({"bytecode": "0x6002", "verified": {"provider": "p", "abi_json": "[]", "sources_json": "[\"A.sol\"]"},
             "decompilations": [{"pass_name": "p", "model": "", "source_code": "x"}]}),
@@ -170,6 +172,9 @@ fn what_export_prints_can_be_stored_again() {
     let of = |code: &str| first.iter().find(|c| c.codehash == hash(code)).unwrap();
     let stored = serde_json::to_value(of("0x6001").verified.as_ref().unwrap()).unwrap();
     assert_eq!(stored, known);
+    let address = serde_json::to_value(&of("0x6001").address).unwrap();
+    let expected = json!({"address": ADDRESS, "block_number": 5, "source": "dataset", "proxy_impl_addr": implementation});
+    assert_eq!(address, expected);
     let decompilations = of("0x6003").decompilations.as_ref().unwrap();
     assert_eq!(
         serde_json::to_value(decompilations).unwrap(),
@@ -185,6 +190,7 @@ fn what_export_prints_can_be_stored_again() {
             if let Some(entry) = &contract.address {
                 row["address"] = json!(entry.address);
                 row["block_number"] = json!(entry.block_number);
+                row["proxy_impl_addr"] = json!(entry.proxy_impl_addr);
             }
             row
         })
@@ -225,7 +231,7 @@ fn an_exact_match_stays_in_whatever_order_sources_arrive() {
         |name: &str, kind: &str| json!({"bytecode": "0x6001", "verified": verified(name, kind)});
     // What is stored in the end, and for each row if its source was taken.
     type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a [bool]);
-    let cases: [Case; 6] = [
+    let cases: [Case; 7] = [
         (&[("A", "exact_match"), ("B", "match")], "A", &[true, false]),
         (&[("B", "match"), ("A", "exact_match")], "A", &[true, true]),
         (
@@ -245,6 +251,11 @@ fn an_exact_match_stays_in_whatever_order_sources_arrive() {
             &[true, true],
         ),
         (&[("A", "match"), ("B", "other")], "B", &[true, true]),
+        (
+            &[("A", "exact_match"), ("B", "full_match")],
+            "B",
+            &[true, true],
+        ),
     ];
     for (n, (sources, name, taken)) in cases.iter().enumerate() {
         let db = format!("{n}.db");

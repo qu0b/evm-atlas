@@ -110,6 +110,7 @@ fn stored_record(index: u64, entry: CatalogEntry) -> v1::Stored {
             address: entry.address,
             block_number: entry.block_number,
             source: entry.source,
+            proxy_impl_addr: entry.proxy_impl_addr,
         }),
         verified: entry.verified.map(|verified| v1::Verified {
             provider: verified.provider,
@@ -224,6 +225,7 @@ mod tests {
                 address: "0xbb".into(),
                 block_number: Some(3),
                 source: "rpc".into(),
+                proxy_impl_addr: Some("0xcc".into()),
             }),
             bytecode: Some(vec![0x00, 0xff]),
             verified: Some(VerifiedEntry {
@@ -262,7 +264,7 @@ mod tests {
                 "index": 7,
                 "codehash": "0xaa",
                 "raw_len": 2,
-                "address": {"address": "0xbb", "block_number": 3, "source": "rpc"},
+                "address": {"address": "0xbb", "block_number": 3, "source": "rpc", "proxy_impl_addr": "0xcc"},
                 "bytecode": "0x00ff",
                 "verified": {
                     "provider": "sourcify_v2",

@@ -199,6 +199,9 @@ pub struct Address {
     pub block_number: Option<u64>,
     /// Where the bytecode is from, such as `rpc` or `sourcify_export`.
     pub source: String,
+    /// The contract that it forwarded calls to, if it is a proxy and somebody has looked that up, as `fetch`
+    /// does. `0x` + 40 lowercase hex chars.
+    pub proxy_impl_addr: Option<String>,
 }
 
 /// What a service that verifies sources says about a contract. A row for `ingest-jsonl` can have the same.

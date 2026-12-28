@@ -125,6 +125,13 @@
           "format": "uint64",
           "minimum": 0
         },
+        "proxy_impl_addr": {
+          "description": "The contract that it forwarded calls to, if it is a proxy and somebody has looked that up, as `fetch`\ndoes. `0x` + 40 lowercase hex chars.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "source": {
           "description": "Where the bytecode is from, such as `rpc` or `sourcify_export`.",
           "type": "string"
