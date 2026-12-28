@@ -53,11 +53,14 @@
 //! }
 //! ```
 
+mod timing;
+
 use evm_re::selector::FunctionEntry;
 use evm_re::selector::Mutability::{self, Nonpayable, Payable, Pure, View};
 use evm_re::{analyze_bytecode, decode_hex_bytecode};
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use timing::timed;
 
 const SPILLED: &str = "60a080604052600436101561001357600080fd5b60006080526080513560e01c9081631b9265b8146103e4578163\
      60fe47b1146103c85781636d4ce63c146103ab575063eb5563081461005157600080fd5b3461035a576040366003\
@@ -433,14 +436,6 @@ fn truncated_and_corrupted_runtimes_never_panic() {
     }
 }
 
-/// Time this thread has been running, where Linux reports it. The analysis runs on the calling
-/// thread, and other processes must not count towards its bound.
-fn cpu_time() -> Option<Duration> {
-    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
-    let nanos = stat.split_whitespace().next()?.parse().ok()?;
-    Some(Duration::from_nanos(nanos))
-}
-
 #[test]
 fn hostile_memory_and_value_checks_are_bounded() {
     let selector = [0x5f, 0x35, 0x60, 0xe0, 0x1c];
@@ -466,14 +461,10 @@ fn hostile_memory_and_value_checks_are_bounded() {
         shared.extend([0x5b, 0x60, 0x01, 0x01, 0x33, 0x61, 0x40, 0x00, 0x57]);
     }
 
-    let started = Instant::now();
-    let before = cpu_time();
-    functions(&forks);
-    assert_eq!(functions(&shared).len(), 900);
-    let spent = match (before, cpu_time()) {
-        (Some(before), Some(after)) => after - before,
-        _ => started.elapsed(),
-    };
+    let ((), spent) = timed(|| {
+        functions(&forks);
+        assert_eq!(functions(&shared).len(), 900);
+    });
     assert!(spent < Duration::from_secs(5), "{spent:?}");
 }
 
