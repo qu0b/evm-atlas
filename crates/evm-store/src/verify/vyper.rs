@@ -7,12 +7,15 @@
 //! - Versions 0.3.4 to 0.3.7 do not always compile the same input to the same code.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, Limits, Part, check_errors, is_release, release,
+    COMPILER_LIMITS, CompiledRuntime, HostFault, Limits, Part, check_errors, is_release, release,
     resolve_compiler, run_and_read, run_standard_json, validate_source_path, wanted_contract,
     with_other_white_space,
 };
 use super::solc::with_digests;
-use super::{ImmutableRange, MAX_JSON_VALUES, SubmissionBundle, charge_json_values, used_settings};
+use super::{
+    ImmutableRange, MAX_FILES_TRIED, MAX_JSON_VALUES, SubmissionBundle, TIME_FOR_FILES,
+    charge_json_values, used_settings,
+};
 use anyhow::{Context, Result, bail};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
@@ -240,6 +243,49 @@ pub(super) fn compile_creation_with_vyper(
     let changed = with_other_white_space(submission);
     let changed = compile_within(limits, &changed, vyper, Part::Creation, |_| true)?;
     Ok(with_digests(compiled, &changed, vec![digest]))
+}
+
+/// Whether the digest in the creation code changes with each file alone. Vyper leaves some out: until
+/// 0.4.3 an interface that only another interface imports, although nothing compiles without it.
+///
+/// `compiled` comes from [`compile_creation_with_vyper`], so its digest changes if all files do.
+pub(super) fn digest_covers_all_files(
+    submission: &SubmissionBundle,
+    vyper: &Path,
+    compiled: &CompiledRuntime,
+) -> Result<bool> {
+    let digests = &compiled.embedded_digests;
+    if digests.is_empty() || submission.sources.len() > MAX_FILES_TRIED {
+        return Ok(false);
+    }
+    if submission.sources.len() == 1 {
+        return Ok(true);
+    }
+    // `with_digests` finds them again, or leaves the code as it is.
+    let without = CompiledRuntime {
+        embedded_digests: Vec::new(),
+        ..compiled.clone()
+    };
+    let started = Instant::now();
+    for file in submission.sources.keys() {
+        if started.elapsed() >= TIME_FOR_FILES {
+            return Ok(false);
+        }
+        let mut changed = submission.clone();
+        if let Some(content) = changed.sources.get_mut(file) {
+            content.push('\n');
+        }
+        let changed = compile_within(COMPILER_LIMITS, &changed, vyper, Part::Creation, |_| true);
+        let changed = match changed {
+            Err(err) if !err.is::<HostFault>() => return Ok(false),
+            changed => changed?,
+        };
+        let found = with_digests(without.clone(), &changed, digests.clone());
+        if found.embedded_digests.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The limits of time are for the submission, not for each of the attempts. Attempts after the first

@@ -508,7 +508,8 @@ mod with_fake_compiler {
             let expected = usize::from(case.0["compiler_version"] != "0.3.10");
             assert_eq!(creation.source_digests.len(), expected, "{name}");
 
-            // The same comments: since 0.4.1, the creation code of Vyper confirms them, and only that.
+            // The same comments: since 0.4.1, the creation code of Vyper confirms them. It does not know
+            // the name of the file, which is that of the contract as well.
             if expected == 1 && case.is_vyper() {
                 let same = hex::decode(sha256_hex(output.as_bytes())).unwrap();
                 let at = *creation.source_digests.keys().next().unwrap();
@@ -516,8 +517,12 @@ mod with_fake_compiler {
                 ran[at..at + 32].copy_from_slice(&same);
                 let report = verify(&case, &output, &on_chain.runtime, &ran);
                 assert!(report.accepted, "{name}: {}", report.reason);
-                assert_eq!(report.not_checked, [], "{name}");
-                assert_eq!(report.creation.unwrap().source_digests, BTreeMap::new());
+                assert_eq!(report.not_checked, [NotChecked::FileNames], "{name}");
+                let for_all = [NotChecked::Constructor, NotChecked::NamesAndComments];
+                assert_eq!(report.not_checked_for_codehash(), for_all, "{name}");
+                let creation = report.creation.unwrap();
+                assert_eq!(creation.confirms, for_all, "{name}");
+                assert_eq!(creation.source_digests, BTreeMap::new());
             }
 
             // A constant does not change, so it is not a digest, whatever it looks like.
@@ -535,6 +540,47 @@ mod with_fake_compiler {
                 !verify(&case, &constant, &on_chain.runtime, &ran).accepted,
                 "{name}"
             );
+        }
+    }
+
+    /// Until Vyper 0.4.3, an interface that only another interface imports is not in the digest, although
+    /// nothing compiles without it. What it says can be false, and the digest is still the same.
+    #[test]
+    fn a_file_that_the_digest_leaves_out_is_not_confirmed() {
+        let is_0_4_3 = |case: &Case| case.0["compiler_version"] == "0.4.3";
+        let case = cases().find(is_0_4_3).unwrap();
+        let (on_chain, compiled) = (case.on_chain("source"), case.with_digests());
+        let digest = compiled.embedded_digests[0].clone();
+        let digits = hex::encode(&compiled.runtime[digest.clone()]);
+        let (interface, text) = ("src/B.vyi", "# Nobody can mint.\n");
+        for is_covered in [false, true] {
+            let mut output = case.0["output"].clone();
+            output["imports"] = json!([interface]);
+            output["digest_covers"] = Vec::from_iter(is_covered.then_some(interface)).into();
+            let output = output.to_string().replace(&digits, "<digest>");
+            let hashed = [&output[..], if is_covered { text } else { "" }].concat();
+            let mut ran = on_chain.creation.clone();
+            ran[digest.clone()]
+                .copy_from_slice(&hex::decode(sha256_hex(hashed.as_bytes())).unwrap());
+
+            let mut submission = printing(&case, &output, &on_chain.runtime);
+            submission.sources.insert(interface.into(), text.into());
+            let runtime = &on_chain.runtime;
+            let report = verify_submission_with_creation(&submission, runtime, &ran, &compilers());
+            let report = report.unwrap();
+            assert!(report.accepted, "{}", report.reason);
+            assert_eq!(report.unused_files, Vec::<String>::new());
+            let for_all = [NotChecked::Constructor, NotChecked::NamesAndComments];
+            assert_eq!(report.not_checked_for_codehash(), for_all);
+            let creation = report.creation.unwrap();
+            assert_eq!(creation.source_digests, BTreeMap::new());
+            if is_covered {
+                assert_eq!(creation.confirms, for_all);
+                assert_eq!(report.not_checked, [NotChecked::FileNames]);
+            } else {
+                assert_eq!(creation.confirms, [NotChecked::Constructor]);
+                assert_eq!(report.not_checked, [NotChecked::NamesAndComments]);
+            }
         }
     }
 

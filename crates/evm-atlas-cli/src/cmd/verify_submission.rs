@@ -144,7 +144,8 @@ fn left_out(report: &VerificationReport) -> String {
             NotChecked::Sources
             | NotChecked::Functions
             | NotChecked::NamesAndComments
-            | NotChecked::Files => "",
+            | NotChecked::Files
+            | NotChecked::FileNames => "",
         };
         lines += &format!("not_checked: {}{how}\n", part.explain());
     }
