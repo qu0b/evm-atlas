@@ -316,6 +316,9 @@ impl Frame<'_, '_> {
     /// Runs the instruction at `pc`. `None` if execution ends there.
     fn step(&mut self) -> Option<()> {
         let Call { code, input, .. } = *self.call;
+        if matches!(code[self.pc], 0xe6..=0xe8) {
+            return self.reach_deep();
+        }
         let op = decode_opcode(code[self.pc]);
         let next = self.pc + 1 + usize::from(op.immediate_len);
         let base = self.stack.len().checked_sub(op.inputs.into())?;
@@ -351,6 +354,42 @@ impl Frame<'_, '_> {
         Some(())
     }
 
+    /// DUPN, SWAPN, and EXCHANGE, written after the text of EIP-8024 and not with the decoder of the engine.
+    fn reach_deep(&mut self) -> Option<()> {
+        let code = self.call.code;
+        let x = usize::from(code.get(self.pc + 1).copied().unwrap_or(0));
+        // Counted from the top, which is 1.
+        let item = |n: usize| self.stack.len().checked_sub(n);
+        match code[self.pc] {
+            0xe6 | 0xe7 if 90 < x && x < 128 => return None,
+            0xe6 => {
+                let from = item((x + 145) % 256)?;
+                if self.stack.len() == MAX_STACK {
+                    return None;
+                }
+                self.stack.push(self.stack[from]);
+            }
+            0xe7 => {
+                let (a, b) = (item((x + 145) % 256 + 1)?, item(1)?);
+                self.stack.swap(a, b);
+            }
+            _ if 81 < x && x < 128 => return None,
+            _ => {
+                let k = x ^ 143;
+                let (q, r) = (k / 16, k % 16);
+                let (n, m) = if q < r {
+                    (q + 1, r + 1)
+                } else {
+                    (r + 1, 29 - q)
+                };
+                let (a, b) = (item(m + 1)?, item(n + 1)?);
+                self.stack.swap(a, b);
+            }
+        }
+        self.pc += 2;
+        Some(())
+    }
+
     /// What the instruction leaves on the stack, or anything if it leaves nothing there.
     fn result(&mut self, opcode: u8, x: &[Word], input: &[u8]) -> Option<Word> {
         let none = Word::default();
@@ -365,7 +404,7 @@ impl Frame<'_, '_> {
                 Word::from_bytes(&hash)
             }
             // ADDRESS, BALANCE, GASPRICE, EXTCODESIZE, EXTCODEHASH, those about the block, SLOAD, TLOAD
-            0x30 | 0x31 | 0x3a | 0x3b | 0x3f..=0x4a | 0x54 | 0x5c => {
+            0x30 | 0x31 | 0x3a | 0x3b | 0x3f..=0x4b | 0x54 | 0x5c => {
                 let unknown = self.rng.pick(self.call.pool);
                 let key = (opcode, x.first().copied().unwrap_or_default());
                 *self.known.entry(key).or_insert(unknown)

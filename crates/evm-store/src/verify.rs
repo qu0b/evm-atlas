@@ -19,8 +19,9 @@
 //!
 //! No tier says anything about the constructor. The target is the code that it returned, and one
 //! `codehash` can be the result of many: two tokens that share it can have given everything to two
-//! different owners. And a tier is about the code: names and comments change nothing in it, so only a
-//! digest of the source in the code can confirm them, if there is one.
+//! different owners. Whoever has the code that created a contract can check it with
+//! [`verify_submission_with_creation`]. And a tier is about the code: names and comments change nothing
+//! in it, so only a digest of the source in the code can confirm them, if there is one.
 //! [`VerificationReport::not_checked`] says so in each report.
 
 pub use crate::sha256::{sha256_bytes, sha256_hex};
@@ -33,14 +34,18 @@ use std::time::{Duration, Instant};
 use tiny_keccak::{Hasher, Keccak};
 
 mod compiler;
+mod creation;
 mod json_values;
+mod siblings;
 mod solc;
 mod solc_before_json;
 mod vyper;
 
-pub use compiler::CompiledRuntime;
+pub use compiler::{CompiledRuntime, is_source_path};
 pub(crate) use compiler::{HostFault, shorten};
+pub use creation::{CreationReport, verify_submission_with_creation};
 pub(crate) use json_values::{MAX_JSON_VALUES, charge_json_values};
+pub use siblings::{Siblings, verify_submission_and_siblings};
 pub use solc::{build_solc_standard_json, compile_submission_with_solc};
 pub use vyper::{build_vyper_standard_json, compile_submission_with_vyper};
 
@@ -122,8 +127,8 @@ pub const MAX_IMMUTABLE_MASK_PCT: usize = 25;
 /// have 20 KB.
 const MAX_UNUSED_NAMES_LEN: usize = 64 << 10;
 
-/// Most files that are left out one at a time to see whether the contract needs them. Each one takes a
-/// compilation. Vyper contracts of the dev set have up to 22.
+/// Most files that are left out, or changed, one at a time to see whether the contract needs them, or
+/// whether a digest covers them. Each one takes a compilation. Vyper contracts of the dev set have up to 22.
 const MAX_FILES_TRIED: usize = 32;
 
 /// When to stop that, for submissions that take long to compile.
@@ -286,10 +291,20 @@ impl SubmissionBundle {
         };
         Ok(serde_json::to_vec(&used)?)
     }
+
+    /// The same sources and settings as a submission for another contract, whose bytecode is not the
+    /// one that this submission may have.
+    pub fn for_codehash(&self, codehash: &str) -> Self {
+        Self {
+            codehash: codehash.to_string(),
+            compiled_runtime_hex: String::new(),
+            ..self.clone()
+        }
+    }
 }
 
 /// A part of a submission that its tier says nothing about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotChecked {
     /// No compiler ran, so nothing connects the sources with the bytecode.
@@ -299,12 +314,15 @@ pub enum NotChecked {
     /// What the functions do. Only their selectors were compared.
     Functions,
     /// What has no effect on the code: names, comments, and imported files that nothing uses. They are
-    /// those of the original if the digest that its compiler wrote into the code is the same. Vyper and
-    /// solc up to 0.4.6 write none, and solc can be told not to.
+    /// those of the original if the digest that its compiler wrote into the code is the same and covers
+    /// every file. Vyper and solc up to 0.4.6 write none, and solc can be told not to.
     NamesAndComments,
     /// Whether all files belong to the contract. The compiler says that it does not use some, but the
     /// code is another one without them. Or there are too many to try each one.
     Files,
+    /// What the files are called, if a digest confirms what is in them and nothing else. Vyper names a
+    /// contract after its file, so that name can be a false one. Part of [`Self::NamesAndComments`].
+    FileNames,
 }
 
 impl NotChecked {
@@ -321,6 +339,10 @@ impl NotChecked {
             }
             Self::Files => {
                 "whether all files belong to the contract, because the code is another one without some"
+            }
+            Self::FileNames => {
+                "the names of the files, one of which is that of the contract, because the digest only \
+                 covers what is in them"
             }
         }
     }
@@ -377,6 +399,22 @@ pub struct VerificationReport {
     /// What the tier says nothing about. Empty if the submission is rejected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_checked: Vec<NotChecked>,
+    /// About the constructor, if the code that created the contract was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation: Option<CreationReport>,
+}
+
+impl VerificationReport {
+    /// What nobody checked for all contracts with this `codehash`, which is what a record is about.
+    /// Creation code only says something about the contract that it created.
+    pub fn not_checked_for_codehash(&self) -> Vec<NotChecked> {
+        let confirmed = self.creation.iter().flat_map(|creation| &creation.confirms);
+        let mut parts: Vec<_> = confirmed.chain(&self.not_checked).copied().collect();
+        // Without the creation code, the names and comments are not checked, and these are among them.
+        parts.retain(|part| *part != NotChecked::FileNames);
+        parts.sort();
+        parts
+    }
 }
 
 impl VerificationReport {
@@ -648,11 +686,15 @@ pub fn verify_recompiled(target_runtime: &[u8], compiled: &CompiledRuntime) -> V
     compare_runtime(target_runtime, &compiled.runtime, mask, Some(compiled))
 }
 
-/// Whether every byte the compiler fixes is the same in the target.
-fn matches_bytecode(target_runtime: &[u8], compiled: &CompiledRuntime) -> bool {
-    verify_recompiled(target_runtime, compiled)
+fn is_bytecode_match(report: &VerificationReport) -> bool {
+    report
         .tier
         .is_some_and(|tier| tier.rank() >= VerificationTier::BytecodeExecMatch.rank())
+}
+
+/// Whether every byte the compiler fixes is the same in the target.
+fn matches_bytecode(target_runtime: &[u8], compiled: &CompiledRuntime) -> bool {
+    is_bytecode_match(&verify_recompiled(target_runtime, compiled))
 }
 
 /// The compiler in the metadata of the target, if it is not the one that made `compiled`. Anything
@@ -706,6 +748,7 @@ fn compare_runtime(
         source_digests: BTreeMap::new(),
         unused_files: Vec::new(),
         not_checked: Vec::new(),
+        creation: None,
     };
     let not_checked = |tier, same_digest| NotChecked::by(tier, recompiled.is_some(), same_digest);
     let digest_at_end = recompiled.and_then(solc::digest_at_end);
@@ -899,7 +942,22 @@ fn compare_runtime(
     }
 }
 
-/// Check everything about a [`SubmissionBundle`] that does not depend on compiled bytecode.
+/// Check that every file may be published. The license of the bundle has to allow it for each of them.
+fn validate_source_licenses(submission: &SubmissionBundle) -> Result<()> {
+    for (name, source) in &submission.sources {
+        if let Some((mark, license)) = contradicting_license(source) {
+            bail!(
+                "source {name:?} says \"{}\", but the submission says {:?}; \
+                 if you may license it that way, correct the line in the source",
+                compiler::shorten(&format!("{mark} {license}")),
+                submission.license
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Check everything else about a [`SubmissionBundle`] that does not depend on compiled bytecode.
 fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Result<()> {
     if submission.schema_version != 1 {
         bail!(
@@ -931,17 +989,6 @@ fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Re
             ALLOWED_SUBMISSION_LICENSES
         );
     }
-    // Accepted sources are published, which the license of the bundle has to allow for each file.
-    for (name, source) in &submission.sources {
-        if let Some((mark, license)) = contradicting_license(source) {
-            bail!(
-                "source {name:?} says \"{}\", but the submission says {:?}; \
-                 if you may license it that way, correct the line in the source",
-                compiler::shorten(&format!("{mark} {license}")),
-                submission.license
-            );
-        }
-    }
     let expected_codehash = keccak256_hex(target_runtime);
     let claimed_codehash = crate::normalize_hex_lower(&submission.codehash);
     if claimed_codehash != expected_codehash {
@@ -958,6 +1005,7 @@ pub fn verify_submission_bundle(
     target_runtime: &[u8],
 ) -> Result<VerificationReport> {
     validate_envelope(submission, target_runtime)?;
+    validate_source_licenses(submission)?;
     let compiled = decode_hex_bytecode(&submission.compiled_runtime_hex)
         .context("failed to decode compiled_runtime_hex")?;
     Ok(verify_compiled_bytecode(
@@ -1004,24 +1052,112 @@ pub fn verify_submission_with_compiler(
     Ok(report)
 }
 
-/// Compile the sources, compare the code with the target, and find files that have nothing to do with
-/// it. The digest in the metadata only covers what the contract uses, so an exact match says nothing
-/// about the others, and whoever reads the published bundle could take one for the source. If there are
-/// some, the result is that of the submission without them, because that one is published.
+/// Recompile all files of a project, which can have others than the contract uses, and return the
+/// submission without those. Nobody publishes them, so their licenses do not matter.
+pub fn verify_project(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+) -> Result<(SubmissionBundle, VerificationReport)> {
+    let search = |keep_digest| {
+        let recompile = |files: &_| recompile_any_license(files, target_runtime, compilers);
+        compare_used_files(submission, target_runtime, keep_digest, recompile)
+    };
+    let (mut compiled, mut report) = search(true)?;
+    let mut used = submission.without(&report.unused_files);
+    // Until solc 0.4.13, the digest also covers files that the contract does not use. If one of them cannot
+    // be published, the code is still proven without it.
+    if report.accepted && report.proves().1 && validate_source_licenses(&used).is_err() {
+        (compiled, report) = search(false)?;
+        used = submission.without(&report.unused_files);
+    }
+    if report.accepted {
+        validate_source_licenses(&used)?;
+    } else {
+        // The code is what is wrong, so nobody has looked which of the others the contract needs.
+        validate_source_licenses(&submission.without(&compiled.maybe_unused))?;
+    }
+    Ok((used, report))
+}
+
 fn compile_and_compare(
     submission: &SubmissionBundle,
     target_runtime: &[u8],
     compilers: &Compilers,
 ) -> Result<(CompiledRuntime, VerificationReport)> {
-    let compiled = recompile(submission, target_runtime, compilers)?;
+    let recompile = |files: &_| recompile(files, target_runtime, compilers);
+    compare_used_files(submission, target_runtime, true, recompile)
+}
+
+/// Compile the sources, compare the code with the target, and find files that have nothing to do with
+/// it. The digest in the metadata only covers what the contract uses, so an exact match says nothing
+/// about the others, and whoever reads the published bundle could take one for the source. If there are
+/// some, the result is that of the submission without them, because that one is published.
+///
+/// With `keep_digest`, a file stays if the text would lose its proof without it.
+fn compare_used_files(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    keep_digest: bool,
+    recompile: impl Fn(&SubmissionBundle) -> Result<CompiledRuntime>,
+) -> Result<(CompiledRuntime, VerificationReport)> {
+    let compiled = recompile(submission)?;
     let report = verify_recompiled(target_runtime, &compiled);
     let is_match = Some(VerificationTier::BytecodeExecMatch) <= report.tier;
     if !is_match || compiled.maybe_unused.is_empty() {
         return Ok((compiled, report));
     }
-    let recompile = |submission: &_| recompile(submission, target_runtime, compilers);
     let all = (compiled, report);
-    leave_out_unused_files(submission, target_runtime, all, recompile, TIME_FOR_FILES)
+    let time = TIME_FOR_FILES;
+    leave_out_unused_files(
+        submission,
+        target_runtime,
+        all,
+        keep_digest,
+        recompile,
+        time,
+    )
+}
+
+/// Those of `files` that no import can lead to from the others. An import has the name of its file, at
+/// least without the directory and the extension, so a file is only needed if all words of that name are
+/// in files that are needed. They can also be there by chance, and in different files.
+fn never_named(submission: &SubmissionBundle, files: &[String]) -> Vec<String> {
+    fn words(text: &str) -> impl Iterator<Item = &str> {
+        text.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|word| !word.is_empty())
+    }
+    let mut unnamed: BTreeSet<&String> = files.iter().collect();
+    // The words of the names that are still missing, and the files that wait for each of them.
+    let mut missing: BTreeMap<&String, usize> = BTreeMap::new();
+    let mut waiting: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    let mut texts: Vec<&str> = Vec::new();
+    for (file, text) in &submission.sources {
+        if !unnamed.contains(file) {
+            texts.push(text);
+            continue;
+        }
+        let name = file.rsplit('/').next().unwrap_or(file);
+        let name = name.rsplit_once('.').map_or(name, |(name, _)| name);
+        let name: BTreeSet<&str> = words(name).collect();
+        missing.insert(file, name.len());
+        for word in name {
+            waiting.entry(word).or_default().push(file);
+        }
+    }
+    while let Some(text) = texts.pop() {
+        for word in words(text) {
+            for file in waiting.remove(word).unwrap_or_default() {
+                let words = missing.entry(file).or_default();
+                *words = words.saturating_sub(1);
+                if *words == 0 {
+                    unnamed.remove(file);
+                    texts.push(&submission.sources[file]);
+                }
+            }
+        }
+    }
+    unnamed.into_iter().cloned().collect()
 }
 
 /// `all` is the result with all files, and `time` ends the search for those that are not needed.
@@ -1029,6 +1165,7 @@ fn leave_out_unused_files(
     submission: &SubmissionBundle,
     target_runtime: &[u8],
     all: (CompiledRuntime, VerificationReport),
+    keep_digest: bool,
     recompile: impl Fn(&SubmissionBundle) -> Result<CompiledRuntime>,
     time: Duration,
 ) -> Result<(CompiledRuntime, VerificationReport)> {
@@ -1047,23 +1184,44 @@ fn leave_out_unused_files(
     // As good as the best result so far. It can be better: until solc 0.4.13, the digest covers all
     // files. So the text can also lose its proof without one that nothing uses.
     let is_as_good = |smaller: &(_, VerificationReport), best: &(_, VerificationReport)| {
-        smaller.1.proves() >= best.1.proves()
+        let at_least = if keep_digest {
+            best.1.proves()
+        } else {
+            (Some(VerificationTier::BytecodeExecMatch), false)
+        };
+        smaller.1.proves() >= at_least
     };
 
-    let (mut result, mut unused, mut is_known) = (all, files.clone(), true);
-    if let Some(smaller) = without(&files)?.filter(|smaller| is_as_good(smaller, &result)) {
-        result = smaller;
+    // A compiler that does not name the files it used needs a compilation for each one that could be. So
+    // first leave out all that no import can lead to.
+    let mut unused = if names_used_files {
+        files.clone()
     } else {
-        unused.clear();
+        never_named(submission, &files)
+    };
+    let (mut result, mut is_known) = (all, true);
+    let smaller = if unused.is_empty() {
+        None
+    } else {
+        without(&unused)?.filter(|smaller| is_as_good(smaller, &result))
+    };
+    match smaller {
+        Some(smaller) => result = smaller,
+        None => unused.clear(),
+    }
+    let left_out: BTreeSet<&String> = unused.iter().collect();
+    let rest = files.iter().filter(|file| !left_out.contains(file));
+    let rest: Vec<String> = rest.cloned().collect();
+    if !rest.is_empty() {
         // A compiler that names the files it used has named all others, so one of these has another
         // effect: `viaIR` calls functions after numbers that count all declarations. Another file with as
         // many would do as well, so it does not help to know that one is needed.
-        is_known = !names_used_files && files.len() <= MAX_FILES_TRIED;
+        is_known = !names_used_files && rest.len() <= MAX_FILES_TRIED;
         // One at a time, and again if that found some: they can have been all that needed another one.
         let mut found = is_known;
         while std::mem::take(&mut found) {
             is_known = true;
-            for file in &files {
+            for file in &rest {
                 if unused.contains(file) {
                     continue;
                 }
@@ -1100,6 +1258,15 @@ fn leave_out_unused_files(
 
 /// The runtime code of the sources, if nothing else is wrong with the submission.
 fn recompile(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+) -> Result<CompiledRuntime> {
+    validate_source_licenses(submission)?;
+    recompile_any_license(submission, target_runtime, compilers)
+}
+
+fn recompile_any_license(
     submission: &SubmissionBundle,
     target_runtime: &[u8],
     compilers: &Compilers,

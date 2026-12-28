@@ -6,26 +6,37 @@ import json
 import sqlite3
 
 import pytest
+from test_abi_calls import run_driver
 from test_flow_truth import SOLC, A, B, catalog
 from test_split import write_exe
+from test_stand_ins import run_stand_in
 
 from evm_atlas import called_activity, cli
 from evm_atlas.activity_truth import Activity, evaluate_activity
 from evm_atlas.behavior_truth import Execution, MadeUp
-from evm_atlas.called_activity import trace_activity
+from evm_atlas.call_truth import shape
+from evm_atlas.called_activity import observe_calls, trace_activity
 from evm_atlas.rpc import RpcError
 from evm_atlas.slot_trace import TRACER
 from evm_atlas.split import keccak_hex
 
 SEL, OTHER, STRANGER = "0x11223344", "0x55667788", "0x" + "5e" * 20
 THIRD = "0x99aabbcc"
-EVENT, ERROR = "0x" + "e7" * 32, "0xbadc0de5"
+EVENT, ERROR, NO_PRICE = "0x" + "e7" * 32, "0xbadc0de5", "0x0badf00d"
 EMPTY, USED = "0x" + "0" * 64, "0x" + "1".zfill(64)
 # The compiler evaluated the hash that says where the elements of the array at slot 1 are.
 ELEMENTS = keccak_hex(bytes.fromhex(USED[2:]))
 # The slots 0 and 1 are constants of the code, and so are the event and the error.
 CODE = b"\x5f\x60\x01\x7f" + bytes.fromhex(EVENT[2:]) + b"\x63" + bytes.fromhex(ERROR[2:])
 CODE += b"\x7f" + bytes.fromhex(ELEMENTS[2:]) + SOLC
+
+
+NOTHING = {"read": [], "written": [], "hashed": [], "tload": False, "tstore": False}
+
+
+def outcome(calls):
+    root = {"type": "CALL", "to": STRANGER, "input": "0x", "calls": calls}
+    return {"callTracer": root, "prestateTracer": {"pre": {}, "post": {}}}
 
 
 class Node:
@@ -45,24 +56,23 @@ class Node:
             filled = dict(overrides[A].get("stateDiff", {}))
             if tracer.startswith("{") and tracer != TRACER:  # which slots hold a text
                 assert not filled
-                found.append({"texts": []})
+                found.append({"texts": [], "formulas": []})
                 continue
             self.tried.append((tracer[:14], bool(filled)))
             call = {"type": "CALL", "from": STRANGER, "to": A, "input": SEL}
             if filled:
-                call["logs"] = [{"topics": [self.event], "data": "0x"}]
+                call["logs"] = [{"index": "0x0", "address": A, "topics": [self.event]}]
             else:
                 call |= {"error": "execution reverted", "output": ERROR}
             if tracer == "prestateTracer" and not self.looks_up:
                 raise RpcError(method, "tracer timeout")
             used = {"read": ["0"], "written": ["1", ELEMENTS[2:]] if filled else [], "hashed": []}
-            nothing = {"read": [], "written": [], "hashed": [], "tload": False, "tstore": False}
             found.append(
                 {A: {"storage": {EMPTY: EMPTY}}}
                 if tracer == "prestateTracer"
-                else [nothing, {**nothing, **used}]
+                else [NOTHING, {**NOTHING, **used}]
                 if tracer == TRACER
-                else {"type": "CALL", "to": STRANGER, "input": "0x", "calls": [call]}
+                else outcome([call])
             )
         return found
 
@@ -75,8 +85,9 @@ class Node:
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    def make(split="dev", selectors=(SEL,)):
+    def make(split="dev", selectors=(SEL,), contracts=None):
         db = tmp_path / f"{split}.db"
+        db.unlink(missing_ok=True)
         catalog(db, [(A, CODE, 5), (B, b"\x02", 5)], split=split)
         conn = sqlite3.connect(db)
         conn.execute("ALTER TABLE bytecodes ADD COLUMN analysis_json DEFAULT '{}'")
@@ -85,7 +96,7 @@ def world(tmp_path, monkeypatch):
         codes = {keccak_hex(code): code for code in (CODE, b"\x02")}
         made = {s: [Execution(5, A, STRANGER, 0, bytes.fromhex(s[2:]))] for s in selectors}
         calls = {keccak_hex(CODE): made, keccak_hex(b"\x02"): {}}
-        made_up = MadeUp(codes, dict.fromkeys(codes, "x"), {}, calls, 5, {})
+        made_up = MadeUp(codes, dict.fromkeys(codes, "x"), contracts or {}, calls, 5, {})
         monkeypatch.setattr(called_activity, "make_up_calls", lambda *_, **__: made_up)
         return db
 
@@ -118,6 +129,85 @@ def test_what_calls_show_is_stored_for_activity_eval(world, tmp_path):
     assert (report["events"]["attainable"], report["events"]["found"]) == (1, 0)
     (failure,) = report["failures"]
     assert (failure["events"], failure["errors"]) == ([EVENT], [ERROR])
+
+
+class Shop:
+    """`SEL(uint256)` has an error for each argument but one, and another for an answer without a price.
+
+    Otherwise it logs and stores.
+    """
+
+    def call_batch(self, requests):
+        return [self.run(*params) for _, params in requests]
+
+    def run(self, message, _, options):
+        overrides, tracer = options["stateOverrides"], options["tracer"]
+        calls, used, compared, asked = [], [NOTHING], [], []
+        for _, _, data in run_driver(bytes.fromhex(overrides[message["to"]]["code"][2:]), 1, 1):
+            argument = int(data[4:].hex(), 16)
+            compared.append([1, "EQ", f"{argument:x}", "4d", 1, 0])
+            call = {"type": "CALL", "from": STRANGER, "to": A, "input": "0x" + data.hex()}
+            used.append(NOTHING)
+            calls.append(call | {"error": "execution reverted", "output": ERROR})
+            if argument != 0x4D:
+                continue
+            asked, price = [[B, THIRD]], b""  # nobody is there on the chain
+            if code := bytes.fromhex(overrides.get(B, {}).get("code", "0x")[2:]):
+                price = run_stand_in(code, bytes.fromhex(THIRD[2:]), set())[1]
+            used.append(NOTHING)
+            question = {"type": "STATICCALL", "from": A, "to": B, "input": THIRD}
+            calls[-1] |= {"output": NO_PRICE, "calls": [question | {"output": "0x" + price.hex()}]}
+            log = {"index": "0x0", "address": A, "topics": [EVENT]}
+            if price:
+                calls[-1] = call | {"calls": calls[-1]["calls"], "logs": [log]}
+                used[-2] = NOTHING | {"written": ["1"]}
+        if tracer == "prestateTracer":
+            return {A: {"storage": {}}}
+        if tracer == TRACER:
+            return used
+        if tracer.startswith("{"):
+            return {"compared": compared, "asked": asked, "texts": [], "formulas": []}
+        return outcome(calls)
+
+
+ARGUMENTS = [shape({"type": "uint256"})]
+
+
+def test_steered_calls_show_what_is_behind_conditions():
+    calls = [Execution(5, A, STRANGER, 0, bytes.fromhex(SEL[2:]) + bytes(32))]
+    plain, refusal = observe_calls(Shop(), calls, CODE)
+    assert (plain, refusal) == (Activity(errors={ERROR}), None)
+    steered, refusal = observe_calls(Shop(), calls, CODE, ARGUMENTS)
+    assert refusal is None
+    assert steered == Activity(
+        selectors={SEL},
+        writers={SEL},
+        readers={SEL},
+        events={EVENT},
+        # The second one only if the one who is asked says nothing at all.
+        errors={ERROR, NO_PRICE},
+        values={"0x1"},
+        stored_values={"0x1"},
+    )
+
+
+def test_the_interface_says_how_to_steer(world, tmp_path, monkeypatch):
+    name = f"unresolved_{SEL[2:]}"
+    abi = [{"type": "function", "name": name, "inputs": [{"type": "uint256"}], "outputs": []}]
+    for mutability in ("payable", "nonpayable"):
+        db = world(
+            contracts={keccak_hex(CODE): (A, [{**abi[0], "stateMutability": mutability}], CODE)}
+        )
+        steered = []
+        monkeypatch.setattr(
+            called_activity,
+            "steer",
+            lambda *given, is_payable, to=steered: to.append((given[2], is_payable)) or [],
+        )
+        trace_activity(db, tmp_path, Node())
+        assert not steered
+        trace_activity(db, tmp_path, Node(), steered=True)
+        assert steered == [(ARGUMENTS, mutability == "payable")]
 
 
 def test_another_run_adds_to_what_is_known(world, tmp_path):
@@ -183,7 +273,8 @@ def test_a_contract_that_was_given_as_the_token_does_not_get_its_functions(world
         def call_batch(self, calls):
             found = super().call_batch(calls)
             for trace in found:
-                for call in trace.get("calls", ()) if isinstance(trace, dict) else ():
+                root = trace.get("callTracer", {}) if isinstance(trace, dict) else {}
+                for call in root.get("calls", ()):
                     call["calls"] = [
                         {"type": "CALL", "from": A, "to": A, "input": OTHER, "value": "0x1"},
                         # Its fallback can also pass the call on.

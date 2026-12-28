@@ -11,6 +11,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from .abi_calls import call_back
+from .formulas import answered_at
 from .steering import ASKED, MAX_CHANGES, other_values, with_value
 
 _WORDS = 8  # more than hardly any function returns; what is too much is ignored
@@ -20,6 +21,13 @@ _LAST_PRECOMPILE = 0x1FF
 _MAX_SIZE = 1 << 13
 # Unlike any revert that a contract would make up on its own.
 _REFUSAL = bytes.fromhex("5ad0c0de") + bytes(27) + b"\x07"
+_BEHIND = f"61{_MAX_SIZE:04x}"  # all answers in memory
+# Reading a slot costs 2,100 gas, and 100 once it has been read in the same transaction (EIP-2929). Each question
+# has its slot, so nobody has to write anything to know whether it was asked before.
+_IS_ASKED_AGAIN = bytes.fromhex(
+    f"366000{_BEHIND}37" + f"36{_BEHIND}20"  # keccak256(msg.data)
+    "5a9054505a9003" + "6103e811"  # 1000 > the gas that `sload` takes
+)
 
 
 class Answer(NamedTuple):
@@ -59,6 +67,18 @@ def is_contract(address: str) -> bool:
     return int(address, 16) > _LAST_PRECOMPILE
 
 
+def otherwise(data: bytes) -> bytes:
+    """Return another answer, which is valid for the same types.
+
+    A zero is valid for each type, and a one for most. Texts and lists stay as long as they are.
+    """
+    words = [int.from_bytes(data[at : at + 32], "big") for at in range(0, len(data) - 31, 32)]
+    first = 2 if words[:1] == [32] else 0
+    turned = [int(not word) if at >= first else word for at, word in enumerate(words[:_WORDS])]
+    changed = b"".join(word.to_bytes(32, "big") for word in turned)
+    return changed + data[len(changed) :]
+
+
 def _answer(data: bytes | None) -> bytes:
     if data is None:
         return b"\x7f" + _REFUSAL + bytes.fromhex("600052" + "60206000fd")
@@ -70,22 +90,33 @@ def _answer(data: bytes | None) -> bytes:
     return code + b"\x61" + len(data).to_bytes(2, "big") + bytes.fromhex("6000f3")
 
 
-def stand_in(answers: Mapping[str, bytes | None], account: str = "", rewrites: int = 0) -> bytes:
+def stand_in(
+    answers: Mapping[str, bytes | None],
+    account: str = "",
+    rewrites: int = 0,
+    *,
+    wavers: bool = False,
+) -> bytes:
     """Return code that answers by selector, and accepts all calls that are not listed.
 
-    Before it answers, it makes a `call_back` to the account for as many slots as it `rewrites`.
+    Before it answers, it makes a `call_back` to the account for as many slots as it `rewrites`. If it
+    `wavers`, it says something else when it is asked the same again in a transaction.
     """
     if answers.get(PRESENT, b"") is None:
         return b""
     back = call_back(account, rewrites, 0)
     accepts = Answer("", PLAIN, ACCEPT).data
     named = [(selector, data) for selector, data in answers.items() if len(selector) == 10]
-    blocks = [_answer(data) for data in (answers.get(PLAIN, accepts), accepts)]
-    blocks += [_answer(data) for _, data in named]
     size = len(back) + 1 + 5 + 11 + 11 * len(named) + 4
-    starts = []
-    for block in blocks:
+    starts, blocks = [], []
+    for data in (answers.get(PLAIN, accepts), accepts, *(data for _, data in named)):
         starts.append(size)
+        block = _answer(data)
+        if wavers and data:
+            again = size + 1 + len(_IS_ASKED_AGAIN) + 4 + len(block)
+            block = _IS_ASKED_AGAIN + bytes.fromhex(f"61{again:04x}57") + block
+            block += b"\x5b" + _answer(otherwise(data))
+        blocks.append(block)
         size += 1 + len(block)
     code = back + bytes.fromhex(f"6004361061{starts[0]:04x}57")  # `if (msg.data.length < 4)`
     code += bytes.fromhex("60e060020a60003504")  # the selector
@@ -138,6 +169,59 @@ def other_answers(
                 break
             found[changed] = min(rank, found.get(changed, rank))
     return [(rank, changed) for changed, rank in found.items()]
+
+
+def failing(answers: Sequence[Answer], caller: str, account: str) -> list[tuple[Answer, ...]]:
+    """Return the answers with one kind of question after the other that fails, see `new_answers`.
+
+    First it is refused, then answered with nothing at all, and then nobody stands at the address. A
+    high-level call reverts each time, but `address.call` goes on, and to it, the last two look like a
+    success. The `caller` of the function can only refuse, and the `account` only looks at its own ether.
+    """
+
+    def kind(answer: Answer) -> tuple[str, bool]:
+        return answer.selector, answer.address == caller
+
+    asked = [a for a in answers if a.words and a.selector != PRESENT and a.address != account]
+    kinds = dict.fromkeys(map(kind, asked))
+    others = [one for one in kinds if not one[1]]
+    found = []
+    for new, failed in ({"words": None}, kinds), ({"size": 0}, others):
+        for one in failed:
+            changed = {answer: answer._replace(**new) for answer in asked if kind(answer) == one}
+            found.append(tuple(changed.get(answer, answer) for answer in answers))
+    for one in others:
+        nobody = {answer.address for answer in asked if kind(answer) == one}
+        there = [a for a in answers if a.selector != PRESENT or a.address not in nobody]
+        found.append((*there, *(Answer(address, PRESENT, None) for address in sorted(nobody))))
+    return list(dict.fromkeys(found))
+
+
+def words_said(asked: Iterable[Sequence[str]], answers: Sequence[Answer]) -> dict[int, int]:
+    """Return the words of the answers to what was `asked`, by the numbers that formulas have for them."""
+    given = {answer[:2]: answer.words or () for answer in answers}
+    return {
+        answered_at(question, 32 * at): word
+        for question, asked_for in enumerate(asked, 1)
+        for at, word in enumerate(given.get(tuple(asked_for), ()))
+    }
+
+
+def saying(
+    asked: Sequence[Sequence[str]], answers: Sequence[Answer], words: Mapping[int, int]
+) -> tuple[Answer, ...]:
+    """Return the answers with other `words`, by the numbers from `words_said`. Those of slots have no effect."""
+    questions = {tuple(asked_for): question for question, asked_for in enumerate(asked, 1)}
+
+    def changed(answer: Answer) -> Answer:
+        question = questions.get(answer[:2])
+        if question is None or answer.words is None:
+            return answer
+        said = enumerate(answer.words)
+        new = (words.get(answered_at(question, 32 * at), word) for at, word in said)
+        return answer._replace(words=tuple(new))
+
+    return tuple(map(changed, answers))
 
 
 def new_answers(

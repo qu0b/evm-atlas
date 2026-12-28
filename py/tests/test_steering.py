@@ -345,8 +345,14 @@ def run_tracer(steps, account="0x" + "ab" * 20, what="compared", runs_at=None):
         tracer.step({{
           op: {{ toString: function() {{ return step[1]; }} }},
           getPC: function() {{ return step[0]; }},
-          contract: {{ getAddress: function() {{ return {where}; }} }},
-          stack: {{ peek: function(at) {{ return BigInt(step[2 + at] || 0); }} }},
+          getDepth: function() {{ return 1; }},
+          contract: {{
+            getAddress: function() {{ return {where}; }}, getInput: function() {{ return '0x'; }}
+          }},
+          stack: {{
+            peek: function(at) {{ return BigInt(step[2 + at] || 0); }},
+            length: function() {{ return Math.max(1, step.length - 2); }}
+          }},
           memory: {{ slice: function(from, to) {{
             var bytes = []; for (var at = from; at < to; at++) bytes.push(at % 256); return bytes;
           }} }},
@@ -546,7 +552,7 @@ class Chain:
                 for _, seen in results
                 for time, (pc, name, a, b, *read) in with_times(seen)
             ]
-            return {"compared": compared, "asked": [], "texts": []}
+            return {"compared": compared, "asked": [], "texts": [], "formulas": []}
         return together(*((word(value), {}) for value, _ in results))
 
 
@@ -647,6 +653,29 @@ def test_steered_calls_notice_wrong_conditions(monkeypatch, original, skeleton, 
     assert judge(pair for _, pair in pairs) == verdict
     assert calls[0] not in [call for call, _ in pairs], "those have been replayed before"
     assert node.requests <= 4 * 4
+
+
+@pytest.mark.parametrize(("most", "batches"), [(4, 1 + 3 + 1), (2, 1 + 3 * 3 + 1)])
+def test_a_round_is_one_request_unless_that_is_too_much_for_the_node(monkeypatch, most, batches):
+    """Nodes limit how often they are asked, whatever is in a request.
+
+    First the given calls are traced, then each round is made and traced, and the last one only made.
+    """
+    monkeypatch.setattr(behavior_truth, "_MAX_STATES", 4)
+    sizes = []
+
+    class Limited(Chain):
+        def call_batch(self, requests):
+            sizes.append(len(requests))
+            if len(requests) > most:
+                raise RpcError("debug_traceCall", "timeout", -32000)
+            return super().call_batch(requests)
+
+    calls = [Execution(9, A, OWNER, 0, bytes(4) + value.to_bytes(32, "big")) for value in (77, 78)]
+    node, members = Limited(nested, nested_wrong), [shape({"type": "uint256"})]
+    pairs = replay_steered(node, calls, members, ONE_CODE, OTHER_CODE)
+    assert judge(pair for _, pair in pairs) == "wrong"
+    assert len(sizes) == batches, sizes
 
 
 def test_the_same_place_is_not_steered_again_and_again(monkeypatch):

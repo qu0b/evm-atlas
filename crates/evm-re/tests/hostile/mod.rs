@@ -1,7 +1,7 @@
 //! What the tests that limit the time and the memory of an analysis have in common.
 
-/// Largest code of a deployed contract (EIP-170).
-pub const MAX_CODE_LEN: usize = 24_576;
+/// Largest code of a deployed contract with EIP-7954, which comes with Amsterdam. Before, it is 24,576 bytes (EIP-170).
+pub const MAX_CODE_LEN: usize = 65_536;
 
 pub fn push2(value: usize) -> [u8; 3] {
     let [high, low] = u16::try_from(value).expect("fits PUSH2").to_be_bytes();
