@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-// Repo-owned source for the `parameters` compiler matrix (solc 0.6.12 to 0.8.39). ABI coder v2 checks what it decodes.
+// Repo-owned source for the `parameters` compiler matrix (solc 0.5.4 to 0.8.39). ABI coder v2 checks what it decodes.
 // But a list that an external function passes on to an internal one is copied from the calldata to memory, and without
 // via-IR nothing checks its elements then.
-pragma solidity >=0.6.9;
+pragma solidity >=0.5.0;
 pragma experimental ABIEncoderV2;
 
 contract PassedProbe {

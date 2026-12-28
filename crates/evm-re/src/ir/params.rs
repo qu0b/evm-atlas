@@ -13,6 +13,8 @@
 //! Some lists are copied to memory as they are: all of them by ABI coder v1, and without via-IR also those that an
 //! external function passes on to an internal one. solc does not clean what it loads from there. Then the element is
 //! followed to where it is used. Arithmetic, and a copy of the whole list, say nothing.
+//! Up to 0.8.31 and without via-IR, solc clears the unused bits in a list that it copies to storage, but checks none of
+//! the elements.
 //!
 //! An offset is recognized by the calldata that is read behind it, and what lies there by the factor
 //! between the length and the bytes it stands for: 1 for `bytes`, 32 per word of an array element.
@@ -139,6 +141,8 @@ enum Value {
     Size(i64),
     /// `CALLDATASIZE` minus a [`Value::Pointer`].
     Room(WordId, i64),
+    /// Behind the last element of the list that the word is an offset to.
+    End(WordId),
     /// A word of the calldata as it was loaded.
     Raw(WordId),
     Cleaned(WordId, Cleanup),
@@ -347,6 +351,10 @@ struct Evidence {
     copied: bool,
     /// Loaded from such a copy.
     is_in_memory: bool,
+    /// Loaded by a loop over the addresses of the elements, see [`Calldata::walk`].
+    is_walked: bool,
+    /// Stored in memory as it is. A decoder does so with each element of a list.
+    is_decoded: bool,
     /// Bytes behind the length that are copied whatever it is, and the largest length. Vyper has a limit
     /// for each `Bytes[limit]` and copies all of it.
     capacity: Option<u32>,
@@ -371,11 +379,19 @@ impl Evidence {
         out.is_decimal |= other.is_decimal;
         out.is_rejected |= other.is_rejected;
         out.is_open |= other.is_open;
+        out.is_walked |= other.is_walked;
+        out.is_decoded |= other.is_decoded;
         out.is_number |= other.is_number;
         out.is_compared |= other.is_compared;
         out.is_offset |= other.is_offset;
         out.is_bounded |= other.is_bounded;
         out
+    }
+
+    /// An element of a list that solc copies to memory or to storage as a whole. A decoder can go over the addresses as
+    /// well, but it rejects values, and what it loads goes to memory.
+    fn is_in_copy(&self) -> bool {
+        self.is_in_memory || self.is_walked && !self.is_decoded && !self.is_rejected
     }
 
     fn check(&mut self, cleanup: Cleanup) {
@@ -416,8 +432,8 @@ impl Evidence {
     }
 
     fn type_name(self, compiler: Compiler) -> String {
-        // solc copies a list from the calldata to memory without checking the elements, whatever its ABI coder is.
-        let checks = compiler.checks && !self.is_in_memory;
+        // solc copies a list from the calldata without checking the elements, whatever its ABI coder is.
+        let checks = compiler.checks && !self.is_in_copy();
         // An index into two elements is checked like a `bool`, but only a number is calculated with.
         let below = (self.below).filter(|&c| !self.is_number || c != Cleanup::Uint(1));
         let by_decoder = !(compiler.is_solc && (self.is_shift_check || self.is_late_check));
@@ -542,6 +558,8 @@ struct Calldata {
     loads: BTreeMap<usize, BTreeSet<WordId>>,
     /// Operands of `OR`, of which some are the unused bits of a word. Vyper 0.5 tests several with one jump.
     joined: Vec<(Value, Value)>,
+    /// Words that a loop goes on to by their address, as [`Loaded::parent`] and [`Loaded::at`].
+    walked: BTreeSet<(Option<WordId>, i64)>,
 }
 
 impl Calldata {
@@ -739,20 +757,57 @@ impl Calldata {
     }
 
     fn load_at(&mut self, address: Value, selector: Word) -> Value {
-        if let Value::Const(word) = address {
-            return match offset(&word) {
-                Some(0) => Value::Const(selector),
+        let (parent, at, repeated) = match address {
+            Value::Const(word) => match offset(&word) {
+                Some(0) => return Value::Const(selector),
                 Some(at) if at % 32 == SELECTOR_LEN as usize => {
-                    self.load(None, at as i64 - SELECTOR_LEN, false)
+                    (None, at as i64 - SELECTOR_LEN, false)
                 }
-                _ => Value::Unknown,
-            };
-        }
-        let Some((word, at, repeated)) = self.pointer(address) else {
-            return Value::Unknown;
+                _ => return Value::Unknown,
+            },
+            _ => match self.pointer(address) {
+                Some((word, at, repeated)) => (Some(word), at, repeated),
+                None => return Value::Unknown,
+            },
         };
-        self.evidence(word).is_offset = true;
-        self.load(Some(word), at, repeated)
+        if let Some(word) = parent {
+            self.evidence(word).is_offset = true;
+        }
+        let value = self.load(parent, at, repeated);
+        if let Value::Raw(word) = value
+            && self.walked.contains(&(parent, at))
+        {
+            self.evidence(word).is_walked = true;
+        }
+        value
+    }
+
+    /// The address of a word is compared with one behind it, where a list ends. Without via-IR, solc copies a list from
+    /// the calldata to storage in a loop that does so. Up to 0.8.31, it clears the unused bits of each element and
+    /// checks none, although a decoder of ABI coder v2 does. A loop in the source counts the elements, except in
+    /// assembly.
+    fn walk(&mut self, at: Value, end: Value) {
+        let (parent, at, end) = if let (Value::Const(at), Value::Const(end)) = (at, end) {
+            // Of constant size, among the parameters.
+            let (Some(at), Some(end)) = (small(&at), small(&end)) else {
+                return;
+            };
+            (None, at - SELECTOR_LEN, Some(end - SELECTOR_LEN))
+        } else {
+            let Some((word, at, _)) = self.pointer(at) else {
+                return;
+            };
+            match (end, self.pointer(end)) {
+                (Value::End(list), _) if list == word => (Some(word), at, None),
+                // Of constant size, in other data.
+                (_, Some((same, end, _))) if same == word => (Some(word), at, Some(end)),
+                _ => return,
+            }
+        };
+        let is_before = end.is_none_or(|end| at < end && (end - at) % 32 == 0);
+        if is_before && self.walked.len() < MAX_WORDS {
+            self.walked.insert((parent, at));
+        }
     }
 
     fn add(&mut self, a: Value, b: Value) -> Value {
@@ -811,7 +866,14 @@ impl Calldata {
                     };
                     if times != 1 {
                         self.set_unit(inner, times);
-                        return Value::Unknown;
+                        // The elements start behind the length.
+                        let is_end = self.array_of(inner) == Some(word)
+                            && (at, more) == (self.start(word) + 32, 0);
+                        return if is_end {
+                            Value::End(word)
+                        } else {
+                            Value::Unknown
+                        };
                     }
                     // Either an offset in the data of `word`, or the length of that data and so its end.
                     return Value::Pointer {
@@ -821,6 +883,7 @@ impl Calldata {
                     };
                 }
                 Value::Unknown
+                | Value::End(_)
                 | Value::IsZero(_)
                 | Value::Member(..)
                 | Value::Above(..)
@@ -1129,6 +1192,11 @@ impl Calldata {
     }
 
     fn binary(&mut self, op: u8, a: Value, b: Value) -> Value {
+        match op {
+            0x10 => self.walk(a, b),
+            0x11 => self.walk(b, a),
+            _ => {}
+        }
         if let (Value::Const(x), Value::Const(y)) = (a, b) {
             // This takes hundreds of multiplications, and no type depends on it.
             if op == 0x0a && y[..31].iter().any(|&byte| byte != 0) {
@@ -1209,6 +1277,10 @@ impl Calldata {
                     _ if op == 0x02 => constant,
                     _ => None,
                 };
+                // `x << 0` and `x * 1`, as via-IR code writes to the low end of a slot.
+                if factor == Some(ONE) {
+                    return other;
+                }
                 if let (Some(bits), Value::Raw(word)) = (factor.as_ref().and_then(log2), other)
                     && bits >= 8
                     // The length of an array times the size of an element. None is this large.
@@ -1968,7 +2040,12 @@ impl<'a> Runner<'a> {
                             stores.push(store);
                         }
                     }
-                    _ => calldata.use_operand(op, value),
+                    _ => {
+                        if let Value::Raw(word) = value {
+                            calldata.evidence(word).is_decoded = true;
+                        }
+                        calldata.use_operand(op, value);
+                    }
                 }
                 machine.overwrite_copied(place);
                 if known(address) == Some(FREE_POINTER)
@@ -2241,8 +2318,8 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
     } else {
         count(|e| e.checked.is_some())
     };
-    // Neither decoder of solc looks at the elements of a list that is copied to memory.
-    let cleaned = count(|e| e.checked.is_none() && !e.is_in_memory && e.uses.cleaned.is_some());
+    // Neither decoder of solc looks at the elements of a list that is copied.
+    let cleaned = count(|e| e.checked.is_none() && !e.is_in_copy() && e.uses.cleaned.is_some());
     let compares = !is_solc && count(|e| e.below.is_some()) > checked;
     let is_default = has_checking_default(analysis) && (checked > 0 || cleaned == 0);
     // The source of any contract can check and convert values, so how many do is only a guess. solc shows more: only

@@ -110,6 +110,24 @@ const SOLC_PASSED: &[(&str, &str)] = &[
     ("readHere(address[],uint256)", "address[] uint256"),
     ("count(address[])", "?[]"),
 ];
+const SOLC_STORED: &[(&str, &str)] = &[
+    ("setRoute(address[],uint256)", "address[] uint256"),
+    ("setWords(uint256[])", "uint256[]"),
+    ("setAges(uint16[],bytes4[])", "uint16[] bytes4[]"),
+    ("setChoices(uint8[])", "uint8[]"),
+    ("setFlags(bool[])", "bool[]"),
+    (
+        "setTrio(address[3],uint256)",
+        "address address address uint256",
+    ),
+    (
+        "setHeads((address[2],uint256[]))",
+        "(address,address,uint256[])",
+    ),
+    ("setPairs(address[2][])", "(address,address)[]"),
+    ("convertAll(uint256[])", "uint256[]"),
+    ("convertThree(uint256[3])", "uint256 uint256 uint256"),
+];
 const SOLC_NOTES: &[(&str, &str)] = &[
     ("rely(address)", "address"),
     ("hope(address,uint8)", "address uint8"),
@@ -229,6 +247,10 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("isLast(bytes4)" | "report(bytes15)", "OldProbe") if minor < 3 => Some("?"),
         // WRONG: without a check of the size, a word that only assembly reads looks like a parameter.
         ("rely(address)", "NoteProbe") if minor < 5 => Some("address uint256"),
+        // The loop rejects other numbers as a decoder does, and nothing else shows that it is an enum.
+        ("setChoices(uint8[])", _) if mode.starts_with("via-ir") || (minor, patch) >= (8, 32) => {
+            Some("?[]")
+        }
         // Via-IR code checks each element while it copies the list to memory.
         ("count(address[])", "PassedProbe") if mode.starts_with("via-ir") => Some("address[]"),
         // Without the optimizer, the check of an enum looks like this too.
@@ -257,6 +279,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "NoteProbe" => SOLC_NOTES,
             "CastProbe" => SOLC_CASTS,
             "PassedProbe" => SOLC_PASSED,
+            "StoredProbe" => SOLC_STORED,
             "OldProbe" => SOLC_OLD,
             "SolarProbe" => SOLAR_VALUES,
             "VyperListProbe" => VYPER_LISTS,
@@ -276,7 +299,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 134);
+    assert_eq!(rows, 150);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -675,6 +698,63 @@ fn a_decoder_that_checks_does_not_look_at_a_list_in_memory() {
     // The decoder would have checked an `address` that is read from the calldata, so this is a conversion.
     let from_calldata = [&first_parameter()[..], &[PUSH1, 36, ADD, CALLDATALOAD]].concat();
     assert_eq!(with(&[&from_calldata, &cleaned]), "uint256[]");
+}
+
+/// The address of the first element of the list that the parameter at `head` is the offset to.
+fn first_address(head: u8) -> Vec<u8> {
+    vec![PUSH1, head, CALLDATALOAD, PUSH1, 4, ADD, PUSH1, 32, ADD]
+}
+
+/// The address behind its last element: `32 * length` more.
+fn last_address(head: u8) -> Vec<u8> {
+    let length = [PUSH1, head, CALLDATALOAD, PUSH1, 4, ADD, CALLDATALOAD];
+    [&length[..], &[PUSH1, 32, MUL], &first_address(head), &[ADD]].concat()
+}
+
+/// `for (; end > at; at += 32) storage[0] = clean(calldata[at])`, as solc copies a list to storage. `at` and `end` are on
+/// the stack.
+fn copy_loop(start: u8, clean: &[u8]) -> Vec<u8> {
+    let begin = start + 16;
+    let condition = [DUP1 + 1, DUP1 + 1, GT, ISZERO, PUSH1, 0, JUMPI];
+    let mut body = [&[JUMPDEST][..], &condition, &[DUP1 + 1, CALLDATALOAD]].concat();
+    body.extend([clean, &KEEP].concat());
+    body.extend([SWAP1, PUSH1, 32, ADD, SWAP1, PUSH1, begin, JUMP, JUMPDEST]);
+    body[6] = begin + body.len() as u8 - 1;
+    body
+}
+
+#[test]
+fn a_loop_that_copies_a_list_to_storage_checks_none_of_the_elements() {
+    // The last of the parameters is an `address` that the decoder checks, so it is ABI coder v2.
+    let with = |words: u8, addresses: &[&[u8]], clean: &[u8]| {
+        let mut body = size_check(5, words);
+        let last = checked_address_at(5 + body.len() as u8, 32 * words - 28);
+        body.extend([&last[..], &addresses.concat()].concat());
+        body.extend(copy_loop(5 + body.len() as u8, clean));
+        types(&solc(&body))
+    };
+    let cleaned = [&address_mask()[..], &[AND]].concat();
+    let (first, last) = (first_address(4), last_address(4));
+    assert_eq!(with(2, &[&first, &last], &cleaned), "address[] address");
+    assert_eq!(with(2, &[&first, &last], &[]), "uint256[] address");
+    // The end of another list is no end of this one, so the source converts what it reads.
+    let other = [&last_address(4)[..], &[POP], &last_address(36)].concat();
+    let addresses: [&[u8]; 2] = [&first, &other];
+    assert_eq!(with(3, &addresses, &cleaned), "uint256[] ?[] address");
+
+    // Three elements among the parameters.
+    let ends = |end: u8| with(4, &[&[PUSH1, 4, PUSH1, end]], &cleaned);
+    assert_eq!(ends(100), "address address address address");
+    // No list ends there.
+    assert_eq!(ends(99), "uint256 uint256 uint256 address");
+    // The word behind them, which the source converts, is compared with the end as well.
+    let mut body = size_check(5, 5);
+    body.extend(checked_address_at(5 + body.len() as u8, 132));
+    body.extend([PUSH1, 4, PUSH1, 100]);
+    body.extend(copy_loop(5 + body.len() as u8, &cleaned));
+    body.extend([&[PUSH1, 100, CALLDATALOAD][..], &cleaned, &KEEP].concat());
+    let expected = "address address address uint256 address";
+    assert_eq!(types(&solc(&body)), expected);
 }
 
 #[test]
