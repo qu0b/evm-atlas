@@ -1,0 +1,67 @@
+# Solar adds a hashed slot from 2^255 on by subtracting its negation.
+id = "negated-base-of-an-array"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+An array in a namespaced struct (ERC-7201) starts at a hash, so the address of an element is `slot + index`. If the
+highest bit of the slot is set, its negation is the smaller number, and optimized Solar code subtracts that:
+
+    PUSH32 <2^256 - slot> PUSH1 03 PUSH1 04 CALLDATALOAD AND SUB SLOAD
+
+About half of all hashes have that bit, so whether a variable is found depends on the name of its namespace.
+"""
+
+rule = """
+`index - constant` is `index + (2^256 - constant)`. Read it like the sum: if the negated constant is a hash and the
+other operand is a bounded index, the negated constant is the slot of the array.
+"""
+
+counterexamples = [
+  "`index - 5`: the negation of a small number starts with ones and is no hash.",
+  "`slot - index` runs downward. The constant is the end of something, not the start.",
+  "`word - constant` with an unknown word may be any number.",
+]
+
+# 40 names of a namespace, Solar 0.3.1: the merge of 2026-12-26 missed the array for all 24 with the highest bit set, and
+# found it for the 16 others.
+[reproduction]
+solar = "0.3.1"
+optimizer_runs = 200
+values = ["0x46f81ba93abc1bf7ef634049692a558837dfc90a4e150e90e2f75c3fa5d3e0dd", "0xc193da30cc81a4e7127d26a2f317d21e12d64afcf746f7274b18b88364763253"]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0;
+contract NamespacedArrays {
+    struct Numbers {
+        uint256 count;
+        uint256[4] items;
+    }
+
+    bytes32 private constant HIGH = keccak256("numbers.16"); // 0xc193..
+    bytes32 private constant LOW = keccak256("numbers.8"); // 0x46f8..
+
+    function numbersHigh() private pure returns (Numbers storage s) {
+        bytes32 slot = HIGH;
+        assembly {
+            s.slot := slot
+        }
+    }
+
+    function numbersLow() private pure returns (Numbers storage s) {
+        bytes32 slot = LOW;
+        assembly {
+            s.slot := slot
+        }
+    }
+
+    function high(uint256 at) external view returns (uint256) {
+        return numbersHigh().items[at % 4];
+    }
+
+    function low(uint256 at, uint256 value) external {
+        numbersLow().items[at % 4] = value;
+    }
+}
+"""
+runtime = "0x34601d575f3560e01c80636257139f14602157806375773f39146058575b5f5ffd5b60243610601d577f3e6c25cf337e5b18ed82d95d0ce82de1ed29b50308b908d8b4e7477c9b89cdad60036004351603545f5260205ff35b60443610601d576024356003600435167f46f81ba93abc1bf7ef634049692a558837dfc90a4e150e90e2f75c3fa5d3e0dd015500fea2646970667358221220a4d666e479d1327f0f6fc015fea5be1ac358d4a158a872c4289dbf260f71144565736f6c6172430003010034"

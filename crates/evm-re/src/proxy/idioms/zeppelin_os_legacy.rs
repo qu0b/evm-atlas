@@ -21,7 +21,7 @@ fn evaluate(ctx: &Context<'_>) -> Evaluation {
         ev.slots_to_probe
             .push(format!("0x{ZEPPELINOS_ADMIN_SLOT}"));
     }
-    if ctx.has_delegatecall() && has_impl {
+    if ctx.forwards_to_slot(ZEPPELINOS_IMPL_SLOT) {
         ev.kind = Some(ProxyKind::ZeppelinOsLegacyProxy);
     }
     ev
@@ -30,28 +30,20 @@ fn evaluate(ctx: &Context<'_>) -> Evaluation {
 #[cfg(test)]
 mod tests {
     use crate::disasm::disassemble;
+    use crate::proxy::idioms::forwarder;
+    use crate::proxy::slots::{ZEPPELINOS_ADMIN_SLOT, ZEPPELINOS_IMPL_SLOT};
     use crate::proxy::{detect_proxy, ProxyKind};
 
     #[test]
     fn detects_legacy_implementation_slot() {
-        let raw = hex::decode(concat!(
-            "7f7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3",
-            "54",
-            "f4"
-        ))
-        .unwrap();
+        let raw = forwarder(&format!("7f{ZEPPELINOS_IMPL_SLOT}54"));
         let info = detect_proxy(&raw, &disassemble(&raw));
         assert_eq!(info.kind, ProxyKind::ZeppelinOsLegacyProxy);
     }
 
     #[test]
     fn admin_slot_alone_is_probed_but_custom() {
-        let raw = hex::decode(concat!(
-            "7f10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b",
-            "54",
-            "f4"
-        ))
-        .unwrap();
+        let raw = forwarder(&format!("7f{ZEPPELINOS_ADMIN_SLOT}5450600754"));
         let info = detect_proxy(&raw, &disassemble(&raw));
         assert_eq!(info.kind, ProxyKind::CustomDelegatecallProxy);
         assert!(info

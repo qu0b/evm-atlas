@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import time
 from collections.abc import Callable
 from typing import Any
 
 import httpx
+
+from .limits import LIMITS, AnswerError
 
 DEFAULT_RPC_URL = "http://127.0.0.1:8545"
 
@@ -20,6 +23,8 @@ ZEPPELINOS_IMPL_SLOT = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee
 
 _TRANSIENT_STATUS_CODES = frozenset({429, 502, 503, 504})
 _MAX_RETRY_AFTER_SECONDS = 60.0
+# Shorter parts of a URL ("v2", "rpc") are no keys, and hiding them would garble other messages.
+_MIN_SECRET_LEN = 8
 
 
 def _retry_after_seconds(resp: httpx.Response) -> float | None:
@@ -53,6 +58,14 @@ class RpcError(RuntimeError):
         if code is not None:
             detail += f" (code {code})"
         super().__init__(detail)
+
+
+def _url_secrets(url: str) -> list[str]:
+    """The URL and the parts of it that may be a key (login, path, query), longest first."""
+    host, *tail = re.split(r"[/?#&]", url.split("://", 1)[-1])
+    login = host.rpartition("@")[0]
+    parts = {login, *login.split(":"), *tail, *(field.partition("=")[2] for field in tail)}
+    return sorted({url, *(p for p in parts if len(p) >= _MIN_SECRET_LEN)}, key=len, reverse=True)
 
 
 def _decode_address_word(raw: Any) -> str | None:
@@ -99,7 +112,8 @@ class ArchiveRpcClient:
         self.max_retries = max(0, max_retries)
         self.backoff_base = max(0.0, backoff_base)
         self._sleep_fn = sleep_fn or time.sleep
-        self._client = httpx.Client(timeout=timeout, transport=transport)
+        self._client = httpx.Client(timeout=timeout, transport=transport, **LIMITS)
+        self._secrets = _url_secrets(self.url)
         self._req_id = 0
 
     def close(self) -> None:
@@ -118,7 +132,15 @@ class ArchiveRpcClient:
     def _sleep_backoff(self, attempt: int) -> None:
         self._sleep_delay(self.backoff_base * (2**attempt))
 
-    def _post(self, payload: Any) -> httpx.Response:
+    def _rpc_error(self, method: str, error: Any) -> RpcError:
+        """An error the node reported. Some nodes repeat the URL or the key in its text."""
+        parsed = _parse_rpc_error(method, error)
+        message = parsed.message
+        for secret in self._secrets:
+            message = message.replace(secret, "[REDACTED]")
+        return RpcError(method=method, message=message, code=parsed.code, data=parsed.data)
+
+    def _post(self, method: str, payload: Any) -> httpx.Response:
         for attempt in range(self.max_retries + 1):
             try:
                 resp = self._client.post(self.url, json=payload)
@@ -127,28 +149,38 @@ class ArchiveRpcClient:
                     self._sleep_backoff(attempt)
                     continue
                 raise
+            except AnswerError as exc:
+                raise RpcError(method=method, message=str(exc)) from None
+            except httpx.InvalidURL:
+                raise ValueError("the RPC URL is not a valid URL") from None
             if resp.status_code in _TRANSIENT_STATUS_CODES and attempt < self.max_retries:
                 delay = _retry_after_seconds(resp)
                 if delay is None:
                     delay = self.backoff_base * (2**attempt)
                 self._sleep_delay(delay)
                 continue
-            resp.raise_for_status()
+            if not resp.is_success:
+                # `raise_for_status` would put the URL, and with it an API key, into the message.
+                raise httpx.HTTPStatusError(
+                    f"the RPC node answered HTTP {resp.status_code}",
+                    request=resp.request,
+                    response=resp,
+                )
             return resp
         raise AssertionError("unreachable")  # pragma: no cover
 
     def call(self, method: str, params: list[Any]) -> Any:
         self._req_id += 1
         payload = {"jsonrpc": "2.0", "id": self._req_id, "method": method, "params": params}
-        resp = self._post(payload)
+        resp = self._post(method, payload)
         try:
             data = resp.json()
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise RpcError(method=method, message="invalid JSON response") from exc
         if not isinstance(data, dict):
             raise RpcError(method=method, message="invalid JSON-RPC response")
         if "error" in data and data["error"] is not None:
-            raise _parse_rpc_error(method, data["error"])
+            raise self._rpc_error(method, data["error"])
         if "result" not in data:
             raise RpcError(method=method, message="missing result in JSON-RPC response")
         return data["result"]
@@ -164,15 +196,15 @@ class ArchiveRpcClient:
             request_id = self._req_id
             expected.append((method, request_id))
             payload.append({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-        resp = self._post(payload)
+        resp = self._post("batch", payload)
         try:
             data = resp.json()
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise RpcError(method="batch", message="invalid JSON response") from exc
         if isinstance(data, dict):
             if data.get("error") is not None:
                 method = expected[0][0] if len(expected) == 1 else "batch"
-                raise _parse_rpc_error(method, data["error"])
+                raise self._rpc_error(method, data["error"])
             raise RpcError(method="batch", message="expected a batch response list")
         if not isinstance(data, list):
             raise RpcError(method="batch", message="invalid JSON-RPC batch response")
@@ -196,7 +228,7 @@ class ArchiveRpcClient:
             if item is None:
                 raise RpcError(method=method, message=f"missing batch response for id {request_id}")
             if item.get("error") is not None:
-                raise _parse_rpc_error(method, item["error"])
+                raise self._rpc_error(method, item["error"])
             if "result" not in item:
                 raise RpcError(method=method, message="missing result in batch response")
             results.append(item["result"])

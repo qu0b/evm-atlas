@@ -1,0 +1,58 @@
+# How the type of a storage variable shows in the code that reads and writes it.
+id = "types-of-variables"
+license = "MIT"
+compilers = ["solc legacy", "solc via-ir"]
+
+mechanism = """
+The slot says nothing about the type, but each access does:
+
+    address at byte 0     SSTORE(s, (SLOAD(s) & ~(2**160 - 1)) | (x & (2**160 - 1)))
+    bool at byte 20       SSTORE(s, (SLOAD(s) & ~(0xff << 160)) | (!!x << 160)), or `* 2**160`
+    string, bytes         w = SLOAD(s); n = w >> 1; if !(w & 1): n &= 0x7f; Panic(0x22) if (w & 1) == (n < 32)
+    T[]                   SLOAD(s) is the length, and elements are at keccak(s) + i
+    nested mapping        the first KECCAK256 is the second word that the next KECCAK256 hashes
+    mapping key           cleaned before it is hashed, here with `& (2**160 - 1)`
+
+The slot expression of a mapping leads to the value of the mapping in the same way: `listed` is written
+through a mask of one byte, `allowance` as a whole word.
+"""
+
+rule = """
+The mask that keeps the rest of a slot when a variable is written tells its place and size exactly, and
+so does the shift and mask of a read. Several such places in one slot are several variables. A word that
+is stored without reading the slot before replaces all of it: one variable of 32 bytes, unless the word
+was put together from shifted parts. `!!x` before the store makes one byte a
+`bool`, SIGNEXTEND makes it signed. Claim a type only from what accesses show.
+"""
+
+counterexamples = [
+  "`CALLER` or the result of an earlier mask is stored without another one. The mask on the old word is still there.",
+  "`bytes32`, `uint256`, and `int256` have the same accesses, and so have `bytes` and `string`.",
+  "Solidity can test a bit of a `uint256` too. A `string` has the low bit, the shift by one, and the length check together.",
+]
+
+# The layout that solc reports, as `slot.offset`.
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+types = { "0.0" = "address", "0.20" = "bool", "1.0" = "string", "2.0" = "address[]", "3.0" = "mapping(address => mapping(address => uint256))", "4.0" = "mapping(address => bool)" }
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.4.22 <0.9.0;
+contract Shapes {
+    address owner;
+    bool paused;
+    string title;
+    address[] members;
+    mapping(address => mapping(address => uint256)) allowance;
+    mapping(address => bool) listed;
+    function setOwner(address x) external { owner = x; }
+    function setPaused(bool x) external { paused = x; }
+    function titleLength() external view returns (uint256) { return bytes(title).length; }
+    function join() external { members.push(msg.sender); }
+    function approve(address to, uint256 x) external { allowance[msg.sender][to] = x; }
+    function list(address x, bool y) external { listed[x] = y; }
+}
+"""
+runtime_legacy = "0x608060405234801561000f575f5ffd5b5060043610610060575f3560e01c8063095ea7b31461006457806313af40351461009d57806316c38b3c146100cc57806382144c3d146100f757806396f35b4014610111578063b688a36314610149575b5f5ffd5b61009b6100723660046101be565b335f9081526003602090815260408083206001600160a01b039590951683529390529190912055565b005b61009b6100ab3660046101e6565b5f80546001600160a01b0319166001600160a01b0392909216919091179055565b61009b6100da366004610215565b5f8054911515600160a01b0260ff60a01b19909216919091179055565b6100ff61018f565b60405190815260200160405180910390f35b61009b61011f36600461022e565b6001600160a01b03919091165f908152600460205260409020805460ff1916911515919091179055565b61009b600280546001810182555f919091527f405787fa12a823e0f2b7631cc41b3ba8828b3321ca811111fa75cd3aa3bb5ace0180546001600160a01b03191633179055565b5f6001805461019d9061025f565b92915050565b80356001600160a01b03811681146101b9575f5ffd5b919050565b5f5f604083850312156101cf575f5ffd5b6101d8836101a3565b946020939093013593505050565b5f602082840312156101f6575f5ffd5b6101ff826101a3565b9392505050565b803580151581146101b9575f5ffd5b5f60208284031215610225575f5ffd5b6101ff82610206565b5f5f6040838503121561023f575f5ffd5b610248836101a3565b915061025660208401610206565b90509250929050565b600181811c9082168061027357607f821691505b60208210810361029157634e487b7160e01b5f52602260045260245ffd5b5091905056fea26469706673582212201bc8490027af417dc4d896d7a5a42544c2834555becb6f8766dc30259dd393e064736f6c634300081c0033"
+runtime_via_ir = "0x60806040526004361015610011575f80fd5b5f3560e01c8063095ea7b31461020457806313af4035146101c857806316c38b3c1461018c57806382144c3d1461013957806396f35b40146100ee5763b688a3631461005b575f80fd5b346100ea575f3660031901126100ea57600254680100000000000000008110156100d65760018101806002558110156100c2577f405787fa12a823e0f2b7631cc41b3ba8828b3321ca811111fa75cd3aa3bb5ace0180546001600160a01b03191633179055005b634e487b7160e01b5f52603260045260245ffd5b634e487b7160e01b5f52604160045260245ffd5b5f80fd5b346100ea5760403660031901126100ea57610107610246565b602435908115158092036100ea5760018060a01b03165f52600460205260405f209060ff801983541691161790555f80f35b346100ea575f3660031901126100ea57600154600181811c91168015610182575b602082101461016e57602090604051908152f35b634e487b7160e01b5f52602260045260245ffd5b90607f169061015a565b346100ea5760203660031901126100ea576004358015158091036100ea575f805460ff60a01b191660a09290921b60ff60a01b16919091179055005b346100ea5760203660031901126100ea576001600160a01b036101e9610246565b166bffffffffffffffffffffffff60a01b5f5416175f555f80f35b346100ea5760403660031901126100ea5761021d610246565b335f9081526003602090815260408083206001600160a01b039094168352929052206024359055005b600435906001600160a01b03821682036100ea5756fea2646970667358221220107c192b31c4bd883eafb9244c58338f81b9436846c7f8ead3e067099358962564736f6c634300081c0033"
