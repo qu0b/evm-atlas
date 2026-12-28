@@ -3,17 +3,19 @@
 - Tried: judging function bodies with calls that are steered to what the original code compares. Until now the scorer looked for
   the compared number in the arguments or in storage, or for a multiple or a sum of a length. `size - end == 28` and
   `now >= last + 1 days` compare a number that is nowhere. Now the tracer follows each word back to where it was read, and writes
-  down a formula, which is solved for what the caller chooses, or for a slot.
+  down a formula, which is solved for what the caller chooses, for a slot, or for what another contract answers.
 - Scope: random conditions in three builds (solc 0.6.12, 0.8.28, and 0.8.28 with via-IR), each against its twin without the
   condition, all run on a node. Those on the encoding of a call (offsets, lengths, sizes, raw words) come from a generator that
-  another agent wrote for another purpose. For those on storage (packed numbers, mappings, a list, the time, arguments), state and
-  call were made first, and then a condition that they meet.
+  another agent wrote for another purpose. For those on storage (packed numbers, mappings, a list, the time, arguments) and on
+  answers (prices, balances, reserves, and rates, computed with all of these), state and call were made first, and then a condition
+  that they meet.
 - **Yield:**
 
   | noticed | guesses | formulas |
   | --- | --- | --- |
   | encoding, 90 conditions with a fresh seed, before storage was added | 42 | 86 |
   | storage, 54 conditions each, of the same kind but not the same ones | 21 | 52 |
+  | answers, 45 conditions with a fresh seed; before: formulas only for calldata and storage | 16 | 38 |
 
 - Retry of: 2026-12-27-the-caller-also-chooses-the-place (its open points: sums of two places, and bytes between the values)
 - What helped:
@@ -24,6 +26,9 @@
   - The solution is checked by computing the formula again, so a wrong way back costs a try and nothing else. A formula is
     only used if it gives the number that the code compared, as nobody follows all ways to write into memory.
   - A change can move what the formula reads. What misses the value is solved again, up to three times.
+  - **An answer is no third kind of unknown.** Whoever writes the state in front of a call also writes what the stand-ins say. So its
+    words are slots with numbers above 2**256, all rules for slots hold as they are, and the solver changed in two lines.
+    A library is not a stand-in: after a `DELEGATECALL`, `RETURNDATACOPY` copies something that nobody chooses.
 - **Three times a version with nearly all generated conditions was worse on real code.** Generated functions have one odd condition
   and little else, so nothing competes there for the 8 rounds of calls. The measure that showed it needs no bodies: which
   branch outcomes of real functions do the calls reach?
@@ -47,9 +52,14 @@
   - A generator should count the conditions that their own call does not meet. 8 of my first 54 were not met: a call that is
     replayed "in front of block N" sees the number and time of block N - 1.
   - A condition whose call was cut off counted as done, so it never came back.
+  - The last state that waited was replayed, but nobody looked at what it had reached, so a second condition behind a solved one stayed
+    unseen. The review found it. In my tests, other states were always waiting behind it.
+- Planted mistakes showed that the first test for answers did not need them. Its condition was `price * amount`, and the amount is an
+  argument, which is tried first, so answers in the wrong place went unnoticed. The test has no argument now.
 - Planted mistakes that no test noticed asked two good questions. A special rule for conditions joined by `and` was not needed,
   because what misses the value is solved again anyway (1,473 of 1,539 formulas with and without it), so it is gone. Changing a call
   up to three times is needed (1,443 with one change), and has a test now.
-- Still unseen: conditions on answers of other contracts that are computed with, on hashes, and those that need two numbers to
-  change at once.
+- Still unseen: conditions on hashes and on what a library returns, and those that need two numbers to change at once. Setting one
+  factor of a product to one, so that the other one can be all of it, solves 5 more of 731 random conditions. It is not in, as
+  nothing shows that real code asks for it.
 - Evidence: `py/evm_atlas/formulas.py`, `py/tests/test_formulas.py`

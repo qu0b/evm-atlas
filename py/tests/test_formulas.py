@@ -767,6 +767,27 @@ def test_solved_storage_takes_no_round_from_anything_else(monkeypatch):
 
 
 @needs_node
+def test_a_solved_slot_leads_to_the_next_condition():
+    """Also if no other state waits: the last one can be the first that reaches a condition."""
+    code = []
+    for number in range(2, 14):  # which take all of the usual rounds
+        code += [number, "SLOAD", 1000 + 7 * number, "EQ", "POP"]
+    code += [3, 0, "SLOAD", "MUL", 3_000_003, "EQ"]
+    code += [len(code) + 4, "JUMPI", 0, "STOP", "JUMPDEST", 5, 1, "SLOAD", "MUL", 5_000_005, "EQ"]
+    # No slot is empty, so there is only one state for the solution. Their words differ, so that guesses
+    # are enough for all the others.
+    stored = tuple((f"0x{slot:064x}", f"0x{100 + slot:064x}") for slot in range(14))
+    call = Execution(9, A, OWNER, 0, bytes(4), stored)
+
+    def verdict(skeleton):
+        node = Running(code, skeleton, slots=range(14), lists=True)
+        pairs = replay_steered(node, [call], [], b"\x01", b"\x02")
+        return judge(pair for _, pair in pairs)
+
+    assert verdict(code) == "same" and verdict([0]) == "wrong"
+
+
+@needs_node
 def test_the_words_of_a_stored_text_are_left_to_the_guesses(monkeypatch):
     """Half of 64 is no length of a short text. Old code returns 32 bytes then, and new code panics."""
     monkeypatch.setattr(behavior_truth, "other_storage", lambda *_: [])  # as if they were cut off
