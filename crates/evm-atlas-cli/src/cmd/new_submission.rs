@@ -6,7 +6,7 @@ use evm_store::AtlasStore;
 use evm_store::dataset::{read_bundle_json, write_atomic};
 use evm_store::verify::{
     Compilers, SubmissionBundle, VerificationReport, VerificationTier,
-    compile_submission_with_solc, is_source_path, verify_submission_with_compiler,
+    compile_submission_with_solc, is_source_path, verify_project,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -193,36 +193,32 @@ fn leave_out_local_paths(submission: &mut SubmissionBundle) -> Vec<String> {
     left_out
 }
 
-/// Verify the submission without the files that its compiler does not name, or with all of them if
-/// that is better. A project has many that do not belong to the contract. Nobody else should get them,
-/// and one can have a license that does not allow it.
+/// Verify the submission without the files that the contract does not use, or with all of them if that is
+/// better. A project has many that do not belong to it. Nobody else should get them, and one can have a
+/// license that does not allow it.
 fn verify(
-    submission: SubmissionBundle,
+    submission: &SubmissionBundle,
     target: &[u8],
     compilers: &Compilers,
 ) -> Result<(SubmissionBundle, VerificationReport)> {
-    let check = |submission: &SubmissionBundle| {
-        verify_submission_with_compiler(submission, target, compilers)
-    };
+    let check = |submission: &SubmissionBundle| verify_project(submission, target, compilers);
     if let Some(solc) = &compilers.solc
         && submission.language.eq_ignore_ascii_case("solidity")
     {
-        let compiled = compile_submission_with_solc(&submission, solc, target)?;
+        let compiled = compile_submission_with_solc(submission, solc, target)?;
         if compiled.names_used_files && !compiled.maybe_unused.is_empty() {
-            let smaller = submission.without(&compiled.maybe_unused);
-            let report = check(&smaller)?;
-            if report.tier >= Some(VerificationTier::BytecodeExecMatch) {
-                return Ok((smaller, report));
+            let smaller = check(&submission.without(&compiled.maybe_unused))?;
+            if smaller.1.tier >= Some(VerificationTier::BytecodeExecMatch) {
+                return Ok(smaller);
             }
             // `viaIR` can name functions after numbers that count the declarations of all files.
-            return match check(&submission) {
-                Ok(all) if all.tier > report.tier => Ok((submission, all)),
-                _ => Ok((smaller, report)),
+            return match check(submission) {
+                Ok(all) if all.1.tier > smaller.1.tier => Ok(all),
+                _ => Ok(smaller),
             };
         }
     }
-    let report = check(&submission)?;
-    Ok((submission, report))
+    check(submission)
 }
 
 pub fn run(args: Args) -> Result<()> {
@@ -283,13 +279,13 @@ pub fn run(args: Args) -> Result<()> {
     };
     let mut left_out = leave_out_local_paths(&mut submission);
     let (submission, report) = loop {
-        let (verified, report) = verify(submission, &target, &compilers)?;
+        let (used, report) = verify(&submission, &target, &compilers)?;
         ensure!(
             report.accepted,
             "it would be rejected: {}",
             report.reason.trim()
         );
-        submission = verified.without(&report.unused_files);
+        submission = used;
         // A path can have been there only for a file that is gone now. The digest behind the code can
         // cover it, so the result without it is another one.
         let more = leave_out_local_paths(&mut submission);

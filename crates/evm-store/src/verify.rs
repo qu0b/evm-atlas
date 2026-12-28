@@ -899,7 +899,22 @@ fn compare_runtime(
     }
 }
 
-/// Check everything about a [`SubmissionBundle`] that does not depend on compiled bytecode.
+/// Check that every file may be published. The license of the bundle has to allow it for each of them.
+fn validate_source_licenses(submission: &SubmissionBundle) -> Result<()> {
+    for (name, source) in &submission.sources {
+        if let Some((mark, license)) = contradicting_license(source) {
+            bail!(
+                "source {name:?} says \"{}\", but the submission says {:?}; \
+                 if you may license it that way, correct the line in the source",
+                compiler::shorten(&format!("{mark} {license}")),
+                submission.license
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Check everything else about a [`SubmissionBundle`] that does not depend on compiled bytecode.
 fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Result<()> {
     if submission.schema_version != 1 {
         bail!(
@@ -931,17 +946,6 @@ fn validate_envelope(submission: &SubmissionBundle, target_runtime: &[u8]) -> Re
             ALLOWED_SUBMISSION_LICENSES
         );
     }
-    // Accepted sources are published, which the license of the bundle has to allow for each file.
-    for (name, source) in &submission.sources {
-        if let Some((mark, license)) = contradicting_license(source) {
-            bail!(
-                "source {name:?} says \"{}\", but the submission says {:?}; \
-                 if you may license it that way, correct the line in the source",
-                compiler::shorten(&format!("{mark} {license}")),
-                submission.license
-            );
-        }
-    }
     let expected_codehash = keccak256_hex(target_runtime);
     let claimed_codehash = crate::normalize_hex_lower(&submission.codehash);
     if claimed_codehash != expected_codehash {
@@ -958,6 +962,7 @@ pub fn verify_submission_bundle(
     target_runtime: &[u8],
 ) -> Result<VerificationReport> {
     validate_envelope(submission, target_runtime)?;
+    validate_source_licenses(submission)?;
     let compiled = decode_hex_bytecode(&submission.compiled_runtime_hex)
         .context("failed to decode compiled_runtime_hex")?;
     Ok(verify_compiled_bytecode(
@@ -1004,24 +1009,92 @@ pub fn verify_submission_with_compiler(
     Ok(report)
 }
 
-/// Compile the sources, compare the code with the target, and find files that have nothing to do with
-/// it. The digest in the metadata only covers what the contract uses, so an exact match says nothing
-/// about the others, and whoever reads the published bundle could take one for the source. If there are
-/// some, the result is that of the submission without them, because that one is published.
+/// Recompile all files of a project, which can have others than the contract uses, and return the
+/// submission without those. Nobody publishes them, so their licenses do not matter.
+pub fn verify_project(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+) -> Result<(SubmissionBundle, VerificationReport)> {
+    let recompile = |files: &_| recompile_any_license(files, target_runtime, compilers);
+    let (compiled, report) = compare_used_files(submission, target_runtime, recompile)?;
+    let used = submission.without(&report.unused_files);
+    if report.accepted {
+        validate_source_licenses(&used)?;
+    } else {
+        // The code is what is wrong, so nobody has looked which of the others the contract needs.
+        validate_source_licenses(&submission.without(&compiled.maybe_unused))?;
+    }
+    Ok((used, report))
+}
+
 fn compile_and_compare(
     submission: &SubmissionBundle,
     target_runtime: &[u8],
     compilers: &Compilers,
 ) -> Result<(CompiledRuntime, VerificationReport)> {
-    let compiled = recompile(submission, target_runtime, compilers)?;
+    let recompile = |files: &_| recompile(files, target_runtime, compilers);
+    compare_used_files(submission, target_runtime, recompile)
+}
+
+/// Compile the sources, compare the code with the target, and find files that have nothing to do with
+/// it. The digest in the metadata only covers what the contract uses, so an exact match says nothing
+/// about the others, and whoever reads the published bundle could take one for the source. If there are
+/// some, the result is that of the submission without them, because that one is published.
+fn compare_used_files(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    recompile: impl Fn(&SubmissionBundle) -> Result<CompiledRuntime>,
+) -> Result<(CompiledRuntime, VerificationReport)> {
+    let compiled = recompile(submission)?;
     let report = verify_recompiled(target_runtime, &compiled);
     let is_match = Some(VerificationTier::BytecodeExecMatch) <= report.tier;
     if !is_match || compiled.maybe_unused.is_empty() {
         return Ok((compiled, report));
     }
-    let recompile = |submission: &_| recompile(submission, target_runtime, compilers);
     let all = (compiled, report);
     leave_out_unused_files(submission, target_runtime, all, recompile, TIME_FOR_FILES)
+}
+
+/// Those of `files` that no import can lead to from the others. An import has the name of its file, at
+/// least without the directory and the extension, so a file is only needed if all words of that name are
+/// in files that are needed. They can also be there by chance, and in different files.
+fn never_named(submission: &SubmissionBundle, files: &[String]) -> Vec<String> {
+    fn words(text: &str) -> impl Iterator<Item = &str> {
+        text.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|word| !word.is_empty())
+    }
+    let mut unnamed: BTreeSet<&String> = files.iter().collect();
+    // The words of the names that are still missing, and the files that wait for each of them.
+    let mut missing: BTreeMap<&String, usize> = BTreeMap::new();
+    let mut waiting: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    let mut texts: Vec<&str> = Vec::new();
+    for (file, text) in &submission.sources {
+        if !unnamed.contains(file) {
+            texts.push(text);
+            continue;
+        }
+        let name = file.rsplit('/').next().unwrap_or(file);
+        let name = name.rsplit_once('.').map_or(name, |(name, _)| name);
+        let name: BTreeSet<&str> = words(name).collect();
+        missing.insert(file, name.len());
+        for word in name {
+            waiting.entry(word).or_default().push(file);
+        }
+    }
+    while let Some(text) = texts.pop() {
+        for word in words(text) {
+            for file in waiting.remove(word).unwrap_or_default() {
+                let words = missing.entry(file).or_default();
+                *words = words.saturating_sub(1);
+                if *words == 0 {
+                    unnamed.remove(file);
+                    texts.push(&submission.sources[file]);
+                }
+            }
+        }
+    }
+    unnamed.into_iter().cloned().collect()
 }
 
 /// `all` is the result with all files, and `time` ends the search for those that are not needed.
@@ -1050,20 +1123,36 @@ fn leave_out_unused_files(
         smaller.1.proves() >= best.1.proves()
     };
 
-    let (mut result, mut unused, mut is_known) = (all, files.clone(), true);
-    if let Some(smaller) = without(&files)?.filter(|smaller| is_as_good(smaller, &result)) {
-        result = smaller;
+    // A compiler that does not name the files it used needs a compilation for each one that could be. So
+    // first leave out all that no import can lead to.
+    let mut unused = if names_used_files {
+        files.clone()
     } else {
-        unused.clear();
+        never_named(submission, &files)
+    };
+    let (mut result, mut is_known) = (all, true);
+    let smaller = if unused.is_empty() {
+        None
+    } else {
+        without(&unused)?.filter(|smaller| is_as_good(smaller, &result))
+    };
+    match smaller {
+        Some(smaller) => result = smaller,
+        None => unused.clear(),
+    }
+    let left_out: BTreeSet<&String> = unused.iter().collect();
+    let rest = files.iter().filter(|file| !left_out.contains(file));
+    let rest: Vec<String> = rest.cloned().collect();
+    if !rest.is_empty() {
         // A compiler that names the files it used has named all others, so one of these has another
         // effect: `viaIR` calls functions after numbers that count all declarations. Another file with as
         // many would do as well, so it does not help to know that one is needed.
-        is_known = !names_used_files && files.len() <= MAX_FILES_TRIED;
+        is_known = !names_used_files && rest.len() <= MAX_FILES_TRIED;
         // One at a time, and again if that found some: they can have been all that needed another one.
         let mut found = is_known;
         while std::mem::take(&mut found) {
             is_known = true;
-            for file in &files {
+            for file in &rest {
                 if unused.contains(file) {
                     continue;
                 }
@@ -1100,6 +1189,15 @@ fn leave_out_unused_files(
 
 /// The runtime code of the sources, if nothing else is wrong with the submission.
 fn recompile(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+) -> Result<CompiledRuntime> {
+    validate_source_licenses(submission)?;
+    recompile_any_license(submission, target_runtime, compilers)
+}
+
+fn recompile_any_license(
     submission: &SubmissionBundle,
     target_runtime: &[u8],
     compilers: &Compilers,

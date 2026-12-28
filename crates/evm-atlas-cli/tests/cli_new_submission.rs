@@ -323,6 +323,62 @@ fn no_directory_stays_for_a_file_that_is_left_out() {
     }
 }
 
+/// A compiler that does not say which files it used has to run several times to find out. A license can
+/// only decide after that.
+#[test]
+fn a_license_only_matters_if_the_contract_needs_the_file() {
+    for (language, version) in [
+        ("Solidity", "0.8.28"),
+        ("Solidity", "0.4.13"),
+        ("Vyper", "0.4.3"),
+    ] {
+        let is_vyper = language == "Vyper";
+        let contract = if is_vyper { "src/Token.vy" } else { TOKEN.0 };
+        let (needed, other) = ("src/extra.sol", "src/Other.sol");
+        let mut artifact = json!({"evm": {"deployedBytecode": {"object": CODE}}});
+        if !is_vyper {
+            let mut sources = json!({contract: {}, needed: {}});
+            if version == "0.4.13" {
+                sources[other] = json!({});
+            }
+            let metadata = json!({"compiler": {"version": version}, "sources": sources});
+            artifact["metadata"] = metadata.to_string().into();
+        }
+        let output = json!({
+            "compiler": format!("vyper-{version}"),
+            "contracts": {contract: {"Token": artifact}},
+        });
+        // Without the file that it needs, the stand-in has no contract.
+        let dir = TempDir::new(&format!("license-{version}"), &json!({}), &output);
+        let submit = |license_of_needed: &str| {
+            let source = |license: &str| json!({"content": format!("{license}\n")});
+            let gpl = "# SPDX-License-Identifier: GPL-3.0";
+            let build = json!({"solcLongVersion": version, "input": {
+                "language": language,
+                "sources": {
+                    contract: source("# import extra"),
+                    needed: source(license_of_needed),
+                    other: source(gpl),
+                },
+            }});
+            dir.write("build.json", &build.to_string());
+            let options = if is_vyper {
+                &["--vyper", "./compiler"][..]
+            } else {
+                &[]
+            };
+            dir.submit("build.json", options)
+        };
+        let (submission, shown) = submit("# SPDX-License-Identifier: MIT").unwrap();
+        assert_eq!(names(&submission), [contract, needed], "{version}");
+        assert!(shown.contains("files: 2 of 3"), "{version}: {shown}");
+        // The message is about the file that is in the way.
+        let error = submit("# SPDX-License-Identifier: GPL-2.0").unwrap_err();
+        assert!(error.contains("GPL-2.0"), "{version}: {error}");
+        assert!(!error.contains("GPL-3.0"), "{version}: {error}");
+    }
+}
+
 #[test]
 fn a_source_file_becomes_a_submission() {
     let output = |file: &str| {
