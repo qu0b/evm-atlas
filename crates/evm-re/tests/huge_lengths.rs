@@ -59,6 +59,8 @@ fn a_length_that_no_call_can_pay_for_reserves_no_memory() {
 
 #[test]
 fn the_same_code_with_lengths_that_are_used_has_a_body() {
-    assert_eq!(body("6007 5f52 6020 5f f3"), "return 7;");
+    // A constant shows no type.
+    let seven = "assembly { mstore(0, 7) return(0, 32) }";
+    assert_eq!(body("6007 5f52 6020 5f f3"), seven);
     assert!(body("33 5f52 6020 5f 20 5f 55 00").contains("keccak256"));
 }

@@ -385,7 +385,7 @@ fn bodies_do_not_read_the_mappings_of_vyper() {
         })
         .collect();
     let mut declared = 0;
-    for (compiler, code) in rows() {
+    for (compiler, code) in rows(MATRIX) {
         let analysis = analyze_bytecode(&code).0;
         let skeleton = emit_solidity_skeleton_with_code(&code, &analysis, &names, &BTreeMap::new());
         let line = |name: &str| {
