@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import cache, partial
 from heapq import heappop, heappush
-from itertools import chain, zip_longest
+from itertools import chain, islice, zip_longest
 from pathlib import Path
 from threading import Lock
 from typing import Any, NamedTuple
@@ -62,6 +62,7 @@ from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rat
 from .stand_ins import (
     PRESENT,
     Answer,
+    failing,
     is_contract,
     new_answers,
     other_answers,
@@ -91,6 +92,7 @@ _MAX_SOLVED = 4  # and more, for numbers that are computed from storage or from 
 _MAX_CALLED_BACK = 2  # states in which those who are called change the storage
 _MAX_REWRITTEN = 6  # slots
 _MAX_WAVERING = 4  # states in which those who are called answer the same question in two ways
+_MAX_FAILING = 12  # rounds in which a question fails that was answered before
 # Ignores bits that belong to no value, as decoders did before solc 0.8.
 _OLD_CODER = "pragma abicoder v1;\n"
 _MAX_UNUSED = 8  # rounds of calls with bits that belong to no value
@@ -147,7 +149,7 @@ _BYZANTIUM = 4_370_000
 # From here on it costs 2600 gas to call an account for the first time in a transaction, unless the
 # transaction lists it. `transfer` only sends 2300 along.
 _BERLIN = 12_244_000
-_TRACER = {
+OUTCOME_TRACER = {
     "tracer": "muxTracer",
     "tracerConfig": {
         "callTracer": {"withLog": True},
@@ -272,6 +274,10 @@ class Refusal:
 
 Pairs = list[tuple[Execution, list[Outcome] | Refusal]]
 """Calls with what the original code and the skeleton did, or why the node could not tell."""
+Tracer = dict[str, Any]
+Runner = Callable[[Sequence[Execution], Sequence[Tracer]], tuple[Pairs, list[Any] | Refusal]]
+"""Makes calls that differ only in value and data one after the other, and returns how they ended, and
+what the tracers say about the original code. All of that is one request to the node."""
 
 
 class Body(NamedTuple):
@@ -352,7 +358,7 @@ def _changes(state: dict[str, Any], sender: str) -> dict[str, Any]:
 
 
 def outcome_of(trace: dict[str, Any], sender: str) -> Outcome:
-    """Take what a caller or anyone else could notice from a `_TRACER` result, except for gas."""
+    """Take what a caller or anyone else could notice from a `OUTCOME_TRACER` result, except for gas."""
     outcome = _seen_by_caller(trace["callTracer"])
     if not outcome.succeeded:
         return outcome  # what the tracer lists then was only touched
@@ -389,7 +395,7 @@ def _request(call: Execution, code: Code) -> tuple[str, list[Any]]:
         value=hex(call.value),
         data="0x" + call.data.hex(),
     )
-    options = {**_TRACER, "stateOverrides": accounts}
+    options = {**OUTCOME_TRACER, "stateOverrides": accounts}
     return "debug_traceCall", [message, hex(call.block - 1), options]
 
 
@@ -443,14 +449,17 @@ def replay(
 
 
 def trace_together(
-    rpc: ArchiveRpcClient,
-    calls: Sequence[Execution],
-    codes: Sequence[Code],
-    *tracers: dict[str, Any],
+    rpc: ArchiveRpcClient, calls: Sequence[Execution], codes: Sequence[Code], *tracers: Tracer
 ) -> list[Any] | Refusal:
     """Trace calls that differ only in value and data one after the other, with each of the codes."""
+    return _trace_each(rpc, calls, [(code, tracer) for code in codes for tracer in tracers])
+
+
+def _trace_each(
+    rpc: ArchiveRpcClient, calls: Sequence[Execution], wanted: Sequence[tuple[Code, Tracer]]
+) -> list[Any] | Refusal:
     first = calls[0]
-    if _too_old(first.block, codes):
+    if _too_old(first.block, [code for code, _ in wanted]):
         return Refusal("before Byzantium")
     answers: dict[str, dict[str, bytes | None]] = {}
     for answer in first.answers:
@@ -462,7 +471,7 @@ def trace_together(
     rewrites = len(first.rewritten)
     start = "0x" + driver(first.account, made, refuses, rewrites).hex()
     requests = []
-    for code in codes:
+    for code, tracer in wanted:
         accounts = place(code, first.account, first.rewritten)
         for address, answered in answers.items():
             answering = stand_in(answered, first.account, rewrites, wavers=first.waver)
@@ -476,9 +485,8 @@ def trace_together(
         accounts[first.sender] = {"balance": _BALANCE, "code": start}
         gas = hex(TOTAL_GAS)
         message = _message(first.block, **{"from": _ORIGIN}, to=first.sender, gas=gas, data="0x")
-        for tracer in tracers:
-            options = {**tracer, "stateOverrides": accounts}
-            requests.append(("debug_traceCall", [message, hex(first.block - 1), options]))
+        options = {**tracer, "stateOverrides": accounts}
+        requests.append(("debug_traceCall", [message, hex(first.block - 1), options]))
     try:
         return with_rate_limit_backoff(partial(rpc.call_batch, requests))
     except RpcError as error:
@@ -489,11 +497,14 @@ def _run_together(
     rpc: ArchiveRpcClient, calls: Sequence[Execution], codes: Sequence[Code]
 ) -> list[list[Outcome]] | Refusal:
     """Return the outcome of each call with each of the codes."""
-    traces = trace_together(rpc, calls, codes, _TRACER)
+    return _outcomes(trace_together(rpc, calls, codes, OUTCOME_TRACER), len(calls))
+
+
+def _outcomes(traces: list[Any] | Refusal, count: int) -> list[list[Outcome]] | Refusal:
     if not traces:
         return traces
-    outcomes = [found for trace in traces if (found := outcomes_of(trace, len(calls)))]
-    return outcomes if len(outcomes) == len(codes) else Refusal("calls did not finish")
+    outcomes = [found for trace in traces if (found := outcomes_of(trace, count))]
+    return outcomes if len(outcomes) == len(traces) else Refusal("calls did not finish")
 
 
 def _filled(storage: dict[str, str], texts: Container[str]) -> dict[str, str]:
@@ -534,12 +545,28 @@ def _pairs(calls: Sequence[Execution], found: list[list[Outcome]] | Refusal) -> 
 
 def _compare(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code) -> Pairs:
     """Run the calls one after the other, once with each code."""
+    return _compare_and_trace(rpc, code, other, calls, ())[0]
+
+
+def _compare_and_trace(
+    rpc: ArchiveRpcClient,
+    code: Code,
+    other: Code,
+    calls: Sequence[Execution],
+    tracers: Sequence[Tracer],
+) -> tuple[Pairs, list[Any] | Refusal]:
+    """The same, and what the tracers say about the first code. See `Runner`."""
 
     def control(front: Code) -> list[Outcome] | Refusal:
         found = _run_together(rpc, calls, [front])
         return found if isinstance(found, Refusal) else found[0]
 
-    return _blame(_pairs(calls, _run_together(rpc, calls, [code, other])), other, control)
+    wanted = [(code, OUTCOME_TRACER), (other, OUTCOME_TRACER), *((code, t) for t in tracers)]
+    traces = _trace_each(rpc, calls, wanted)
+    if isinstance(traces, Refusal):
+        return _pairs(calls, traces), traces
+    pairs = _pairs(calls, _outcomes(traces[:2], len(calls)))
+    return _blame(pairs, other, control), traces[2:]
 
 
 def replay_together(
@@ -573,12 +600,26 @@ def replay_steered(
     *,
     is_payable: bool = False,
 ) -> Pairs:
-    """Repeat calls with other arguments, storage, answers, or callers, to lead the code other ways.
+    """Repeat calls so that they lead the code other ways, and run both codes. See `steer`."""
+    both = partial(_compare_and_trace, rpc, code, other)
+    return steer(rpc, calls, members, code, both, is_payable=is_payable)
+
+
+def steer(
+    rpc: ArchiveRpcClient,
+    calls: Sequence[Execution],
+    members: Sequence[Shape],
+    code: Code,
+    run: Runner,
+    *,
+    is_payable: bool = False,
+) -> Pairs:
+    """Let `run` make calls with other arguments, storage, answers, or callers, which lead the code other ways.
 
     A place in the code that such a call is the first to reach leads further, until `_MAX_STATES`
     were tried. The first call to another contract puts a stand-in there. Words that only a formula finds
     for storage or an answer come last, as each needs a state of its own, and others open more of a large
-    function.
+    function. The `calls` that are given have been made already.
     """
     tracers = ({"tracer": comparison_tracer(calls[0].account)}, {"tracer": "prestateTracer"})
     # The best change for each comparison first, and of those the one furthest into the function.
@@ -595,13 +636,15 @@ def replay_steered(
         if not queue:
             break
         _, depth, _, group = heappop(queue)
-        made: Pairs = []
-        if tried:  # the calls that were given have been replayed
-            made = _compare(rpc, group, code, other)
-            pairs += made
-        if tried == limit + _MAX_SOLVED or tried == limit and not later:
+        is_last = tried == limit + _MAX_SOLVED or tried == limit and not later
+        made, traces = run(group, () if is_last else tracers) if tried else ([], None)
+        if not traces and not is_last:
+            # Nobody has asked yet, or all at once is too much for the node.
+            made = run(group, ())[0] if tried else made
+            traces = trace_together(rpc, group, [code], *tracers)
+        pairs += made
+        if is_last:
             break
-        traces = trace_together(rpc, group, [code], *tracers)
         if not traces:
             pairs += _pairs(group, traces)  # it is not known where these calls could lead
             continue
@@ -768,7 +811,7 @@ def replay_unused_bits(
             break
         group = [calls[0]._replace(data=data) for data in waiting.pop(0)]
         traces = trace_together(
-            rpc, group, [code], _TRACER, {"tracer": comparison_tracer(calls[0].account)}
+            rpc, group, [code], OUTCOME_TRACER, {"tracer": comparison_tracer(calls[0].account)}
         )
         outcomes = outcomes_of(traces[0], len(group)) if traces else None
         if outcomes is None:
@@ -897,6 +940,32 @@ def replay_asked_again(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: C
     return found
 
 
+def replay_failing(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code) -> Pairs:
+    """Repeat calls that asked others, and let one kind of question after the other fail."""
+    return [pair for group in failing_calls(pairs) for pair in _compare(rpc, group, code, other)]
+
+
+def failing_calls(pairs: Pairs) -> Iterator[list[Execution]]:
+    """Yield calls that asked others, with one kind of question after the other that fails.
+
+    `steer` tries that behind everything else, so a function with many comparisons never gets there, and
+    a body that ignores a call that failed looks right. Here all other questions are answered as in the
+    state in which the function did the most.
+    """
+    states, known = _by_state(pairs), {call for call, _ in pairs}
+
+    def groups() -> Iterator[list[Execution]]:
+        for calls in _most_telling(states, len(states)):
+            for answers in failing(calls[0].answers, calls[0].sender, calls[0].account):
+                group = [call._replace(answers=answers) for call in calls]
+                # States that only differ in the answer that fails are the same now.
+                if group := [call for call in group if call not in known]:
+                    known.update(group)
+                    yield group
+
+    return islice(groups(), _MAX_FAILING)
+
+
 def _double(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code) -> Pairs:
     """Repeat accepted calls with a 2 for each 1 that they read.
 
@@ -904,7 +973,7 @@ def _double(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other
     searched. Then the others are tried without it, until a number shows that the body is wrong.
     """
     first = calls[0]
-    traces = trace_together(rpc, calls, [code], _TRACER, {"tracer": "prestateTracer"})
+    traces = trace_together(rpc, calls, [code], OUTCOME_TRACER, {"tracer": "prestateTracer"})
     if not traces:
         return _pairs(calls, traces)
     before = outcomes_of(traces[0], len(calls))
@@ -1147,6 +1216,8 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
         # Of those that are the `same` and call others, how many still are if whoever is asked the same
         # again says something else.
         "asked_again": {name: counts[f"asked_again_{name}"] for name in names[:4]},
+        # The same if a question fails that was answered before.
+        "failing": {name: counts[f"failing_{name}"] for name in names[:4]},
         # Of the functions that are the `same` for good calls: what happens to malformed arguments.
         "malformed": {
             kind: {name: counts[f"{kind}_{name}"] for name in _DECODING}
@@ -1361,13 +1432,13 @@ def evaluate_behavior(
 
     def run(
         job: tuple[str, str, Body, list[Execution]],
-    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs, Pairs, Pairs]:
+    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs, Pairs, Pairs, Pairs]:
         codehash, selector, body, seen = job
         code = codes[codehash]
         other = Skeleton(skeletons[codehash].runtime, selector, body.selector, code)
         if not made_up:
             pairs = [(call, replay(rpc, call, code, other)) for call in seen]
-            return pairs, {}, [], [], [], [], []
+            return pairs, {}, [], [], [], [], [], []
         pairs = replay_together(rpc, seen, code, other)
         is_payable = selector in payable_functions(known[codehash][1])
         if any(call.value and pair and pair[0].succeeded for call, pair in pairs):
@@ -1379,7 +1450,7 @@ def evaluate_behavior(
         # Always: a body that lost its condition looks as if there was nothing to steer.
         pairs += replay_steered(rpc, seen, members, code, other, is_payable=is_payable)
         if judge(pair for _, pair in pairs) != "same":
-            return pairs, {}, [], [], [], [], []
+            return pairs, {}, [], [], [], [], [], []
         malformed = replay_malformed(rpc, pairs, members, code, other)
         is_clean = cleans_flags(strata[codehash], releases.get(codehash))
         twos = replay_doubled(rpc, pairs, code, other) if is_clean else []
@@ -1393,7 +1464,8 @@ def evaluate_behavior(
         unused = replay_unused_bits(rpc, pairs, members, code, taking_all)
         called_back = replay_called_back(rpc, pairs, code, other)
         again = replay_asked_again(rpc, pairs, code, other)
-        return pairs, malformed, called_back, twos, elsewhere, unused, again
+        fails = replay_failing(rpc, pairs, code, other)
+        return pairs, malformed, called_back, twos, elsewhere, unused, again, fails
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         results = list(zip(pending, pool.map(run, pending), strict=True))
@@ -1407,7 +1479,7 @@ def evaluate_behavior(
     misread = []
     for (codehash, selector, *_), (pairs, malformed, called_back, *more) in results:
         judged.setdefault((codehash, selector), []).extend(pairs)
-        kinds = ("doubled", "moved", "unused_bits", "asked_again")
+        kinds = ("doubled", "moved", "unused_bits", "asked_again", "failing")
         for kind, others in zip(kinds, more, strict=True):
             if others:
                 verdict = judge(pair for _, pair in others)
