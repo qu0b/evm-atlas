@@ -167,6 +167,39 @@ fn only_the_first_undefined_opcode_on_a_way_is_named() {
     }
 }
 
+/// A jump table lies in the code. Read as opcodes, its bytes can be undefined ones, or the operand of a `PUSH` that the end of
+/// the code cuts off. Neither may change which jumps the table allows.
+#[test]
+fn an_undefined_opcode_behind_a_jump_table_is_named() {
+    const TABLE: usize = 0x100;
+    const KECCAK256: u8 = 0x20;
+    const PUSH2: u8 = 0x61;
+    let undefined = undefined();
+    let opcode = undefined[0];
+    let targets: Vec<u8> = undefined.into_iter().filter(|&at| at >= 0x80).collect();
+    assert!(targets.len() > 16, "{targets:x?}");
+    for to in targets {
+        // The first entry leads to a block that halts. The second one is an opcode of its own behind 0x20 and an operand
+        // behind 0x61.
+        for first in [KECCAK256, PUSH2] {
+            // CODECOPY(30, 0x100 + 2 * (CALLDATALOAD(0) % 2), 2); JUMP(MLOAD(0))
+            let mut code = vec![0x60, 2, 0x60, 2, 0x5f, 0x35, 0x06, 0x60, 2, 0x02];
+            code.extend([0x61, 0x01, 0x00, 0x01, 0x60, 30, 0x39, 0x5f, 0x51, 0x56]);
+            code.resize(TABLE, 0x00);
+            code[usize::from(first)] = 0x5b;
+            code[usize::from(to)..][..2].copy_from_slice(&[0x5b, opcode]);
+            // No entry leads here.
+            code[0x40..0x42].copy_from_slice(&[0x5b, opcode]);
+            code.extend([0x00, first, 0x00, to]);
+            let analysis = analyze_bytecode(&code).0;
+            let place = format!("({opcode:#04x} at {:#06x})", usize::from(to) + 1);
+            let note =
+                note(&analysis).unwrap_or_else(|| panic!("{first:#04x}, {to:#04x}: no note"));
+            assert!(note.contains(&place), "{first:#04x}, {to:#04x}: {note}");
+        }
+    }
+}
+
 /// The code decides how many ways lead to such opcodes, but not how long the note is.
 #[test]
 fn a_note_names_a_few_places_and_counts_the_others() {

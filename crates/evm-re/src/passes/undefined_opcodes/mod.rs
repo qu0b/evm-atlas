@@ -8,7 +8,7 @@ use crate::analysis::{Diagnostic, DiagnosticKind};
 use crate::cfg::{BasicBlock, ControlFlowGraph};
 use crate::opcode::decode_opcode;
 use crate::pipeline::{Cx, Pass, PassError};
-use crate::runnable_cfg;
+use crate::runnable_blocks;
 
 pub(crate) const ENTRY: super::Entry = &UndefinedOpcodes;
 
@@ -34,12 +34,13 @@ impl Pass for UndefinedOpcodes {
         if !runnable.any(|block| last(block).opcode.is_unknown()) {
             return Ok(());
         }
-        // `runnable` goes on behind it. What counts is the first one on each way, where execution fails today.
+        // `runnable` goes on behind it. What counts is the first one on each way, where execution fails today. Jump tables
+        // are read from the code as it is, because their bytes can look like such opcodes.
         let mut insns = cx.insns.to_vec();
         for insn in insns.iter_mut().filter(|insn| insn.opcode.is_unknown()) {
             insn.opcode = decode_opcode(INVALID);
         }
-        let today = runnable_cfg(&insns, &ControlFlowGraph::build(&insns));
+        let today = runnable_blocks(&insns, &ControlFlowGraph::build(&insns), cx.raw_bytecode);
         let undefined = today.blocks.values().map(last);
         let undefined: Vec<_> = undefined.filter(|insn| insn.opcode.is_unknown()).collect();
         if undefined.is_empty() {
