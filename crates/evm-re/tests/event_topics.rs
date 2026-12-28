@@ -263,6 +263,24 @@ fn code_that_only_the_constructor_knew_counts() {
     assert_eq!(topics(&factory), [topic(1)].into());
 }
 
+/// Creation code jumps to addresses of its own. This contract has other code at such an address, so that is not where
+/// the jump leads. The stored function pointer makes the engine read all code, also behind the start of the data.
+#[test]
+fn creation_code_does_not_log_through_the_code_of_its_creator() {
+    let code = |copy: &str| {
+        asm(&format!(
+            "5f35 80 6001 14 @own 57 6002 14 @pointer 57 {copy} 6080 5f 5f f0 00
+             log: 5f 5f a1 56 own: @done 7f{} @log 56 done: 00 pointer: 5f 54 56
+             fe data= 6003 56 5b 7f{} @log 56",
+            word(1),
+            word(2)
+        ))
+    };
+    assert_eq!(topics(&code("6080 @data 5f 39")), [topic(1)].into());
+    // If nothing copies it, it is a function that the stored pointer may lead to.
+    assert_eq!(topics(&code("")), [topic(1), topic(2)].into());
+}
+
 /// Nine three-way branches that each leave a different code address on the stack use up the states of
 /// RC-CFA, so it never starts at the function behind the pointer.
 #[test]
