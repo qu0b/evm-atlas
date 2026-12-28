@@ -118,7 +118,7 @@ def test_only_uses_what_the_version_supports(version):
     assert ("DynArray[" in text) == (version >= (0, 3, 2))
     assert ("@deploy" in text) == ("extcall " in text) == (version >= (0, 4, 0))
     assert ('@nonreentrant("' in text) == (version < (0, 4, 0))
-    # Releases up to 0.2.16 refuse names of opcodes. These are the ones that a person would choose.
+    # Releases up to 0.3.7 refuse names of opcodes. These are the ones that a person would choose.
     opcodes = {"address", "balance", "caller", "gas", "log", "number", "origin", "timestamp"}
     assert not opcodes & set(re.findall(r"(?<!-> )\b(\w+): ", text))
     if version < (0, 3, 4):

@@ -36,7 +36,7 @@ To keep in mind when the emitter declares a new kind of fact:
 - An ABI does not always say what the code does. Vyper 0.2.4 returns `convert(keccak256(x), address)` as the whole
   hash, so `uint256` is right for four words that the list calls wrong. The gate compares with the ABI all the same.
 - A generator has to say why a compiler refuses a program while it draws. An argument was called `caller`, which Vyper
-  up to 0.2.16 refuses, and the draw went on for 15 minutes as if the compilers were slow. No program could pass.
+  up to 0.3.7 refuses, and the draw went on for 15 minutes as if the compilers were slow. No program could pass.
 - A rule that exists in Rust and in Python needs one table that both read. "This is the rule of `encoding`" was a
   comment, and the two differed for `string[2]` and for `byte`. Now `crates/evm-eval/tests/encodings.json` has groups of
   types with one encoding, and each side has to tell all groups apart.
