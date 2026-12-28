@@ -92,11 +92,11 @@ fn types_hex(code: &str) -> Vec<String> {
         .collect()
 }
 
-/// A contract as Vyper 0.3.10 builds it with a single function, which runs `body` from PC 21 on. Every
+/// A contract as Vyper 0.3.10 builds it with a single function, which runs `body` from PC 22 on. Every
 /// failure jumps to the start of the last seven bytes, `fail`.
 fn contract(body: &str) -> String {
     let body = body.replace(' ', "");
-    let fail = 21 + body.len() / 2;
+    let fail = 22 + body.replace("fail", "..").len() / 2;
     assert!(fail < 256);
     let body = body.replace("fail", &format!("{fail:02x}"));
     format!("5f3560e01c 6312345678 8118 60{fail:02x} 57 60043610 60{fail:02x} 57 {body} 5b5f5ffd")
@@ -223,7 +223,7 @@ fn variables_that_depend_on_each_other_get_one_type() {
             .map(|(slot, from)| format!("60{from:02x}54 60{slot:02x}55"))
             .collect();
         let body = format!("{copies} {first} 602854 604052 60206040f3");
-        let fail = 23 + body.replace(' ', "").len() / 2;
+        let fail = 24 + body.replace(' ', "").len() / 2;
         types_hex(&format!(
             "5f3560e01c 6312345678 8118 61{fail:04x} 57 60043610 61{fail:04x} 57 {body} 5b5f5ffd"
         ))

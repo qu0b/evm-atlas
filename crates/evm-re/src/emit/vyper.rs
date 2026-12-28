@@ -1472,7 +1472,7 @@ mod tests {
     /// What is found about slot 1 if `body` is the only function of a contract from Vyper 0.3.10.
     fn mapping(body: &str) -> Option<StorageType> {
         let body = body.replace(' ', "");
-        let fail = 21 + body.len() / 2;
+        let fail = 22 + body.len() / 2;
         let code =
             format!("5f3560e01c6312345678811860{fail:02x}576004361060{fail:02x}57{body}5b5f5ffd");
         let code = hex::decode(code).unwrap();

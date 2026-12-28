@@ -91,10 +91,11 @@ fn types_follow_from_what_is_written_and_used_as_a_key() {
 }
 
 /// The variables of a contract as Vyper 0.3.10 builds it with a single function, which runs `body` from
-/// PC 21 on. Every failure jumps to the last seven bytes, `fail`.
+/// PC 22 on. Every failure jumps to the last seven bytes, `fail`.
 fn variables_of(body: &str) -> BTreeMap<u64, String> {
     let body = body.replace(' ', "");
-    let fail = 21 + body.len() / 2 + 1;
+    // The body, a `STOP`, and the place where every failure goes.
+    let fail = 22 + body.replace("fail", "..").len() / 2 + 1;
     assert!(fail < 256);
     let body = body.replace("fail", &format!("{fail:02x}"));
     let code = format!(
@@ -159,7 +160,7 @@ fn checks_can_be_joined_into_one() {
     assert_eq!(types(&format!("{checks} 16 60fail 57")), unknown);
     assert_eq!(types(&format!("{checks} 01 60fail 57")), unknown);
     // The side that goes on is the one where a check failed.
-    let other_side = types(&format!("{checks} 17 6028 57 5f5ffd 5b"));
+    let other_side = types(&format!("{checks} 17 6029 57 5f5ffd 5b"));
     assert_eq!(other_side, unknown);
     // The complement of a joined check is another word.
     assert_eq!(types(&format!("{checks} 17 19 60fail 57")), unknown);
