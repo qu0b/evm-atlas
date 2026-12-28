@@ -5,6 +5,9 @@ mod expr;
 mod params;
 mod storage;
 
+pub mod ssa;
+pub mod structure;
+
 pub use expr::SymExpr;
 pub use params::{UNKNOWN_TYPE, parameter_types};
 pub use storage::{StorageAccessKind, StorageSlotSummary};
