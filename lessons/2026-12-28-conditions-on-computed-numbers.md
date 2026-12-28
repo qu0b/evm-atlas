@@ -10,10 +10,11 @@
 
   | noticed | guesses | formulas |
   | --- | --- | --- |
-  | the 90 conditions that showed the gap | 45 | 90 |
-  | @@SECOND@@ |
+  | the 90 conditions that showed the gap, and one more fault on the way | 45 | 90 |
+  | 90 others, drawn after the last change | not run | 87 |
 
-  86 of the 87 that calls without unused bits can show are noticed in the first of eight rounds.
+  So 87 is the number to quote. Two of the three misses are products whose factors both have to change, and one divides a word
+  that overlaps two offsets. Nearly all are noticed in the first of eight rounds, so little depends on the order.
 - Retry of: 2026-12-27-the-caller-also-chooses-the-place (its open points: sums of two places, and bytes between the values)
 - What helped:
   - **Whoever writes the tests by hand writes the formula that the source has.** solc writes `size - (36 + x)` as
@@ -24,6 +25,9 @@
     only used if it gives the number that the code compared, as nobody follows all ways to write into memory.
   - A change can move what the formula reads. What misses the value is solved again, up to three times.
 - Trap: a round has room for 24 calls. A condition whose call was cut off counted as done, so it never came back.
+- Planted mistakes that no test noticed asked two good questions. A special rule for conditions joined by `and` was not needed,
+  because what misses the value is solved again anyway (1,473 of 1,539 formulas with and without it), so it is gone. Changing a call
+  up to three times is needed (1,443 with one change), and has a test now.
 - Still unseen: numbers that come from storage and are computed with, as in `block.timestamp >= last + 1 days`. The same way back
   would work there, with a slot in place of a word of the calldata.
 - Evidence: `py/evm_atlas/formulas.py`, `py/tests/test_formulas.py`
