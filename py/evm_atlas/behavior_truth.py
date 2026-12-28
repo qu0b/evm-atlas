@@ -953,12 +953,17 @@ def failing_calls(pairs: Pairs) -> Iterator[list[Execution]]:
     state in which the function did the most.
     """
     states, known = _by_state(pairs), {call for call, _ in pairs}
-    groups = (
-        [new for call in calls if (new := call._replace(answers=answers)) not in known]
-        for calls in _most_telling(states, len(states))
-        for answers in failing(calls[0].answers, calls[0].sender, calls[0].account)
-    )
-    return islice(filter(None, groups), _MAX_FAILING)
+
+    def groups() -> Iterator[list[Execution]]:
+        for calls in _most_telling(states, len(states)):
+            for answers in failing(calls[0].answers, calls[0].sender, calls[0].account):
+                group = [call._replace(answers=answers) for call in calls]
+                # States that only differ in the answer that fails are the same now.
+                if group := [call for call in group if call not in known]:
+                    known.update(group)
+                    yield group
+
+    return islice(groups(), _MAX_FAILING)
 
 
 def _double(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code) -> Pairs:
