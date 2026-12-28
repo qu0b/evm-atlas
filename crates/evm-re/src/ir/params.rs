@@ -351,8 +351,8 @@ struct Evidence {
     copied: bool,
     /// Loaded from such a copy.
     is_in_memory: bool,
-    /// Loaded by a loop over the addresses of the elements, see [`Calldata::walk`].
-    is_walked: bool,
+    /// Loaded by a loop over the addresses of the elements, see [`Calldata::walk`]: the instruction that compares them.
+    walked_by: Option<usize>,
     /// Stored in memory as it is. A decoder does so with each element of a list.
     is_decoded: bool,
     /// Bytes behind the length that are copied whatever it is, and the largest length. Vyper has a limit
@@ -379,7 +379,7 @@ impl Evidence {
         out.is_decimal |= other.is_decimal;
         out.is_rejected |= other.is_rejected;
         out.is_open |= other.is_open;
-        out.is_walked |= other.is_walked;
+        out.walked_by = self.walked_by.or(other.walked_by);
         out.is_decoded |= other.is_decoded;
         out.is_number |= other.is_number;
         out.is_compared |= other.is_compared;
@@ -391,7 +391,7 @@ impl Evidence {
     /// An element of a list that solc copies to memory or to storage as a whole. A decoder can go over the addresses as
     /// well, but it rejects values, and what it loads goes to memory.
     fn is_in_copy(&self) -> bool {
-        self.is_in_memory || self.is_walked && !self.is_decoded && !self.is_rejected
+        self.is_in_memory || self.walked_by.is_some() && !self.is_decoded && !self.is_rejected
     }
 
     fn check(&mut self, cleanup: Cleanup) {
@@ -561,8 +561,11 @@ struct Calldata {
     loads: BTreeMap<usize, BTreeSet<WordId>>,
     /// Operands of `OR`, of which some are the unused bits of a word. Vyper 0.5 tests several with one jump.
     joined: Vec<(Value, Value)>,
-    /// Words that a loop goes on to by their address, as [`Loaded::parent`] and [`Loaded::at`].
-    walked: BTreeSet<(Option<WordId>, i64)>,
+    /// Words that a loop goes on to by their address, as [`Loaded::parent`] and [`Loaded::at`], and the instruction that
+    /// compares it.
+    walked: BTreeMap<(Option<WordId>, i64), usize>,
+    /// Instructions that have compared a number where no parameter lies. They look at a counter, not at an address.
+    counting: BTreeSet<usize>,
 }
 
 impl Calldata {
@@ -778,9 +781,9 @@ impl Calldata {
         }
         let value = self.load(parent, at, repeated);
         if let Value::Raw(word) = value
-            && self.walked.contains(&(parent, at))
+            && let Some(&by) = self.walked.get(&(parent, at))
         {
-            self.evidence(word).is_walked = true;
+            self.evidence(word).walked_by = Some(by);
         }
         value
     }
@@ -795,6 +798,10 @@ impl Calldata {
             let (Some(at), Some(end)) = (small(&at), small(&end)) else {
                 return;
             };
+            // `i < 100` in a loop that counts from 0 to 99, and so passes the address of the first parameter.
+            if at % 32 != SELECTOR_LEN {
+                self.counting.insert(self.pc);
+            }
             (None, at - SELECTOR_LEN, Some(end - SELECTOR_LEN))
         } else {
             let Some((word, at, _)) = self.pointer(at) else {
@@ -808,8 +815,16 @@ impl Calldata {
             }
         };
         let is_before = end.is_none_or(|end| at < end && (end - at) % 32 == 0);
-        if is_before && self.walked.len() < MAX_WORDS {
-            self.walked.insert((parent, at));
+        if is_before && self.walked.len() < MAX_WORDS && !self.counting.contains(&self.pc) {
+            self.walked.insert((parent, at), self.pc);
+        }
+    }
+
+    /// If a loop starts to count at the address of a parameter, only a later round shows that it counts.
+    fn forget_counters(&mut self) {
+        for word in &mut self.words {
+            let by = &mut word.evidence.walked_by;
+            *by = by.filter(|by| !self.counting.contains(by));
         }
     }
 
@@ -1885,6 +1900,7 @@ impl<'a> Runner<'a> {
         }
         self.steps += steps;
         calldata.use_stored_elements();
+        calldata.forget_counters();
         calldata.is_cut_off = steps == 0 && !is_full;
         calldata.is_unfinished = steps == 0;
         calldata

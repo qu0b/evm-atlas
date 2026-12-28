@@ -789,6 +789,34 @@ fn a_loop_that_copies_a_list_to_storage_checks_none_of_the_elements() {
     assert_eq!(types(&solc(&body)), expected);
 }
 
+/// `for (i = first; limit > i; i += step) storage[0] = address(calldata[4])`, next to an `address` that the decoder checks.
+fn count_from(first: u8, limit: u8, step: u8) -> String {
+    let mut body = size_check(5, 2);
+    body.extend(checked_address_at(5 + body.len() as u8, 36));
+    body.extend([PUSH1, first, PUSH1, limit]);
+    let begin = 5 + 16 + body.len() as u8;
+    let mut rounds = vec![JUMPDEST, DUP1 + 1, DUP1 + 1, GT, ISZERO, PUSH1, 0, JUMPI];
+    rounds.extend([&first_parameter()[..], &address_mask(), &[AND], &KEEP].concat());
+    rounds.extend([SWAP1, PUSH1, step, ADD, SWAP1, PUSH1, begin, JUMP, JUMPDEST]);
+    rounds[6] = begin + rounds.len() as u8 - 1;
+    body.extend(rounds);
+    types(&solc(&body))
+}
+
+#[test]
+fn a_counter_is_no_address() {
+    // The first parameter lies at 4, and 100 is as far behind it as three words. The source converts a number.
+    for (first, limit) in [(0, 99), (0, 100), (0, 36), (1, 100), (4, 100)] {
+        assert_eq!(
+            count_from(first, limit, 1),
+            "uint256 address",
+            "{first} {limit}"
+        );
+    }
+    // Nothing tells this from a loop over addresses.
+    assert_eq!(count_from(4, 100, 32), "address address");
+}
+
 #[test]
 fn the_evm_ignores_the_upper_bits_of_an_address() {
     let with = |op: u8| list_type(&[&FIRST_ELEMENT[..], &[op], &KEEP].concat());
