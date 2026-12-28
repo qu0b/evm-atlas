@@ -589,11 +589,9 @@ fn gets_to(
                     let &Target { value, shift, mask } = targets.get(&pc)?;
                     match value.unwrap_or_else(|depth| taken[depth]) {
                         Value::Computed(at) => {
-                            let values = tables.values(at)?;
-                            stacks.charge(values.len())?;
-                            for value in values {
-                                lands_at.insert(value.address(shift, mask, bytecode.len())?);
-                            }
+                            let addresses = tables.addresses(at, shift, mask)?;
+                            stacks.charge(addresses.len())?;
+                            lands_at.extend(addresses);
                         }
                         _ if shift > 0 => return None,
                         Value::Known(address) | Value::Deployed(Some(address)) => {
@@ -794,23 +792,25 @@ struct Tables<'a> {
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
     bytecode: &'a [u8],
-    /// All values that an instruction can compute, by its position in `insns`.
-    known: HashMap<usize, BTreeSet<LowBits>>,
+    /// What [`Tables::addresses`] has found.
+    known: HashMap<(usize, usize, usize), BTreeSet<usize>>,
     /// Counts down the instructions that are evaluated.
     budget: usize,
 }
 
 impl Tables<'_> {
-    /// All values that the instruction `at` can compute. `None` if there are too many.
-    fn values(&mut self, at: usize) -> Option<&BTreeSet<LowBits>> {
-        if !self.known.contains_key(&at) {
-            let values = self.evaluate(at)?;
-            self.known.insert(at, values);
+    /// The addresses `(value >> shift) & mask` for all values that the instruction `at` can compute. `None` if one of them
+    /// is not known, or if there are too many.
+    fn addresses(&mut self, at: usize, shift: usize, mask: usize) -> Option<&BTreeSet<usize>> {
+        let key = (at, shift, mask);
+        if !self.known.contains_key(&key) {
+            let addresses = self.evaluate(at, shift, mask)?;
+            self.known.insert(key, addresses);
         }
-        self.known.get(&at)
+        self.known.get(&key)
     }
 
-    fn evaluate(&mut self, at: usize) -> Option<BTreeSet<LowBits>> {
+    fn evaluate(&mut self, at: usize, shift: usize, mask: usize) -> Option<BTreeSet<usize>> {
         let (_, block) = self.cfg.blocks.range(..=self.insns[at].pc).next_back()?;
         let block = &self.insns[block.insn_start..=at];
         self.budget = self.budget.checked_sub(block.len())?;
@@ -871,7 +871,8 @@ impl Tables<'_> {
                     None => LowBits::compute(op, &x[0], &x[1]),
                 };
             }
-            found.extend(values.last());
+            // Behind the end of a table, nothing is known, and this gives up at the first such entry.
+            found.insert(values.last()?.address(shift, mask, self.bytecode.len())?);
         }
         Some(found)
     }
@@ -900,7 +901,7 @@ fn writes_memory(op: u8) -> bool {
 }
 
 /// What is known about a word: so many of its low bits. In `word`, the others are zero.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy)]
 struct LowBits {
     word: Word,
     bits: u32,

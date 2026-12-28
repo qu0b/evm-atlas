@@ -17,6 +17,8 @@
   every size, and the last table seems to go on into the data behind it.
 - **Pay for the values before you make them.** A choice of n values costs n runs, and choices multiply. The budget is counted in instructions that run, and a block with too many
   is left out as a whole: then everything counts as code, as before.
+- **Stop at the first target that is not known.** If the tables are cut off, an entry can have any value, and so the first version tried them all until its budget was gone: 0.27 s in a
+  debug build for 200 bytes. No result showed that, because giving up is right there. Only a test that cuts off programs at every byte did: 80 s instead of 6, and it has no limit.
 - **Whoever replaces a reader has to run the tests of the old one, not only new ones.** The first version could not read Solar's tables in a word: the folding of constants that it
   uses has no `BYTE`. What is not known is silent here, because then everything counts as code. The comparison of 15,056 real contracts showed nothing, two old tests did.
 - Pitfall: `runnable_cfg` only knows the instructions. If the code ends with a table whose last byte is read as the operand of a `PUSH`, the last entry is missing there and the

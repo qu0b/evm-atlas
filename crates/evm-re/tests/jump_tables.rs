@@ -6,12 +6,15 @@
 #[path = "common/evm.rs"]
 #[allow(dead_code)]
 mod evm;
+mod timing;
 
 use evm::{Call, Rng, Word, run};
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::runnable_cfg;
 use std::collections::BTreeSet;
+use std::time::Duration;
+use timing::timed;
 
 /// The addresses of the blocks that the walk gets to.
 fn runnable(code: &[u8]) -> BTreeSet<usize> {
@@ -113,6 +116,23 @@ fn an_entry_behind_the_second_table_counts_only_if_the_first_one_says_so() {
         count += 1;
     }
     assert_eq!(count, 7);
+}
+
+/// If the tables are missing, an entry can have any value. The first one is enough to see that the target is not known.
+#[test]
+fn tables_that_are_cut_off_cost_little() {
+    let mut count = 0;
+    let (_, spent) = timed(|| {
+        for (_, code) in builds() {
+            for len in (0..code.len()).step_by(20) {
+                runnable(&code[..len]);
+                count += 1;
+            }
+        }
+    });
+    assert!(count > 200, "{count}");
+    // About 0.1 s in a debug build. Looking at all values takes more than 16 s.
+    assert!(spent < Duration::from_secs(2), "{spent:?}");
 }
 
 const BLOCKS: usize = 0xa0;
