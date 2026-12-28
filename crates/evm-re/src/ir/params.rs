@@ -414,6 +414,8 @@ impl Evidence {
     }
 
     fn type_name(self, compiler: Compiler) -> String {
+        // solc copies a list from the calldata to memory without checking the elements, whatever its ABI coder is.
+        let checks = compiler.checks && !self.is_in_memory;
         // An index into two elements is checked like a `bool`, but only a number is calculated with.
         let below = (self.below).filter(|&c| !self.is_number || c != Cleanup::Uint(1));
         let by_decoder = !(compiler.is_solc && (self.is_shift_check || self.is_late_check));
@@ -433,12 +435,11 @@ impl Evidence {
             _ if self.is_bounded && compiler.is_solc => None,
             // An enum, which the ABI calls `uint8`. The source can also convert a `uint256` to one, which no
             // decoder rejects.
-            _ if self.is_enum && compiler.is_solc && (self.is_rejected || !compiler.checks) => {
+            _ if self.is_enum && compiler.is_solc && (self.is_rejected || !checks) => {
                 (self.is_rejected || !self.is_number).then_some(Cleanup::Uint(8))
             }
-            // A cleanup without a check is a conversion in the source. solc copies a list from the calldata to
-            // memory without checking the elements, so nothing is known about those until they are used.
-            _ if compiler.checks && !self.is_in_memory => {
+            // A cleanup without a check is a conversion in the source.
+            _ if checks => {
                 let is_number =
                     self.is_number || compiler.is_solc && !self.is_rejected && !self.is_open;
                 // Vyper has no `Panic`, and its decoder compares no value that uses all bits.

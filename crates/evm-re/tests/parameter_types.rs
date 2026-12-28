@@ -106,6 +106,7 @@ const SOLC_PASSED: &[(&str, &str)] = &[
     ("payAll(address[],uint256)", "address[] uint256"),
     ("markAll(uint256[],address)", "uint256[] address"),
     ("report(uint16[],bytes4[])", "uint16[] bytes4[]"),
+    ("chooseAll(uint8[],address)", "uint8[] address"),
     ("readHere(address[],uint256)", "address[] uint256"),
     ("count(address[])", "?[]"),
 ];
@@ -208,6 +209,8 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("since(uint32[])", _) if minor < 8 => Some("?[]"),
         // The decoder has rejected other numbers, so the optimizer removes the check that only an enum has.
         ("choose(uint8,address)", _) if mode == "via-ir-optimized" => Some("? address"),
+        // The decoder rejects them while it copies the list, and the run does not see what is loaded from it.
+        ("chooseAll(uint8[],address)", _) if mode.starts_with("via-ir") => Some("?[] address"),
         // The inner lists are read through a different offset each, and none is read far enough.
         ("nested(address[][],bool)", _) if mode != "venom" => Some("?[] bool"),
         // The code leaves the unused bits in the argument, and only the result is cleaned, or nothing.

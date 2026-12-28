@@ -16,6 +16,10 @@ contracts read each list in the function that receives it.
 instruction, and a contract of 50 lines showed that the rule fails for every release. One of the five was written down in
 `2026-12-26-an-average-hides-a-compiler.md` as "the cause is not known".
 
+**Random contracts showed the rest:** 153 of them that pass lists on had 34 wrong parameter lists of 686, and 2 of 679
+with the first fix. One of the two was a list of enums, for which a second rule asked whether the decoder checks. The
+other is left: `AND 0xff` before a write to a packed slot is the same for an `int8` as for a `uint8`.
+
 **The rule now:** what is loaded from a list in memory is judged by its uses, as with ABI coder v1. It no longer counts
 as "cleaned without a check" when the contract is sorted into one of the two coders. A list that is only encoded, for a
 call or an event, is copied without a check only if its elements use all bits. The free memory pointer tells the two

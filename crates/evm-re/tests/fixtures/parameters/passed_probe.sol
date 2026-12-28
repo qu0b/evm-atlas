@@ -6,6 +6,12 @@ pragma solidity >=0.6.9;
 pragma experimental ABIEncoderV2;
 
 contract PassedProbe {
+    enum Choice {
+        A,
+        B,
+        C
+    }
+
     event Number(uint256 value);
     event Word(bytes32 value);
 
@@ -22,6 +28,11 @@ contract PassedProbe {
 
     function report(uint16[] calldata ages, bytes4[] calldata names) external {
         log(ages, names);
+    }
+
+    // The code checks an enum where it uses one, too.
+    function chooseAll(Choice[] calldata choices, address who) external {
+        choose(choices, who);
     }
 
     // The elements are read from the calldata, and checked.
@@ -45,6 +56,10 @@ contract PassedProbe {
     function log(uint16[] memory ages, bytes4[] memory names) private {
         emit Number(ages[1]);
         emit Word(names[0]);
+    }
+
+    function choose(Choice[] memory choices, address who) private {
+        for (uint256 i = 0; i < choices.length; i++) if (choices[i] == Choice.B) paid[who] = i;
     }
 
     function size(address[] memory to) private {
