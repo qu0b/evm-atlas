@@ -38,7 +38,9 @@ from evm_atlas.stand_ins import (
     new_answers,
     numbers,
     other_answers,
+    saying,
     stand_in,
+    words_said,
 )
 from evm_atlas.steering import ASKED, MAX_CHANGES, STORED
 
@@ -207,6 +209,24 @@ def test_all_who_say_the_same_change_together_first():
         (2, [9, 7, 7]),
         (3, [7, 9, 7]),
     ]
+
+
+def test_the_words_of_an_answer_have_numbers_like_slots():
+    """Behind all slots, so that somebody who solves for a slot can solve for an answer as well."""
+    price, sent = Answer(TOKEN, ASK, (5, 6)), Answer(OTHER, SEND, (1,))
+    refused = Answer(OTHER, ASK, None)
+    asked = [[OTHER, SEND], [OTHER, ASK], [TOKEN, ASK], [TOKEN, SEND]]
+    first, third = 1 << 256, 3 << 256
+    answers = (price, sent, refused)
+    assert words_said(asked, answers) == {first: 1, third: 5, third + 32: 6}
+    assert saying(asked, answers, {}) == answers
+    # A slot, and what nobody has answered, change nothing.
+    assert saying(asked, answers, {7: 9, (2 << 256) + 32: 9, (4 << 256): 9}) == answers
+    assert saying(asked, answers, {third + 32: 9, first: 0}) == (
+        Answer(TOKEN, ASK, (5, 9)),
+        Answer(OTHER, SEND, (0,)),
+        refused,
+    )
 
 
 def test_how_much_is_returned_is_steered():

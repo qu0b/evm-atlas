@@ -154,17 +154,18 @@ def words_said(asked: Iterable[Sequence[str]], answers: Sequence[Answer]) -> dic
 def saying(
     asked: Sequence[Sequence[str]], answers: Sequence[Answer], words: Mapping[int, int]
 ) -> tuple[Answer, ...]:
-    """Return the answers with other `words`, whose numbers are from `words_said`."""
-    said = {answer[:2]: answer for answer in answers}
-    for number, word in words.items():
-        question, place = divmod(number, 1 << 256)
-        address, selector = asked[question - 1]
-        answer = said[address, selector]
-        assert answer.words is not None
-        changed = [*answer.words]
-        changed[place // 32] = word
-        said[address, selector] = answer._replace(words=tuple(changed))
-    return tuple(said.values())
+    """Return the answers with other `words`, by the numbers from `words_said`. Those of slots have no effect."""
+    questions = {tuple(asked_for): question for question, asked_for in enumerate(asked, 1)}
+
+    def changed(answer: Answer) -> Answer:
+        question = questions.get(answer[:2])
+        if question is None or answer.words is None:
+            return answer
+        said = enumerate(answer.words)
+        new = (words.get(answered_at(question, 32 * at), word) for at, word in said)
+        return answer._replace(words=tuple(new))
+
+    return tuple(map(changed, answers))
 
 
 def new_answers(

@@ -687,11 +687,10 @@ def replay_steered(
             changes.append((int(not asks_nobody), [call._replace(stored=filled) for call in group]))
         only_solved = []
         for rank, state in enumerate(elsewhere):
-            solved_words = dict({*state.storage} - {*words})
-            is_slot = 1 << 256
-            new = {f"0x{s:064x}": f"0x{w:064x}" for s, w in solved_words.items() if s < is_slot}
-            said = {number: word for number, word in solved_words.items() if number >= is_slot}
-            answers = saying(found["asked"], first.answers, said)
+            by_solver = {*state.storage} - {*words}
+            slots = [(slot, word) for slot, word in by_solver if slot < 1 << 256]
+            new = {f"0x{slot:064x}": f"0x{word:064x}" for slot, word in slots}
+            answers = saying(found["asked"], first.answers, dict(by_solver))
             is_given = any(call.data == state.data for call in group)
             who = group if is_given else [first._replace(data=state.data)]
             for around in (empty, {}):

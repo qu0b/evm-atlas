@@ -887,17 +887,34 @@ def test_only_words_that_somebody_says_can_be_others():
 @needs_node
 @pytest.mark.parametrize("room", [32, 0])
 def test_a_body_that_forgets_what_a_price_has_to_be_is_noticed(room):
-    """`require(price * amount / 1000 >= cost)`, where nobody says the product."""
+    """`require(price * 50 / 1000 > 123456)`, where nobody says the product, and no argument helps."""
     copy = ["RETURNDATASIZE", 0, 64, "RETURNDATACOPY"] if not room else []
     price = [*ask(ASKED, room=room), *copy, 64, "MLOAD"]
-    condition = [1000, *price, 4, "CALLDATALOAD", "MUL", "DIV", 123_456, "GT"]
-    call = Execution(9, A, OWNER, 0, calldata(["uint256"], 50))
+    condition = [123_456, 1000, *price, 50, "MUL", "DIV", "GT"]
+    call = Execution(9, A, OWNER, 0, bytes(4))
 
     def verdict(skeleton):
         node = Running(condition, skeleton, lists=True)
-        pairs = replay_steered(node, [call], shapes("uint256"), b"\x01", b"\x02")
+        pairs = replay_steered(node, [call], [], b"\x01", b"\x02")
         return judge(pair for _, pair in pairs)
 
     assert verdict(condition) == "same"
-    assert verdict([*price, "POP", 1]) == "wrong", "never"
-    assert verdict([*condition[:-2], 123_457, "GT"]) == "wrong", "one more is enough"
+    assert verdict([*price, "POP", 0]) == "wrong", "never"
+    assert verdict([123_457, *condition[1:]]) == "wrong", "one more is not enough"
+
+
+@needs_node
+def test_an_answer_that_is_compared_as_it_is_needs_no_solution():
+    """Guesses find it. A solution would be one more state of the same kind, and take rounds from others."""
+    price = [*ask(ASKED, room=32), 64, "MLOAD"]
+
+    def near(*condition):
+        """Prices close to the limit that the stand-in says in one of the rounds."""
+        call = Execution(9, A, OWNER, 0, bytes(4))
+        node = Running(condition, condition, lists=True)
+        pairs = replay_steered(node, [call], [], b"\x01", b"\x02")
+        words = {answer.words[0] for call, _ in pairs for answer in call.answers if answer.words}
+        return sorted(word for word in words if 100_000 < word < 200_000)
+
+    assert near(123_456, *price, "GT") == [123_455, 123_456, 123_457]
+    assert near(123_456, 7, *price, "ADD", "GT") == [123_448, 123_449, 123_450, 123_451]
