@@ -5,7 +5,8 @@
 - Scope: 71 functions of random dev contracts, all rounds of `replay_steered`, the original code only.
 - **Yield:** the largest cause that is no dispatcher or decoder needed no better formula. Of 47 places that ask whether a call has
   succeeded, 42 only saw one answer, and 19 of 22 functions that ask others had a call that never fails. So a body that ignores a
-  failed call looked right. It is noticed now: 4 of 4 kinds in the tests, and none before. No false alarm on real bodies.
+  failed call looked right. With a step for it, 19 of 36 such places in 91 other functions are seen both ways, 5 before, for 6 more
+  rounds in each function that asks others. All 25 right bodies of real contracts are still called right.
 - Retry of: 2026-12-28-conditions-on-computed-numbers (what is still unseen there)
 - Why it happened: a refused call was among the tries from the start, but with the lowest rank, behind three kinds of answers and all
   comparisons. The tests had small functions, in which every try gets its turn. A large function has used up its 14 rounds before.

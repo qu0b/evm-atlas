@@ -341,7 +341,7 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     last, so a function with many comparisons never gets there. Functions that are the `same` and call others run again
     in the state in which they did the most, and one kind of question after the other fails: it is refused, then answered
     with nothing at all, and then nobody stands at the address, up to 12 times. `address.call` takes the last two for a
-    success. `failing` counts these functions, and `wrong` ones are also in the total.
+    success. The caller can only refuse ether. `failing` counts these functions, and `wrong` ones are also in the total.
   - `calling` counts the functions that are `same` or `wrong` and were seen calling others in a way that could
     change something.
   - `writing` counts functions whose body can emit an event or change a state. They are steered as well, and
