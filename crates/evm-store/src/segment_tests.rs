@@ -306,6 +306,50 @@ fn temporary_files_of_other_processes_are_left_alone() {
     assert!(!left.exists());
 }
 
+/// Renaming would replace what has the name already.
+#[test]
+fn a_new_file_never_takes_the_place_of_another() {
+    let dir = TempDir::new("new_name");
+    let write = |text: &str, name: &str| {
+        let (temp, mut file) = TempFile::create(&dir.0).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        temp.rename_new(&dir.0.join(name))
+    };
+    assert!(write("ours", "out").unwrap());
+    assert!(!write("theirs", "out").unwrap());
+    assert_eq!(fs::read(dir.0.join("out")).unwrap(), b"ours");
+    fs::create_dir(dir.0.join("directory")).unwrap();
+    assert!(!write("ours", "directory").unwrap());
+    assert!(write("ours", "missing/out").is_err());
+    let mut expected = vec!["directory", "out"];
+    #[cfg(unix)]
+    {
+        // Leads nowhere, so there seems to be no file.
+        std::os::unix::fs::symlink("nowhere", dir.0.join("link")).unwrap();
+        assert!(!write("ours", "link").unwrap());
+        expected.insert(1, "link");
+    }
+    assert_eq!(dir.names(), expected);
+
+    // Of several at the same time only one has the name, with all that it wrote.
+    for round in 0..25 {
+        let name = format!("race{round}");
+        let texts: Vec<String> = (0..8).map(|n| n.to_string().repeat(9_000)).collect();
+        let is_first: Vec<bool> = std::thread::scope(|scope| {
+            let all = texts.iter().map(|text| {
+                let (write, name) = (&write, &name);
+                scope.spawn(move || write(text, name).unwrap())
+            });
+            let all: Vec<_> = all.collect();
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        assert_eq!(is_first.iter().filter(|first| **first).count(), 1);
+        let winner = is_first.iter().position(|first| *first).unwrap();
+        assert!(fs::read_to_string(dir.0.join(name)).unwrap() == texts[winner]);
+    }
+    assert_eq!(dir.names().len(), expected.len() + 25);
+}
+
 /// Everything but an old temporary file stays, whatever it looks like.
 #[test]
 fn only_old_temporary_files_are_abandoned() {

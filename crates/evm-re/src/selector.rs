@@ -9,7 +9,7 @@ mod events;
 pub(crate) mod word;
 pub(crate) use events::data_start_pc;
 
-use dispatcher::{Body, Dispatcher, Entry, Jumpdests, Unfollowed};
+use dispatcher::{Blocks, Body, Dispatcher, Entry, Unfollowed};
 
 /// CFA states explored per function whose paths could not all be followed. These functions share the
 /// budget of the contract evenly, so the work stays bounded however many there are.
@@ -176,14 +176,13 @@ fn describe_functions(
     let mut bodies: Vec<Result<Explored, Unfollowed>> = (0..dispatcher.entries.len())
         .map(|_| Err(Unfollowed::OutOfWork))
         .collect();
-    let jumpdests = Jumpdests::new(insns, cfg);
+    let blocks = Blocks::new(insns, cfg);
     for max_work in dispatcher::BODY_WORK_LIMITS {
         for ((selector, entry), body) in dispatcher.entries.iter().zip(&mut bodies) {
             if matches!(body, Err(Unfollowed::OutOfWork)) {
                 let (from, limits) = ((*selector, entry.pc), &mut limits);
-                *body =
-                    dispatcher::follow_all_paths(insns, cfg, &jumpdests, from, max_work, limits)
-                        .map(explored);
+                *body = dispatcher::follow_all_paths(insns, cfg, &blocks, from, max_work, limits)
+                    .map(explored);
             }
         }
     }
@@ -350,6 +349,7 @@ fn written_addresses(
     // The next instruction uses these up, as an address in calldata, memory, or storage.
     let used_up = |next: &Instruction| matches!(next.opcode.byte, 0x35 | 0x50..=0x55);
     let literals = (0..block.len())
+        .filter(move |&at| block[at].opcode.is_push())
         .filter(move |&at| block[at].immediate.len() >= address_width)
         .filter(move |&at| !block.get(at + 1).is_some_and(used_up))
         .map(move |at| low_bytes(&block[at]));
@@ -480,5 +480,14 @@ mod tests {
         assert_eq!(dispatch.functions[0].entry_pc, 0x19);
         assert!(dispatch.functions[0].has_nonpayable_guard);
         assert_eq!(dispatch.functions[0].mutability, Mutability::View);
+    }
+
+    #[test]
+    fn the_depth_of_a_stack_instruction_is_no_address() {
+        // PUSH1 0x21; DUPN 17; SWAPN 17; EXCHANGE 1 2; STOP
+        let insns = disassemble(&[0x60, 0x21, 0xe6, 0x80, 0xe7, 0x80, 0xe8, 0x8e, 0x00]);
+        assert_eq!(insns.len(), 5);
+        let written: Vec<usize> = written_addresses(&insns, address_width(&insns)).collect();
+        assert_eq!(written, [0x21]);
     }
 }

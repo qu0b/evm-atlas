@@ -2502,14 +2502,13 @@ impl Program<'_> {
             machine.stack.push(term);
             return Step::Next;
         }
-        if let Some(depth) = op.swap_depth() {
-            let depth = usize::from(depth);
-            if machine.stack.len() <= depth {
-                let missing = depth + 1 - machine.stack.len();
+        if let Some((upper, lower)) = insn.swapped_depths() {
+            if machine.stack.len() <= lower {
+                let missing = lower + 1 - machine.stack.len();
                 machine.stack.splice(0..0, vec![terms.unknown(); missing]);
             }
             let top = machine.stack.len() - 1;
-            machine.stack.swap(top, top - depth);
+            machine.stack.swap(top - upper, top - lower);
             return Step::Next;
         }
         let inputs: Vec<Term> = (0..op.inputs)
@@ -2665,7 +2664,7 @@ impl Program<'_> {
                 }
                 terms.source(Source::Bool, 1)
             }
-            _ if op.is_unknown() => return Step::Halt,
+            _ if op.is_unknown() || op.has_invalid_operand() => return Step::Halt,
             (0x50, _) => return Step::Next,
             (0x31 | 0x3b | 0x3f, &[account]) => {
                 let account = terms.address(account);

@@ -344,13 +344,13 @@ impl<'a> Tracer<'a> {
             }
             0x3d if path.nothing_returned => path.push(constant(0)),
             0x34 if path.callvalue_guarded => path.push(constant(0)),
-            0x80..=0x8f => {
-                let top = self.require(path, usize::from(op - 0x80) + 1);
-                path.push(path.stack[top - usize::from(op - 0x80)]);
+            _ if let Some(depth) = insn.opcode.dup_depth() => {
+                let top = self.require(path, depth.into());
+                path.push(path.stack[top + 1 - usize::from(depth)]);
             }
-            0x90..=0x9f => {
-                let top = self.require(path, usize::from(op - 0x90) + 2);
-                path.stack.swap(top, top - usize::from(op - 0x90) - 1);
+            _ if let Some((upper, lower)) = insn.swapped_depths() => {
+                let top = self.require(path, lower + 1);
+                path.stack.swap(top - upper, top - lower);
             }
             0x01 | 0x03 => {
                 let (a, b) = (self.pop(path), self.pop(path));
