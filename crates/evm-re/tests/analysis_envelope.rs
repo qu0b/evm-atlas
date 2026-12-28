@@ -98,10 +98,27 @@ fn diagnostic_kinds_keep_their_names() {
         (DiagnosticKind::SkippedDependency, "skipped_dependency"),
         (DiagnosticKind::UndefinedOpcode, "undefined_opcode"),
     ] {
-        assert_eq!(serde_json::to_value(kind).unwrap(), name);
+        assert_eq!(serde_json::to_value(&kind).unwrap(), name);
         assert_eq!(
             serde_json::from_value::<DiagnosticKind>(json!(name)).unwrap(),
             kind
         );
+    }
+}
+
+/// A note must not make the rest of a report unreadable for an engine that is older than the note.
+#[test]
+fn a_kind_of_a_later_engine_keeps_its_name() {
+    let mut later = report(&decode_hex_bytecode(DISPATCHER).unwrap());
+    let of_kind = |kind: Value| json!([{"pass": "dispatch", "kind": kind, "message": "a note"}]);
+    later["diagnostics"] = of_kind(json!("not_known_yet"));
+    let read = ContractAnalysis::from_json(&later.to_string()).unwrap();
+    let kind = DiagnosticKind::Other("not_known_yet".into());
+    assert_eq!(read.diagnostics[0].kind, kind);
+    assert_eq!(serde_json::to_value(read).unwrap(), later);
+    for no_name in [json!(null), json!(7), json!(["panic"]), json!({"a": 1})] {
+        later["diagnostics"] = of_kind(no_name.clone());
+        let error = ContractAnalysis::from_json(&later.to_string());
+        assert!(matches!(error, Err(SchemaError::Invalid(_))), "{no_name}");
     }
 }

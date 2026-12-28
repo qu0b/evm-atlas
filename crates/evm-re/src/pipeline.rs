@@ -361,7 +361,7 @@ mod tests {
         let diag: Vec<_> = got
             .diagnostics
             .iter()
-            .map(|d| (d.pass.as_str(), d.kind))
+            .map(|d| (d.pass.as_str(), d.kind.clone()))
             .collect();
         assert_eq!(
             diag,
@@ -388,11 +388,11 @@ mod tests {
 
     #[test]
     fn only_a_section_can_be_left_out() {
-        let is_usable = |pass: &str, kind, any| {
+        let is_usable = |pass: &str, kind: &DiagnosticKind, any| {
             let mut analysis = analyze_with(&Pipeline::standard());
             analysis.diagnostics.push(Diagnostic {
                 pass: pass.into(),
-                kind,
+                kind: kind.clone(),
                 message: "no luck".into(),
             });
             catch_unwind(|| assert_usable(&analysis, any)).is_ok()
@@ -403,16 +403,16 @@ mod tests {
             DiagnosticKind::SkippedDependency,
         ] {
             for core in CORE_PASSES {
-                assert!(!is_usable(core, kind, false), "{core} {kind:?}");
+                assert!(!is_usable(core, &kind, false), "{core} {kind:?}");
             }
-            assert!(is_usable("ssa", kind, false), "{kind:?}");
-            assert!(!is_usable("ssa", kind, true), "{kind:?}");
+            assert!(is_usable("ssa", &kind, false), "{kind:?}");
+            assert!(!is_usable("ssa", &kind, true), "{kind:?}");
         }
         for kind in [
             DiagnosticKind::ExplorationCap,
             DiagnosticKind::UndefinedOpcode,
         ] {
-            assert!(is_usable("symbolic", kind, true), "{kind:?}");
+            assert!(is_usable("symbolic", &kind, true), "{kind:?}");
         }
     }
 

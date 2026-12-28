@@ -74,7 +74,8 @@ pub struct Diagnostic {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A new kind needs no new [`ANALYSIS_VERSION`], because the rest of the report means the same with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticKind {
     /// The pass returned an error; its changes were rolled back.
@@ -87,6 +88,9 @@ pub enum DiagnosticKind {
     SkippedDependency,
     /// A call may run into an opcode that the engine does not know. The report is right for a fork without this opcode.
     UndefinedOpcode,
+    /// The name of a kind that this engine does not know, in a report of a later one. No pass writes it.
+    #[serde(untagged)]
+    Other(String),
 }
 
 #[derive(Debug)]
