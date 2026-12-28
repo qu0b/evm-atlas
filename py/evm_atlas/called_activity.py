@@ -21,12 +21,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 from .activity_truth import CALLS, Activity, frames, observe_transaction, store_activity
 from .behavior_truth import (
+    NO_ANSWER,
     OUTCOME_TRACER,
     Execution,
+    OneFunction,
     Pairs,
     Refusal,
     Tracer,
@@ -94,23 +94,18 @@ def observe_calls(
 
     With the `members` of its parameters, the calls are steered.
     """
+    rpc = OneFunction(rpc)
     watch = Watch(rpc, code)
-    pairs: Pairs = []
-    try:
-        made, traces = watch.run(calls)
-        pairs += made
-        again = [] if isinstance(traces, Refusal) else fill(rpc, calls, code)
-        if isinstance(again, Refusal):
-            pairs += [(call, again) for call in calls]
-        elif again:
-            pairs += watch.run(again)[0]
-        if members is not None:
-            pairs += steer(rpc, calls, members, code, watch.run, is_payable=is_payable)
-            for group in failing_calls(pairs):
-                pairs += watch.run(group)[0]
-    except httpx.ReadTimeout:
-        # A long loop, and the next calls of the function would take the node as long.
-        pairs.append((calls[0], Refusal("no answer in time")))
+    pairs, traces = watch.run(calls)
+    again = [] if isinstance(traces, Refusal) else fill(rpc, calls, code)
+    if isinstance(again, Refusal):
+        pairs += [(call, again) for call in calls]
+    elif again:
+        pairs += watch.run(again)[0]
+    if members is not None:
+        pairs += steer(rpc, calls, members, code, watch.run, is_payable=is_payable)
+        for group in failing_calls(pairs):
+            pairs += watch.run(group)[0]
     computed = {hex(slot) for slot in only_computed(watch.places.values())}
     watch.activity.values -= computed
     watch.activity.stored_values -= computed
@@ -164,7 +159,9 @@ def trace_activity(
             found[codehash].update(activity)
             if refusal is not None:
                 refused[refusal.reason] += 1
-    if pending and not any(found.values()) and refused.total() == len(pending):
+    ran_nothing = not any(found.values()) and refused.total() == len(pending)
+    # A call that takes too long says nothing about what the node can do.
+    if pending and ran_nothing and NO_ANSWER not in refused:
         raise ValueError(
             "the node could not run any call; it needs debug_traceCall with JavaScript tracers and "
             "stateOverrides"

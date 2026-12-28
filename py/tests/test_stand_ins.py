@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import shutil
+from itertools import groupby
 
+import httpx
 import pytest
 from test_abi_calls import OWNER, A, run_driver, together, verified_catalog
 from test_behavior_truth import EOA, SEL, function, log, outcome, result, tree
@@ -211,12 +213,14 @@ def test_what_is_asked_for_the_first_time_is_accepted_then_numbered_then_refused
     first = (Answer(TOKEN, ASK, (9,)),)
     asked = [(TOKEN, ASK), (TOKEN, PRESENT), (TOKEN, SEND), (EOA, PLAIN)]
     found = new_answers(asked, first, EOA, A)
+    gone = found.pop(3)
+    # Whoever has no code never said anything.
+    assert gone == (Answer(EOA, PLAIN, ACCEPT), Answer(TOKEN, PRESENT, None))
     assert all(answers[:1] == first for answers in found), "what was chosen before stays"
     assert [[answer.words for answer in answers[1:]] for answers in found] == [
         [ACCEPT, ACCEPT, ACCEPT],
         [ACCEPT, numbers(TOKEN, SEND), ACCEPT],
         [ACCEPT, LISTED, ACCEPT],
-        [None, ACCEPT, ACCEPT],  # it has no code
         [ACCEPT, None, ACCEPT],
         [ACCEPT, ACCEPT, None],
     ]
@@ -224,6 +228,14 @@ def test_what_is_asked_for_the_first_time_is_accepted_then_numbered_then_refused
     # Nothing is returned for ether, so there are no numbers to tell apart.
     assert len(new_answers([(EOA, PLAIN)], (), EOA, A)) == 2
     assert len(new_answers([(EOA, PRESENT)], (), EOA, A)) == 1, "the caller makes the calls"
+    # Nor does it later.
+    assert new_answers([(TOKEN, ASK), (TOKEN, PLAIN)], gone, EOA, A) == []
+    found = new_answers([(TOKEN, ASK), (OTHER, ASK)], gone, EOA, A)
+    assert {answers[:-1] for answers in found} == {gone}
+    assert {answers[-1][:2] for answers in found} == {(OTHER, ASK)}
+    # Its own code is always there, whatever is said about the code of others.
+    found = new_answers([(A, PRESENT), (OTHER, PRESENT)], (), EOA, A)
+    assert found[-1] == (Answer(A, PRESENT, ACCEPT), Answer(OTHER, PRESENT, None))
     # The code of the caller is taken, so its answers cannot have words.
     assert new_answers([(EOA, ASK)], (), EOA, A)[1] == (Answer(EOA, ASK, ACCEPT),)
 
@@ -718,15 +730,20 @@ def test_each_kind_of_question_fails_in_three_ways():
         (held._replace(words=None), sent, looked, refused, paid),
         (held, sent._replace(words=None), looked, refused, paid),
         (held, sent, looked, refused, paid._replace(words=None)),  # the caller can only refuse
-        (held._replace(size=0), sent, looked, refused, paid),
-        (held, sent._replace(size=0), looked, refused, paid),
-        (held, sent, refused, paid, nobody),  # one address for both kinds
+        (held._replace(words=(), size=0), sent, looked, refused, paid),
+        (held, sent._replace(words=(), size=0), looked, refused, paid),
+        (refused, paid, nobody),  # one address for both kinds
     ]
     assert failing((held, held._replace(address=OTHER)), OWNER, A)[0] == (
         held._replace(words=None),
         held._replace(address=OTHER, words=None),
     ), "each of several calls can name its own contract"
     assert failing((refused, looked, held._replace(address=A)), OWNER, A) == [], "nothing is left"
+    # Nobody is left who could fail in another way.
+    assert failing((nobody, refused), OWNER, A) == []
+    # What was said does not matter any more, however long it was.
+    longer = held._replace(words=(5, 6), size=64)
+    assert failing((held,), OWNER, A) == failing((longer,), OWNER, A)
 
 
 def crowded(slot):
@@ -791,6 +808,37 @@ def test_a_body_that_ignores_a_call_that_failed_is_noticed(original, skeleton):
         assert not {call for call, _ in found} & {call for call, _ in pairs}, "nothing twice"
     alone = [(call, [outcome("0x01")] * 2) for call in calls]
     assert replay_failing(None, alone, b"\x01", b"\x02") == [], "they ask nobody"
+
+
+def looks_and_sends(ask, *_):
+    """`token.call(..)` wherever that is, and `token.code.length`."""
+    ask.looks_at(TOKEN)
+    done = ask(TOKEN, SEND)
+    return (None if done is None else 5 + ask.has_no_code(TOKEN)), []
+
+
+def sends_if_nobody_is_there(ask, *_):
+    ask.looks_at(TOKEN)
+    return 5 + (ask.has_no_code(TOKEN) and ask(TOKEN, SEND) == 0), []
+
+
+def finds(call):
+    """The call with the code that it finds at each address, which answers that differ can have in common."""
+    said = {}
+    for answer in call.answers:
+        said.setdefault(answer.address, {})[answer.selector] = answer.data
+    return call._replace(answers=tuple((who, stand_in(what)) for who, what in said.items()))
+
+
+@pytest.mark.parametrize("asks", [looks_and_sends, sends_if_nobody_is_there])
+def test_no_state_is_tried_twice_because_of_what_nobody_says(asks):
+    node = Market(asks, asks)
+    call = Execution(9, A, OWNER, 0, bytes(36))
+    pairs = replay_steered(node, [call], [shape({"type": "uint256"})], b"\x01", b"\x02")
+    pairs += replay_failing(node, pairs, b"\x01", b"\x02")
+    tried = [finds(call) for call, _ in pairs]
+    assert ((TOKEN, b""),) in {call.answers for call in tried}
+    assert len(tried) == len(set(tried)) > 1
 
 
 def test_what_has_failed_already_does_not_fail_again():
@@ -1293,6 +1341,48 @@ def test_the_report_says_whether_somebody_called_back(tmp_path, monkeypatch, spl
     assert report["called_back"] == {"same": 0, "wrong": 0, "unseen": 3}
     assert report["calls"]["refused"] == {"error -32001": 2 * len(PAYS)}  # two states each
     assert 0 < report["calls"]["replayed"] < replayed
+
+
+class LatePayer(Payer):
+    """Takes longer than anybody waits for one of its answers."""
+
+    def __init__(self, late):
+        self.late, self.asked = late, 0
+
+    def call_batch(self, requests):
+        self.asked += 1
+        if self.asked == self.late:
+            raise httpx.ReadTimeout("timed out")
+        return super().call_batch(requests)
+
+
+def test_what_was_found_before_a_long_loop_counts(tmp_path, monkeypatch):
+    """Whichever answer about a function comes too late, it is the last one that anybody waits for."""
+    abi = [{"type": "function", "name": "wrong", "inputs": []}]
+    db = verified_catalog(tmp_path / "verified.db", [(b"\x01\x02", abi, "0.8.28")])
+    selector = PAYS["wrong()"]
+    returns_a_number = {selector: (("", ()), ("uint256", ()))}
+    monkeypatch.setattr(behavior_truth, "declared_types", lambda _: returns_a_number)
+    skeleton = Compiled(None, runtime=b"\xaa", ast=tree(function("wrong", selector, 1)))
+    monkeypatch.setattr(behavior_truth, "emit", lambda *_: "source")
+    monkeypatch.setattr(behavior_truth, "compile_skeleton", lambda *_: skeleton)
+    verdicts = []
+    late, node = 0, LatePayer(0)
+    while node.asked >= late:
+        late += 1
+        node = LatePayer(late)
+        report = behavior_truth.evaluate_behavior(db, tmp_path / "evm-atlas", node)
+        (verdict,) = [v for v in ("same", "wrong", "idle", "not_replayed") if report[v]]
+        refused = report["calls"]["refused"]
+        if late == 1:
+            # That was about numbers and addresses to call the functions with. It can do without.
+            assert (verdict, refused, node.asked > 1) == ("wrong", {}, True)
+        elif node.asked >= late:
+            assert node.asked == late and refused["no answer in time"]
+            verdicts.append(verdict)
+    assert (verdict, refused) == ("wrong", {}), "nothing was late"
+    # Each verdict stays until there is a better one.
+    assert [verdict for verdict, _ in groupby(verdicts)] == ["not_replayed", "same", "wrong"]
 
 
 def test_a_slot_that_became_zero_was_rewritten():

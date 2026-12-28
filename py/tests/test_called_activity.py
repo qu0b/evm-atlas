@@ -153,6 +153,21 @@ def test_a_call_without_an_answer_ends_only_its_function(world, tmp_path, steere
     assert (seen.errors, seen.values, seen.events) == ({ERROR}, {"0x0"}, set())
 
 
+def test_a_node_that_takes_too_long_for_all_calls_is_no_error(world, tmp_path):
+    """It can run them, so nothing is wrong with the node, and nobody saw what the code does."""
+
+    class NoAnswer(Node):
+        def call_batch(self, calls):
+            self.tried.append(calls)
+            raise httpx.ReadTimeout("timed out")
+
+    db, node = world(selectors=(SEL, OTHER)), NoAnswer()
+    stats = trace_activity(db, tmp_path, node)
+    assert (stats["active"], stats["refused"]) == (0, {"no answer in time": 2})
+    assert len(node.tried) == 2, "each function is asked for once"
+    assert not any(stored(db).values())
+
+
 class Shop:
     """`SEL(uint256)` has an error for each argument but one, and another for an answer without a price.
 

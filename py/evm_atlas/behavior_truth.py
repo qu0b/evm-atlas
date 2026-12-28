@@ -276,6 +276,32 @@ class Refusal:
         return False
 
 
+NO_ANSWER = "no answer in time"
+
+
+class Unanswered(RpcError):
+    """The node said nothing, so the message is our own."""
+
+
+class OneFunction:
+    """Asks the node about the calls to one function, until it does not answer in time.
+
+    That is a long loop, and what follows would take the node as long. So all of it is refused for the
+    same reason, without asking, and what was found before still counts.
+    """
+
+    def __init__(self, rpc: ArchiveRpcClient) -> None:
+        self.rpc, self.is_late = rpc, False
+
+    def call_batch(self, requests: list[tuple[str, list[Any]]]) -> list[Any]:
+        if not self.is_late:
+            try:
+                return self.rpc.call_batch(requests)
+            except httpx.ReadTimeout:
+                self.is_late = True
+        raise Unanswered("batch", NO_ANSWER)
+
+
 Pairs = list[tuple[Execution, list[Outcome] | Refusal]]
 """Calls with what the original code and the skeleton did, or why the node could not tell."""
 Tracer = dict[str, Any]
@@ -405,6 +431,8 @@ def _request(call: Execution, code: Code) -> tuple[str, list[Any]]:
 
 def refusal_of(error: RpcError) -> Refusal:
     """The code only: messages differ between nodes, and can name the contract."""
+    if isinstance(error, Unanswered):
+        return Refusal(error.message)
     return Refusal("no error code" if error.code is None else f"error {error.code}")
 
 
@@ -1156,7 +1184,7 @@ def calls_from_abi(
             Execution(block, address, _STRANGER, 0, bytes.fromhex(selector[2:]))
             for _, selector in getters[:MAX_TOGETHER]
         ]
-        answers = (_run_together(rpc, asked, [code]) if asked else None) or [[]]
+        answers = (_run_together(OneFunction(rpc), asked, [code]) if asked else None) or [[]]
         known = words_in([bytes.fromhex(a.output[2:]) for a in answers[0] if a.succeeded])
         people = [w for w in known if is_address(w) and f"0x{w:040x}" != address]
         made = {}
@@ -1452,7 +1480,7 @@ def evaluate_behavior(
         )
 
     def run(
-        job: tuple[str, str, Body, list[Execution]],
+        rpc: OneFunction, job: tuple[str, str, Body, list[Execution]]
     ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs, Pairs, Pairs, Pairs, Pairs]:
         codehash, selector, body, seen = job
         code = codes[codehash]
@@ -1489,20 +1517,9 @@ def evaluate_behavior(
         static = replay_static(rpc, pairs, code, other)
         return pairs, malformed, called_back, twos, elsewhere, unused, again, fails, static
 
-    def run_or_give_up(job: tuple[str, str, Body, list[Execution]]) -> tuple[Any, ...]:
-        try:
-            return run(job)
-        except httpx.ReadTimeout:
-            # A long loop. All other functions can still be judged.
-            return [(job[3][0], Refusal("no answer in time"))], {}, [], [], [], [], [], [], []
-
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
-        results = list(zip(pending, pool.map(run_or_give_up, pending), strict=True))
-    if results and not any(pair for _, (pairs, *_) in results for _, pair in pairs):
-        raise ValueError(
-            "the node could not replay any call; it needs debug_traceCall with "
-            "muxTracer and stateOverrides"
-        )
+        made = pool.map(run, (OneFunction(rpc) for _ in pending), pending)
+        results = list(zip(pending, made, strict=True))
     judged: dict[tuple[str, str], Pairs] = {}
     replayed, refused = 0, Counter[str]()
     misread = []
@@ -1537,6 +1554,12 @@ def evaluate_behavior(
             count(codehash, **{f"{kind}_{verdict}": 1})
             if verdict != "same":
                 misread.append({"kind": kind, "verdict": verdict, **shown(codehash, call, pair)})
+    # A call that takes too long says nothing about what the node can do.
+    if results and not replayed and NO_ANSWER not in refused:
+        raise ValueError(
+            "the node could not replay any call; it needs debug_traceCall with "
+            "muxTracer and stateOverrides"
+        )
     conditional = {(codehash, k) for codehash, k, body, _ in pending if body.has_condition}
     writing = {(codehash, k) for codehash, k, body, _ in pending if body.writes}
     failures, unseen, misfits = [], [], []
