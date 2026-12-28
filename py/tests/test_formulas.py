@@ -24,6 +24,7 @@ from evm_atlas.behavior_truth import (
 )
 from evm_atlas.call_truth import shape
 from evm_atlas.formulas import _RESULTS, State, _operands, answered_at, parse
+from evm_atlas.stand_ins import Answer, saying, words_said
 from evm_atlas.steering import comparison_tracer, stored_length
 
 HERE, OTHER = "0x" + "ab" * 20, "0x" + "cd" * 20
@@ -886,6 +887,25 @@ def test_only_an_answer_that_a_stand_in_gives_is_followed():
     machine = Machine(answer=lambda *_: (True, word))
     machine.run([*borrows, *ask(ASKED, room=0), *copies], b"", called=lambda *_: word)
     assert [item[3:6] for item in machine.traced()] == [["LT", "5", said(1, 0)]]
+
+
+def test_the_words_of_an_answer_have_numbers_like_slots():
+    """Behind all slots, so that somebody who solves for a slot can solve for an answer as well."""
+    ask_for, send = "0x70a08231", "0xa9059cbb"
+    price, sent = Answer(HERE, ask_for, (5, 6)), Answer(OTHER, send, (1,))
+    refused = Answer(OTHER, ask_for, None)
+    asked = [[OTHER, send], [OTHER, ask_for], [HERE, ask_for], [HERE, send]]
+    first, third = 1 << 256, 3 << 256
+    answers = (price, sent, refused)
+    assert words_said(asked, answers) == {first: 1, third: 5, third + 32: 6}
+    assert saying(asked, answers, {}) == answers
+    # A slot, and what nobody has answered, change nothing.
+    assert saying(asked, answers, {7: 9, (2 << 256) + 32: 9, (4 << 256): 9}) == answers
+    assert saying(asked, answers, {third + 32: 9, first: 0}) == (
+        Answer(HERE, ask_for, (5, 9)),
+        Answer(OTHER, send, (0,)),
+        refused,
+    )
 
 
 def test_only_words_that_somebody_says_can_be_others():
