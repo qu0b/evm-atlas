@@ -900,22 +900,29 @@ def replay_asked_again(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: C
 
 
 def replay_failing(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code) -> Pairs:
-    """Repeat calls that asked others, and let one kind of question after the other fail.
+    """Repeat calls that asked others, and let one kind of question after the other fail."""
+    return [pair for group in failing_calls(pairs) for pair in _compare(rpc, group, code, other)]
+
+
+def failing_calls(pairs: Pairs) -> Iterator[list[Execution]]:
+    """Yield calls that asked others, with one kind of question after the other that fails.
 
     `replay_steered` tries that behind everything else, so a function with many comparisons never gets
     there, and a body that ignores a call that failed looks right. Here all other questions are answered
     as in the state in which the function did the most.
     """
     states, known = _by_state(pairs), {call for call, _ in pairs}
-    groups = (
-        [new for call in calls if (new := call._replace(answers=answers)) not in known]
-        for calls in _most_telling(states, len(states))
-        for answers in failing(calls[0].answers, calls[0].sender, calls[0].account)
-    )
-    found: Pairs = []
-    for group in islice(filter(None, groups), _MAX_FAILING):
-        found += _compare(rpc, group, code, other)
-    return found
+
+    def groups() -> Iterator[list[Execution]]:
+        for calls in _most_telling(states, len(states)):
+            for answers in failing(calls[0].answers, calls[0].sender, calls[0].account):
+                group = [call._replace(answers=answers) for call in calls]
+                # States that only differ in the answer that fails are the same now.
+                if group := [call for call in group if call not in known]:
+                    known.update(group)
+                    yield group
+
+    return islice(groups(), _MAX_FAILING)
 
 
 def _double(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code) -> Pairs:
