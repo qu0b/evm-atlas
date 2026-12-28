@@ -180,6 +180,11 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     `behavior-eval`, and stores what the code does. The engine under test only chooses the types of the arguments if
     there is no ABI. Another run adds to what is known. Most functions that change something refuse a stranger, so
     this shows few events: read the counts, not only the rates.
+  - **`trace-activity --steered` gets behind the conditions,** so use it if time allows. More calls lead each function
+    the other ways, as in `behavior-eval`: with other arguments, callers, and storage, with stand-ins in place of the contracts
+    that it asks, and with calls that fail. On 62 functions of 25 random dev contracts, 59 instead of 41 accepted a call,
+    26 instead of 9 were seen writing, and 20 instead of 8 events were logged. No state on the chain has to lead there, but
+    the code can do it, and an analysis claims no more than that. It takes several times as long.
     An empty text as a key makes `keccak(key . slot)` the start of an array at that slot, so a mapping with `string` keys
     can be listed under missed `values`.
 - `flow-eval` compares the code that the engine reaches from each function's entry with the jumps that
