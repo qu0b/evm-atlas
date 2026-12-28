@@ -48,7 +48,7 @@ _EVM_VERSIONS: dict[str, tuple[Version, Version]] = {
 _TEXT = "String[20]"  # of every parameter and literal; storage strings are at least as long
 _RECORD = {"count": "uint256", "owner": "address", "open": "bool"}
 _KEY_TYPES = ("address", "address", "uint256", "bytes32", "bool", "int128", _TEXT)
-_CALLER = "caller"
+_CALLER = "by_whom"  # old releases refuse names of opcodes, such as `caller`
 _DECORATORS = {"write": "", "payable": "@payable\n", "view": "@view\n", "pure": "@pure\n"}
 
 

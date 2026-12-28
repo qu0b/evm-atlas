@@ -118,6 +118,9 @@ def test_only_uses_what_the_version_supports(version):
     assert ("DynArray[" in text) == (version >= (0, 3, 2))
     assert ("@deploy" in text) == ("extcall " in text) == (version >= (0, 4, 0))
     assert ('@nonreentrant("' in text) == (version < (0, 4, 0))
+    # Releases up to 0.2.16 refuse names of opcodes. These are the ones that a person would choose.
+    opcodes = {"address", "balance", "caller", "gas", "log", "number", "origin", "timestamp"}
+    assert not opcodes & set(re.findall(r"(?<!-> )\b(\w+): ", text))
     if version < (0, 3, 4):
         internal = [body for d, _, _, body in functions(text) if "@internal" in d]
         assert internal and not any("msg.sender" in body for body in internal)
@@ -178,8 +181,8 @@ def test_every_contract_stores_narrow_values_that_nothing_else_shows(version):
             assert (kept[raw], kept[cut]) == (source_type, kind)
         operator = r"\^" if version >= (0, 3, 8) else r"bitwise_xor\(|, "
         assert re.search(rf"self\.result\d+(?:\[| = ).*owner\(\).*(?:{operator}).*owner\(\)", text)
-        assert stored(r"self\.(result\d+)\[caller\] = ") == {"HashMap[address, uint256]"}
-        assert text.count("caller: address = msg.sender)") == 1
+        assert stored(r"self\.(result\d+)\[by_whom\] = ") == {"HashMap[address, uint256]"}
+        assert text.count("by_whom: address = msg.sender)") == 1
 
 
 def test_default_functions_accept_everything():
