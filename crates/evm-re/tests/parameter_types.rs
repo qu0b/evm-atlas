@@ -117,6 +117,13 @@ const SOLC_NOTES: &[(&str, &str)] = &[
     ("mask(uint256,uint256)", "uint256 uint256"),
     ("move(uint256,uint256)", "uint256 uint256"),
 ];
+const SOLC_CASTS: &[(&str, &str)] = &[
+    ("toUint160(uint256)", "uint256"),
+    ("toUint128(uint256)", "uint256"),
+    ("toInt128(int256)", "uint256"),
+    ("setOwner(address)", "address"),
+    ("setFee(uint24)", "uint24"),
+];
 const SOLC_OLD: &[(&str, &str)] = &[
     ("balanceOf(address)", "address"),
     ("count(uint64)", "uint64"),
@@ -248,6 +255,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "ArrayProbe" => SOLC_ARRAYS,
             "MemberProbe" => SOLC_MEMBERS,
             "NoteProbe" => SOLC_NOTES,
+            "CastProbe" => SOLC_CASTS,
             "PassedProbe" => SOLC_PASSED,
             "OldProbe" => SOLC_OLD,
             "SolarProbe" => SOLAR_VALUES,
@@ -268,7 +276,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 128);
+    assert_eq!(rows, 134);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -647,9 +655,11 @@ fn an_element_in_memory_has_not_been_cleaned() {
 
 #[test]
 fn a_decoder_that_checks_does_not_look_at_a_list_in_memory() {
-    // Most of what the decoder loads is checked, so its other values use all bits.
-    let mut checked = checked_address(5);
-    checked.extend(checked_address_at(5 + checked.len() as u8, 68));
+    // ABI coder v2, which asks for the size with a sign, checks what it loads.
+    let mut checked = size_check(5, 3);
+    for at in [36, 68] {
+        checked.extend(checked_address_at(5 + checked.len() as u8, at));
+    }
     let with = |rest: &[&[u8]]| {
         let types = types(&solc(
             &[&checked[..], &copy_list(), &rest.concat(), &KEEP].concat(),
@@ -826,6 +836,22 @@ fn an_enum_is_told_by_what_happens_to_other_numbers() {
     assert_eq!(with(0, true, &panic_with(PANIC, 0x21)), "uint256");
 }
 
+/// `if (calldatasize - 4 < 32 * words) stop`, with the signed comparison of ABI coder v2, which rejects values.
+fn size_check(start: u8, words: u8) -> Vec<u8> {
+    let end = start + 16 + 13;
+    let [high, low] = (32 * u16::from(words)).to_be_bytes();
+    let mut body = vec![PUSH2, high, low, PUSH1, 4, CALLDATASIZE, SUB, SLT, ISZERO];
+    body.extend([PUSH1, end, JUMPI, STOP, JUMPDEST]);
+    body
+}
+
+/// The same for two parameters, and then [`checked_address`].
+fn decoder(start: u8) -> Vec<u8> {
+    let mut body = size_check(start, 2);
+    body.extend(checked_address(start + body.len() as u8));
+    body
+}
+
 /// A second parameter of type `address`, which the decoder checks: `if (y != address(y)) revert`.
 fn checked_address(start: u8) -> Vec<u8> {
     checked_address_at(start, 36)
@@ -842,7 +868,7 @@ fn checked_address_at(start: u8, at: u8) -> Vec<u8> {
 #[test]
 fn where_the_decoder_checks_only_what_it_rejects_is_an_enum() {
     let program = |fails: &[&[u8]]| {
-        let mut body = checked_address(5);
+        let mut body = decoder(5);
         for fail in fails {
             let start = 5 + body.len() as u8;
             body.extend(member_check(start, 2, true, fail));
@@ -870,7 +896,7 @@ fn a_number_that_is_checked_like_an_enum_and_calculated_with_can_be_either() {
 fn what_a_run_did_not_reach_is_not_known() {
     // if (calldatasize < 100) revert; if (x > 2) jump to an error of the source at the end; storage[0] = x
     let program = |filler: usize| {
-        let size = [PUSH1, 100, CALLDATASIZE, LT, ISZERO, PUSH1, 30, JUMPI];
+        let size = [PUSH1, 100, CALLDATASIZE, SLT, ISZERO, PUSH1, 30, JUMPI];
         let mut body = [&size[..], &[STOP, JUMPDEST]].concat();
         body.extend(checked_address(5 + body.len() as u8));
         let end = 5 + 15 + 1 + body.len() + 12 + filler;
@@ -891,8 +917,8 @@ fn what_a_run_did_not_reach_is_not_known() {
 fn a_block_that_ran_too_often_shows_nothing_new() {
     // Each parameter is compared, and all of them share one place that reverts, as a decoder can.
     const COUNT: u8 = 14;
-    let mut body = Vec::new();
-    let len = COUNT * 12 + 32;
+    let mut body = size_check(5, COUNT + 1);
+    let len = body.len() as u8 + COUNT * 12 + 32;
     let reject = 5 + 16 + len;
     for i in 0..COUNT {
         let [high, low] = (4 + 32 * u16::from(i)).to_be_bytes();
@@ -924,7 +950,7 @@ fn a_check_after_the_value_was_used_is_not_the_decoders() {
         body.extend([PUSH1, end, JUMPI, PUSH0, DUP1, REVERT, JUMPDEST, POP]);
         body
     };
-    let second = checked_address(5);
+    let second = decoder(5);
     let store = [&first_parameter()[..], &KEEP].concat();
     let at = 5 + second.len() as u8;
     let first = [&second[..], &check(at), &store].concat();
@@ -968,8 +994,9 @@ fn a_check_after_the_value_was_used_is_not_the_decoders() {
 fn a_difference_that_decides_a_jump_is_a_comparison() {
     // `if (x == 1)` becomes `if (x - 1)`. An enum is compared, but nobody calculates with it.
     let program = |uses: &[u8]| {
-        let mut body = member_check(5, 2, true, &[PUSH0, DUP1, REVERT]);
-        body.extend(checked_address(5 + body.len() as u8));
+        let mut body = decoder(5);
+        let start = 5 + body.len() as u8;
+        body.extend(member_check(start, 2, true, &[PUSH0, DUP1, REVERT]));
         body.extend([PUSH1, 1, PUSH1, 4, CALLDATALOAD, SUB]);
         let end = 5 + 16 + body.len() as u8 + uses.len() as u8;
         body.extend(uses.iter().map(|&b| if b == 0xee { end } else { b }));

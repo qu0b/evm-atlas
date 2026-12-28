@@ -3,9 +3,10 @@
 //! A selector is a hash, so a function whose signature is in no database shows neither how many
 //! parameters it has nor their types. The decoder does. solc compares the size of the calldata with
 //! that of the parameters, and cuts or checks each value that is narrower than a word:
-//! - ABI coder v2 and Vyper reject a value with unused bits set, so what is not checked uses all bits.
-//! - ABI coder v1 clears the unused bits when it loads the value. A value that is used as it is uses
-//!   all bits, and one that is never used says nothing. It loads each value once and first, so what assembly does
+//! - ABI coder v2 since solc 0.5.8 and Vyper reject a value with unused bits set, so what is not checked uses all bits.
+//! - ABI coder v1, and v2 before, clear the unused bits when they load the value. A value that is used as it is uses
+//!   all bits, and one that is never used says nothing. They reject no value, so a check is in the source, such as
+//!   `require(x == uint160(x))`, and it needs all bits. Coder v1 loads each value once and first, so what assembly does
 //!   with the same word of the calldata later says nothing either.
 //! - solc before 0.4.7 clears them only where they matter, which is not in arithmetic.
 //!
@@ -446,6 +447,14 @@ impl Evidence {
                 let is_open = self.is_member && compiler.is_solc && !is_number;
                 (!is_open).then_some(Cleanup::Uint(256))
             }
+            // The source compares the value with its cleaned self, which takes all bits.
+            _ if self.checked.is_some()
+                && !self.is_shift_check
+                && compiler.is_solc
+                && compiler.cleans =>
+            {
+                Some(Cleanup::Uint(256))
+            }
             // The decoder has loaded the word first. Assembly that loads it again gets all bits.
             // Other compilers load a parameter wherever they need it.
             _ => (self
@@ -522,6 +531,8 @@ struct Calldata {
     words: Vec<Loaded>,
     /// Size of the parameters that the code asks for.
     size: Option<i64>,
+    /// It does so with a signed comparison, as solc's ABI coder v2 does since 0.4.19. Coder v1 never does.
+    is_size_signed: bool,
     /// Elements of arrays in memory that are stored as they are: by which instruction, and where to.
     element_stores: Vec<(usize, WordId, Option<Place>)>,
     /// Where each round of a loop over an array starts to read it.
@@ -1134,10 +1145,15 @@ impl Calldata {
             if matches!(op, 0x12 | 0x13) {
                 self.compare_signed(a, b);
             }
-            return match op {
+            let had_size = self.size.is_some();
+            let result = match op {
                 0x10 | 0x12 => self.compare(a, b),
                 _ => self.compare(b, a),
             };
+            if !had_size && self.size.is_some() {
+                self.is_size_signed = matches!(op, 0x12 | 0x13);
+            }
+            return result;
         }
         let (constant, other) = match (a, b) {
             (Value::Const(word), other) | (other, Value::Const(word)) => (Some(word), other),
@@ -2228,9 +2244,17 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
     let cleaned = count(|e| e.checked.is_none() && !e.is_in_memory && e.uses.cleaned.is_some());
     let compares = !is_solc && count(|e| e.below.is_some()) > checked;
     let is_default = has_checking_default(analysis) && (checked > 0 || cleaned == 0);
+    // The source of any contract can check and convert values, so how many do is only a guess. solc shows more: only
+    // coder v2 rejects a value, since 0.5.8, and a function of it always asks for the size with a sign. The metadata
+    // has the version since 0.5.9, and only releases since 0.8.18 can leave the metadata out.
+    let has_coder_v2 = (functions.iter()).any(|(_, calldata)| calldata.is_size_signed);
+    let is_recent = has_version || analysis.metadata.is_none();
     let mut compiler = Compiler {
         is_solc,
-        checks: checked > cleaned || compares || is_default,
+        checks: match is_solc {
+            true => has_coder_v2 && (is_recent || checked > cleaned),
+            false => checked > cleaned || compares || is_default,
+        },
         // The first release that does so is also the first one that writes metadata.
         cleans: !is_solc
             || analysis.metadata.is_some()

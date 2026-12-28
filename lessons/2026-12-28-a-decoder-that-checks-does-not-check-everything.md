@@ -20,7 +20,14 @@ instruction, and a contract of 50 lines showed that the rule fails for every rel
 with the first fix. One of the two was a list of enums, for which a second rule asked whether the decoder checks. The
 other is left: `AND 0xff` before a write to a packed slot is the same for an `int8` as for a `uint8`.
 
-**The rule now:** what is loaded from a list in memory is judged by its uses, as with ABI coder v1. It no longer counts
-as "cleaned without a check" when the contract is sorted into one of the two coders. A list that is only encoded, for a
-call or an event, is copied without a check only if its elements use all bits. The free memory pointer tells the two
-apart: solc moves it before it fills a list, and encodes data where it points to.
+**Which coder it is had been a vote,** too: more words checked than only cleaned. A source checks and cleans as well. Three
+functions with `require((z = uint160(y)) == y)`, compiled with ABI coder v1, turned `setOwner(address)` and
+`setFee(uint24)` next to them into `uint256`, and the casts into `address` (found in the audit of this change).
+
+**The rules now:**
+- Only ABI coder v2 compares the size of the calldata with a sign (`SLT`): all 198 builds since solc 0.4.19 do, and none of
+  174 with v1. It rejects values since 0.5.8. Where the metadata does not tell whether the release is older, the vote stays.
+- What is loaded from a list in memory is judged by its uses, whatever the coder is.
+- A list that is only encoded, for a call or an event, is copied without a check only if its elements use all bits. The free
+  memory pointer tells it from a list in memory: solc moves the pointer before it fills a list, and encodes data where it
+  points to.
