@@ -1397,15 +1397,15 @@ impl Program<'_> {
             // What follows from a choice of the caller may lead to nothing that another choice does not lead to.
             let mut mark = None;
             if let Some(layout) = &mut sources.layout {
-                *budget = budget.checked_sub(marks.work(op.byte, stack.len()))?;
+                *budget = budget.checked_sub(marks.work(op.byte))?;
                 let words = &inputs[..op.inputs.into()];
                 mark = marks.step(layout, op.byte, stack.len(), words)?;
-                if let (0x57, Some(condition)) = (op.byte, &mark) {
-                    let jump = (insn.pc, known(b)? != Word::ZERO);
-                    let done = [*effects, *state as usize, answers.len()];
-                    marks.jump(layout, jump, condition, stack, done)?;
-                }
-                if matches!(op.byte, 0x00 | 0xf3 | 0xfd | 0xfe) && !marks.is_done() {
+                // The same way for every call.
+                if op.byte == 0x57
+                    && mark
+                        .as_ref()
+                        .is_some_and(|mark| !layout.has_one_truth(mark))
+                {
                     return None;
                 }
             }

@@ -8,7 +8,7 @@
   before, 10 of 38 bodies were wrong. What real contracts lose is in the PR.
 - Retry of: 2026-12-26-sizes-that-nobody-tried.md
 - Killed by: -
-- Worth retrying: loops whose step does not divide the length (`i < length; i += 32`), which have no body now
+- Worth retrying: loops over the elements of a list, which have no body now. Both checks have to allow them
 - Evidence: `tests/hidden_layouts.rs`, eleven builds from solc 0.4.26 to 0.8.28
 
 ## What was learned
@@ -24,8 +24,10 @@
    the length. No list of known shapes is needed.
 4. **Marks have to follow the address, too.** `mstore(add(0x300, offset), 1)` and then `mload(0x340)` never computes with
    the offset, and still depends on it. A load that may reach such a write in another call has a mark.
-5. **A loop over a list is allowed if two rounds in a row show that each one starts with what the last one left,** with
-   the number of the round as one more choice. Everything behind the loop depends on how many rounds there were.
+5. **A rule that nothing shows to work does not work.** Loops over a list were meant to be allowed if two rounds in a
+   row do the same. An older check behind it compares calls with two, three, and five elements, whose loops make
+   more or fewer decisions, and refused them all. The rule was right and had no effect, so it is gone. The test that
+   asked for such a body had been written, but nobody had run it.
 6. **Bits that a type does not have are bytes that nobody knows.** One more call has them in every argument. A jump on
    them is the check of a decoder if its other way is refused; and if a decoder ignores them, they never show up in what
    the function does. A `bool` is special: old decoders take every number but zero for `true`.

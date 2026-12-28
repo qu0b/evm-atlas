@@ -7,11 +7,8 @@
 //! mark is the [sum](Sum) that the word is, for any call.
 //!
 //! A comparison of two sums that has the same result for every call that the ABI allows is a check that decoders
-//! make, and its result has no mark. Nothing else may depend on a mark: no jump, no effect, and no result.
-//!
-//! A loop over the elements of an argument is the exception. It may run once for each if every round does the same,
-//! which two rounds in a row show: what the first of them leaves behind, with the number of the round as another
-//! choice, is what the second one starts with.
+//! make, and its result has no mark. Nothing else may depend on a mark: no jump, no effect, and no result. So a loop
+//! over the elements of an argument cannot be followed.
 
 use super::follow::{Bytes, known};
 use super::lengths::parts;
@@ -42,8 +39,6 @@ enum Choice {
     /// The rest and the quotient of this one of [`Layout::divided`].
     Rest(usize),
     Quotient(usize),
-    /// How many rounds this one of [`Layout::loops`] has run.
-    Round(usize),
 }
 
 /// A number, and choices with a factor for each. The word is their sum, and wraps if that is negative.
@@ -123,8 +118,6 @@ impl Sum {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Mark {
     Sum(Sum),
-    /// Whether this sum is below zero if this is `true`, and whether it is not otherwise.
-    IsBelow(Sum, bool),
     /// The first word of the call: the selector, and whatever comes behind it.
     Start,
     /// Nothing that could be told.
@@ -154,27 +147,6 @@ struct Argument {
     least: i128,
 }
 
-/// A loop over something whose size the caller chose.
-#[derive(Debug, Clone)]
-struct Loop {
-    pc: usize,
-    /// The next one of [`Layout::loops`], if the second round has begun.
-    number: Option<usize>,
-    has_repeated: bool,
-    /// What the loop found: the words on the stack, and how far it is from its end, which is zero.
-    stack: Vec<(Bytes, Option<Mark>)>,
-    distance: Sum,
-    /// What each round adds to it, and the marks on the stack at the start of any round but the first.
-    step: i128,
-    marks: BTreeMap<usize, Mark>,
-    /// The first of [`Marks::written`] in it.
-    since: u32,
-    effects: Effects,
-}
-
-/// Whatever else a round may change: effects, the state of the storage, and answers to questions.
-pub(super) type Effects = [usize; 3];
-
 /// What the ABI says about calls of one function.
 #[derive(Debug, Default)]
 pub(super) struct Layout {
@@ -183,8 +155,6 @@ pub(super) struct Layout {
     arguments: Vec<Argument>,
     /// Sums that were divided by a power of two, with the logarithm of that.
     divided: Vec<(Sum, u32)>,
-    /// How many rounds each loop runs.
-    loops: Vec<Sum>,
 }
 
 /// Bytes that a type without a length takes, if a call can have that many.
@@ -253,17 +223,13 @@ impl Layout {
         }
         let mut sum = sum.clone();
         // What follows from the choices first, the latest first.
-        while let Some(&(choice, factor)) = (sum.parts.iter()).rfind(|(choice, _)| {
-            matches!(
-                choice,
-                Choice::Rest(_) | Choice::Quotient(_) | Choice::Round(_)
-            )
-        }) {
+        while let Some(&(choice, factor)) = (sum.parts.iter())
+            .rfind(|(choice, _)| matches!(choice, Choice::Rest(_) | Choice::Quotient(_)))
+        {
             let instead = match choice {
                 Choice::Rest(number) if factor > 0 => {
                     Sum::number((1 << self.divided[number].1) - 1)
                 }
-                Choice::Round(number) if factor > 0 => self.loops[number].plus_number(-1)?,
                 Choice::Quotient(number) => {
                     let (divided, bits) = &self.divided[number];
                     let bound = match factor > 0 {
@@ -360,6 +326,11 @@ impl Layout {
         Some(product)
     }
 
+    /// Whether a word with this mark is zero for every call, or for none.
+    pub(super) fn has_one_truth(&self, mark: &Mark) -> bool {
+        matches!(mark, Mark::Sum(sum) if self.is_settled(0x14, [Some(sum), Some(&Sum::default())]))
+    }
+
     /// Whether `a op b` is the same for every call. The numbers are `None` if they are no sizes.
     fn is_settled(&self, op: u8, [a, b]: [Option<&Sum>; 2]) -> bool {
         let is_unsigned = matches!(op, 0x10 | 0x11);
@@ -451,8 +422,6 @@ struct Region {
     start: Sum,
     len: Sum,
     mark: Option<Mark>,
-    /// The number of [`Marks::written`] when that was.
-    written: u32,
 }
 
 /// The marks of the words on the stack, by their place from the bottom, and of what is in memory, the latest last.
@@ -460,9 +429,6 @@ struct Region {
 pub(super) struct Marks {
     stack: BTreeMap<usize, Mark>,
     memory: Vec<Region>,
-    /// The loop that runs, and the number of rounds that all have run.
-    running: Option<Box<Loop>>,
-    written: u32,
 }
 
 /// A word as a sum, if it is a number that sizes are computed with.
@@ -497,9 +463,8 @@ impl Marks {
         self.stack.extend(mark.map(|mark| (at, mark)));
     }
 
-    /// What it costs to go on with this instruction, next to following it: a load looks at all that was written, and
-    /// each round of a loop at the whole stack.
-    pub(super) fn work(&self, op: u8, height: usize) -> usize {
+    /// What it costs to go on with this instruction, next to following it: a load looks at all that was written.
+    pub(super) fn work(&self, op: u8) -> usize {
         match op {
             0x20
             | 0x37
@@ -512,14 +477,8 @@ impl Marks {
             | 0xf3
             | 0xfa
             | 0xfd => self.memory.len() / 4,
-            0x57 if self.stack.contains_key(&height) => (self.memory.len() + height) / 2,
             _ => 0,
         }
-    }
-
-    /// Whether the call may end here.
-    pub(super) fn is_done(&self) -> bool {
-        self.running.is_none()
     }
 
     /// Takes the marks of the `inputs` from the stack, which has `height` words without them, and gives the mark of the
@@ -640,19 +599,9 @@ impl Marks {
     }
 
     fn write(&mut self, start: Sum, len: Sum, mark: Option<Mark>) -> Option<()> {
-        let is_round = |(choice, _): &(Choice, i128)| matches!(choice, Choice::Round(_));
-        if len.parts.iter().any(is_round) {
-            return None;
-        }
         // The same bytes for every call.
         (self.memory).retain(|region| region.start != start || region.len != len);
-        let written = self.written;
-        self.memory.push(Region {
-            start,
-            len,
-            mark,
-            written,
-        });
+        self.memory.push(Region { start, len, mark });
         (self.memory.len() <= MAX_REGIONS).then_some(())
     }
 
@@ -666,14 +615,6 @@ impl Marks {
         let size = len as i128;
         let mut covered = vec![false; len];
         for region in self.memory.iter().rev() {
-            let all_rounds;
-            let region = match round_of(&region.start) {
-                Some(number) => {
-                    all_rounds = region.of_all_rounds(number, &layout.loops[number])?;
-                    &all_rounds
-                }
-                None => region,
-            };
             let from = region.start.minus(start)?;
             let to = from.plus(&region.len, 1)?;
             if let (Some(from), Some(to)) = (from.as_number(), to.as_number()) {
@@ -706,192 +647,6 @@ impl Marks {
             return (is_inside && region.mark.is_none()).then_some(None);
         }
         Some(None)
-    }
-
-    /// Decides whether a jump on a condition with a mark may be followed, which the code at `pc` makes with this stack.
-    /// `is_met` is what the condition is in this call.
-    pub(super) fn jump(
-        &mut self,
-        layout: &mut Layout,
-        (pc, is_met): (usize, bool),
-        condition: &Mark,
-        stack: &[Bytes],
-        effects: Effects,
-    ) -> Option<()> {
-        let (distance, goes_on) = match condition {
-            Mark::Sum(sum) => {
-                let is_settled = layout.is_settled(0x14, [Some(sum), Some(&Sum::default())]);
-                return is_settled.then_some(());
-            }
-            Mark::IsBelow(sum, sense) => (sum, is_met == *sense),
-            Mark::Start | Mark::Unclear => return None,
-        };
-        self.written += 1;
-        let Some(mut running) = self.running.take() else {
-            let stack = stack.iter().enumerate();
-            self.running = Some(Box::new(Loop {
-                pc,
-                number: None,
-                has_repeated: false,
-                stack: (stack.map(|(at, word)| (*word, self.stack.get(&at).cloned()))).collect(),
-                distance: distance.clone(),
-                step: 0,
-                marks: BTreeMap::new(),
-                since: self.written,
-                effects,
-            }));
-            return goes_on.then_some(());
-        };
-        let is_same =
-            (running.pc, running.stack.len(), running.effects) == (pc, stack.len(), effects);
-        if !is_same {
-            return None;
-        }
-        let number = match running.number {
-            None => {
-                self.begin_second_round(layout, &mut running, distance, stack)?;
-                layout.loops.len() - 1
-            }
-            Some(number) => {
-                self.compare_round(&running, number, distance, stack)?;
-                running.has_repeated = true;
-                number
-            }
-        };
-        for region in &mut self.memory {
-            // What every round writes to one place may be something else each time.
-            if region.written >= running.since && round_of(&region.start).is_none() {
-                region.mark = Some(Mark::Unclear);
-            }
-        }
-        self.stack.clone_from(&running.marks);
-        if goes_on {
-            self.running = Some(running);
-            return Some(());
-        }
-        if !running.has_repeated {
-            return None;
-        }
-        // Behind the loop, all rounds have run.
-        let rounds = layout.loops[number].clone();
-        let marks = std::mem::take(&mut self.stack).into_iter();
-        self.stack.extend(marks.filter_map(|(at, mark)| {
-            let mark = match mark {
-                Mark::Sum(sum) => Mark::found(sum.with(Choice::Round(number), &rounds)),
-                Mark::Start => Some(Mark::Start),
-                _ => Some(Mark::Unclear),
-            };
-            Some((at, mark?))
-        }));
-        for region in &mut self.memory {
-            if round_of(&region.start) == Some(number) {
-                *region = region.of_all_rounds(number, &rounds)?;
-            }
-        }
-        Some(())
-    }
-
-    /// Finds out what the first round has changed, and by how much.
-    fn begin_second_round(
-        &self,
-        layout: &mut Layout,
-        running: &mut Loop,
-        distance: &Sum,
-        stack: &[Bytes],
-    ) -> Option<()> {
-        let number = layout.loops.len();
-        let round = Sum::of(Choice::Round(number));
-        let step = distance.minus(&running.distance)?.as_number()?;
-        if step <= 0 {
-            return None;
-        }
-        // It ends exactly at zero, after so many rounds.
-        let rounds = running.distance.times(-1)?.divided_by(step)?;
-        if layout.least(&rounds)? < 0 {
-            return None;
-        }
-        layout.loops.push(rounds);
-        let as_sum = |word: &Bytes, mark: Option<&Mark>| match mark {
-            Some(Mark::Sum(sum)) => Some(sum.clone()),
-            Some(_) => None,
-            None => number_of(word),
-        };
-        for (at, (word, (before, mark))) in stack.iter().zip(&running.stack).enumerate() {
-            let now = self.stack.get(&at);
-            if word == before && now == mark.as_ref() {
-                running.marks.extend(mark.clone().map(|mark| (at, mark)));
-                continue;
-            }
-            let sums = as_sum(before, mark.as_ref()).zip(as_sum(word, now));
-            let moves = sums.and_then(|(before, now)| {
-                let by = now.minus(&before)?.as_number()?;
-                before.plus(&round, by)
-            });
-            let mark = moves.map_or(Mark::Unclear, Mark::Sum);
-            running.marks.insert(at, mark);
-        }
-        running.step = step;
-        running.number = Some(number);
-        Some(())
-    }
-
-    /// `Some` if a round has left behind what the next one starts with.
-    fn compare_round(
-        &self,
-        running: &Loop,
-        number: usize,
-        distance: &Sum,
-        stack: &[Bytes],
-    ) -> Option<()> {
-        let round = Choice::Round(number);
-        let next = Sum::of(round).plus_number(1)?;
-        let expected = running.distance.plus(&next, running.step)?;
-        let is_next = |(at, (word, (before, _))): (usize, (&Bytes, &(Bytes, Option<Mark>)))| match (
-            running.marks.get(&at),
-            self.stack.get(&at),
-        ) {
-            (None, None) => word == before,
-            (Some(Mark::Unclear), _) => true,
-            (Some(Mark::Sum(sum)), now) => {
-                let now = match now {
-                    Some(Mark::Sum(now)) => Some(now.clone()),
-                    Some(_) => None,
-                    None => number_of(word),
-                };
-                now.is_some() && now == sum.with(round, &next)
-            }
-            (before, now) => before == now,
-        };
-        let is_same =
-            *distance == expected && stack.iter().zip(&running.stack).enumerate().all(is_next);
-        is_same.then_some(())
-    }
-}
-
-/// The loop in each round of which something else starts at `start`.
-fn round_of(start: &Sum) -> Option<usize> {
-    start.parts.iter().find_map(|(choice, _)| match choice {
-        Choice::Round(number) => Some(*number),
-        _ => None,
-    })
-}
-
-impl Region {
-    /// What all rounds of a loop write, if one of them writes this.
-    fn of_all_rounds(&self, number: usize, rounds: &Sum) -> Option<Self> {
-        let round = Choice::Round(number);
-        let step = self.start.factor(round);
-        let len = self.len.as_number()?;
-        if step <= 0 {
-            return None;
-        }
-        let is_whole = step == len && self.mark.is_none();
-        Some(Self {
-            start: self.start.with(round, &Sum::default())?,
-            len: rounds.times(step)?.plus_number((len - step).max(0))?,
-            mark: (!is_whole).then_some(Mark::Unclear),
-            written: self.written,
-        })
     }
 }
 
@@ -962,11 +717,7 @@ fn computed(
         0x17 | 0x18 if is_zero(1) => marks[0].clone(),
         0x19 => Mark::found((|| a.as_ref()?.times(-1)?.plus_number(-1))()),
         0x15 => match marks[0] {
-            Some(Mark::IsBelow(sum, sense)) => Some(Mark::IsBelow(sum.clone(), !sense)),
-            Some(Mark::Sum(sum)) => {
-                let is_settled = layout.is_settled(0x14, [Some(sum), Some(&Sum::default())]);
-                (!is_settled).then_some(Mark::Unclear)
-            }
+            Some(mark) if layout.has_one_truth(mark) => None,
             _ => Some(Mark::Unclear),
         },
         0x10..=0x14 => {
@@ -978,19 +729,7 @@ fn computed(
             if !is_number(0) || !is_number(1) {
                 return Some(Mark::Unclear);
             }
-            if layout.is_settled(op, [a.as_ref(), b.as_ref()]) {
-                return None;
-            }
-            let distance = match op {
-                0x10 | 0x12 => a.as_ref().zip(b.as_ref()),
-                0x11 | 0x13 => b.as_ref().zip(a.as_ref()),
-                _ => None,
-            };
-            let is_size = |sum: &Sum| layout.least(sum).is_some_and(|least| least >= 0);
-            let distance = distance
-                .filter(|(a, b)| is_size(a) && is_size(b))
-                .and_then(|(a, b)| a.minus(b));
-            Some(distance.map_or(Mark::Unclear, |sum| Mark::IsBelow(sum, true)))
+            (!layout.is_settled(op, [a.as_ref(), b.as_ref()])).then_some(Mark::Unclear)
         }
         _ => Some(Mark::Unclear),
     }
@@ -1216,12 +955,6 @@ mod tests {
                         sums += 1;
                         for (call, result) in calls.iter().zip(&results) {
                             assert_eq!(value(&layout, &sum, call), *result, "{context} {call:?}");
-                        }
-                    }
-                    Some(Mark::IsBelow(sum, sense)) => {
-                        for (call, result) in calls.iter().zip(&results) {
-                            let is_below = value(&layout, &sum, call) < 0;
-                            assert_eq!(is_below == sense, *result == 1, "{context} {call:?}");
                         }
                     }
                     _ => open += 1,

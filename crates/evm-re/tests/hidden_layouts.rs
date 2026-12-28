@@ -37,7 +37,6 @@ const TWINS: &[&str] = &[
     "plainTwo(bytes,bytes)",
     "plainThree(bytes,bytes,bytes)",
     "plainList(uint256[])",
-    "plainLoop(uint256[])",
     "plainReason(bytes)",
     "plainChecks(bytes)",
 ];
