@@ -435,7 +435,7 @@ fn only_so_many_effects_are_written() {
     assert_eq!(kept(9), "");
 }
 
-/// A function that takes too long uses up 20,000 steps. All first calls together have 500,000 of them, in the order of
+/// A function that takes too long uses up 20,000 steps. All first calls together have 200,000 of them, in the order of
 /// the selectors.
 #[test]
 fn functions_that_take_too_long_use_up_the_steps_for_first_calls() {
@@ -461,8 +461,8 @@ fn functions_that_take_too_long_use_up_the_steps_for_first_calls() {
         assert_eq!(skeleton.matches("selector=").count(), slow + 1);
         body(&skeleton, "f(uint256,uint256)")
     };
-    assert_eq!(last(24), "slot_1 = 7;");
-    assert_eq!(last(25), "");
+    assert_eq!(last(9), "slot_1 = 7;");
+    assert_eq!(last(10), "");
 }
 
 /// A function that is declared `view` cannot write. The label comes from the same code, so nothing but a
