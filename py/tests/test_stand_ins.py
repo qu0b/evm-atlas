@@ -20,6 +20,7 @@ from evm_atlas.behavior_truth import (
     judge,
     judge_writes,
     outcome_of,
+    replay_asked_again,
     replay_called_back,
     replay_steered,
     rewrites_shown,
@@ -27,7 +28,7 @@ from evm_atlas.behavior_truth import (
 from evm_atlas.call_truth import compare, shape
 from evm_atlas.compile_rate import Compiled
 from evm_atlas.rpc import RpcError
-from evm_atlas.split import instructions
+from evm_atlas.split import instructions, keccak_hex
 from evm_atlas.stand_ins import (
     ACCEPT,
     LISTED,
@@ -38,6 +39,7 @@ from evm_atlas.stand_ins import (
     new_answers,
     numbers,
     other_answers,
+    otherwise,
     stand_in,
 )
 from evm_atlas.steering import ASKED, MAX_CHANGES, STORED
@@ -46,22 +48,33 @@ ASK, SEND = "0x70a08231", "0xa9059cbb"
 TOKEN, OTHER = "0x" + "70" * 20, "0x" + "71" * 20
 
 
-def run_stand_in(code: bytes, data: bytes) -> tuple[bool, bytes]:
-    """Execute the few instructions that a stand-in has."""
+def run_stand_in(
+    code: bytes, data: bytes, warm: set[int] | None = None, reads: tuple[int, int] = (2100, 100)
+) -> tuple[bool, bytes]:
+    """Execute the few instructions that a stand-in has.
+
+    `warm` has the slots that somebody has read in this transaction, and `reads` says what reading one costs
+    at first, and later.
+    """
+    warm, spent = set() if warm is None else warm, 0
     places, pc = {}, 0
     for op, immediate in instructions(code):
         places[pc] = op, immediate
         pc += 1 + len(immediate)
-    stack, memory, pc = [], bytearray(1 << 13), 0
+    stack, memory, pc = [], bytearray(1 << 14), 0
     binary = {
+        0x03: lambda a, b: (a - b) % (1 << 256),
         0x04: lambda a, b: a // b,
         0x0A: lambda a, b: pow(a, b, 1 << 256),
         0x10: lambda a, b: int(a < b),
+        0x11: lambda a, b: int(a > b),
         0x14: lambda a, b: int(a == b),
+        0x20: lambda at, size: int(keccak_hex(bytes(memory[at : at + size])), 16),
     }
     while True:
         op, immediate = places[pc]
         pc += 1 + len(immediate)
+        spent += 3
         if 0x60 <= op <= 0x7F:
             stack.append(int.from_bytes(immediate, "big"))
         elif op in binary:
@@ -71,6 +84,20 @@ def run_stand_in(code: bytes, data: bytes) -> tuple[bool, bytes]:
             stack.append(int.from_bytes(data[at : at + 32].ljust(32, b"\0"), "big"))
         elif op == 0x36:
             stack.append(len(data))
+        elif op == 0x37:
+            to, at, size = stack.pop(), stack.pop(), stack.pop()
+            memory[to : to + size] = data[at : at + size].ljust(size, b"\0")
+        elif op == 0x50:
+            stack.pop()
+        elif op == 0x54:
+            slot = stack.pop()
+            spent += reads[slot in warm]
+            warm.add(slot)
+            stack.append(slot % 7)  # whatever the chain has there
+        elif op == 0x5A:
+            stack.append((1 << 24) - spent)
+        elif op == 0x90:
+            stack[-2:] = stack[-1], stack[-2]
         elif op == 0x80:
             stack.append(stack[-1])
         elif op == 0x52:
@@ -120,6 +147,55 @@ def test_a_stand_in_returns_as_much_as_it_should(size):
     code = stand_in({ASK: want})
     assert run_stand_in(code, bytes.fromhex(ASK[2:])) == (True, want)
     assert len(code) < 800, "zeros behind the words need no code"
+
+
+def test_who_wavers_says_something_else_when_asked_the_same_again():
+    said = {ASK: encoded((7, 0, 1, 1 << 200)), SEND: None, PLAIN: encoded((9,))}
+    steady, wavering = stand_in(said), stand_in(said, wavers=True)
+    ask, warm = bytes.fromhex(ASK[2:]), set()
+    # A long question must not show through where an answer is zero.
+    long = ask + b"\xff" * 100
+    questions = {long: (0, 1, 0, 0), b"": (0,), b"\1" * 4: (0,) * len(ACCEPT)}
+    for data, again in questions.items():
+        at_first = run_stand_in(steady, data)
+        assert at_first[0] and at_first[1] != encoded(again)
+        assert run_stand_in(wavering, data, warm) == at_first
+        for _ in range(2):
+            assert run_stand_in(wavering, data, warm) == (True, encoded(again))
+            assert run_stand_in(steady, data, warm) == at_first, "unless it stays with what it said"
+    # Another question is no repetition, nor is the same one in the next transaction.
+    for other, known in (ask + b"\2", warm), (ask, warm), (long, set()):
+        assert run_stand_in(wavering, other, known) == (True, said[ASK])
+    refused = bytes.fromhex(SEND[2:])
+    assert run_stand_in(wavering, refused, warm) == run_stand_in(wavering, refused, warm)
+    assert run_stand_in(wavering, refused, warm)[0] is False
+    # Before Berlin each reading costs the same, and nobody can tell.
+    for cost in (50, 200, 800):
+        known = set()
+        both = [run_stand_in(wavering, ask, known, (cost, cost)) for _ in range(2)]
+        assert both[0] == both[1]
+    assert stand_in({PRESENT: None, ASK: encoded((7,))}, wavers=True) == b""
+
+
+@pytest.mark.parametrize("size", [0, 1, 31, 32, 33, 256, 257, 5000])
+def test_who_wavers_returns_as_much_as_before(size):
+    want = Answer(TOKEN, ASK, (5,) * 8, size).data
+    code, warm = stand_in({ASK: want}, wavers=True), set()
+    first, second = (run_stand_in(code, bytes.fromhex(ASK[2:]), warm)[1] for _ in range(2))
+    assert first == want and len(second) == size and second[256:] == want[256:]
+    assert (first != second) == (size >= 32)
+
+
+def test_another_answer_is_valid_for_the_same_types():
+    assert otherwise(encoded(ACCEPT)) == encoded((0,) * len(ACCEPT)), "`false`, and nobody"
+    assert otherwise(encoded((0, 5))) == encoded((1, 0)) and otherwise(b"") == b""
+    before, after = encoded(LISTED), otherwise(encoded(LISTED))
+    for kind, same in ("uint256[]", [1, 1, 1]), ("string", bytes(3)):
+        members = [shape({"type": kind})]
+        size = 160 if kind == "uint256[]" else 96
+        assert decode(members, before[:size])[0] == [same]
+        # What a text of ones begins with is zero, and stays like that.
+        assert decode(members, after[:size])[0] == [[0, 0, 0] if size == 160 else same]
 
 
 def test_numbers_tell_answers_apart_and_fit_most_types():
@@ -401,7 +477,7 @@ class Market:
         assert all(is_contract(address) for address in overrides)
         slot = overrides[A]["stateDiff"].get(SLOT, word(0))
         start = bytes.fromhex(overrides[message["to"]]["code"][2:])
-        compared, asked, found = [], [], []
+        compared, asked, found, warm = [], [], [], {}
 
         def ask(address, selector):
             if [address, selector] not in asked:
@@ -413,6 +489,7 @@ class Market:
             answer = run_stand_in(
                 bytes.fromhex(overrides[address]["code"][2:]),
                 bytes.fromhex(selector[2:]) if selector != PLAIN else b"",
+                warm.setdefault(address, set()),
             )
             return int.from_bytes(answer[1][:32], "big") if answer[0] else None
 
@@ -431,7 +508,7 @@ class Market:
         if options["tracer"] == "prestateTracer":
             return {A: {"storage": {SLOT: slot}}}
         if options["tracer"].startswith("{"):
-            return {"compared": compared, "asked": asked, "texts": []}
+            return {"compared": compared, "asked": asked, "texts": [], "formulas": []}
         if TOKEN in overrides:
             assert overrides[A]["balance"] == behavior_truth._OWN_BALANCE
         return together(*found)
@@ -600,6 +677,46 @@ def test_steered_answers_notice_wrong_bodies(original, skeleton):
         pairs = replay_steered(Market(original, other), calls, members, b"\x01", b"\x02")
         assert judge(pair for _, pair in pairs) in verdict
     assert len({call[5:] for call, _ in pairs}) <= 14
+
+
+def twice(ask, *_):
+    """`if (token.price() >= 500) return token.price();`"""
+    held = ask(TOKEN, ASK)
+    return (0 if held is None or held < 500 else ask(TOKEN, ASK)), [(1, "LT", held or 0, 500)]
+
+
+def twice_the_same(ask, *_):
+    first, second = ask(TOKEN, ASK), ask(TOKEN, ASK)
+    return (7 if first == second and first is not None else None), []
+
+
+def once(ask, *_):
+    held = ask(TOKEN, ASK)
+    return (0 if held is None or held < 500 else held), [(1, "LT", held or 0, 500)]
+
+
+def once_the_same(ask, *_):
+    return (None if ask(TOKEN, ASK) is None else 7), []
+
+
+@pytest.mark.parametrize(
+    ("original", "skeleton"),
+    [(twice, once), (once, twice), (twice_the_same, once_the_same)],
+)
+def test_a_body_that_asks_once_instead_of_twice_is_noticed(original, skeleton):
+    """Nobody promises the same answer twice. `once` is right for a contract that asks once."""
+    calls = [Execution(9, A, OWNER, 0, bytes(4) + value.to_bytes(32, "big")) for value in (77, 78)]
+    members = [shape({"type": "uint256"})]
+    for other, verdict in ((original, {"same", "idle"}), (skeleton, {"wrong"})):
+        node = Market(original, other)
+        pairs = replay_steered(node, calls, members, b"\x01", b"\x02")
+        assert judge(pair for _, pair in pairs) == "same", "as long as the answers stay the same"
+        found = replay_asked_again(node, pairs, b"\x01", b"\x02")
+        assert judge(pair for _, pair in found) in verdict
+        assert all(call.waver and call.answers for call, _ in found)
+        assert len({call[5:] for call, _ in found}) <= behavior_truth._MAX_WAVERING
+    alone = [(call, [outcome("0x01")] * 2) for call in calls]
+    assert replay_asked_again(None, alone, b"\x01", b"\x02") == [], "they ask nobody"
 
 
 def test_the_contract_and_precompiles_are_neither_callers_nor_stand_ins():
@@ -975,7 +1092,7 @@ class Payer:
         if options["tracer"] == "prestateTracer":
             return {A: {"storage": {SLOT: word(3)}}}
         if options["tracer"].startswith("{"):
-            return {"compared": [], "asked": [[TOKEN, SEND]], "texts": []}
+            return {"compared": [], "asked": [[TOKEN, SEND]], "texts": [], "formulas": []}
         front = bytes.fromhex(overrides[A]["code"][2:])
         is_skeleton = (overrides.get(behavior_truth._SKELETON) or {}).get("code") == "0xaa"
         new = bytes.fromhex("01" * 31 + "00")

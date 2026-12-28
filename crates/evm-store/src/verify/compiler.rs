@@ -54,8 +54,27 @@ const VERSION_TIME: Duration = Duration::from_secs(60);
 /// How much of a compiler's messages is kept. They quote the sources, so they can be of any size.
 const MAX_MESSAGE_BYTES: usize = 4096;
 
+/// The code of a contract that is compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Part {
+    /// What is at its address.
+    Runtime,
+    /// What created it: the constructor, and the runtime code that it returns.
+    Creation,
+}
+
+impl Part {
+    /// Its name in the `evm` output of solc and Vyper.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Runtime => "deployedBytecode",
+            Self::Creation => "bytecode",
+        }
+    }
+}
+
 /// Runtime bytecode as the compiler emits it: positions whose value is only known at deployment
-/// are zero.
+/// are zero. Or creation code, where only libraries are open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledRuntime {
     pub runtime: Vec<u8>,
@@ -76,6 +95,16 @@ pub struct CompiledRuntime {
     pub names_used_files: bool,
 }
 
+/// The same submission with white space at the end of each file. This changes the digests of the
+/// source, and nothing else in the code.
+pub(super) fn with_other_white_space(submission: &SubmissionBundle) -> SubmissionBundle {
+    let mut changed = submission.clone();
+    for content in changed.sources.values_mut() {
+        content.push('\n');
+    }
+    changed
+}
+
 /// Longest name of a source file or a library, in bytes. They are kept once for each contract or
 /// reference, of which a few characters of source make another one.
 pub(super) const MAX_NAME_LEN: usize = 1024;
@@ -87,8 +116,14 @@ pub(super) fn validate_source_path(name: &str) -> Result<()> {
             name.len()
         );
     }
+    // Windows has absolute names with a drive, and solc writes them with slashes: `C:/src/A.sol`.
+    let has_drive =
+        matches!(name.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic());
+    let scheme = name.split_once(':').map_or("", |(scheme, _)| scheme);
     if name.trim().is_empty()
         || name.starts_with('/')
+        || has_drive
+        || scheme.eq_ignore_ascii_case("file")
         || name.contains('\\')
         || name.contains(char::is_control)
         || name.split('/').any(|seg| seg == "..")
@@ -99,6 +134,11 @@ pub(super) fn validate_source_path(name: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whether a source of a submission can have this name, or be in a directory of this name.
+pub fn is_source_path(name: &str) -> bool {
+    validate_source_path(name).is_ok()
 }
 
 /// The file and the name in `contract_name`: `Name`, or `path/File.sol:Name` where several files

@@ -3,7 +3,7 @@
 //! `scripts/dev/solc-from-soljson.cjs`.
 
 use super::*;
-use crate::verify::solc::with_digests;
+use crate::verify::solc::{digest_candidates, with_digests};
 use crate::verify::{ImmutableRange, VerificationReport, VerificationTier, verify_recompiled};
 
 const FIXTURES: &[&str] = &[
@@ -38,6 +38,7 @@ fn read(fixture: &Value, contract: &str) -> Result<CompiledRuntime> {
     read_output(
         &bundle(fixture, contract),
         fixture["output"].to_string().as_bytes(),
+        Part::Runtime,
     )
 }
 
@@ -160,7 +161,8 @@ fn a_factory_matches_despite_the_source_digest_of_its_child() {
             runtime: other.clone(),
             ..compiled.clone()
         };
-        let compiled = with_digests(compiled, &changed);
+        let candidates = digest_candidates(&compiled, other.len());
+        let compiled = with_digests(compiled, &changed, candidates);
         let digests = usize::from(!compiled.without_digest);
         assert_eq!(compiled.embedded_digests.len(), digests);
         assert!(is_bytecode_match(&verify_recompiled(&other, &compiled)));
@@ -173,7 +175,7 @@ fn settings_become_options_or_are_refused() {
     let options = |settings: Value| {
         let mut b = bundle(&fixture, "Vault");
         b.compiler_settings = settings.as_object().cloned();
-        options(&b).map(|options| options[2..].join(" "))
+        options(&b, Part::Runtime).map(|options| options[2..].join(" "))
     };
     for (settings, expected) in [
         (json!({}), ""),

@@ -17,6 +17,7 @@ from typing import Any
 
 from .arguments import FILLING, LONGEST, Arguments, Path
 from .call_truth import Shape
+from .formulas import FOLLOW
 
 _ORDER, _EQUALITY = ("LT", "GT", "SLT", "SGT"), ("EQ", "SUB", "XOR")
 _WORD = 1 << 256
@@ -49,12 +50,13 @@ def comparison_tracer(account: str) -> str:
   found: [], asked: [], texts: [], seen: {{}}, slots: [], times: {{}}, behind: 0, isAnswer: false,
   account: '{account.lower()}', read: null, word: '', difference: null, gap: '',
   names: {{{names},DIV:1,SHR:1}}, asks: {{SELFBALANCE:0,BALANCE:0,EXTCODESIZE:0,CALL:3,STATICCALL:2}},
-  isHere: function(log) {{ return toHex(log.contract.getAddress()) == this.account; }},
+  isHere: function(log) {{ return toHex(log.contract.getAddress()) == this.account; }},{FOLLOW}
   add: function(item) {{
     var key = item.join();
     if (!this.seen[key]) {{ this.seen[key] = 1; this.found.push(item); }}
   }},
   ask: function(log, name) {{
+    this.question = 0;
     if (!this.isHere(log)) return;
     this.behind |= {ASKED};
     if (this.asked.length > 40) return;
@@ -66,7 +68,8 @@ def comparison_tracer(account: str) -> str:
     }}
     while (word.length < 40) word = '0' + word;
     var item = ['0x' + word.slice(-40), selector], key = item.join();
-    if (!this.seen[key]) {{ this.seen[key] = 1; this.asked.push(item); }}
+    if (!this.seen[key]) this.seen[key] = this.asked.push(item);
+    this.question = this.seen[key];
   }},
   test: function(log) {{
     var sides = [log.stack.peek(0).toString(16), log.stack.peek(1).toString(16)];
@@ -77,10 +80,11 @@ def comparison_tracer(account: str) -> str:
   step: function(log, db) {{
     var name = log.op.toString(), pc = log.getPC();
     if (pc == 0 && this.isHere(log)) {{ this.times = {{}}; this.behind = 0; }}
+    if (this.asks[name] !== undefined) this.ask(log, name);
+    if (this.isHere(log)) this.follow(log, name, pc);
     if (this.word === null) this.word = log.stack.peek(0).toString(16);
     if (this.gap === null) this.gap = log.stack.peek(0).toString(16);
     if (name == 'AND' && this.read !== null) this.test(log);
-    if (this.asks[name] !== undefined) this.ask(log, name);
     if (!this.names[name]) {{
       if (!/^(PUSH|DUP|SWAP|JUMP|(POP|AND|OR)$)/.test(name)) this.isAnswer = false;
       return;
@@ -125,7 +129,9 @@ def comparison_tracer(account: str) -> str:
   }},
   fault: function(log, db) {{}},
   result: function(ctx, db) {{
-    return {{compared: this.found, asked: this.asked, texts: this.texts}};
+    return {{
+      compared: this.found, asked: this.asked, texts: this.texts, formulas: this.formulas
+    }};
   }}
 }}"""
 

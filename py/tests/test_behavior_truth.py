@@ -360,7 +360,7 @@ def steering_trace(options):
     if options["tracer"] == "prestateTracer":
         return {}
     if options["tracer"].startswith("{"):
-        return {"compared": [], "asked": [], "texts": []}
+        return {"compared": [], "asked": [], "texts": [], "formulas": []}
     return None
 
 
@@ -487,6 +487,7 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         "doubled": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
         "moved": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
         "unused_bits": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
+        "asked_again": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
         "calls": {"replayed": 3, "refused": {"no error code": 1}},
         **({"blind": True} if split == "holdout" else {}),
     }

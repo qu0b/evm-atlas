@@ -4,10 +4,13 @@
 //! runtime was executed with all selectors its source mentions: the listed ones, and no others,
 //! succeed for some caller where an unmatched selector fails.
 
+mod timing;
+
 use evm_re::analyze_bytecode;
 use evm_re::selector::{DispatchAnalysis, Mutability};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use timing::timed;
 
 const MATRIX: &str = include_str!("fixtures/source_selectors/matrix.txt");
 
@@ -441,14 +444,6 @@ fn truncated_and_corrupted_runtimes_never_panic() {
 }
 
 /// Every candidate selector runs the contract again, so the runs must share one budget.
-/// Time this thread has been running, where Linux reports it. Other processes must not count towards the
-/// bound.
-fn cpu_time() -> Option<Duration> {
-    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
-    let nanos = stat.split_whitespace().next()?.parse().ok()?;
-    Some(Duration::from_nanos(nanos))
-}
-
 #[test]
 fn work_is_bounded_with_many_candidates_and_much_state() {
     let test = |i: u32| {
@@ -467,18 +462,14 @@ fn work_is_bounded_with_many_candidates_and_much_state() {
         .collect();
     let many: String = (0..200).map(test).collect();
     let few: String = (0..40).map(test).collect();
-    let started = Instant::now();
-    let before = cpu_time();
-    for source in [
-        format!("{memory} {few} end: {sled} 00"),
-        format!("{many} {loops} end: {sled} 00"),
-        format!("6001 5f 55 {memory} {few} {loops} end: {sled} 00"),
-    ] {
-        dispatch(&asm(&source));
-    }
-    let spent = match (before, cpu_time()) {
-        (Some(before), Some(after)) => after - before,
-        _ => started.elapsed(),
-    };
+    let ((), spent) = timed(|| {
+        for source in [
+            format!("{memory} {few} end: {sled} 00"),
+            format!("{many} {loops} end: {sled} 00"),
+            format!("6001 5f 55 {memory} {few} {loops} end: {sled} 00"),
+        ] {
+            dispatch(&asm(&source));
+        }
+    });
     assert!(spent < Duration::from_secs(5), "{spent:?}");
 }
