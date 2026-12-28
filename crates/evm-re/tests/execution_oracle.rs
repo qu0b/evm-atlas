@@ -621,8 +621,12 @@ fn a_false_label_is_detected_in_front_of_the_function() {
     };
     assert_eq!(found(&claims), BTreeSet::new());
     claims.functions[0].0.mutability = Mutability::View;
-    let expected = "View 0x11223344 modifies state in front of it, at 0x9";
-    assert_eq!(found(&claims), BTreeSet::from([expected.to_string()]));
+    let expected = [
+        "View 0x11223344 modifies state in front of it, at 0x9",
+        // Nothing in this program refuses a value.
+        "View 0x11223344 accepts value",
+    ];
+    assert_eq!(found(&claims), expected.map(String::from).into());
 }
 
 /// The interpreter divides limb by limb where it can, and leaves out rounds that find nothing.
