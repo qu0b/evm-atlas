@@ -375,10 +375,13 @@ pub(super) fn step_insn(
     match b {
         // The constructor writes each `immutable` into a `PUSH32`, and a hash or a short text there looks like a literal.
         // Compilers compute with literals themselves, so a condition that depends on such a word is hardly about one.
-        // Only masks and negative numbers meet other constants everywhere, and those begin with ones.
+        // Only masks and negative numbers meet other constants everywhere, and those begin with ones. An immutable can be the
+        // largest number, too, where it means "no limit". `fold` knows where it is -1.
         0x5f..=0x7f => {
             let pushed = Values::of_short_push(&insn.immediate).unwrap_or_else(|| {
-                let may_be_immutable = b == 0x7f && insn.immediate.first() != Some(&0xff);
+                let begins_with_ones = insn.immediate.first() == Some(&0xff);
+                let may_be_immutable =
+                    b == 0x7f && (!begins_with_ones || insn.immediate[..] == LARGEST);
                 let value = match insn.imm_as_word32() {
                     Some(w) if may_be_immutable => AbsVal::DeployConst(w),
                     Some(w) => AbsVal::Const(w),
@@ -762,9 +765,27 @@ fn fold_hashes(op: u8, operands: [ValueId; 2], values: &Values) -> Option<AbsVal
     a.as_word32().and(c.as_word32()).map(|_| fold(op, a, c))
 }
 
+const LARGEST: Word = [0xff; 32];
+
+/// Whether a comparison is false whatever the other operand is: nothing is below the lowest number or above the highest.
+fn is_never_true(op: u8, a: &AbsVal, c: &AbsVal) -> bool {
+    let (smaller, larger) = match op {
+        0x10 | 0x12 => (a, c),
+        0x11 | 0x13 => (c, a),
+        _ => return false,
+    };
+    let (mut lowest, mut highest) = ([0; 32], LARGEST);
+    if matches!(op, 0x12 | 0x13) {
+        (lowest[0], highest[0]) = (0x80, 0x7f);
+    }
+    matches!(larger, AbsVal::Const(n) if *n == lowest)
+        || matches!(smaller, AbsVal::Const(n) if *n == highest)
+}
+
 /// Result of a two-operand opcode. `a` is the top of the stack and `c` the second item.
 fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
     match (&a, &c) {
+        _ if is_never_true(op, &a, &c) => AbsVal::Const([0; 32]),
         (AbsVal::CallValue, AbsVal::Const(w)) | (AbsVal::Const(w), AbsVal::CallValue)
             if op == 0x14 && w.iter().all(|&x| x == 0) =>
         {
@@ -811,6 +832,16 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
         }
         (AbsVal::Const(x), AbsVal::Const(y)) => {
             fold_binary(op, x, y).map_or(AbsVal::Top, AbsVal::Const)
+        }
+        // solc adds the largest number to subtract 1, and a search returns it for "not found".
+        (AbsVal::Const(x), AbsVal::DeployConst(LARGEST))
+        | (AbsVal::DeployConst(LARGEST), AbsVal::Const(x))
+            if matches!(op, 0x01 | 0x14) =>
+        {
+            fold_binary(op, x, &LARGEST).map_or(AbsVal::Top, AbsVal::Const)
+        }
+        (AbsVal::DeployConst(LARGEST), AbsVal::DeployConst(LARGEST)) if op == 0x14 => {
+            AbsVal::from_u64(1)
         }
         _ if op == 0x16
             && let Some(number) = a.masked(c).or_else(|| c.masked(a)) =>
