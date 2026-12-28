@@ -509,20 +509,26 @@ mod with_fake_compiler {
             assert_eq!(creation.source_digests.len(), expected, "{name}");
 
             // The same comments: since 0.4.1, the creation code of Vyper confirms them. It does not know
-            // the name of the file, which is that of the contract as well.
-            if expected == 1 && case.is_vyper() {
+            // the name of the file, which is that of the contract as well. The digest that solc puts
+            // there belongs to a contract that the constructor creates, and says nothing about this one.
+            if expected == 1 {
                 let same = hex::decode(sha256_hex(output.as_bytes())).unwrap();
                 let at = *creation.source_digests.keys().next().unwrap();
                 let mut ran = on_chain.creation.clone();
                 ran[at..at + 32].copy_from_slice(&same);
                 let report = verify(&case, &output, &on_chain.runtime, &ran);
                 assert!(report.accepted, "{name}: {}", report.reason);
-                assert_eq!(report.not_checked, [NotChecked::FileNames], "{name}");
                 let for_all = [NotChecked::Constructor, NotChecked::NamesAndComments];
                 assert_eq!(report.not_checked_for_codehash(), for_all, "{name}");
                 let creation = report.creation.unwrap();
-                assert_eq!(creation.confirms, for_all, "{name}");
                 assert_eq!(creation.source_digests, BTreeMap::new());
+                let (confirms, not_checked) = if case.is_vyper() {
+                    (&for_all[..], NotChecked::FileNames)
+                } else {
+                    (&for_all[..1], NotChecked::NamesAndComments)
+                };
+                assert_eq!(creation.confirms, confirms, "{name}");
+                assert_eq!(report.not_checked, [not_checked], "{name}");
             }
 
             // A constant does not change, so it is not a digest, whatever it looks like.
@@ -552,8 +558,13 @@ mod with_fake_compiler {
         let (on_chain, compiled) = (case.on_chain("source"), case.with_digests());
         let digest = compiled.embedded_digests[0].clone();
         let digits = hex::encode(&compiled.runtime[digest.clone()]);
-        let (interface, text) = ("src/B.vyi", "# Nobody can mint.\n");
-        for is_covered in [false, true] {
+        let text = "# Nobody can mint.\n";
+        // Before and behind `src/Vault.vy`, in the order in which the files are asked about.
+        for (interface, is_covered) in [
+            ("src/B.vyi", false),
+            ("src/W.vyi", false),
+            ("src/B.vyi", true),
+        ] {
             let mut output = case.0["output"].clone();
             output["imports"] = json!([interface]);
             output["digest_covers"] = Vec::from_iter(is_covered.then_some(interface)).into();
