@@ -1,0 +1,43 @@
+# Whether a contract has a `receive`, a `fallback`, or both shows in three calls.
+id = "receive-or-fallback"
+license = "MIT"
+compilers = ["solc legacy", "solc via-ir", "vyper"]
+
+mechanism = """
+From solc 0.6 on, a contract accepts calls that match no function through `receive` (no calldata, always
+payable), `fallback` (everything else, payable or not), or both. With a `fallback` alone, the dispatcher
+only tests whether there are four bytes for a selector (`CALLDATASIZE < 4`), so calls with zero and with
+one to three bytes run the same code. A `receive` adds a test for zero bytes.
+"""
+
+rule = """
+Evaluate three calls: without data, with a single zero byte, and with an unknown selector.
+- An unknown selector succeeds: there is a `fallback`. It is payable if it succeeds with value too.
+- A call without data succeeds with value, and the one with a zero byte fails or does not run all of the
+  same blocks: there is a `receive`.
+The extra byte has to be zero. Then both calls read the same calldata, and only `CALLDATASIZE` differs.
+"""
+
+counterexamples = [
+  "Vyper from 0.3.10 on selects a bucket by a hash of the selector. An unknown selector or a nonzero byte can reach the same `__default__` through another bucket than empty calldata. That is no `receive`.",
+  "A `fallback` that always reverts accepts nothing, and neither does its absence. The code is the same.",
+  "If both bodies are empty, newer solc versions merge them. `fallback() external payable` then describes the code completely. Seen from 0.8.28 on, but not in 0.8.13.",
+  "Before solc 0.6 there is no `receive`. A fallback with `require(msg.data.length == 0)` still acts like one, although the ABI says `fallback`.",
+]
+
+# `Shared` declares both, and both run `add`. Only the test for zero bytes tells them apart.
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+declares = { OnlyReceive = ["receive payable"], OnlyFallback = ["fallback payable"], Unpaid = ["fallback"], Both = ["receive payable", "fallback"], Shared = ["receive payable", "fallback payable"], Refuses = [] }
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.6.0;
+contract Base { uint256 n; function ping() external { n++; } function add() internal { n += 7; } }
+contract OnlyReceive is Base { receive() external payable { n += msg.value; } }
+contract OnlyFallback is Base { fallback() external payable { n += 7; } }
+contract Unpaid is Base { fallback() external { n += 7; } }
+contract Both is Base { receive() external payable { n += msg.value; } fallback() external { n += 7; } }
+contract Shared is Base { receive() external payable { add(); } fallback() external payable { add(); } }
+contract Refuses is Base { fallback() external payable { revert(); } }
+"""

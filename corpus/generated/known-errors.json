@@ -1,0 +1,60 @@
+{
+  "00-solc-0.4.26-7b244491": {
+    "function 0xb7bd8235": "predicted nonpayable, expected view"
+  },
+  "01-solc-0.5.17-a6cacabe": {},
+  "02-solc-0.6.12-3ea47e33": {
+    "function 0x756e9882": "predicted nonpayable, expected pure"
+  },
+  "03-solc-0.7.6-2339d7a8": {},
+  "04-solc-0.8.4-4d4a584b": {
+    "function 0x659e4dce": "predicted nonpayable, expected view",
+    "function 0xfd06d037": "predicted nonpayable, expected pure"
+  },
+  "05-solc-0.8.13-85eed8b0": {
+    "function 0x67e14b75": "predicted nonpayable, expected view",
+    "function 0xdcd1b4a3": "predicted nonpayable, expected view"
+  },
+  "06-solc-0.8.19-ca43be4a": {
+    "function 0x32e4f499": "predicted nonpayable, expected view"
+  },
+  "07-solc-0.8.21-26b88b9b": {},
+  "08-solc-0.8.24-08fc5d60": {},
+  "09-solc-0.8.26-551dbc7f": {},
+  "10-solc-0.8.28-bc7db8d2": {
+    "function 0x6bf5ed95": "predicted nonpayable, expected view"
+  },
+  "11-solc-0.8.28-f2bc8287": {
+    "function 0xbc913acd": "predicted nonpayable, expected view"
+  },
+  "12-solc-0.8.30-27935f29": {},
+  "13-solc-0.8.35-614691ce": {},
+  "14-vyper-0.2.8-f49eea2b": {},
+  "15-vyper-0.2.16-6ea74626": {
+    "function 0xbb02718a": "predicted nonpayable, expected view"
+  },
+  "16-vyper-0.3.3-fd9e10e0": {},
+  "17-vyper-0.3.10-71ca1d50": {},
+  "18-vyper-0.4.0-0ebeacbe": {},
+  "19-vyper-0.4.3-51e0e377": {
+    "mapping 0x2": "missed"
+  },
+  "20-solar-0.8.39-50da99d5": {
+    "function 0x4a496bef": "predicted nonpayable, expected view"
+  },
+  "21-solar-0.8.38-fd0f7b06": {},
+  "22-solar-0.8.39-dcf52a2d": {
+    "value 0x0": "missed"
+  },
+  "23-solar-0.8.38-b00641b5": {},
+  "24-solar-0.8.39-f24aa78d": {
+    "function 0xf1318bbe": "predicted nonpayable, expected view"
+  },
+  "25-solar-0.8.38-e707e9bb": {},
+  "26-solar-0.8.39-9fecae8a": {
+    "function 0x90191c02": "predicted nonpayable, expected view"
+  },
+  "27-solar-0.8.38-201db615": {
+    "function 0x3c8c47b9": "predicted pure, expected view"
+  }
+}

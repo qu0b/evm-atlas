@@ -1,8 +1,13 @@
 use crate::util::load_bytecode_arg;
 use anyhow::{Context, Result, bail};
-use evm_re::{analyze_bytecode, emit::emit_solidity_skeleton};
-use evm_store::{AtlasStore, sigs::SigLookup};
-use std::collections::BTreeMap;
+use evm_re::{ContractAnalysis, analyze_bytecode, emit::emit_solidity_skeleton};
+use evm_store::{
+    AtlasStore,
+    sigs::{
+        SigLookup, SigMap, SigsError, builtin_event_sig, builtin_function_sig,
+        put_standard_names_first, remove_false_names, sigs_db_from_env,
+    },
+};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -16,13 +21,16 @@ pub struct Args {
     pub codehash: Option<String>,
     #[arg(long, default_value = "data/atlas.db")]
     pub db: PathBuf,
-    /// Optional path to a redb 4-byte/event signature database (`sigs.redb`)
-    #[arg(long, env = "EVM_ATLAS_SIGS_DB")]
+    /// Optional path to a redb 4-byte/event signature database (`sigs.redb`). Names of common
+    /// interfaces, such as ERC-20, are known without one. Without this option, the one that the
+    /// environment variable `EVM_ATLAS_SIGS_DB` names is used, unless the variable is empty
+    // Not `env` of clap: it refuses an empty variable, even with `--no-sigs`.
+    #[arg(long)]
     pub sigs_db: Option<PathBuf>,
     /// Write the generated Solidity skeleton to this file instead of stdout
     #[arg(long)]
     pub out: Option<PathBuf>,
-    /// Skip signature lookups and ignore `EVM_ATLAS_SIGS_DB` / `--sigs-db`
+    /// Name nothing: skip all signature lookups and ignore `EVM_ATLAS_SIGS_DB` / `--sigs-db`
     #[arg(long, default_value_t = false)]
     pub no_sigs: bool,
 }
@@ -45,25 +53,10 @@ pub fn run(args: Args) -> Result<()> {
     let analysis = analyze_bytecode(&code).0;
 
     let (fn_names, ev_names) = if args.no_sigs {
-        (BTreeMap::new(), BTreeMap::new())
+        Default::default()
     } else {
-        let sigs = SigLookup::open_optional(args.sigs_db.as_deref());
-        let sel_list: Vec<String> = analysis
-            .dispatch
-            .functions
-            .iter()
-            .map(|f| f.selector.clone())
-            .collect();
-        let ev_list: Vec<String> = analysis
-            .dispatch
-            .events
-            .iter()
-            .map(|e| e.topic0.clone())
-            .collect();
-        (
-            sigs.lookup_functions(&sel_list),
-            sigs.lookup_events(&ev_list),
-        )
+        let sigs_db = args.sigs_db.or_else(sigs_db_from_env);
+        resolve_names(&analysis, sigs_db.as_deref())?
     };
 
     let skeleton = emit_solidity_skeleton(&analysis, &fn_names, &ev_names);
@@ -73,6 +66,67 @@ pub fn run(args: Args) -> Result<()> {
         write_stdout(&skeleton)?;
     }
     Ok(())
+}
+
+/// Look up the names of everything the skeleton declares, as `(functions and errors, events)`:
+/// those of common interfaces, and those in the signature database if there is one.
+fn resolve_names(analysis: &ContractAnalysis, sigs_db: Option<&Path>) -> Result<(SigMap, SigMap)> {
+    let (selectors, topics) = signature_keys(analysis);
+    let (mut functions, mut events) = match sigs_db {
+        Some(path) => names_in_db(&selectors, &topics, path)?,
+        None => Default::default(),
+    };
+    put_standard_names_first(&mut functions, &selectors, builtin_function_sig);
+    put_standard_names_first(&mut events, &topics, builtin_event_sig);
+    Ok((functions, events))
+}
+
+/// The names that a signature database has, as `(functions and errors, events)`.
+///
+/// An unusable database only costs the names, so it is a warning. A locked one is an error: the
+/// same command would name everything a moment later, and its output must not depend on timing.
+/// Names that are not the signature of their selector or topic are left out, with a warning.
+fn names_in_db(
+    selectors: &[String],
+    topics: &[String],
+    sigs_db: &Path,
+) -> Result<(SigMap, SigMap)> {
+    let names = SigLookup::open(sigs_db).and_then(|sigs| {
+        Ok((
+            sigs.try_lookup_functions(selectors)?,
+            sigs.try_lookup_events(topics)?,
+        ))
+    });
+    match names {
+        Ok((mut functions, mut events)) => {
+            let mut removed = remove_false_names(&mut functions);
+            removed.extend(remove_false_names(&mut events));
+            if let Some((key, text)) = removed.first() {
+                // The text can be of any length and contain control characters.
+                let start: String = text.chars().take(80).collect();
+                eprintln!(
+                    "warning: ignored {} names in signature db {} that are not the signature of their key, \
+                     for example {start:?} for {key}",
+                    removed.len(),
+                    sigs_db.display()
+                );
+            }
+            Ok((functions, events))
+        }
+        Err(err @ SigsError::Locked { .. }) => Err(err.into()),
+        Err(err) => {
+            eprintln!("warning: {err}; emitting without its names");
+            Ok(Default::default())
+        }
+    }
+}
+
+/// The 4-byte selectors (functions, then custom errors) and event topics to look up.
+fn signature_keys(analysis: &ContractAnalysis) -> (Vec<String>, Vec<String>) {
+    let functions = analysis.dispatch.functions.iter().map(|f| &f.selector);
+    let selectors = functions.chain(&analysis.symbolic.revert_selectors);
+    let topics = analysis.dispatch.events.iter().map(|e| &e.topic0);
+    (selectors.cloned().collect(), topics.cloned().collect())
 }
 
 fn write_output_file(path: &Path, content: &str) -> Result<()> {
@@ -99,4 +153,24 @@ fn write_stdout(content: &str) -> Result<()> {
         return Err(err.into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_errors_are_looked_up_with_the_functions() {
+        // Reverts with the 4-byte payload 0x12345678 and has no function dispatcher.
+        let code = [
+            0x63, 0x12, 0x34, 0x56, 0x78, // PUSH4 selector
+            0x60, 0xe0, 0x1b, // PUSH1 224, SHL
+            0x5f, 0x52, // PUSH0, MSTORE
+            0x60, 0x04, 0x5f, 0xfd, // PUSH1 4, PUSH0, REVERT
+        ];
+        let analysis = analyze_bytecode(&code).0;
+        let (selectors, topics) = signature_keys(&analysis);
+        assert_eq!(selectors, ["0x12345678"]);
+        assert!(topics.is_empty());
+    }
 }
