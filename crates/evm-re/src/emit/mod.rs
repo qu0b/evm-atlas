@@ -9,6 +9,7 @@
 //! - [`errors`]: resolved and unresolved custom error declarations
 //! - [`functions`]: resolved and unresolved external function stubs + fallback
 //! - [`returns`]: return types, read from how the code encodes its results
+//! - [`vyper`]: types of results and storage variables for Vyper, which cleans neither
 //! - [`types`] and [`abicoder`]: the ABI type tree and the parameter decoding plan
 //!
 //! The output is meant to compile. Solidity puts functions, events, errors, structs, and state
@@ -27,6 +28,7 @@ mod storage;
 mod storage_types;
 mod structs;
 mod types;
+mod vyper;
 
 use crate::ContractAnalysis;
 use crate::selector::{dispatcher::UnmatchedCalls, unmatched_calls};
@@ -65,8 +67,10 @@ pub fn emit_solidity_skeleton_with_code(
     fn_names: &BTreeMap<String, Vec<String>>,
     ev_names: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    let returns = return_types(code, analysis);
-    let storage = storage_types(code, analysis);
+    let (returns, storage) = match vyper::types(code, analysis) {
+        Some(found) => (found.returns, found.storage),
+        None => (return_types(code, analysis), storage_types(code, analysis)),
+    };
     let runtime = code.get(..analysis.exec_len).unwrap_or(code);
     let unmatched = unmatched_calls(runtime, &analysis.dispatch.functions);
     emit(analysis, &returns, &storage, unmatched, fn_names, ev_names)
