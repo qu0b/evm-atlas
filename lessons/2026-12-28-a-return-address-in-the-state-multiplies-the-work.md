@@ -23,6 +23,7 @@
   program, but it did for 23,000 random ones, and no block was lost. Planted mistakes were lost blocks there within 2,500 programs.
 - Pitfall: another order of the walk took the teeth out of a test for memory. Its program was made for a walk from the back of the code to the
   front, and with the new order no planted mistake was noticed any more. The new programs enter the expensive block last, behind a loop.
-  They notice two of three costs that nobody pays for. The third one, the copies for a new caller, is still open: 0.7 s and 83 MiB in the worst
-  program so far, which no test has.
+  They notice two of three costs that nobody pays for. The third one, the copies for a new caller, showed only in a program with one byte of
+  padding: the walk reads a jump table at odd addresses, too, and there one such address was a block that takes three values. Written on
+  purpose, that is a block that the walk enters before a loop has found the stacks below it: 83 MiB if nobody pays, 5 MiB as it is.
 - Pitfall: the first numbers in the new test for the budget came from the version before the last one, and had never run.

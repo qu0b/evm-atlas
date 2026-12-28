@@ -109,6 +109,41 @@ fn a_block_behind_a_loop(pops: usize, size: usize) -> Vec<u8> {
     end_with_a_jumpdest_that_nothing_names(code, size)
 }
 
+/// A block that takes `pops` values, and that the walk enters before the loop behind it has found the stacks below. Each
+/// round of the loop leaves one of the addresses of `entries` blocks and an unknown value on top. The unknown one is
+/// the same for all of them. So a block that takes three values has come to it on as many ways as there are addresses,
+/// and each stack that is found later sends all of these ways on.
+fn a_block_before_a_loop(entries: usize, pops: usize, size: usize) -> Vec<u8> {
+    let hex = |code: String| hex::decode(code).unwrap();
+    let again = 1;
+    let next = again + 7 + pops;
+    let push = next + 22;
+    let first = push + 6;
+    let table = first + 8 * entries;
+    let mask = entries - 1;
+    assert!(entries.is_power_of_two());
+    // PUSH0; again: JUMPDEST; CALLVALUE; PUSH2 next; JUMPI; the POPs; STOP
+    let mut code = hex(format!("5f5b3461{next:04x}57"));
+    code.resize(code.len() + pops, 0x50);
+    code.push(0x00);
+    // next: JUMPDEST; CODECOPY(30, table + 2 * (CALLDATALOAD(0) & mask), 2); JUMP(MLOAD(0))
+    assert_eq!(code.len(), next);
+    code.extend(hex(format!(
+        "5b60025f3561{mask:04x}1660011b61{table:04x}01601e395f5156"
+    )));
+    // push: JUMPDEST; CALLVALUE; PUSH2 again; JUMP
+    assert_eq!(code.len(), push);
+    code.extend(hex(format!("5b3461{again:04x}56")));
+    for entry in (0..entries).map(|i| first + 8 * i) {
+        code.extend(hex(format!("5b61{entry:04x}61{push:04x}56")));
+    }
+    assert_eq!(code.len(), table);
+    for entry in (0..entries).map(|i| first + 8 * i) {
+        code.extend((entry as u16).to_be_bytes());
+    }
+    end_with_a_jumpdest_that_nothing_names(code, size)
+}
+
 /// Each of `forks` branches pushes an address or does not. Then a block takes half as many values.
 fn many_depths(forks: usize, size: usize) -> Vec<u8> {
     let mut code = Vec::new();
@@ -142,6 +177,9 @@ fn paths_are_counted_before_they_are_copied() {
         // 4 GiB if nobody pays for a copy for each stack below.
         (a_block_behind_a_loop(899, 24_576), true),
         (a_block_behind_a_loop(899, 65_536), true),
+        // 83 and 99 MiB if nobody pays for a copy for each new stack below.
+        (a_block_before_a_loop(1024, 3, 24_576), true),
+        (a_block_before_a_loop(4096, 5, 65_536), true),
         // 280 MiB if nobody pays for the values that a block has taken.
         (many_depths(100, 24_576), true),
         (many_depths(100, 65_536), true),
