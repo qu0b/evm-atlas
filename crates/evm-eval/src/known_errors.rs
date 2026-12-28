@@ -6,7 +6,7 @@
 //! `known-errors.json`, and any other error fails the gate. A score over all contracts would let a
 //! new error hide behind a fixed one.
 
-use crate::abi::AbiItem;
+use crate::abi::{AbiItem, AbiParam, function_selector, words_of};
 use crate::corpus::{ALLOWED_LICENSES, validate_abi};
 use crate::score::evaluate_contract;
 use anyhow::{Context, Result, bail};
@@ -25,6 +25,10 @@ pub type SuiteErrors = BTreeMap<String, Errors>;
 /// Start of the description of an item that the engine did not find at all.
 const MISSED: &str = "missed";
 const EXTRA: &str = "extra";
+/// Start of the name of an item that is about the type of a result.
+const RESULT: &str = "result ";
+/// What an engine says about the type of a word that it does not know.
+const UNKNOWN_TYPE: &str = "?";
 /// Hex digits of a slot that is no hash. An inexact layout says nothing about larger ones.
 const SMALL_SLOT_DIGITS: usize = 16;
 
@@ -192,6 +196,50 @@ pub fn find_errors(fixture: &Fixture, analysis: &ContractAnalysis) -> Errors {
     errors
 }
 
+/// Whether nothing is known about a word, or about the elements of a list that it stands for.
+fn is_open(found: &str, expected: &str) -> bool {
+    match (found.strip_suffix("[]"), expected.strip_suffix("[]")) {
+        (Some(element), Some(expected)) => is_open(element, expected),
+        _ => found == UNKNOWN_TYPE,
+    }
+}
+
+/// List each word of a result whose type is not known or wrong. `returned` has what the engine says
+/// about each selector; the result of a function that is not in it is not known.
+///
+/// Types that no code tells apart are equal, see [`words_of`]. If a function returns nothing, only a
+/// claim that it returns something is an error.
+pub fn find_type_errors(abi: &[AbiItem], returned: &BTreeMap<String, Vec<String>>) -> Errors {
+    let mut errors = Errors::new();
+    for function in abi.iter().filter(|item| item.item_type == "function") {
+        let selector = function_selector(function);
+        let truth = words_of(&function.outputs);
+        let found = returned.get(&selector).map(|types| {
+            let params = types.iter().map(|name| AbiParam {
+                abi_type: name.clone(),
+                components: Vec::new(),
+            });
+            words_of(&params.collect::<Vec<_>>())
+        });
+        for (place, expected) in truth.iter().enumerate() {
+            let problem = match &found {
+                None => format!("{MISSED} {expected}"),
+                Some(found) if found.len() != truth.len() => break,
+                Some(found) if found[place] == *expected => continue,
+                Some(found) if is_open(&found[place], expected) => format!("{MISSED} {expected}"),
+                Some(found) => format!("predicted {}, expected {expected}", found[place]),
+            };
+            errors.insert(format!("{RESULT}{place} of {selector}"), problem);
+        }
+        if let Some(found) = found.filter(|found| found.len() != truth.len()) {
+            let (found, truth) = (found.join(","), truth.join(","));
+            let problem = format!("predicted ({found}), expected ({truth})");
+            errors.insert(format!("{RESULT}of {selector}"), problem);
+        }
+    }
+    errors
+}
+
 fn load_fixture(path: &Path) -> Result<(Fixture, Vec<u8>)> {
     let fixture: Fixture = serde_json::from_str(&fs::read_to_string(path)?)?;
     if !ALLOWED_LICENSES.contains(&fixture.license.as_str()) {
@@ -230,7 +278,10 @@ pub fn evaluate_suite(corpus_dir: &Path) -> Result<SuiteErrors> {
         let (fixture, code) =
             load_fixture(&path).with_context(|| format!("load {}", path.display()))?;
         let (analysis, _, _) = evm_re::analyze_bytecode(&code);
-        suite.insert(name.into_owned(), find_errors(&fixture, &analysis));
+        let mut errors = find_errors(&fixture, &analysis);
+        let returned = evm_re::emit::return_types(&code, &analysis);
+        errors.extend(find_type_errors(&fixture.abi, &returned));
+        suite.insert(name.into_owned(), errors);
     }
     if suite.is_empty() {
         bail!("no contracts in {}", directory.display());
@@ -255,12 +306,19 @@ impl Comparison {
     }
 }
 
-/// Whether `problem` with `item` is no worse than what is known. Any problem with an item is better
-/// than not finding it.
+/// Whether `problem` with `item` is no worse than what is known.
+///
+/// Any problem with an item is better than not finding it. Types are the exception: whoever reads a
+/// wrong one believes it, so not knowing a type is better than any other error.
 fn is_known(known: &Errors, item: &str, problem: &str) -> bool {
-    known
-        .get(item)
-        .is_some_and(|before| before == problem || before.starts_with(MISSED))
+    known.get(item).is_some_and(|before| {
+        let worst_is_known = if item.starts_with(RESULT) {
+            problem.starts_with(MISSED)
+        } else {
+            before.starts_with(MISSED)
+        };
+        before == problem || worst_is_known
+    })
 }
 
 pub fn compare(known: &SuiteErrors, current: &SuiteErrors) -> Comparison {

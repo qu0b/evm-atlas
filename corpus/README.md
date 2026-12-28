@@ -566,6 +566,9 @@ cargo run --release -p evm-eval -- known-errors --record
 
 - A fixed error passes without `--record`, so branches that fix different errors do not conflict.
 - An item that was `missed` may get any other error without failing: finding it is an improvement.
+- Items named `result` are words of return types, compared up to types that no code tells apart, such as `uint256`
+  and `bytes32`. For them it is the other way around: a wrong type may become `missed`, and a `missed` one must not
+  become wrong, because whoever reads the emitted source believes the type.
 - `--record` never adds an error to a contract that it knows. If a change is right and still causes one, add
   the line by hand and explain it in the pull request. This happens when the old answer was right by accident.
 - Do not aim changes at these contracts. They catch what breaks; whether a change generalizes shows on the

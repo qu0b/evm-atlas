@@ -1,10 +1,13 @@
 //! The gate over generated contracts, and that it notices every kind of error.
 
+use evm_eval::abi::words_of;
 use evm_eval::known_errors::{
     Comparison, Errors, Fixture, SuiteErrors, check_suite, compare, evaluate_suite, find_errors,
+    find_type_errors,
 };
 use evm_re::ContractAnalysis;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,6 +63,7 @@ fn every_contract_has_a_source_and_judges_more_than_the_abi() {
     let names: Vec<_> = read_known(&suite_dir()).into_keys().collect();
     assert_eq!(names.len(), 28);
     let mut with_storage = 0;
+    let mut returned = BTreeSet::new();
     for name in names {
         let text = fs::read_to_string(suite_dir().join(format!("contracts/{name}.json"))).unwrap();
         let fixture: Fixture = serde_json::from_str(&text).unwrap();
@@ -73,8 +77,10 @@ fn every_contract_has_a_source_and_judges_more_than_the_abi() {
         assert_eq!(fixture.truth.operations.is_some(), !is_vyper, "{name}");
         assert_eq!(fixture.truth.code_length.is_some(), !is_vyper, "{name}");
         with_storage += usize::from(fixture.truth.storage.is_some());
+        returned.extend(fixture.abi.iter().flat_map(|item| words_of(&item.outputs)));
     }
     assert!(with_storage >= 15, "only {with_storage} have storage truth");
+    assert!(returned.len() >= 20, "few types of results: {returned:?}");
 }
 
 fn analysis(functions: Value, events: Value, symbolic: Value, fallback: bool) -> ContractAnalysis {
@@ -221,6 +227,105 @@ fn facts_that_the_compiler_does_not_give_are_not_judged() {
     let inexact = json!({"storage": {"mappings": [], "values": [], "exact": false}});
     let expected = errors(&[("value 0x3", "extra")]);
     assert_eq!(find_errors(&fixture(inexact), &report), expected);
+}
+
+/// What is wrong about `returned`, given as `selector: types` for each function, where the truth is a
+/// function `f` without parameters that returns `outputs`.
+fn type_errors(outputs: Value, returned: &[(&str, &[&str])]) -> Errors {
+    let abi = json!([
+        {"type": "function", "name": "f", "outputs": outputs},
+        {"type": "event", "name": "f", "inputs": []},
+    ]);
+    let types = returned.iter().map(|(selector, types)| {
+        (
+            selector.to_string(),
+            types.iter().map(|t| t.to_string()).collect(),
+        )
+    });
+    find_type_errors(
+        &serde_json::from_value::<Vec<_>>(abi).unwrap(),
+        &types.collect::<BTreeMap<_, Vec<_>>>(),
+    )
+}
+
+const F: &str = "0x26121ff0";
+
+#[test]
+fn right_types_are_no_errors() {
+    let point = json!({"type": "tuple", "components": [{"type": "int24"}, {"type": "bytes32"}]});
+    let types = json!([{"type": "bool"}, point, {"type": "string"}, {"type": "uint160[]"}]);
+    // A selector does not say which of the types with the same encoding it was.
+    let found: &[&str] = &["bool", "int24", "uint256", "string", "address[]"];
+    assert_eq!(type_errors(types.clone(), &[(F, found)]), Errors::new());
+    let found: &[&str] = &["bool", "int24", "bytes32", "bytes", "address[]"];
+    assert_eq!(type_errors(types, &[(F, found)]), Errors::new());
+
+    // Nothing is returned, whether the engine says so or not. Other functions are not judged here.
+    assert_eq!(type_errors(json!([]), &[(F, &[])]), Errors::new());
+    assert_eq!(
+        type_errors(json!([]), &[("0xdeadbeef", &["bool"])]),
+        Errors::new()
+    );
+}
+
+#[test]
+fn unknown_and_wrong_types_are_listed_by_word() {
+    let types = json!([{"type": "int24"}, {"type": "address"}, {"type": "bytes4[]"}]);
+    let missed = errors(&[
+        ("result 0 of 0x26121ff0", "missed int24"),
+        ("result 1 of 0x26121ff0", "missed address"),
+        ("result 2 of 0x26121ff0", "missed bytes4[]"),
+    ]);
+    assert_eq!(type_errors(types.clone(), &[]), missed);
+    assert_eq!(type_errors(types.clone(), &[(F, &["?", "?", "?"])]), missed);
+    assert_eq!(
+        type_errors(types.clone(), &[(F, &["?", "?", "?[]"])]),
+        missed
+    );
+
+    let found: &[&str] = &["bool", "address", "uint256[]"];
+    let wrong = errors(&[
+        ("result 0 of 0x26121ff0", "predicted bool, expected int24"),
+        (
+            "result 2 of 0x26121ff0",
+            "predicted uint256[], expected bytes4[]",
+        ),
+    ]);
+    assert_eq!(type_errors(types.clone(), &[(F, found)]), wrong);
+    // That it is a list is wrong here, even if its elements are not known.
+    let found: &[&str] = &["int24", "?[]", "bytes4[]"];
+    let wrong = errors(&[("result 1 of 0x26121ff0", "predicted ?[], expected address")]);
+    assert_eq!(type_errors(types.clone(), &[(F, found)]), wrong);
+
+    // With another number of words, none of them can be compared.
+    for (found, text) in [(&["?", "address"] as &[&str], "?,address"), (&[], "")] {
+        let problem = format!("predicted ({text}), expected (int24,address,bytes4[])");
+        let wrong = errors(&[("result of 0x26121ff0", &problem)]);
+        assert_eq!(type_errors(types.clone(), &[(F, found)]), wrong);
+    }
+    let wrong = errors(&[("result of 0x26121ff0", "predicted (bool), expected ()")]);
+    assert_eq!(type_errors(json!([]), &[(F, &["bool"])]), wrong);
+}
+
+/// Finding a function is better than missing it. A type is only better than none if it is right.
+#[test]
+fn a_wrong_type_is_worse_than_an_unknown_one() {
+    let suite = |list: &[(&str, &str)]| SuiteErrors::from([("a".to_string(), errors(list))]);
+    let missed = suite(&[("result 0 of 0x01", "missed bool")]);
+    let wrong = suite(&[("result 0 of 0x01", "predicted uint8, expected bool")]);
+    let other = suite(&[("result 0 of 0x01", "predicted uint16, expected bool")]);
+    let right = suite(&[]);
+
+    assert!(compare(&wrong, &missed).passed());
+    assert_eq!(compare(&missed, &wrong).new, wrong);
+    assert_eq!(compare(&wrong, &other).new, other);
+    for worse in [&missed, &wrong] {
+        assert!(compare(worse, worse).passed() && compare(worse, &right).passed());
+        assert_eq!(&compare(&right, worse).new, worse);
+    }
+    // The other words of a result do not make up for it.
+    let elsewhere = suite(&[("result 1 of 0x01", "missed bool")]);
+    assert_eq!(compare(&wrong, &elsewhere).new, elsewhere);
 }
 
 #[test]

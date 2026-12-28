@@ -44,6 +44,8 @@ pub struct AbiItem {
     pub name: String,
     #[serde(default)]
     pub inputs: Vec<AbiParam>,
+    #[serde(default)]
+    pub outputs: Vec<AbiParam>,
     #[serde(rename = "stateMutability", default)]
     pub state_mutability: Option<String>,
     #[serde(default)]
@@ -87,6 +89,63 @@ pub fn canonical_abi_type(param: &AbiParam) -> String {
         return format!("({inner}){suffix}");
     }
     canonical_elementary_type(&param.abi_type)
+}
+
+/// Longest list of words that a static array is written out as.
+const MAX_WORDS: usize = 1024;
+
+/// The words that values of these types are encoded as, each by its type.
+///
+/// A static struct or array is encoded like its members one after another. Whatever is behind an
+/// offset, such as a list or a text, is one word. Some types have the same encoding, checks, and
+/// cleanup, so no code tells them apart, and each group has one name: `uint256`, `int256`, and
+/// `bytes32`; `address` and `uint160`; `bytes` and `string`; `bytes24` and `function`.
+///
+/// This is the rule of `encoding` in `py/evm_atlas/skeleton_abi.py`.
+pub fn words_of(params: &[AbiParam]) -> Vec<String> {
+    params.iter().flat_map(|param| encoded(param).0).collect()
+}
+
+/// The words of one parameter, and whether they are behind an offset.
+fn encoded(param: &AbiParam) -> (Vec<String>, bool) {
+    let start = param.abi_type.find('[').unwrap_or(param.abi_type.len());
+    let (base, dimensions) = param.abi_type.split_at(start);
+    let (mut words, mut is_dynamic) = if base == "tuple" {
+        let is_dynamic = param.components.iter().any(|member| encoded(member).1);
+        let members = words_of(&param.components);
+        if is_dynamic {
+            (vec![format!("({})", members.join(","))], true)
+        } else {
+            (members, false)
+        }
+    } else {
+        let name = match canonical_elementary_type(base).as_str() {
+            "int256" | "bytes32" => "uint256".to_string(),
+            "uint160" => "address".to_string(),
+            "string" => "bytes".to_string(),
+            "function" => "bytes24".to_string(),
+            other => other.to_string(),
+        };
+        let is_dynamic = name == "bytes";
+        (vec![name], is_dynamic)
+    };
+    for length in dimensions.split_inclusive(']') {
+        let count = length[1..].trim_end_matches(']').parse::<usize>().ok();
+        match count {
+            Some(count) if !is_dynamic && words.len().saturating_mul(count) <= MAX_WORDS => {
+                words = (0..count).flat_map(|_| words.clone()).collect();
+            }
+            _ => {
+                let element = match words.as_slice() {
+                    [word] => word.clone(),
+                    members => format!("({})", members.join(",")),
+                };
+                words = vec![format!("{element}{length}")];
+                is_dynamic |= count.is_none();
+            }
+        }
+    }
+    (words, is_dynamic)
 }
 
 /// Canonical ABI signature `name(type1,type2,...)` for a function or event item.
@@ -149,6 +208,93 @@ mod tests {
             inputs,
             ..AbiItem::default()
         }
+    }
+
+    /// The words of a list such as `uint8,(bool,string)[2]`, where parentheses stand for a struct.
+    fn words(types: &str) -> String {
+        fn parse(rest: &mut &str) -> Vec<AbiParam> {
+            let mut params = Vec::new();
+            loop {
+                let mut one = param("");
+                if let Some(inner) = rest.strip_prefix('(') {
+                    *rest = inner;
+                    one.components = parse(rest);
+                    *rest = rest.strip_prefix(')').expect("a closed struct");
+                    one.abi_type = "tuple".into();
+                }
+                let end = rest.find([',', ')']).unwrap_or(rest.len());
+                one.abi_type += &rest[..end];
+                params.push(one);
+                *rest = &rest[end..];
+                match rest.strip_prefix(',') {
+                    Some(next) => *rest = next,
+                    None => return params,
+                }
+            }
+        }
+        let mut rest = types;
+        let params = parse(&mut rest);
+        assert_eq!(rest, "", "{types}");
+        words_of(&params).join(" ")
+    }
+
+    #[test]
+    fn types_with_one_encoding_have_the_same_words() {
+        for (types, expected) in [
+            ("int256,bytes32,uint,int", "uint256 uint256 uint256 uint256"),
+            ("uint160,address,function", "address address bytes24"),
+            ("string,bytes", "bytes bytes"),
+            ("byte,uint8", "bytes1 uint8"),
+            (
+                "int256[2],(bool,(uint8,address)[2])",
+                "uint256 uint256 bool uint8 address uint8 address",
+            ),
+            ("bytes32[],int8[]", "uint256[] int8[]"),
+            ("(bytes32,bool)[]", "(uint256,bool)[]"),
+            // What is behind an offset is one word, however long it is.
+            ("(uint8,string),bool", "(uint8,bytes) bool"),
+            ("string[2],uint8[][2]", "bytes[2] uint8[][2]"),
+            (
+                "uint8[2][],uint8[2][3]",
+                "(uint8,uint8)[] uint8 uint8 uint8 uint8 uint8 uint8",
+            ),
+        ] {
+            assert_eq!(words(types), expected, "{types}");
+        }
+    }
+
+    #[test]
+    fn types_with_other_encodings_have_other_words() {
+        for (one, other) in [
+            ("uint256", "uint128"),
+            ("uint32", "bytes4"),
+            ("uint24", "int24"),
+            ("address", "bytes20"),
+            ("bool", "uint8"),
+            ("uint256", "uint256,uint256"),
+            ("bytes", "uint8[]"),
+            ("uint256[2]", "uint256[]"),
+            ("(uint256,string)", "uint256,string"),
+            ("uint256[][2]", "uint256[],uint256[]"),
+            ("bool[2][]", "bool[][2]"),
+            ("(uint256)[],bool", "(uint256,bool)[]"),
+        ] {
+            assert_ne!(words(one), words(other), "{one} and {other}");
+        }
+    }
+
+    #[test]
+    fn unusual_types_have_few_words() {
+        assert_eq!(words("uint256[1000000000]"), "uint256[1000000000]");
+        assert_eq!(
+            words("(address,bool)[1000000000][9]"),
+            "(address,bool)[1000000000] ".repeat(9).trim_end()
+        );
+        assert_eq!(words("uint8[0]"), "");
+        for malformed in ["", "[", "]", "a[2", "uint8[x]", "uint8[é]", "uint8]["] {
+            words_of(&[param(malformed)]);
+        }
+        assert!(words_of(&[param("tuple")]).is_empty() && words_of(&[]).is_empty());
     }
 
     #[test]
