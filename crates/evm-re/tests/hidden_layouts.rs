@@ -139,20 +139,39 @@ fn what_unused_bits_lead_to_is_not_left_out() {
 }
 
 /// Damaged code must not crash the engine.
-#[test]
-fn damaged_code_is_no_problem() {
-    for contract in ["Hidden", "Bits"] {
-        for (_, code) in builds(contract) {
-            for end in (0..code.len()).step_by(211) {
-                bodies_of_damaged(&code[..end]);
-            }
-            for at in (0..code.len()).step_by(307) {
-                let mut code = code.clone();
-                code[at] ^= 0x15;
-                bodies_of_damaged(&code);
-            }
+/// Damages every fourth build, from this one on. One test for all of them takes longer than any other in the workspace.
+fn damage(first: usize) {
+    let builds = builds("Hidden").chain(builds("Bits"));
+    for (_, code) in builds.skip(first).step_by(4) {
+        for end in (0..code.len()).step_by(211) {
+            bodies_of_damaged(&code[..end]);
+        }
+        for at in (0..code.len()).step_by(307) {
+            let mut code = code.clone();
+            code[at] ^= 0x15;
+            bodies_of_damaged(&code);
         }
     }
+}
+
+#[test]
+fn damaged_code_is_no_problem_1() {
+    damage(0);
+}
+
+#[test]
+fn damaged_code_is_no_problem_2() {
+    damage(1);
+}
+
+#[test]
+fn damaged_code_is_no_problem_3() {
+    damage(2);
+}
+
+#[test]
+fn damaged_code_is_no_problem_4() {
+    damage(3);
 }
 
 fn bodies_of_damaged(code: &[u8]) {
