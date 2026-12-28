@@ -36,6 +36,7 @@ use tiny_keccak::{Hasher, Keccak};
 mod compiler;
 mod creation;
 mod json_values;
+mod siblings;
 mod solc;
 mod solc_before_json;
 mod vyper;
@@ -44,6 +45,7 @@ pub use compiler::CompiledRuntime;
 pub(crate) use compiler::{HostFault, shorten};
 pub use creation::{CreationReport, verify_submission_with_creation};
 pub(crate) use json_values::{MAX_JSON_VALUES, charge_json_values};
+pub use siblings::{Siblings, verify_submission_and_siblings};
 pub use solc::{build_solc_standard_json, compile_submission_with_solc};
 pub use vyper::{build_vyper_standard_json, compile_submission_with_vyper};
 
@@ -288,6 +290,16 @@ impl SubmissionBundle {
             ..self.clone()
         };
         Ok(serde_json::to_vec(&used)?)
+    }
+
+    /// The same sources and settings as a submission for another contract, whose bytecode is not the
+    /// one that this submission may have.
+    pub fn for_codehash(&self, codehash: &str) -> Self {
+        Self {
+            codehash: codehash.to_string(),
+            compiled_runtime_hex: String::new(),
+            ..self.clone()
+        }
     }
 }
 
@@ -674,11 +686,15 @@ pub fn verify_recompiled(target_runtime: &[u8], compiled: &CompiledRuntime) -> V
     compare_runtime(target_runtime, &compiled.runtime, mask, Some(compiled))
 }
 
-/// Whether every byte the compiler fixes is the same in the target.
-fn matches_bytecode(target_runtime: &[u8], compiled: &CompiledRuntime) -> bool {
-    verify_recompiled(target_runtime, compiled)
+fn is_bytecode_match(report: &VerificationReport) -> bool {
+    report
         .tier
         .is_some_and(|tier| tier.rank() >= VerificationTier::BytecodeExecMatch.rank())
+}
+
+/// Whether every byte the compiler fixes is the same in the target.
+fn matches_bytecode(target_runtime: &[u8], compiled: &CompiledRuntime) -> bool {
+    is_bytecode_match(&verify_recompiled(target_runtime, compiled))
 }
 
 /// The compiler in the metadata of the target, if it is not the one that made `compiled`. Anything

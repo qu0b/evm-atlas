@@ -271,5 +271,20 @@ fn creation_code_is_only_compared_with_sources() {
         assert_eq!((accepted, stdout.as_str()), (false, ""), "{options:?}");
         assert!(stderr.contains(expected), "{options:?}: {stderr}");
     }
+    // Other contracts with the same sources can have another constructor.
+    let output = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+        .args([
+            "verify-submission",
+            "--submission",
+            "a.json",
+            "--db",
+            "a.db",
+        ])
+        .args(["--siblings-out", "out", "--creation-bytecode", "0x00"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
     fs::remove_dir_all(&bench.dir).unwrap();
 }
