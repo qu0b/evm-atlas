@@ -3,8 +3,9 @@
 - Tried: running `dispatch`, `proxy`, and `symbolic` as passes that are isolated with `catch_unwind`,
   as `ARCHITECTURE.md` asks, with callers and tests unchanged
 - Scope: `pipeline.rs` and `analyze_bytecode` in `evm-re`
-- Yield: 62 test files call `analyze_bytecode`, and one of them looked at `diagnostics`. An engine
-  that panics on malformed code would have passed the others.
+- Yield: 62 test files call `analyze_bytecode`, and one of them looked at `diagnostics`. With a
+  planted panic for code that ends inside a `PUSH`, 11 tests in ten of these files fail if
+  `analyze_bytecode` passes the panic on, and none if it does not.
 - Retry of: no
 - Killed by: a failed pass left a report that says "no functions, no proxy". Tests that wait for a
   panic see no panic, and `ingest-jsonl` and `reanalyze` store that report, the latter over a good
