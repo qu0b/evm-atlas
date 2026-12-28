@@ -1,0 +1,57 @@
+# If both the key and the slot are constants, the storage address is one, too.
+id = "constant-key-of-a-mapping-at-a-hashed-slot"
+license = "MIT"
+compilers = ["solc legacy", "solc via-ir"]
+
+mechanism = """
+With a constant key, everything that is hashed for a storage address is known:
+
+    values.byName["fee"]      keccak256("fee" . PLACE)
+
+An analysis that folds hashes of constants gets a long number and no trace of a mapping. For an ordinary
+mapping, the small slot numbers can be tried until one gives that hash. The slot of a struct in diamond storage,
+which is at `keccak256("...")`, is no small number, and unlike an ERC-7201 slot it has no zero byte at its end
+that would tell it from the constant text in front of it.
+"""
+
+rule = """
+Keep what was hashed next to the result. If the last word of the input is the slot of a mapping by the rules
+for keys that are not constant, the result is an element of that mapping. Without the input, try the long
+constants in the code as slots, too.
+
+A slot at any number can be told from text: it is a word of its own that is stored last and ends exactly where
+the hashed range ends, and its bytes are not all printable. The end of a text is only part of a word, unless
+the text consists of whole words.
+"""
+
+counterexamples = [
+  "`sstore(keccak256(\"example.owner\"), x)` before solc 0.6.12 hashes a constant string when it runs. Its last bytes are text, not a slot.",
+  "If the optimizer computes the hash, neither the key nor the slot may be left in the code. Then nothing can be found.",
+]
+
+# solc 0.7.6 to 0.8.28 behave alike, with short and long strings, and with and without optimizer. An ERC-7201 slot
+# that begins with a zero byte (1 in 256) has the same problem. On generated contracts, 2 of 60 have such a
+# mapping. solc prints no layout for these structs, so real contracts are not scored on it.
+# Keys that are not constant were missed at such slots, too, in one of 2,441 active contracts: thirdweb's
+# `ExtensionState` is at `keccak256("extension.state.storage")` and has two mappings from `string`.
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+mappings = ["0x6535aa62b3097a43c219a8e87643fa8e65b72cff94ea414afe2929d1782d3957"]
+values = []
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0 <0.9.0;
+contract Settings {
+    struct Values { mapping(string => uint256) byName; }
+    bytes32 private constant PLACE = keccak256("example.settings");
+    function set(uint256 x) external {
+        Values storage values;
+        bytes32 place = PLACE;
+        assembly { values.slot := place }
+        values.byName["fee"] = x;
+    }
+}
+"""
+runtime_legacy = "0x6080604052348015600e575f5ffd5b50600436106026575f3560e01c806360fe47b114602a575b5f5ffd5b607660353660046078565b604080516266656560e81b81527f6535aa62b3097a43c219a8e87643fa8e65b72cff94ea414afe2929d1782d39576003820152905190819003602301902055565b005b5f602082840312156087575f5ffd5b503591905056"
+runtime_via_ir = "0x60808060405260043610156011575f80fd5b5f3560e01c6360fe47b1146023575f80fd5b34606c576020366003190112606c576266656560e81b81527f6535aa62b3097a43c219a8e87643fa8e65b72cff94ea414afe2929d1782d39576003820152602390206004359055005b5f80fd"
