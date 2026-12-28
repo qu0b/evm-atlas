@@ -7,7 +7,8 @@
 //! `fixtures/writes_in_front/matrix.txt` holds the controls: contracts whose fallback writes, which says nothing about
 //! their functions.
 
-use evm_re::analyze_bytecode;
+use evm_re::emit::emit_solidity_skeleton_with_code;
+use evm_re::{analyze_bytecode, keccak256_hex};
 use std::collections::BTreeMap;
 
 /// The label of each function.
@@ -339,4 +340,45 @@ fn damaged_code_does_not_panic() {
             labels(&code);
         }
     }
+}
+
+/// The label and the body of `store()`, which refuses a value and then writes 1 to slot 2, with `front` in front of the
+/// dispatcher.
+fn stored(front: &str) -> (String, String) {
+    let signature = "store()";
+    let selector = keccak256_hex(signature.as_bytes())[..10].to_string();
+    let code = asm(&format!(
+        "6080 6040 52 {front} 5f35 60e0 1c 63{} 14 @a 57 5f5ffd a: 34 15 @k 57 5f5ffd k: 6001 6002 55 00",
+        &selector[2..]
+    ));
+    let names = BTreeMap::from([(selector.clone(), vec![signature.to_string()])]);
+    let analysis = analyze_bytecode(&code).0;
+    let out = emit_solidity_skeleton_with_code(&code, &analysis, &names, &BTreeMap::new());
+    let line = out.lines().find(|line| line.contains("function store()"));
+    let (_, body) = line.and_then(|line| line.split_once("*/")).expect("a body");
+    let body = body.trim().strip_suffix('}').expect("the end").trim();
+    (label(&code, &selector), body.to_string())
+}
+
+/// A body follows the whole call. So it says what the code in front does, and it has the function's own check if a
+/// value gets that far.
+#[test]
+fn a_body_says_what_happens_in_front() {
+    const CHECK: &str = "require(msg.value == 0); ";
+    let (label, plain) = stored("");
+    assert_eq!(label, "nonpayable");
+    assert!(plain.starts_with("slot_2 = "), "{plain}");
+    let trap = format!("6007 54 15 @on 57 {WRITE} on:");
+    let (label, refused) = stored(&format!("{REFUSE} {trap}"));
+    assert_eq!(label, "nonpayable");
+    assert!(!refused.contains("msg.value"), "{refused}");
+    let (label, taken) = stored(&trap);
+    assert_eq!(label, "payable");
+    assert!(taken.contains(CHECK), "{taken}");
+    assert_eq!(taken.replace(CHECK, ""), refused);
+    assert!(refused.contains(&plain), "{refused}");
+    assert!(
+        refused.contains("slot_7") && refused.contains("slot_0 = "),
+        "{refused}"
+    );
 }
