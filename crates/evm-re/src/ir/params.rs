@@ -1623,6 +1623,8 @@ struct Machine {
     region: u16,
     /// Something that is not in `memory` was written, so what is missing there need not be zero.
     is_written: bool,
+    /// Something was called or created on this path. Until then, there is no return data.
+    has_called: bool,
     /// The round that this path is in, of each loop over an array of the calldata.
     rounds: Vec<(WordId, usize)>,
     /// The comparison that the last branch depends on, as in [`Value::Member`].
@@ -1882,6 +1884,7 @@ impl<'a> Runner<'a> {
             copied: Vec::new(),
             region: 0,
             is_written: false,
+            has_called: false,
             rounds: Vec::new(),
             decided_by: None,
         });
@@ -2078,6 +2081,8 @@ impl<'a> Runner<'a> {
             }
             0x36 => Value::Size(0),
             0x38 => number(self.code.len()),
+            // Hand-optimized code writes its zeros like this.
+            0x3d if !machine.has_called => ZERO,
             0x51 => {
                 let address = machine.stack.pop()?;
                 let at = known(address);
@@ -2239,6 +2244,7 @@ impl<'a> Runner<'a> {
                 if info.is_terminator {
                     return None;
                 }
+                machine.has_called |= matches!(op, 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa);
                 // What is written here is no longer the word that was stored before.
                 let written = match op {
                     // EXTCODECOPY

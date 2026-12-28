@@ -4,6 +4,7 @@
 //! parameters. Hand-assembled programs isolate one rule each, next to a similar program where it does not
 //! apply.
 
+use evm_re::disasm::disassemble;
 use evm_re::ir::parameter_types;
 use evm_re::selector::{FunctionEntry, Mutability};
 use evm_re::{ContractAnalysis, analyze_bytecode, keccak256_hex};
@@ -31,6 +32,7 @@ const CALLER: u8 = 0x33;
 const CALLDATALOAD: u8 = 0x35;
 const CALLDATASIZE: u8 = 0x36;
 const CALLDATACOPY: u8 = 0x37;
+const RETURNDATASIZE: u8 = 0x3d;
 const RETURNDATACOPY: u8 = 0x3e;
 const EXTCODESIZE: u8 = 0x3b;
 const POP: u8 = 0x50;
@@ -630,14 +632,16 @@ fn what_a_call_returns_is_no_element_of_a_list() {
 /// What is not known and stored over a list leaves no element of the list there.
 #[test]
 fn an_unknown_word_over_a_list_is_no_element() {
-    const RETURNDATASIZE: u8 = 0x3d;
     let cleaned = [&FIRST_ELEMENT[..], &address_mask(), &[AND], &KEEP].concat();
     let with = |write: &[u8]| list_type(&[write, &cleaned].concat());
     assert_eq!(with(&[]), "address[]");
     let unread = list_type(&[]);
     assert_ne!(unread, "address[]");
     let store = |to: u8| [GAS, PUSH1, to, MSTORE];
-    let copy = |to: u8| [RETURNDATASIZE, PUSH0, PUSH1, to, RETURNDATACOPY];
+    let copy = |to: u8| {
+        let copy = [RETURNDATASIZE, PUSH0, PUSH1, to, RETURNDATACOPY];
+        [&CALL_WITHOUT_OUTPUT[..], &copy].concat()
+    };
     for to in [LIST, LIST - 31, LIST + 31] {
         assert_eq!(with(&store(to)), unread, "{to}");
     }
@@ -704,7 +708,6 @@ fn an_unknown_word_over_a_list_is_no_element() {
 /// The same in memory that is allocated while the code runs, whose address nobody knows.
 #[test]
 fn a_list_that_something_is_written_over_shows_nothing_more() {
-    const RETURNDATASIZE: u8 = 0x3d;
     const MCOPY: u8 = 0x5e;
     const STATICCALL: u8 = 0xfa;
     // p = allocate(), and then the pointer is moved once more, as solc does before it fills a list.
@@ -742,7 +745,11 @@ fn a_list_that_something_is_written_over_shows_nothing_more() {
         ("MSTORE8", vec![PUSH0, DUP1 + 1, MSTORE8]),
         (
             "RETURNDATACOPY",
-            vec![RETURNDATASIZE, PUSH0, DUP1 + 2, RETURNDATACOPY],
+            [
+                &call(0)[..],
+                &[RETURNDATASIZE, PUSH0, DUP1 + 2, RETURNDATACOPY],
+            ]
+            .concat(),
         ),
         ("MCOPY", vec![PUSH1, 32, PUSH0, DUP1 + 2, MCOPY]),
         ("STATICCALL", call(32)),
@@ -1526,6 +1533,70 @@ fn what_was_not_written_is_zero_until_something_else_is() {
     assert_eq!(program(&read), "uint256");
 }
 
+/// All instructions that can leave return data.
+const CALLS: [u8; 6] = [0xf0, CALL, 0xf2, 0xf4, 0xf5, 0xfa];
+
+/// `staticcall(gas(), caller(), 0, 0, 0, 0)`, which leaves return data and writes nothing.
+const CALL_WITHOUT_OUTPUT: [u8; 8] = [PUSH0, PUSH0, PUSH0, PUSH0, CALLER, GAS, 0xfa, POP];
+
+/// `RETURNDATASIZE` is as short as `PUSH0` and costs the same, so hand-optimized code writes its zeros like that.
+#[test]
+fn the_size_of_the_return_data_is_zero_until_something_is_called() {
+    // storage[0] = address(calldata[4 + returndatasize()])
+    let read = [RETURNDATASIZE, PUSH1, 4, ADD, CALLDATALOAD];
+    let read = [&read[..], &address_mask(), &[AND], &KEEP].concat();
+    let program = |before: &[u8]| types(&solc(&[before, &read].concat()));
+    assert_eq!(program(&[]), "address");
+    // Every one of them takes at most seven operands.
+    let zeros = [PUSH0; 7];
+    for op in CALLS {
+        assert_eq!(program(&[&zeros[..], &[op]].concat()), "", "{op:#x}");
+    }
+    // These read other things and return no data.
+    for op in [CALLER, EXTCODESIZE, SLOAD, MLOAD, LOG1] {
+        assert_eq!(program(&[&zeros[..], &[op]].concat()), "address", "{op:#x}");
+    }
+    // if (calldata[36]) call(..): the way around the call still shows the first parameter. A condition shows no type.
+    let call = [&zeros[..], &[CALL], &[POP; 1]].concat();
+    let end = 21 + 7 + call.len() as u8;
+    let maybe = [
+        &[PUSH1, 36, CALLDATALOAD, ISZERO, PUSH1, end, JUMPI][..],
+        &call,
+    ]
+    .concat();
+    assert_eq!(program(&[&maybe[..], &[JUMPDEST]].concat()), "address ?");
+}
+
+/// Compiled contracts that call nothing have the same types with every `PUSH0` written as `RETURNDATASIZE`.
+#[test]
+fn zeros_that_are_written_in_another_way_change_no_type() {
+    let (mut contracts, mut places, mut parameters) = (0, 0, 0);
+    for row in MATRIX.lines().filter(|line| !line.starts_with('#')) {
+        let (name, runtime) = row.rsplit_once(' ').expect("columns");
+        let code = hex::decode(runtime).expect("hex");
+        let analysis = analyze_bytecode(&code).0;
+        let insns = disassemble(&code[..analysis.exec_len]);
+        if insns.iter().any(|insn| CALLS.contains(&insn.opcode.byte)) {
+            continue;
+        }
+        let mut same = code.clone();
+        for insn in insns.iter().filter(|insn| insn.opcode.byte == PUSH0) {
+            same[insn.pc] = RETURNDATASIZE;
+            places += 1;
+        }
+        if same == code {
+            continue;
+        }
+        contracts += 1;
+        let expected = parameter_types(&code, &analysis);
+        parameters += expected.values().map(Vec::len).sum::<usize>();
+        let found = parameter_types(&same, &analyze_bytecode(&same).0);
+        assert_eq!(found, expected, "{name}");
+    }
+    println!("{contracts} contracts, {places} zeros, {parameters} parameters");
+    assert!(contracts > 10 && places > 1_000 && parameters > 100);
+}
+
 #[test]
 fn a_word_that_abi_coder_v1_does_not_read_can_have_any_type() {
     // An address, a word that nothing reads, and an offset. Only the comparison of the size tells the two coders apart:
@@ -1545,7 +1616,6 @@ fn a_word_that_abi_coder_v1_does_not_read_can_have_any_type() {
 fn what_was_written_over_is_not_known_any_more() {
     const CODECOPY: u8 = 0x39;
     const EXTCODECOPY: u8 = 0x3c;
-    const RETURNDATASIZE: u8 = 0x3d;
     const MCOPY: u8 = 0x5e;
     const STATICCALL: u8 = 0xfa;
     // mstore(32, 1), `write`, if (mload(32) != 0) stop, and a parameter is read.
@@ -1572,7 +1642,8 @@ fn what_was_written_over_is_not_known_any_more() {
             vec![GAS, PUSH0, PUSH1, to, CALLER, EXTCODECOPY]
         }),
         ("RETURNDATACOPY", &|to| {
-            vec![RETURNDATASIZE, PUSH0, PUSH1, to, RETURNDATACOPY]
+            let copy = [RETURNDATASIZE, PUSH0, PUSH1, to, RETURNDATACOPY];
+            [&CALL_WITHOUT_OUTPUT[..], &copy].concat()
         }),
         ("MCOPY", &|to| vec![GAS, PUSH1, 96, PUSH1, to, MCOPY]),
         ("STATICCALL", &|to| call(to, GAS).to_vec()),
@@ -1583,6 +1654,9 @@ fn what_was_written_over_is_not_known_any_more() {
             assert_eq!(program(&write(to)), expected, "{name} {to}");
         }
     }
+    // There is nothing to copy before the first call.
+    let nothing = [RETURNDATASIZE, PUSH0, PUSH1, 32, RETURNDATACOPY];
+    assert_eq!(program(&nothing), "");
     // A call without a result.
     assert_eq!(program(&call(32, PUSH0)), "");
 }
