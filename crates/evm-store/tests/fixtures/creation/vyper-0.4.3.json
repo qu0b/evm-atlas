@@ -1,0 +1,424 @@
+{
+ "compiler_version": "0.4.3",
+ "file": "src/Vault.vy",
+ "other_constructor": {
+  "bytecode": "0x605d51503461002b5763deadbeef5f5560206100c25f395f51605d5261005d61002f60003961007d6000f35b5f80fd5f3560e01c60026001821660011b61005901601e395f51565b63355274ea8118610051573461005557602061005d60403960206040f35b638da5cb5b81186100515734610055575f5460405260206040f35b5f5ffd5b5f80fd00180036855820adf1ad006911390f82a9da2f2a3a23a6c7b7c23721e3f7ce602958fc4571f884185d81041820a1657679706572830004030036",
+  "deployedBytecode": "0x5f3560e01c60026001821660011b61005901601e395f51565b63355274ea8118610051573461005557602061005d60403960206040f35b638da5cb5b81186100515734610055575f5460405260206040f35b5f5ffd5b5f80fd00180036"
+ },
+ "other_white_space": {
+  "bytecode": "0x605d51503461002757335f5560206100be5f395f51605d5261005d61002b60003961007d6000f35b5f80fd5f3560e01c60026001821660011b61005901601e395f51565b63355274ea8118610051573461005557602061005d60403960206040f35b638da5cb5b81186100515734610055575f5460405260206040f35b5f5ffd5b5f80fd001800368558201b22886be280e52c697597425dd53ead1624ffc794750af9e6590b64e4a33604185d81041820a1657679706572830004030036",
+  "deployedBytecode": "0x5f3560e01c60026001821660011b61005901601e395f51565b63355274ea8118610051573461005557602061005d60403960206040f35b638da5cb5b81186100515734610055575f5460405260206040f35b5f5ffd5b5f80fd00180036"
+ },
+ "output": {
+  "compiler": "vyper-0.4.3",
+  "contracts": {
+   "src/Vault.vy": {
+    "Vault": {
+     "evm": {
+      "bytecode": {
+       "object": "0x605d51503461002757335f5560206100be5f395f51605d5261005d61002b60003961007d6000f35b5f80fd5f3560e01c60026001821660011b61005901601e395f51565b63355274ea8118610051573461005557602061005d60403960206040f35b638da5cb5b81186100515734610055575f5460405260206040f35b5f5ffd5b5f80fd001800368558202ba896fba9a3f0956eb6e95b6533b8703f2977a7699df75b91585ec5a38c9c39185d81041820a1657679706572830004030036"
+      },
+      "deployedBytecode": {
+       "object": "0x5f3560e01c60026001821660011b61005901601e395f51565b63355274ea8118610051573461005557602061005d60403960206040f35b638da5cb5b81186100515734610055575f5460405260206040f35b5f5ffd5b5f80fd00180036"
+      }
+     },
+     "ir": {
+      "seq": [
+       {
+        "iload": [
+         0
+        ]
+       },
+       {
+        "seq": [
+         {
+          "assert": [
+           {
+            "iszero": [
+             "callvalue"
+            ]
+           }
+          ]
+         },
+         {
+          "goto": [
+           "external 2 __init__(uint256)_common"
+          ]
+         },
+         {
+          "seq": [
+           {
+            "label": [
+             "external 2 __init__(uint256)_common",
+             "var_list",
+             {
+              "seq": [
+               {
+                "seq": [
+                 {
+                  "unique_symbol": [
+                   "sstore_1"
+                  ]
+                 },
+                 {
+                  "sstore": [
+                   0,
+                   "caller"
+                  ]
+                 }
+                ]
+               },
+               {
+                "istore": [
+                 0,
+                 {
+                  "dload": [
+                   0
+                  ]
+                 }
+                ]
+               },
+               {
+                "exit_to": [
+                 "external 2 __init__(uint256)_cleanup"
+                ]
+               },
+               "pass"
+              ]
+             }
+            ]
+           },
+           {
+            "label": [
+             "external 2 __init__(uint256)_cleanup",
+             "var_list",
+             "pass"
+            ]
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "deploy": [
+         64,
+         {
+          "seq": [
+           {
+            "with": [
+             "_calldata_method_id",
+             {
+              "shr": [
+               224,
+               {
+                "calldataload": [
+                 0
+                ]
+               }
+              ]
+             },
+             {
+              "seq": [
+               {
+                "codecopy": [
+                 30,
+                 {
+                  "add": [
+                   {
+                    "symbol": [
+                     "selector_buckets"
+                    ]
+                   },
+                   {
+                    "shl": [
+                     1,
+                     {
+                      "and": [
+                       "_calldata_method_id",
+                       1
+                      ]
+                     }
+                    ]
+                   }
+                  ]
+                 },
+                 2
+                ]
+               },
+               {
+                "djump": [
+                 {
+                  "mload": [
+                   0
+                  ]
+                 },
+                 "selector_bucket_0",
+                 "selector_bucket_1"
+                ]
+               },
+               {
+                "data": [
+                 "selector_buckets",
+                 {
+                  "symbol": [
+                   "selector_bucket_0"
+                  ]
+                 },
+                 {
+                  "symbol": [
+                   "selector_bucket_1"
+                  ]
+                 }
+                ]
+               },
+               {
+                "label": [
+                 "selector_bucket_0",
+                 "var_list",
+                 {
+                  "seq": []
+                 }
+                ]
+               },
+               {
+                "seq": [
+                 {
+                  "if": [
+                   {
+                    "iszero": [
+                     {
+                      "xor": [
+                       "_calldata_method_id",
+                       894596330
+                      ]
+                     }
+                    ]
+                   },
+                   {
+                    "seq": [
+                     {
+                      "assert": [
+                       {
+                        "iszero": [
+                         "callvalue"
+                        ]
+                       }
+                      ]
+                     },
+                     {
+                      "seq": [
+                       {
+                        "goto": [
+                         "external 0 cap()_common"
+                        ]
+                       },
+                       {
+                        "seq": [
+                         {
+                          "label": [
+                           "external 0 cap()_common",
+                           "var_list",
+                           {
+                            "seq": [
+                             {
+                              "exit_to": [
+                               "external 0 cap()_cleanup",
+                               64,
+                               {
+                                "seq": [
+                                 {
+                                  "dloadbytes": [
+                                   64,
+                                   0,
+                                   32
+                                  ]
+                                 },
+                                 32
+                                ]
+                               }
+                              ]
+                             },
+                             "pass"
+                            ]
+                           }
+                          ]
+                         },
+                         {
+                          "label": [
+                           "external 0 cap()_cleanup",
+                           {
+                            "var_list": [
+                             "ret_ofst",
+                             "ret_len"
+                            ]
+                           },
+                           {
+                            "return": [
+                             "ret_ofst",
+                             "ret_len"
+                            ]
+                           }
+                          ]
+                         }
+                        ]
+                       }
+                      ]
+                     }
+                    ]
+                   }
+                  ]
+                 },
+                 {
+                  "goto": [
+                   "fallback"
+                  ]
+                 }
+                ]
+               },
+               {
+                "label": [
+                 "selector_bucket_1",
+                 "var_list",
+                 {
+                  "seq": []
+                 }
+                ]
+               },
+               {
+                "seq": [
+                 {
+                  "if": [
+                   {
+                    "iszero": [
+                     {
+                      "xor": [
+                       "_calldata_method_id",
+                       2376452955
+                      ]
+                     }
+                    ]
+                   },
+                   {
+                    "seq": [
+                     {
+                      "assert": [
+                       {
+                        "iszero": [
+                         "callvalue"
+                        ]
+                       }
+                      ]
+                     },
+                     {
+                      "seq": [
+                       {
+                        "goto": [
+                         "external 1 owner()_common"
+                        ]
+                       },
+                       {
+                        "seq": [
+                         {
+                          "label": [
+                           "external 1 owner()_common",
+                           "var_list",
+                           {
+                            "seq": [
+                             {
+                              "exit_to": [
+                               "external 1 owner()_cleanup",
+                               64,
+                               {
+                                "seq": [
+                                 {
+                                  "mstore": [
+                                   64,
+                                   {
+                                    "sload": [
+                                     0
+                                    ]
+                                   }
+                                  ]
+                                 },
+                                 32
+                                ]
+                               }
+                              ]
+                             },
+                             "pass"
+                            ]
+                           }
+                          ]
+                         },
+                         {
+                          "label": [
+                           "external 1 owner()_cleanup",
+                           {
+                            "var_list": [
+                             "ret_ofst",
+                             "ret_len"
+                            ]
+                           },
+                           {
+                            "return": [
+                             "ret_ofst",
+                             "ret_len"
+                            ]
+                           }
+                          ]
+                         }
+                        ]
+                       }
+                      ]
+                     }
+                    ]
+                   }
+                  ]
+                 },
+                 {
+                  "goto": [
+                   "fallback"
+                  ]
+                 }
+                ]
+               }
+              ]
+             }
+            ]
+           },
+           {
+            "goto": [
+             "fallback"
+            ]
+           },
+           {
+            "label": [
+             "fallback",
+             "var_list",
+             {
+              "revert": [
+               0,
+               0
+              ]
+             }
+            ]
+           }
+          ]
+         },
+         32
+        ]
+       }
+      ]
+     }
+    }
+   }
+  },
+  "sources": {
+   "src/Vault.vy": {
+    "id": 0
+   }
+  }
+ },
+ "settings": {},
+ "source": "# SPDX-License-Identifier: MIT\nowner: public(address)\nCAP: immutable(uint256)\n\n@deploy\ndef __init__(cap: uint256):\n    self.owner = msg.sender\n    CAP = cap\n\n@external\n@view\ndef cap() -> uint256:\n    return CAP\n"
+}

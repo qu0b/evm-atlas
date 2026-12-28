@@ -362,7 +362,7 @@ class Getters:
                 raise RpcError("debug_traceCall", "tracer timeout")
             return {A: {"storage": {slot: storage.get(slot, ZERO) for slot in read}}}
         if options["tracer"].startswith("{"):
-            return {"compared": [], "asked": [], "texts": self.texts}
+            return {"compared": [], "asked": [], "texts": self.texts, "formulas": []}
         return together(*((storage.get(slot, ZERO), {}) for slot in read))
 
 

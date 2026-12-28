@@ -140,7 +140,7 @@ class Bits(Node):
             compared += [[*item[:2], f"{item[2]:x}", f"{item[3]:x}", 1, 0] for item in seen]
         if options["tracer"].startswith("{"):
             assert code_at(overrides, A) != "0xaa", "the skeleton must not choose its own tests"
-            return {"compared": compared, "asked": [], "texts": []}
+            return {"compared": compared, "asked": [], "texts": [], "formulas": []}
         self.rounds += 1
         self.requests += [data for *_, data in made]
         return together(

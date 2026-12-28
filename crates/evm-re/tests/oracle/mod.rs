@@ -10,7 +10,7 @@ pub mod constants;
 pub mod generate;
 mod u256;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use tiny_keccak::{Hasher, Keccak};
 pub use u256::U256;
 
@@ -40,7 +40,8 @@ pub enum Halt {
 pub struct Machine<'a> {
     code: &'a [u8],
     input: &'a Input,
-    jumpdests: BTreeSet<usize>,
+    /// By PC, whether a jump may land there.
+    jumpdests: Vec<bool>,
     pub pc: usize,
     /// Bottom to top.
     pub stack: Vec<U256>,
@@ -65,9 +66,11 @@ pub fn mix(v: u64) -> u64 {
 
 /// `[at, at + len)` of `data`, zero-padded.
 fn padded(data: &[u8], at: U256, len: usize) -> Vec<u8> {
-    let at = at.as_usize().unwrap_or(usize::MAX);
-    let byte = |i| data.get(at.checked_add(i)?).copied();
-    (0..len).map(|i| byte(i).unwrap_or(0)).collect()
+    let rest = at.as_usize().and_then(|at| data.get(at..));
+    let rest = rest.unwrap_or_default();
+    let mut out = rest[..len.min(rest.len())].to_vec();
+    out.resize(len, 0);
+    out
 }
 
 pub fn keccak(data: &[u8]) -> U256 {
@@ -80,13 +83,11 @@ pub fn keccak(data: &[u8]) -> U256 {
 
 impl<'a> Machine<'a> {
     pub fn new(code: &'a [u8], input: &'a Input) -> Self {
-        let mut jumpdests = BTreeSet::new();
+        let mut jumpdests = vec![false; code.len()];
         let mut pc = 0;
         while pc < code.len() {
             match code[pc] {
-                0x5b => {
-                    jumpdests.insert(pc);
-                }
+                0x5b => jumpdests[pc] = true,
                 op @ 0x60..=0x7f => pc += usize::from(op - 0x5f),
                 _ => {}
             }
@@ -372,7 +373,7 @@ impl<'a> Machine<'a> {
 
     fn jump(&mut self) -> Option<usize> {
         let target = self.stack.pop()?.as_usize()?;
-        self.jumpdests.contains(&target).then_some(target)
+        (self.jumpdests.get(target) == Some(&true)).then_some(target)
     }
 
     /// Finish a call: up to four words of return data, and a result that is usually nonzero.

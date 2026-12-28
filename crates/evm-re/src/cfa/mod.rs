@@ -14,7 +14,7 @@ mod lockstep;
 mod reachability;
 mod step;
 mod values;
-mod word;
+pub(crate) mod word;
 
 pub use domain::{CfaResult, ResolvedLogTopic};
 pub(crate) use domain::{EntryState, StorageAccess};
