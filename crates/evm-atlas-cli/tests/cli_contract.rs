@@ -275,6 +275,7 @@ fn a_record_says_which_lists_are_not_complete() {
     let contracts = contracts(&records);
     let logs: Vec<_> = contracts.iter().map(|c| c.unlisted_logs).collect();
     assert_eq!(logs, [1, 0, 0, 0]);
+    assert!(contracts.iter().all(|c| c.diagnostics.is_empty()));
     assert!(contracts[0].events.is_empty());
 
     let address = |digit: &str| format!("0x{}", digit.repeat(40));

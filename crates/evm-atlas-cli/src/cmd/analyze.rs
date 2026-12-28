@@ -166,6 +166,13 @@ fn analyze_item(index: u64, item: Item, include: &[Include]) -> Record {
     }
 }
 
+/// The name of `kind` in JSON.
+fn name(kind: &impl serde::Serialize) -> String {
+    let value = serde_json::to_value(kind).ok();
+    let name = value.as_ref().and_then(serde_json::Value::as_str);
+    name.unwrap_or_default().to_owned()
+}
+
 fn contract_record(index: u64, analysis: &ContractAnalysis) -> v1::Contract {
     let dispatch = &analysis.dispatch;
     v1::Contract {
@@ -201,14 +208,20 @@ fn contract_record(index: u64, analysis: &ContractAnalysis) -> v1::Contract {
         unlisted_logs: analysis.symbolic.unlisted_logs as u64,
         has_fallback_or_receive: dispatch.has_fallback_or_receive,
         proxy: v1::Proxy {
-            kind: serde_json::to_value(&analysis.proxy.kind)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default(),
+            kind: name(&analysis.proxy.kind),
             static_target: analysis.proxy.static_target.clone(),
             targets: analysis.proxy.targets.clone(),
             targets_incomplete: analysis.proxy.targets_incomplete,
         },
+        diagnostics: analysis
+            .diagnostics
+            .iter()
+            .map(|d| v1::Diagnostic {
+                pass: d.pass.clone(),
+                kind: name(&d.kind),
+                message: d.message.clone(),
+            })
+            .collect(),
         metadata: analysis.metadata.as_ref().map(|m| v1::Metadata {
             compiler: m.compiler.clone(),
             compiler_version: m.compiler_version.clone(),
@@ -216,5 +229,30 @@ fn contract_record(index: u64, analysis: &ContractAnalysis) -> v1::Contract {
         skeleton: None,
         disasm: None,
         analysis: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evm_re::analysis::{Diagnostic, DiagnosticKind};
+
+    #[test]
+    fn a_record_says_what_the_analysis_could_not_do() {
+        let mut analysis = analyze_bytecode(&[0x00]).0;
+        assert!(contract_record(0, &analysis).diagnostics.is_empty());
+        let kinds = [DiagnosticKind::ExplorationCap, DiagnosticKind::Panic];
+        analysis.diagnostics = kinds
+            .map(|kind| Diagnostic {
+                pass: "dispatch".into(),
+                kind,
+                message: "at 0x12".into(),
+            })
+            .into();
+        let written = serde_json::to_value(contract_record(0, &analysis)).unwrap();
+        let expected = ["exploration_cap", "panic"].map(
+            |kind| serde_json::json!({"pass": "dispatch", "kind": kind, "message": "at 0x12"}),
+        );
+        assert_eq!(written["diagnostics"], serde_json::json!(expected));
     }
 }

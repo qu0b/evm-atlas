@@ -1603,3 +1603,76 @@ fn queries_are_deterministic_and_drop_removes_temp_directories() {
     );
     assert!(!dir_path.exists(), "temp store directory should be removed");
 }
+
+/// A report without a version is one from before there were versions. One of a later version may mean
+/// something else.
+#[test]
+fn an_older_report_is_read_and_a_later_one_refused() {
+    let dir = TempStoreDir::new("versions");
+    let mut store = AtlasStore::open(&dir.db_path()).unwrap();
+    let written = store
+        .upsert_bytecode(&[0x00], None, None, "test", None)
+        .unwrap();
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    let change = |json: &str| {
+        let sql = format!("UPDATE bytecodes SET analysis_json = {json}");
+        assert_eq!(conn.execute(&sql, []).unwrap(), 1);
+        store.get_by_codehash(&written.codehash)
+    };
+
+    let older = change("json_remove(analysis_json, '$.analysis_version', '$.engine')");
+    let older = older.unwrap().unwrap().analysis;
+    assert_eq!(older.engine, None);
+    assert_analysis_eq(&older, &written);
+
+    let later = evm_re::analysis::ANALYSIS_VERSION + 1;
+    let later = change(&format!(
+        "json_set(analysis_json, '$.analysis_version', {later})"
+    ));
+    let error = later.unwrap_err().to_string();
+    assert!(error.contains("newer"), "{error}");
+}
+
+/// A report that nobody can read needs a new analysis more than any other.
+#[test]
+fn a_report_is_outdated_unless_this_engine_wrote_it() {
+    let dir = TempStoreDir::new("outdated");
+    let mut store = AtlasStore::open(&dir.db_path()).unwrap();
+    let written = store
+        .upsert_bytecode(&[0x00], None, None, "test", None)
+        .unwrap();
+    let fingerprint = written.engine.unwrap().fingerprint;
+    let conn = rusqlite::Connection::open(dir.db_path()).unwrap();
+    let report: String = conn
+        .query_row("SELECT analysis_json FROM bytecodes", [], |r| r.get(0))
+        .unwrap();
+    let outdated = |change: &str| {
+        let sql = format!(
+            "WITH was(json) AS (SELECT ?1) UPDATE bytecodes SET analysis_json = (SELECT {change} FROM was)"
+        );
+        assert_eq!(conn.execute(&sql, [&report]).unwrap(), 1);
+        store.outdated_codehashes(&fingerprint).unwrap()
+    };
+    // The place and the spelling of the other fields do not matter.
+    for change in [
+        "json",
+        "json_pretty(json)",
+        "json_set(json, '$.raw_len', 7)",
+    ] {
+        assert!(outdated(change).is_empty(), "{change}");
+    }
+    for change in [
+        "json_set(json, '$.engine.fingerprint', '0123456789abcdef')",
+        "json_set(json, '$.engine.fingerprint', NULL)",
+        "json_set(json, '$.engine', NULL)",
+        "json_remove(json, '$.engine')",
+        "json_array(json)",
+        "'null'",
+        "''",
+        "substr(json, 1, 200)",
+        "json || '}'",
+        "x'00ff'",
+    ] {
+        assert_eq!(outdated(change), [written.codehash.clone()], "{change}");
+    }
+}

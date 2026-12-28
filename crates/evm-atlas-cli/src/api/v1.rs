@@ -78,6 +78,10 @@ pub struct Contract {
     /// they have none. Behind a jump that could not be followed, there may be more.
     pub unlisted_logs: u64,
     pub proxy: Proxy,
+    /// What the analysis could not do. Every list above may lack something then. An engine that writes no
+    /// such field has the same limits, but does not say when it reaches one.
+    #[serde(default)]
+    pub diagnostics: Vec<Diagnostic>,
     /// Compiler metadata found in the bytecode tail, if any.
     pub metadata: Option<Metadata>,
     /// Solidity-like skeleton (`--include skeleton`).
@@ -133,6 +137,16 @@ pub struct Proxy {
     pub targets: Vec<String>,
     /// Whether `targets` may lack one.
     pub targets_incomplete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Diagnostic {
+    /// The part of the analysis, such as `dispatch`.
+    pub pass: String,
+    /// What happened, in snake_case, such as `exploration_cap` if it stopped at a limit and `panic` if its
+    /// result is missing. There can be new ones without a new contract version.
+    pub kind: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

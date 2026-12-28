@@ -86,6 +86,14 @@
           "description": "`0x` + lowercase keccak256 of the raw runtime bytecode.",
           "type": "string"
         },
+        "diagnostics": {
+          "description": "What the analysis could not do. Every list above may lack something then. An engine that writes no\nsuch field has the same limits, but does not say when it reaches one.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Diagnostic"
+          }
+        },
         "disasm": {
           "description": "One disassembled instruction per entry (`--include disasm`).",
           "type": [
@@ -174,6 +182,27 @@
         "events",
         "unlisted_logs",
         "proxy"
+      ]
+    },
+    "Diagnostic": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "What happened, in snake_case, such as `exploration_cap` if it stopped at a limit and `panic` if its\nresult is missing. There can be new ones without a new contract version.",
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "pass": {
+          "description": "The part of the analysis, such as `dispatch`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pass",
+        "kind",
+        "message"
       ]
     },
     "Error": {
