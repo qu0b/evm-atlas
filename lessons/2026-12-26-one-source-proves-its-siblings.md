@@ -33,6 +33,12 @@ child had another comment, without a word. Asked about each code on its own, the
 Now the search compiles again if a stored code needs it. When a result is used for more than the question
 it was computed for, look for steps that were left out because that question did not need them.
 
+**Two days later, a review found the same mistake again.** Vyper 0.3.4 to 0.3.7 do not always put the
+internal functions in the same order. The verifier compiles until one order matches its target, and the
+search compared the catalog with that one only. One source with six internal functions had 6 different
+codes in the 16 environments that the verifier tries, so 5 of 6 were missing. Now the search collects
+all of them.
+
 **What is left:** each of these submissions has a copy of all sources, so a million pools would need a
 million copies. `--siblings-limit` keeps that from happening by accident. A record that names a bundle
 and a codehash separately would solve it, but that is a change of the format.

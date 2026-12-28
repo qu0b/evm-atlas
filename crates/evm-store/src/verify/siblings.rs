@@ -8,10 +8,11 @@
 
 use super::{
     CompiledRuntime, Compilers, SubmissionBundle, VerificationReport, compile_and_compare,
-    compiler_mask, is_bytecode_match, matches_bytecode, recompile, solc,
+    compiler_mask, is_bytecode_match, is_vyper, matches_bytecode, recompile, solc, vyper,
 };
 use crate::AtlasStore;
 use anyhow::{Result, ensure};
+use std::collections::BTreeSet;
 
 /// What [`verify_submission_and_siblings`] found besides the target.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -47,6 +48,10 @@ pub fn verify_submission_and_siblings(
         if let Some((codehash, code)) = needs_digests(store, &compiled)? {
             compiled = recompile(&submission.for_codehash(&codehash), &code, compilers)?;
         }
+        let compiled = match &compilers.vyper {
+            Some(path) if is_vyper(&submission) => vyper::all_orders(&submission, path, compiled)?,
+            _ => vec![compiled],
+        };
         siblings = find(store, &compiled, &report.target_codehash, limit, is_known)?;
     }
     Ok((report, siblings))
@@ -77,28 +82,33 @@ fn needs_digests(
     Ok(found)
 }
 
+/// The contracts that one of `compiled` proves.
 fn find(
     store: &AtlasStore,
-    compiled: &CompiledRuntime,
+    compiled: &[CompiledRuntime],
     target_codehash: &str,
     limit: usize,
     is_known: impl Fn(&str) -> bool,
 ) -> Result<Siblings> {
-    let is_proven = proven_by(compiled)?;
+    let proven_by: Vec<_> = compiled.iter().map(proven_by).collect::<Result<_>>()?;
+    let lens: BTreeSet<usize> = compiled.iter().map(|code| code.runtime.len()).collect();
     let mut found = Siblings::default();
-    store.each_bytecode_of_len(compiled.runtime.len(), |codehash, code| {
-        if codehash == target_codehash || !is_proven(code) {
-            return Ok(());
-        }
-        if is_known(&codehash) {
-            found.known += 1;
-        } else if found.codehashes.len() < limit {
-            found.codehashes.push(codehash);
-        } else {
-            found.omitted += 1;
-        }
-        Ok(())
-    })?;
+    for len in lens {
+        store.each_bytecode_of_len(len, |codehash, code| {
+            if codehash == target_codehash || !proven_by.iter().any(|is_proven| is_proven(code)) {
+                return Ok(());
+            }
+            if is_known(&codehash) {
+                found.known += 1;
+            } else if found.codehashes.len() < limit {
+                found.codehashes.push(codehash);
+            } else {
+                found.omitted += 1;
+            }
+            Ok(())
+        })?;
+    }
+    found.codehashes.sort();
     Ok(found)
 }
 

@@ -19,6 +19,7 @@ use super::{
 use anyhow::{Context, Result, bail};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
@@ -204,6 +205,27 @@ pub fn compile_submission_with_vyper(
     is_target: impl Fn(&CompiledRuntime) -> bool,
 ) -> Result<CompiledRuntime> {
     compile_within(COMPILER_LIMITS, submission, vyper, Part::Runtime, is_target)
+}
+
+/// `compiled` and the other codes that [`compile_submission_with_vyper`] can find for the same sources.
+/// There are some only if the compiler is not deterministic.
+pub(super) fn all_orders(
+    submission: &SubmissionBundle,
+    vyper: &Path,
+    compiled: CompiledRuntime,
+) -> Result<Vec<CompiledRuntime>> {
+    let is_unordered = UNORDERED_RELEASES.contains(&release(&compiled.compiler_version));
+    let found = RefCell::new(vec![compiled]);
+    if is_unordered {
+        compile_submission_with_vyper(submission, vyper, |other| {
+            let mut found = found.borrow_mut();
+            if found.iter().all(|known| known.runtime != other.runtime) {
+                found.push(other.clone());
+            }
+            false
+        })?;
+    }
+    Ok(found.into_inner())
 }
 
 /// The digest of the source in the list that Vyper puts at the end of the creation code since 0.4.1. It
