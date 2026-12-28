@@ -165,7 +165,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     slot number comes from the preimages of the hashes that the code computed, so this works for every
     compiler, Vyper too. Only slots that are constants of the code
     count, and members of a struct at a large constant such as an ERC-7201 base. An element of a fixed-size array can still be counted as a variable of its own, when its
-    slot happens to equal some other constant.
+    slot happens to equal some other constant. `trace-activity` leaves such elements out: of several small slots that one
+    instruction accesses, only the lowest counts, unless another instruction accesses one of the others alone.
   - `writers`: functions that stored, logged, created, or sent value, but are labelled `view` or `pure`.
   - `readers`: functions that accessed storage, but are labelled `pure`.
   - `paid`: functions that accepted value in a CALL but are not labelled `payable`.
@@ -186,7 +187,7 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     26 instead of 9 were seen writing, and 20 instead of 8 events were logged. No state on the chain has to lead there, but
     the code can do it, and an analysis claims no more than that. It takes several times as long.
     An empty text as a key makes `keccak(key . slot)` the start of an array at that slot, so a mapping with `string` keys
-    can be listed under missed `values`.
+    can be listed under missed `values`, unless another call showed the mapping.
 - `flow-eval` compares the code that the engine reaches from each function's entry with the jumps that
   traced calls took. Everything else is recovered from reached code only, so look here first when several
   scores drop together. `trace-flow` records the jumps, in seconds for 60 blocks.

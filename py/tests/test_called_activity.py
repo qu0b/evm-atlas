@@ -31,7 +31,7 @@ CODE = b"\x5f\x60\x01\x7f" + bytes.fromhex(EVENT[2:]) + b"\x63" + bytes.fromhex(
 CODE += b"\x7f" + bytes.fromhex(ELEMENTS[2:]) + SOLC
 
 
-NOTHING = {"read": [], "written": [], "hashed": [], "tload": False, "tstore": False}
+NOTHING = {"read": [], "written": [], "hashed": [], "at": [], "tload": False, "tstore": False}
 
 
 def outcome(calls):

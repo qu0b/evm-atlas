@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+
 import pytest
 
-from evm_atlas.slot_trace import can_declare, fold_precomputed, is_library, used_variables
+from evm_atlas.activity_truth import Activity
+from evm_atlas.slot_trace import (
+    TRACER,
+    can_declare,
+    fold_precomputed,
+    is_library,
+    only_computed,
+    used_variables,
+)
 from evm_atlas.split import keccak_hex
 
 SOLC = b"\x64solc\x43\x00\x08\x1c\x00\x33"
@@ -43,6 +55,39 @@ def test_plain_slots_must_be_constants_of_the_code():
     assert used(code + b"\xfe" + word(NAMESPACE) + word(6), [NAMESPACE, 6]) == {
         ("values", NAMESPACE)
     }
+
+
+def test_an_element_of_an_array_is_no_variable_of_its_own():
+    assert only_computed([{2}, {2, 3, 5}]) == {3, 5}, "`list[i]` with different indexes, or a loop"
+    assert only_computed([{2, 3, 5}, {5}]) == {3}, "something else accesses slot 5 alone"
+    assert only_computed([{2}, {3}, {5}]) == only_computed([]) == only_computed([set()]) == set()
+
+
+def test_a_mapping_is_no_array_if_the_key_is_empty():
+    code = push(5, 6) + SOLC
+    seen = Activity(mappings={"0x5"}, values={"0x5", "0x6"}, stored_values={"0x5"})
+    seen.fold_slots(code)
+    assert (seen.mappings, seen.values, seen.stored_values) == ({"0x5"}, {"0x6"}, set())
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_the_tracer_lists_the_small_slots_of_each_instruction():
+    steps = [(7, 0x54, "0x2"), (7, 0x54, "0x5"), (9, 0x55, "0x5"), (9, 0x55, "0x12345678")]
+    script = f"""
+      var tracer = {TRACER};
+      tracer.enter();
+      {json.dumps(steps)}.forEach(function(step) {{
+        tracer.step({{
+          op: {{ toNumber: function() {{ return step[1]; }} }},
+          getPC: function() {{ return step[0]; }},
+          stack: {{ peek: function() {{ return BigInt(step[2]); }} }},
+        }}, null);
+      }});
+      console.log(JSON.stringify(tracer.result(null, null)));"""
+    done = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    outer, inner = json.loads(done.stdout)
+    assert outer["at"] == [] and inner["at"] == [[7, ["2", "5"]], [9, ["5"]]]
+    assert (inner["read"], inner["written"]) == (["2", "5"], ["5", "12345678"])
 
 
 def test_passed_slots_belong_to_the_caller():

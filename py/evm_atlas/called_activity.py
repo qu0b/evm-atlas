@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from .activity_truth import Activity, frames, observe_transaction, store_activity
+from .activity_truth import CALLS, Activity, frames, observe_transaction, store_activity
 from .behavior_truth import (
     OUTCOME_TRACER,
     Execution,
@@ -39,7 +39,7 @@ from .behavior_truth import (
 from .call_truth import Shape, shape
 from .rpc import ArchiveRpcClient
 from .skeleton_abi import declared_types
-from .slot_trace import TRACER
+from .slot_trace import TRACER, only_computed
 
 _WORKERS = 6
 
@@ -49,6 +49,7 @@ class Watch:
 
     def __init__(self, rpc: ArchiveRpcClient, code: bytes) -> None:
         self.rpc, self.code, self.activity = rpc, code, Activity()
+        self.places: dict[int, set[int]] = {}  # small slots by the instruction that accessed them
 
     def run(
         self, calls: Sequence[Execution], tracers: Sequence[Tracer] = ()
@@ -62,6 +63,9 @@ class Watch:
         root = traces[0]["callTracer"]
         for frame, used in zip(frames(root), traces[1], strict=True):
             frame["slots"] = used
+            if (frame.get("to") or "").lower() == account and frame["type"] in CALLS:
+                for pc, slots in used["at"]:
+                    self.places.setdefault(pc, set()).update(int(slot, 16) for slot in slots)
         done = observe_transaction(root, {account: self.code}).get(account, Activity())
         # The contract can also be the token or the oracle that it was given. Then it calls itself, and the
         # fallback may accept what none of its functions does.
@@ -99,6 +103,9 @@ def observe_calls(
         pairs += steer(rpc, calls, members, code, watch.run, is_payable=is_payable)
         for group in failing_calls(pairs):
             pairs += watch.run(group)[0]
+    computed = {hex(slot) for slot in only_computed(watch.places.values())}
+    watch.activity.values -= computed
+    watch.activity.stored_values -= computed
     return watch.activity, next((pair for _, pair in pairs if isinstance(pair, Refusal)), None)
 
 

@@ -42,11 +42,12 @@ _PROXY_SLOTS = {
 }
 
 # Per call frame, in the order in which `callTracer` lists them: slots read and written, preimages
-# hashed, and whether transient storage was read or written.
+# hashed, and whether transient storage was read or written. `at` has for each instruction the small slots
+# that it accessed.
 TRACER = """{
   all: [], open: [],
   push: function() {
-    var f = {r: {}, w: {}, h: {}, tr: false, tw: false};
+    var f = {r: {}, w: {}, h: {}, at: {}, tr: false, tw: false};
     this.all.push(f); this.open.push(f);
     return f;
   },
@@ -56,8 +57,11 @@ TRACER = """{
     var op = log.op.toNumber();
     if (op != 0x20 && op != 0x54 && op != 0x55 && op != 0x5c && op != 0x5d) return;
     var f = this.all.length ? this.open[this.open.length - 1] : this.push();
-    if (op == 0x54) f.r[log.stack.peek(0).toString(16)] = 1;
-    else if (op == 0x55) f.w[log.stack.peek(0).toString(16)] = 1;
+    if (op == 0x54 || op == 0x55) {
+      var slot = log.stack.peek(0).toString(16), pc = log.getPC();
+      (op == 0x54 ? f.r : f.w)[slot] = 1;
+      if (slot.length < 5) (f.at[pc] = f.at[pc] || {})[slot] = 1;
+    }
     else if (op == 0x5c) f.tr = true;
     else if (op == 0x5d) f.tw = true;
     else {
@@ -71,6 +75,7 @@ TRACER = """{
     if (!this.all.length) this.push();
     return this.all.map(function(f) {
       return {read: Object.keys(f.r), written: Object.keys(f.w), hashed: Object.keys(f.h),
+              at: Object.keys(f.at).map(function(pc) { return [+pc, Object.keys(f.at[pc])]; }),
               tload: f.tr, tstore: f.tw};
     });
   }
@@ -189,6 +194,17 @@ def used_variables(trace: dict[str, Any], code: bytes, calldata: str) -> dict[st
         if variable and f"{variable[1]:064x}" not in words:
             found[variable[0]].add(variable[1])
     return found
+
+
+def only_computed(places: Iterable[Iterable[int]]) -> set[int]:
+    """Return the slots that say nothing about variables, given those that each instruction accessed.
+
+    `list[i]` with a fixed-size array at slot 2 reads slot 5 for `i = 3`, and 5 is a constant in most code. The
+    same instruction reads slot 2 for another `i`. So of several slots only the lowest counts, unless another
+    instruction accesses one of the others alone.
+    """
+    accessed = [set(slots) for slots in places if slots]
+    return set().union(*accessed) - {min(slots) for slots in accessed}
 
 
 def _constant_bases(code: bytes) -> set[int]:
