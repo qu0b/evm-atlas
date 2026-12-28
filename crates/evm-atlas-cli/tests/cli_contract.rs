@@ -6,9 +6,11 @@ mod v1;
 
 use std::ffi::OsStr;
 use std::fmt::Debug;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 use v1::{ErrorCode, Mutability, Record};
 
 /// Dispatches `totalSupply()` (0x18160ddd) to a body with a CALLVALUE guard and an SLOAD.
@@ -239,6 +241,70 @@ fn a_line_that_is_not_text_fails_alone() {
     );
 }
 
+/// All cores work on the lines, so many are done before the ones in front of them.
+#[test]
+fn records_keep_the_order_of_the_input() {
+    let codes: Vec<String> = (0..400)
+        .map(|n| match n % 16 {
+            0 => format!("0x{}{n:04x}", "5b".repeat(3000)),
+            5 | 11 => format!("0x{n:05x}"),
+            _ => format!("0x61{n:04x}"),
+        })
+        .collect();
+    let file = std::env::temp_dir().join(format!("evm-atlas-order-{}.txt", std::process::id()));
+    std::fs::write(&file, codes.join("\n")).unwrap();
+    let args = ["analyze", "--format", "ndjson", "--input"].map(OsStr::new);
+    let records = ndjson(&[&args[..], &[file.as_os_str()]].concat(), "", 3);
+    std::fs::remove_file(&file).unwrap();
+
+    let found = records[1..records.len() - 1]
+        .iter()
+        .map(|record| match record {
+            Record::Contract(contract) => (Some(contract.index), Some(contract.codehash.clone())),
+            Record::Error(error) => (error.index, None),
+            other => panic!("neither a contract nor an error: {other:?}"),
+        });
+    let expected = codes.iter().zip(0..).map(|(code, index)| {
+        let code = evm_re::decode_hex_bytecode(code).ok();
+        (Some(index), code.map(|code| evm_re::keccak256_hex(&code)))
+    });
+    assert!(found.eq(expected));
+    let s = summary(&records);
+    assert_eq!((s.items, s.ok, s.errors), (400, 350, 50));
+}
+
+/// A client can keep one process and ask it one question after the other.
+#[test]
+fn a_line_is_answered_before_the_next_one_comes() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
+        .args(["analyze", "--format", "ndjson", "--input", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn evm-atlas");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || stdout.lines().try_for_each(|line| sender.send(line)));
+    let next = || {
+        let line = lines.recv_timeout(Duration::from_secs(60));
+        let line = line.expect("no answer to a line that is complete").unwrap();
+        serde_json::from_str::<Record>(&line).unwrap()
+    };
+
+    assert!(matches!(next(), Record::Header(_)));
+    for asked in 0..3 {
+        stdin.write_all(b"0x00\n").unwrap();
+        let Record::Contract(contract) = next() else {
+            panic!("the answer to line {asked} is no contract");
+        };
+        assert_eq!(contract.index, asked);
+    }
+    drop(stdin);
+    assert!(matches!(next(), Record::Summary(_)));
+    assert!(child.wait().unwrap().success());
+}
+
 /// The compiler version is a text in the bytecode, so its author decides what is in it.
 #[test]
 fn text_from_the_bytecode_stays_in_its_line() {
@@ -312,13 +378,14 @@ fn a_skeleton_declares_what_the_bytecode_shows() {
 
 #[test]
 fn unreadable_input_is_fatal() {
-    let records = ndjson(
-        &["analyze", "--format", "ndjson", "--input", "/nonexistent/x"],
-        "",
-        1,
-    );
-    let errors = errors(&records);
-    assert_eq!((errors[0].index, errors[0].code), (None, ErrorCode::Io));
+    // On Linux, a directory can be opened, and only reading it fails.
+    let directory = std::env::temp_dir();
+    for path in [Path::new("/nonexistent/x"), &directory] {
+        let args = ["analyze", "--format", "ndjson", "--input"].map(OsStr::new);
+        let records = ndjson(&[&args[..], &[path.as_os_str()]].concat(), "", 1);
+        let errors = errors(&records);
+        assert_eq!((errors[0].index, errors[0].code), (None, ErrorCode::Io));
+    }
 }
 
 #[test]

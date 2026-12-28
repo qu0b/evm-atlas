@@ -40,6 +40,8 @@ enum Command {
     Reanalyze(cmd::reanalyze::Args),
     /// Show library statistics (unique bytecodes, addresses, compression ratio, selectors).
     Stats(cmd::stats::Args),
+    /// Print the contracts of the library as NDJSON records, for programs.
+    Export(cmd::export::Args),
     /// Query stored contracts implementing a 4-byte selector (e.g. 0xa9059cbb).
     QuerySelector(cmd::query_selector::Args),
     /// Deterministically verify a source/decompilation submission against target runtime bytecode.
@@ -94,6 +96,7 @@ fn run(cli: Cli) -> ExitCode {
         Command::ImportSignatures(args) => cmd::import_signatures::run(args).map(|()| ExitCode::Ok),
         Command::Reanalyze(args) => cmd::reanalyze::run(args).map(|()| ExitCode::Ok),
         Command::Stats(args) => cmd::stats::run(args).map(|()| ExitCode::Ok),
+        Command::Export(args) => cmd::export::run(args),
         Command::QuerySelector(args) => cmd::query_selector::run(args).map(|()| ExitCode::Ok),
         Command::VerifySubmission(args) => cmd::verify_submission::run(args).map(|()| ExitCode::Ok),
         Command::Progress(args) => cmd::progress::run(args).map(|()| ExitCode::Ok),

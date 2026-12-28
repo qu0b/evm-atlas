@@ -1,3 +1,4 @@
+pub mod contracts;
 pub mod dataset;
 pub mod progress;
 mod read_only;
