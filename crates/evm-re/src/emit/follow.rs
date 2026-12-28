@@ -200,11 +200,37 @@ pub(super) fn keccak(bytes: &[u8]) -> Word {
     Word::from_be_bytes(hash)
 }
 
+/// A word as it is looked up. Hashing 32 bytes one by one takes longer than most instructions, and nearly all words
+/// are a literal or the lowest bytes of one source.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Key {
+    Literal(Word),
+    Lowest(u32, u8),
+    Mixed(Box<Bytes>),
+}
+
+impl Key {
+    fn of(bytes: &Bytes) -> Self {
+        if let Some(word) = known(bytes) {
+            return Self::Literal(word);
+        }
+        if let Byte::Of(source, 0) = bytes[0] {
+            let copied = (0u8..).zip(bytes);
+            let len = copied.take_while(|&(at, byte)| *byte == Byte::Of(source, at));
+            let len = len.count();
+            if bytes[len..].iter().all(|byte| *byte == ZERO) {
+                return Self::Lowest(source, len as u8);
+            }
+        }
+        Self::Mixed(Box::new(*bytes))
+    }
+}
+
 /// All words that something was done with, and all sources, so that a number can stand for each.
 #[derive(Debug, Default)]
 pub(super) struct Sources {
     words: Vec<Bytes>,
-    terms: HashMap<Bytes, Term>,
+    terms: HashMap<Key, Term>,
     list: Vec<(Source, u8)>,
     numbers: HashMap<Source, u32>,
     /// Calls of other contracts, and how deep their sources are nested.
@@ -228,7 +254,7 @@ pub(super) struct Sources {
 impl Sources {
     pub(super) fn term(&mut self, bytes: &Bytes) -> Term {
         let next = self.words.len() as Term;
-        let term = *self.terms.entry(*bytes).or_insert(next);
+        let term = *self.terms.entry(Key::of(bytes)).or_insert(next);
         if term == next {
             self.words.push(*bytes);
         }

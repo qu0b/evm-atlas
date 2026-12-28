@@ -61,8 +61,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-/// Instructions followed per contract and per call.
-const MAX_CONTRACT_WORK: usize = 1_000_000;
+/// Instructions followed per contract and per call. Of 493 deployed contracts, two take more than the first.
+const MAX_CONTRACT_WORK: usize = 500_000;
 const MAX_CALL_WORK: usize = 20_000;
 /// Texts longer than this are not repeated in the skeleton.
 const MAX_TEXT: usize = 1024;
