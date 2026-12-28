@@ -1,0 +1,38 @@
+# A result with a `bytes` of known length consists of words only, two of them an offset and a length.
+id = "constant-offset-in-a-result"
+license = "MIT"
+compilers = ["solc legacy", "solc via-ir"]
+
+mechanism = """
+A dynamic result is encoded as an offset in the head and a length with the contents in the tail. If
+the length is known, as for a literal or `abi.encode` of values, the number of returned bytes is a
+constant, and so are the offset and the length. The `RETURN` then looks like one of a fixed number of
+words, of which the offset is a small constant without any cleanup.
+"""
+
+rule = """
+Before reading a result as words, look for a head word that is a constant multiple of 32, at least as
+large as the head, and inside the returned bytes. If the word it points at is a constant length
+that fits the rest, the result is dynamic. If only the first condition holds, the types are unknown.
+"""
+
+counterexamples = [
+  "`words` returns the same bytes from five separate results. It is why a single constant that could be an offset is a reason to claim nothing, not a proof of `bytes`.",
+  "A constant below the size of the head, such as `return (a, 5)`, cannot be an offset.",
+]
+
+[reproduction]
+solc = "0.8.0"
+optimizer_runs = 200
+returns = { "encoded(uint256)" = "(bool,bytes)", "words(uint256)" = "(bool,uint256,uint256,uint256,uint256)" }
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract Results {
+    function encoded(uint256 a) external pure returns (bool, bytes memory) { return (a > 7, abi.encode(a, a)); }
+    function words(uint256 a) external pure returns (bool, uint256, uint256, uint256, uint256) {
+        return (a > 7, 0x40, 0x40, a, a);
+    }
+}
+"""
+runtime = "0x608060405234801561001057600080fd5b50600436106100365760003560e01c8063884fc8381461003b578063dbafcb8014610068575b600080fd5b61004e6100493660046100ca565b610089565b60405161005f95949392919061013f565b60405180910390f35b61007b6100763660046100ca565b610097565b60405161005f9291906100e2565b600781119160409182918190565b600060606007831183846040516020016100b2929190610164565b60405160208183030381529060405291509150915091565b6000602082840312156100db578081fd5b5035919050565b6000831515825260206040818401528351806040850152825b81811015610117578581018301518582016060015282016100fb565b818111156101285783606083870101525b50601f01601f191692909201606001949350505050565b9415158552602085019390935260408401919091526060830152608082015260a00190565b91825260208201526040019056fea2646970667358221220b8b8a3092807f61c48dbed5df610b1837f77038a4724d067aeaccf5c9eaf807b64736f6c63430008000033"

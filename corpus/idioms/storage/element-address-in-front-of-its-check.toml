@@ -1,0 +1,56 @@
+# The optimizer moves the address of an array element out of a loop, in front of the check of its index.
+id = "element-address-in-front-of-its-check"
+license = "MIT"
+compilers = ["solc via-ir"]
+
+mechanism = """
+`totals[k]` in a loop has the same address each time if `k` does not change. The optimizer computes such an
+address once, before the loop. The check `k < length` can revert, so it stays inside:
+
+    source     for (..) { require(k < N); sstore(slot + k, x) }
+    via-ir     address := add(slot, k)   for (..) { require(k < N)  sstore(address, x) }
+
+An analysis that learns the range of `k` from the check has already forgotten that the address contains `k`.
+It then misses the variable, or takes a dynamic array for read-only, because only its length is still seen.
+"""
+
+rule = """
+A check of `k` also limits every value that was computed from it before, so keep `constant + k` as such a sum.
+For a dynamic array the check is not needed: a literal that is the hash of an accessed slot is the start of
+that array, whatever is added to it.
+"""
+
+counterexamples = [
+  "`byId[k]` below is found either way. Its hash depends on memory, so the optimizer leaves it in the loop.",
+  "`sstore(add(slot, k), x)` in assembly, without a check of `k`, may write any slot. The constant alone proves nothing if it is a small number.",
+  "Legacy code computes the address in each round, behind the check.",
+]
+
+# The slots are those in solc's storage layout. solc 0.8.17 to 0.8.34 do this with 200 runs, rarely with one
+# run, and 0.8.13 does not. No storage variable that is missed on 2,845 verified dev contracts has this cause.
+[reproduction]
+solc = "0.8.28"
+optimizer_runs = 200
+mappings = [6]
+values = [0, 1, 5]
+written = [0, 1, 5, 6]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0 <0.9.0;
+contract Scores {
+    uint256 round;
+    uint256[4] best;
+    uint256[] totals;
+    mapping(uint256 => uint256) byId;
+    function add(uint256 k, uint256[] calldata points) external {
+        for (uint256 i = 0; i < points.length; i++) {
+            best[k] = points[i];
+            totals[k] += points[i];
+            byId[k] += points[i];
+        }
+        round++;
+    }
+}
+"""
+runtime_legacy = "0x608060405234801561000f575f5ffd5b5060043610610029575f3560e01c806365260be41461002d575b5f5ffd5b61004061003b366004610120565b610042565b005b5f5b818110156101075782828281811061005e5761005e61019a565b90506020020135600185600481106100785761007861019a565b015582828281811061008c5761008c61019a565b90506020020135600585815481106100a6576100a661019a565b905f5260205f20015f8282546100bc91906101c2565b9091555083905082828181106100d4576100d461019a565b9050602002013560065f8681526020019081526020015f205f8282546100fa91906101c2565b9091555050600101610044565b505f80549080610116836101db565b9190505550505050565b5f5f5f60408486031215610132575f5ffd5b83359250602084013567ffffffffffffffff81111561014f575f5ffd5b8401601f8101861361015f575f5ffd5b803567ffffffffffffffff811115610175575f5ffd5b8660208260051b8401011115610189575f5ffd5b939660209190910195509293505050565b634e487b7160e01b5f52603260045260245ffd5b634e487b7160e01b5f52601160045260245ffd5b808201808211156101d5576101d56101ae565b92915050565b5f600182016101ec576101ec6101ae565b506001019056"
+runtime_via_ir = "0x60806040526004361015610011575f80fd5b5f3560e01c6365260be414610024575f80fd5b346101575760403660031901126101575760243560043567ffffffffffffffff821161015757366023830112156101575781600401359067ffffffffffffffff8211610157576024830192602436918460051b0101116101575760018101917f036b6384b5eca791c62761152d0c79bb0604c104a5fb6f4eb0703f3154bb3db082019060048310155f5b8281106100da575f545f1981146100c6576001015f55005b634e487b7160e01b5f52601160045260245ffd5b816100e682858a61015b565b35906101435786556100f981848961015b565b35906005548610156101435761011660019260055f52865461016b565b855561012381858a61015b565b35865f52600660205261013b60405f2091825461016b565b9055016100ae565b634e487b7160e01b5f52603260045260245ffd5b5f80fd5b91908110156101435760051b0190565b919082018092116100c65756"
