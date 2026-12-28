@@ -110,15 +110,15 @@ impl Structs {
     fn size(&self, ty: &str) -> Result<u64> {
         if let Some((element, length)) = fixed_array(ty) {
             let (shared, words) = packing(self.size(element)?);
-            return Ok(length.div_ceil(shared).saturating_mul(words * WORD));
+            let words = length.div_ceil(shared).saturating_mul(words);
+            return Ok(words.saturating_mul(WORD));
         }
         if let Some(members) = self.0.get(ty) {
-            let mut size = WORD;
+            let mut words = 1;
             for Member { word, ty, .. } in members {
-                let end = word.saturating_mul(WORD);
-                size = size.max(end.saturating_add(self.size(ty)?.next_multiple_of(WORD)));
+                words = words.max(word.saturating_add(self.size(ty)?.div_ceil(WORD)));
             }
-            return Ok(size);
+            return Ok(words.saturating_mul(WORD));
         }
         let digits = ty.trim_start_matches(|c: char| c.is_ascii_alphabetic());
         Ok(match ty.strip_suffix(digits).unwrap_or(ty) {
@@ -264,6 +264,27 @@ mod tests {
             let found = declared(&[&line]).unwrap();
             let count: usize = found.values().map(BTreeMap::len).sum();
             assert!((1..=2 * MAX_VALUES).contains(&count), "{line}: {count}");
+        }
+    }
+
+    /// The place behind a long array is still a number, whatever contains the array.
+    #[test]
+    fn sizes_of_long_arrays_end_as_well() {
+        let long = u64::MAX;
+        for ty in [
+            format!("bool[{long}]"),
+            format!("uint256[{long}]"),
+            format!("bool[{long}][{long}]"),
+        ] {
+            let record = format!("    struct Record {{\n        {ty} word_1;\n    }}");
+            let lines = [record, "    Record[2] internal slot_1;".into()];
+            let found = declared(&lines).unwrap();
+            assert_eq!(
+                found["0x2"].len(),
+                if ty.starts_with("bool") { 32 } else { 1 }
+            );
+            let nested = format!("    {ty}[2][2] internal slot_1;");
+            assert!(declared(&[nested]).unwrap().contains_key("0x1"), "{ty}");
         }
     }
 }

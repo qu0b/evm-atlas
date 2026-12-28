@@ -10,6 +10,7 @@ from evm_atlas import cli, regression_suite
 from evm_atlas.generated import Compiler, Generated
 from evm_atlas.regression_suite import fixture, storage_facts, write_suite
 from evm_atlas.split import keccak_hex
+from evm_atlas.storage_truth import KINDS
 
 SUITE = Path(__file__).resolve().parents[2] / "corpus" / "generated"
 TYPES = {
@@ -91,6 +92,26 @@ def test_variables_have_the_types_of_their_first_slot():
     assert flags["slots"] == ["0x3", "0x4", "0x5"] and len(flags["types"]) == 32
     # Too long to list, and a slot that no skeleton can declare.
     assert huge == {"slots": ["0x2"]} and hashed == {"slots": [hex(1 << 64)]}
+
+
+@pytest.mark.parametrize("members", [["list"], ["list", "word"], ["word", "list"], ["map"]])
+def test_a_struct_that_contains_itself_has_slots_and_no_types(members):
+    """`struct Node { Node[] children; }` is a type of Solidity, and its values have no end."""
+    types = {
+        "word": named("uint256", 32),
+        "list": named("struct C.Node[]", 32, base="node") | {"encoding": "dynamic_array"},
+        "map": named("mapping", 32, key="word", value="node") | {"encoding": "mapping"},
+        "node": named("struct C.Node", 32 * len(members))
+        | {"members": [{"type": t, "slot": str(n), "offset": 0} for n, t in enumerate(members)]},
+    }
+    storage = [
+        {"type": "node", "slot": "0", "offset": 0},
+        {"type": "word", "slot": "5", "offset": 0},
+    ]
+    facts = storage_facts({"storage": storage, "types": types})
+    found = {fact["slots"][0]: fact.get("types") for kind in KINDS for fact in facts[kind]}
+    own = {"word": {"": "uint256"}}
+    assert found == {hex(n): own.get(t) for n, t in enumerate(members)} | {"0x5": own["word"]}
 
 
 def test_facts_that_are_not_known_are_left_out():

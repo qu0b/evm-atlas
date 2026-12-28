@@ -53,14 +53,18 @@ def _places(slots: Slots) -> list[str]:
 def _types(layout: Any) -> dict[tuple[str, int], dict[str, str]]:
     """The encoding of each value inside a variable, by its kind and first slot, see `value_places`.
 
-    A variable with too many values to list them is left out, and so is one that no skeleton can declare.
+    A variable with too many values to list them is left out, and so is one that no skeleton can declare. A list
+    of structs that have such a list themselves may never come to a value.
     """
     found: dict[tuple[str, int], dict[str, str]] = {}
     for variable in typed_variables(layout, "same_encoding") or ():
         if variable.slots.start >= FIRST_HASHED_SLOT:
             continue
         places = value_places(layout["types"], variable.type_id, 0, variable.offset)
-        listed = dict(islice(places, _MAX_PLACES + 1))
+        try:
+            listed = dict(islice(places, _MAX_PLACES + 1))
+        except RecursionError:
+            continue
         if len(listed) <= _MAX_PLACES:
             found.setdefault((variable.kind, variable.slots.start), {}).update(listed)
     return found
