@@ -1,0 +1,529 @@
+"""Offline tests for formulas over the calldata, which a tracer writes down and `solved` turns around."""
+
+from __future__ import annotations
+
+import json
+import random
+import shutil
+import subprocess
+
+import pytest
+from test_abi_calls import OWNER, run_driver, together
+from test_flow_truth import A
+
+from evm_atlas import formulas as module
+from evm_atlas.arguments import LONGEST, Arguments, encode
+from evm_atlas.behavior_truth import Execution, judge, replay_steered
+from evm_atlas.call_truth import shape
+from evm_atlas.formulas import _RESULTS, _operands, parse, solutions, solved, value_of
+from evm_atlas.steering import comparison_tracer
+
+HERE, OTHER = "0x" + "ab" * 20, "0x" + "cd" * 20
+WORD = 1 << 256
+SELECTOR = bytes.fromhex("11223344")
+needs_node = pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+
+TWO = (
+    "ADD",
+    "SUB",
+    "MUL",
+    "DIV",
+    "MOD",
+    "AND",
+    "OR",
+    "XOR",
+    "SHL",
+    "SHR",
+    "LT",
+    "GT",
+    "SLT",
+    "SGT",
+    "EQ",
+)
+
+
+class Machine:
+    """Runs a list of instructions like a node, and notes the steps that it shows to a tracer.
+
+    The place of an instruction in the list is its program counter. A number is pushed.
+    """
+
+    def __init__(self) -> None:
+        self.steps: list[list[object]] = []
+
+    def run(self, code, data, *, account=HERE, depth=1, called=None):
+        stack: list[int] = []
+        memory, pc = bytearray(4096), 0
+        while True:
+            item = code[pc] if pc < len(code) else "STOP"
+            name = f"PUSH{max(1, (item.bit_length() + 7) // 8)}" if isinstance(item, int) else item
+            shown = [hex(word) for word in reversed(stack)]
+            self.steps.append([pc, name, depth, account, "0x" + data.hex(), shown])
+            if name == "STOP":
+                return stack
+            pc += 1
+            if isinstance(item, int):
+                stack.append(item)
+            elif name.startswith("DUP"):
+                stack.append(stack[-int(name[3:])])
+            elif name.startswith("SWAP"):
+                other = -1 - int(name[4:])
+                stack[-1], stack[other] = stack[other], stack[-1]
+            elif name == "JUMPDEST":
+                pass
+            elif name == "POP":
+                stack.pop()
+            elif name == "CALLER":
+                stack.append(0x5E4DE2)
+            elif name == "CALLDATASIZE":
+                stack.append(len(data))
+            elif name == "CALLDATALOAD":
+                stack.append(loaded(data, stack.pop()))
+            elif name == "CALLDATACOPY":
+                to, start, size = (stack.pop() for _ in range(3))
+                memory[to : to + size] = data[start : start + size].ljust(size, b"\0")
+            elif name == "MSTORE":
+                to, word = stack.pop(), stack.pop()
+                memory[to : to + 32] = word.to_bytes(32, "big")
+            elif name == "MLOAD":
+                stack.append(loaded(memory, stack.pop()))
+            elif name == "BYTE":  # one that no formula has
+                at, word = stack.pop(), stack.pop()
+                stack.append(word.to_bytes(32, "big")[at] if at < 32 else 0)
+            elif name == "JUMP":
+                pc = stack.pop()
+            elif name == "JUMPI":
+                to, condition = stack.pop(), stack.pop()
+                pc = to if condition else pc
+            elif name == "DELEGATECALL":
+                stack = stack[:-6]
+                called(self, depth + 1)
+                stack.append(1)
+            else:
+                operands = [stack.pop() for _ in range(1 if name in ("ISZERO", "NOT") else 2)]
+                stack.append(int(_RESULTS[name](*operands)) % WORD)
+
+    def traced(self):
+        """What the tracer returns for all of these steps."""
+        script = f"""
+          function toHex(data) {{ return data; }}
+          var tracer = {comparison_tracer(HERE)};
+          JSON.parse(require('fs').readFileSync(0)).forEach(function(step) {{
+            tracer.step({{
+              op: {{ toString: function() {{ return step[1]; }} }},
+              getPC: function() {{ return step[0]; }},
+              getDepth: function() {{ return step[2]; }},
+              contract: {{
+                getAddress: function() {{ return step[3]; }}, getInput: function() {{ return step[4]; }}
+              }},
+              stack: {{
+                peek: function(at) {{ return BigInt(step[5][at]); }},
+                length: function() {{ return step[5].length; }}
+              }},
+              memory: {{ slice: function(from, to) {{ return '0x'; }} }},
+            }}, null);
+          }});
+          console.log(JSON.stringify(tracer.result(null, null)));"""
+        steps = json.dumps(self.steps)
+        done = subprocess.run(
+            ["node", "-e", script], input=steps, capture_output=True, text=True, check=True
+        )
+        return json.loads(done.stdout)["formulas"]
+
+
+def loaded(data, at):
+    return int.from_bytes(bytes(data[at : at + 32]).ljust(32, b"\0"), "big")
+
+
+def formulas(code, *datas):
+    machine = Machine()
+    for data in datas:
+        machine.run(code, data)
+    return machine.traced()
+
+
+def shapes(*types):
+    return [shape({"type": kind}) for kind in types]
+
+
+def calldata(types, *values, offsets=None, behind=b""):
+    return SELECTOR + encode(shapes(*types), values, offsets) + behind
+
+
+def answers(found, *datas):
+    """Check that each formula gives the values that the code compared, and return its sides."""
+    for call, _, _, _, left, right, *values in found:
+        got = [value_of(parse(side), datas[call]) for side in (left, right)]
+        assert got == [int(value, 16) for value in values], (left, right)
+    return [(name, left, right) for _, _, _, name, left, right, *_ in found]
+
+
+@needs_node
+def test_a_formula_says_how_the_code_gets_what_it_compares():
+    data = calldata(["address", "bytes"], 0x77, b"abc")
+    # calldatasize() - (36 + offset + length) == 28, as `sub` takes the top of the stack first
+    code = [28, 36, "CALLDATALOAD", 4, "ADD", "CALLDATALOAD", 36, "ADD", 36, "CALLDATALOAD", "ADD"]
+    code += ["CALLDATASIZE", "SUB", "EQ", 16, "JUMPI", "JUMPDEST"]
+    found = formulas(code, data)
+    end = "ADD(C(24),ADD(24,C(ADD(4,C(24)))))"
+    compared = f"EQ(SUB(S(),{end}),1c)"
+    assert answers(found, data) == [
+        ("EQ", f"SUB(S(),{end})", "1c"),
+        ("JUMPI", compared, "0"),
+    ]
+    assert found[0][:3] == [0, 13, 1]
+
+
+@needs_node
+def test_the_calldata_is_followed_through_the_stack_and_the_memory():
+    data = calldata(["uint256", "uint256"], 5, 9)
+    code = [4, "CALLDATALOAD", "DUP1", 128, "MSTORE", 7, "SWAP1", "LT", "POP"]
+    code += [128, "MLOAD", 36, "CALLDATALOAD", "GT", "ISZERO", "POP"]
+    # Both arguments at 256, and the second one read from there
+    code += [64, 4, 256, "CALLDATACOPY", 288, "MLOAD", 9, "EQ", "POP"]
+    code += ["CALLER", 128, "MSTORE", 128, "MLOAD", 1, "EQ", "POP"]  # who calls is no part of it
+    code += [1, 4, "CALLDATALOAD", "BYTE", 0, "EQ", "POP"]  # nobody says how to turn this around
+    assert answers(formulas(code, data), data) == [
+        ("LT", "C(4)", "7"),
+        ("GT", "C(24)", "C(4)"),
+        ("ISZERO", "GT(C(24),C(4))", "0"),
+        ("EQ", "9", "C(ADD(4,20))"),
+    ]
+
+
+@needs_node
+def test_each_call_and_each_visit_has_its_own_formulas():
+    datas = [calldata(["uint256"], value) for value in (3, 1)]
+    # A loop that counts the argument down
+    loop = [4, "CALLDATALOAD", "JUMPDEST", 1, "SWAP1", "SUB", "DUP1", 2, "JUMPI"]
+    found = formulas(loop, *datas)
+    assert [item[:4] for item in found] == [[0, 8, visit, "JUMPI"] for visit in (1, 2, 3)] + [
+        [1, 8, 1, "JUMPI"]
+    ]
+    assert answers(found, *datas)[2] == ("JUMPI", "SUB(SUB(SUB(C(4),1),1),1)", "0")
+    long = formulas(loop, calldata(["uint256"], 90))
+    assert [item[2] for item in long] == [1, 2, 3, 4]  # a long loop says nothing new
+
+
+@needs_node
+def test_code_that_a_proxy_borrows_reads_the_same_calldata():
+    data = calldata(["uint256"], 5)
+    code = [4, "CALLDATALOAD", 5, "EQ", "POP"]
+
+    def follow(**where):
+        machine = Machine()
+        front = [*[0] * 6, "DELEGATECALL", 7, "CALLDATASIZE", "LT", "POP"]
+        machine.run(front, data, called=lambda who, depth: who.run(code, depth=depth, **where))
+        return [item[:4] for item in machine.traced()]
+
+    behind = [0, 9, 1, "LT"]
+    assert follow(data=data) == [[0, 3, 1, "EQ"], behind]
+    assert follow(data=calldata(["uint256"], 6)) == [behind]  # a library has its own
+    assert follow(data=data, account=OTHER) == [behind]
+
+
+OPERATIONS = [*TWO, "ISZERO", "NOT", "BYTE"]
+
+
+def made_up(rng, size):
+    """Return code without a jump back that computes something from its calldata, and compares it."""
+    code, height = [], 0
+    for _ in range(size):
+        ways = ["push", "word", "size", "load", "copy"]
+        ways += ["one", "keep", "branch"] if height else []
+        ways += ["two"] * 5 + ["swap"] if height > 1 else []
+        way = rng.choice(ways)
+        if way == "push":
+            code.append(rng.choice([0, 1, 4, 31, 32, 36, 255, rng.getrandbits(256)]))
+        elif way == "word":
+            code += [rng.choice([0, 4, 36, 68, 100, 700]), "CALLDATALOAD"]
+        elif way == "size":
+            code.append("CALLDATASIZE")
+        elif way == "load":
+            code += [32 * rng.randrange(8), "MLOAD"]
+        elif way == "copy":
+            code += [
+                32 * rng.randrange(1, 4),
+                rng.randrange(80),
+                32 * rng.randrange(5),
+                "CALLDATACOPY",
+            ]
+        elif way == "one":
+            code.append(rng.choice(["ISZERO", "NOT", "CALLDATALOAD"]))
+        elif way == "keep":
+            code += [f"DUP{rng.randint(1, min(height, 16))}", 32 * rng.randrange(8), "MSTORE"]
+        elif way == "branch":
+            code += ["DUP1", len(code) + 3, "JUMPI", "JUMPDEST"]
+        elif way == "two":
+            code.append(rng.choice([*TWO, "BYTE"]))
+        else:
+            code.append(f"SWAP{rng.randint(1, min(height - 1, 16))}")
+        height += {"push": 1, "word": 1, "size": 1, "load": 1, "two": -1}.get(way, 0)
+    return code
+
+
+@needs_node
+def test_random_code_compares_what_its_formulas_say():
+    rng, machine, datas = random.Random(71), Machine(), []
+    for _ in range(150):
+        data = rng.randbytes(rng.choice([4, 36, 68, 101, 164]))
+        machine.run(made_up(rng, 60), data)
+        datas.append(data)
+    found = machine.traced()
+    names = {name for _, _, _, name, *_ in found}
+    assert len(answers(found, *datas)) > 900 and names == {
+        "LT",
+        "GT",
+        "SLT",
+        "SGT",
+        "EQ",
+        "ISZERO",
+        "JUMPI",
+    }
+
+
+def test_a_formula_is_read_however_deep_it_is():
+    assert parse("5") == 5 and parse("S()") == ("S",)
+    assert parse("SUB(S(),ADD(24,C(4)))") == ("SUB", ("S",), ("ADD", 0x24, ("C", 4)))
+    deep = parse("NOT(" * 74 + "S()" + ")" * 74)  # the tracer gives up at 300 characters
+    assert value_of(deep, bytes(9)) == 9
+
+
+def test_what_is_behind_the_calldata_is_zero():
+    assert value_of(parse("C(3)"), bytes([1, 2, 3, 4, 5])) == 0x0405 << 240
+    assert value_of(parse("C(5)"), bytes(5)) == value_of(parse(f"C({WORD - 1:x})"), b"abc") == 0
+
+
+@pytest.mark.parametrize("name", [*TWO, "ISZERO", "NOT"])
+def test_each_operation_is_turned_around(name):
+    """If some value of an operand gives the result, one is found that gives it."""
+    rng, small = random.Random(name), [0, 1, 2, 3, 5, 31, 32, 36, 255, 256]
+    some = [*small, *(WORD - 1 - number for number in small), 1 << 255, (1 << 255) - 1]
+    tried = 0
+    for _ in range(3000):
+        values = [
+            rng.choice([*some, rng.getrandbits(256)])
+            for _ in range(1 if name in ("ISZERO", "NOT") else 2)
+        ]
+        at = rng.randrange(len(values))
+        if name in ("SHL", "SHR") and at == 0:
+            continue  # by how much code shifts does not come from calldata
+        other = [*values]
+        other[at] = rng.choice([*some, rng.getrandbits(256)])
+        wanted = int(_RESULTS[name](*other)) % WORD
+        if int(_RESULTS[name](*values)) % WORD == wanted:
+            continue  # nobody asks for that
+        found = []
+        for new in _operands(name, values, at, wanted):
+            other[at] = new
+            if 0 <= new < WORD:
+                found.append(int(_RESULTS[name](*other)) % WORD == wanted)
+        assert any(found), (values, at, wanted)
+        tried += 1
+    assert tried > 200
+
+
+END = "ADD(ADD(24,C(4)),C(ADD(4,C(4))))"
+"""Where a text ends that is the first argument."""
+
+
+@pytest.mark.parametrize(
+    ("types", "formula", "wanted"),
+    [
+        (["bytes"], f"SUB(S(),{END})", 28),
+        # As solc's optimizer writes it
+        (["bytes"], f"ADD(SUB(S(),ADD(C(ADD(C(4),4)),C(4))),{WORD - 36:x})", 59),
+        (["bytes"], f"C({END})", 0x1234 << 240),  # what is behind the text
+        (["bytes"], "C(4)", 97),  # not a multiple of 32
+        (["uint256[]"], "ADD(ADD(C(4),24),SHL(5,C(ADD(4,C(4)))))", 0x204),
+        (["uint256[]", "address"], "ADD(MUL(20,C(ADD(4,C(4)))),ADD(C(4),24))", 0x85),  # both change
+        (["bytes", "bytes"], "SUB(C(24),C(4))", 32),
+        (["bytes", "bytes"], "SUB(C(4),C(24))", 32),  # the second one stands in front
+        (["bytes", "bytes"], "EQ(C(24),C(4))", 1),
+        (["bytes"], "XOR(S(),C(4))", 0xFF),
+        (["bytes"], "SHR(5,S())", 9),
+        (["uint256", "bytes"], "AND(C(4),SHL(a0,ffff))", 0x1234 << 160),
+        (["bytes"], "MOD(S(),21)", 5),
+        (["bytes"], "DIV(SUB(S(),44),7)", 11),
+        (["uint256[]"], "AND(EQ(C(ADD(4,C(4))),3),EQ(SUB(S(),44),c4))", 1),
+    ],
+)
+def test_calldata_is_found_that_no_guess_would_be(types, formula, wanted):
+    formula, members = parse(formula), shapes(*types)
+    start = calldata(types, *(plain[kind] for kind in types))
+    assert value_of(formula, start) != wanted
+    found = list(solutions(formula, wanted, members, start))
+    assert found and len(set(found)) == len(found) <= module._MAX_FOUND
+    for data in found:
+        assert value_of(formula, data) == wanted
+        assert Arguments(members, start)._is_valid(data)
+
+
+plain = {"bytes": b"abc", "uint256[]": [7, 8], "uint256": 5, "address": 0x77}
+
+
+def test_no_calldata_is_made_that_a_decoder_refuses():
+    def found(types, formula, wanted):
+        start = calldata(types, *(plain[kind] for kind in types))
+        return list(solutions(parse(formula), wanted, shapes(*types), start))
+
+    assert found(["address"], "C(4)", 0x1234)
+    assert not found(["address"], "C(4)", 1 << 160)  # bits that the type does not have
+    assert not found(["bytes"], "C(4)", 1 << 200)  # a text far behind the end
+    assert not found(["bytes"], "S()", 35)  # the arguments need more than that
+    assert not found(["bytes"], "S()", LONGEST["bytes"] + 1)
+    assert not found(["bytes"], "S()", WORD - 1)
+    assert not found(["uint256"], "SUB(7,7)", 1)  # no argument has a part in it
+    assert not found(["uint256"], "MUL(C(4),2)", 7)  # no number is half of seven
+    assert not found(["uint256"], "SHL(100,C(4))", 7)
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_random_formulas_get_the_value_that_they_have_for_another_call(seed):
+    """The wanted value comes from a call whose texts stand elsewhere, so that a solution exists."""
+    rng, tried, solved_ones = random.Random(seed), 0, 0
+    kinds = ["bytes", "bytes", "uint256[]", "uint256", "address"]
+
+    def call(types, is_usual):
+        values, offsets, at = [], {}, 32 * len(types)
+        for number, kind in enumerate(types):
+            if kind == "bytes":
+                values.append(rng.randbytes(rng.randrange(200) if is_usual else rng.randrange(70)))
+            elif kind == "uint256[]":
+                values.append([rng.getrandbits(256) for _ in range(rng.randrange(4))])
+            else:
+                values.append(rng.getrandbits(160 if kind == "address" else 256))
+            if kind in ("bytes", "uint256[]"):
+                offsets[number,] = at + rng.choice([0, 0, 32, 64, 1, 31, 7])
+                at = offsets[number,] + 160
+        behind = rng.randbytes(rng.choice([0, 0, 1, 28, 32]))
+        usual = calldata(types, *values)
+        return usual if is_usual else calldata(types, *values, offsets=offsets, behind=behind)
+
+    def quantity(types):
+        at = rng.choice([n for n, kind in enumerate(types) if kind in ("bytes", "uint256[]")])
+        offset = f"C({4 + 32 * at:x})"
+        length = f"C(ADD(4,{offset}))"
+        size = length if types[at] == "bytes" else f"SHL(5,{length})"
+        end = rng.choice([f"ADD(ADD(24,{offset}),{size})", f"ADD({size},ADD({offset},24))"])
+        behind = f"ADD(SUB(S(),ADD({offset},{size})),{WORD - 36:x})"
+        word = f"C({rng.choice([4, 5, 20, 36, 68]):x})"
+        return rng.choice(
+            [offset, length, "S()", f"SUB(S(),{end})", behind, f"C({end})", word, end]
+        )
+
+    while tried < 400:
+        types = [rng.choice(kinds) for _ in range(rng.randint(1, 3))]
+        if not {"bytes", "uint256[]"} & {*types}:
+            continue
+        text = quantity(types)
+        if rng.random() < 0.6:
+            name = rng.choice(["ADD", "SUB", "XOR", "AND", "OR", "MOD", "MUL", "DIV"])
+            other = rng.choice([*("3,5,7,20,21,40,ff,ffff".split(",")), quantity(types)])
+            text = f"{name}({text},{other})"
+        formula, start = parse(text), call(types, is_usual=True)
+        wanted = value_of(formula, call(types, is_usual=False))
+        if value_of(formula, start) == wanted:
+            continue
+        found = list(solutions(formula, wanted, shapes(*types), start))
+        for data in found:
+            assert value_of(formula, data) == wanted
+            assert Arguments(shapes(*types), start)._is_valid(data)
+        tried += 1
+        solved_ones += bool(found)
+    assert solved_ones > 0.93 * tried
+
+
+def item(left, right, data, name="EQ", *, call=0, at=(7, 1)):
+    """What the tracer notes about a comparison in code that got this calldata."""
+    values = [f"{value_of(parse(side), data):x}" for side in (left, right)]
+    return [call, *at, name, left, right, *values]
+
+
+def test_a_comparison_is_turned_and_led_to_its_limits():
+    data = calldata(["uint256"], 5)
+    found = solved([item("C(4)", "7", data, "LT")], shapes("uint256"), [data])
+    words = {Arguments(shapes("uint256"), new).values[0]: seen for new, seen in found.items()}
+    # Seven is the first that is not below seven. The next one tells `<` from `<=` as well.
+    assert words == {7: (0, {(7, 1)}), 8: (1, {(7, 1)}), 6: (5, set())}
+    # An answer is turned to the other one, and then no limit is left.
+    for name in ("ISZERO", "JUMPI"):
+        found = solved([item("C(4)", "0", data, name)], shapes("uint256"), [data])
+        assert [(new[4:], seen) for new, seen in found.items()] == [(bytes(32), (0, {(7, 1)}))]
+
+
+def test_a_formula_that_is_not_true_is_no_guide():
+    """Nobody follows all ways to write into memory."""
+    data, members = calldata(["uint256"], 5), shapes("uint256")
+    right = item("C(4)", "7", data)
+    assert solved([right], members, [data])
+    for side in (6, 7):
+        assert not solved([[*right[:side], "9", *right[side + 1 :]]], members, [data])
+    # More calls than were asked for: somebody made another one.
+    assert not solved([[1, *right[1:]]], members, [data])
+
+
+def test_each_place_gets_its_own_calldata():
+    datas, members = [calldata(["uint256"], word) for word in (5, 6, 7, 8)], shapes("uint256")
+    asked = [item("C(4)", "9", data, call=at) for at, data in enumerate(datas)]
+    asked += [item("C(4)", "9", datas[0], at=(20, 1)), item("C(4)", "3", datas[0], at=(20, 2))]
+    found = solved(asked, members, datas)
+    # The same calldata turns both, whichever call it is made from, and none is asked for twice.
+    assert found == {
+        calldata(["uint256"], 9): (0, {(7, 1), (20, 1)}),
+        calldata(["uint256"], 3): (0, {(20, 2)}),
+    }
+    assert not solved([item("C(4)", "6", datas[0])], members, datas), "one of them has it"
+
+
+class Running:
+    """A node that runs the `Machine`: `0x01` is the original code, and `0x02` a skeleton."""
+
+    def __init__(self, original, skeleton):
+        self.codes, self.datas = {"0x01": original, "0x02": skeleton}, []
+
+    def call_batch(self, requests):
+        return [self.run(*params) for _, params in requests]
+
+    def run(self, message, _, options):
+        overrides = options["stateOverrides"]
+        if options["tracer"] == "prestateTracer":
+            return {A: {"storage": {}}}
+        made = run_driver(bytes.fromhex(overrides[message["to"]]["code"][2:]), 1, 1)
+        machine, code = Machine(), overrides[A]["code"]
+        results = [machine.run(self.codes[code], data)[-1] for *_, data in made]
+        if options["tracer"].startswith("{"):
+            assert code == "0x01", "the skeleton must not choose its own tests"
+            return {"compared": [], "asked": [], "texts": [], "formulas": machine.traced()}
+        self.datas += [data for *_, data in made]
+        return together(*((f"0x{word:064x}", {}) for word in results))
+
+
+def behind_the_text(size):
+    """`calldatasize() - (36 + offset + length) == size` as solc writes it."""
+    code = [size, WORD - 36, 4, "CALLDATALOAD", "DUP1", 4, "ADD", "CALLDATALOAD", "ADD"]
+    return [*code, "CALLDATASIZE", "SUB", "ADD", "EQ"]
+
+
+@needs_node
+@pytest.mark.parametrize("size", [28, 59, 100])
+def test_a_body_without_a_condition_on_computed_numbers_is_noticed(size):
+    calls = [
+        Execution(9, A, OWNER, 0, calldata(["bytes"], text)) for text in (b"abc", b"", b"x" * 40)
+    ]
+    members = shapes("bytes")
+
+    def verdict(original, skeleton):
+        node = Running(original, skeleton)
+        pairs = replay_steered(node, calls, members, b"\x01", b"\x02")
+        return judge(pair for _, pair in pairs), node.datas
+
+    assert verdict(behind_the_text(size), behind_the_text(size))[0] == "same"
+    found, datas = verdict(behind_the_text(size), [0])
+    assert found == "wrong" and all(Arguments(members, data) for data in datas)
+    # One condition behind the other
+    where = len(first := [4, "CALLDATALOAD", 97, "EQ", "ISZERO"]) + 2
+    second = behind_the_text(size)
+    both = [*first, where + len(second) + 2, "JUMPI", *second, where + len(second) + 4, "JUMP"]
+    both += ["JUMPDEST", 0, "JUMPDEST"]
+    assert verdict(both, both)[0] == "same" and verdict(both, [0])[0] == "wrong"

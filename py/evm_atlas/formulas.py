@@ -1,0 +1,363 @@
+"""Say how code computes what it compares from its calldata, and find calldata that gives other results.
+
+A condition like `calldatasize() - end == 28` compares a number that is nowhere in the arguments. So the
+tracer follows each word on the stack back to the calldata and writes down a formula, such as
+`SUB(S(),ADD(24,C(4)))` with `S` for the size of the calldata and `C` for the word at a place in it. All
+numbers are hexadecimal. Then no call has to be guessed: a formula is solved for the word or the size that
+the caller chooses, and its value for the new calldata is known before anybody runs the code.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import suppress
+from itertools import islice
+from typing import Any
+
+from .arguments import Arguments
+from .call_truth import Shape
+
+_WORD = 1 << 256
+_TRUTHS = ("LT", "GT", "SLT", "SGT", "EQ", "ISZERO")
+_MAX_STEPS = 400  # to solve one formula, as each operation can have several solutions
+_MAX_FOUND = 3  # for one value that a formula should have
+_MAX_TIMES = 3  # that a call is changed to give a formula one value
+_MAX_CALLS = 3  # that were at the same place, each with other arguments
+
+Formula = Any
+"""A number, or the name of an operation followed by its operands."""
+Spot = tuple[int, int]
+"""Where code compares: the program counter, and how often the call was there."""
+
+FOLLOW = """
+  // By depth: `stack` has a formula for each word, or null if the calldata has no part in it.
+  frames: {}, base: 0, input: '', call: -1, formulas: [],
+  kinds: {
+    CALLDATALOAD: 4, CALLDATASIZE: 5, MLOAD: 6, MSTORE: 7, CALLDATACOPY: 8, JUMPI: 9, ISZERO: 3, NOT: 3
+  },
+  kindOf: function(name) {
+    var many = /^(DUP|SWAP)([0-9]+)$/.exec(name);
+    if (many) return (many[1] == 'DUP' ? 10 : 100) + parseInt(many[2], 10);
+    if (/^(ADD|SUB|MUL|DIV|MOD|AND|OR|XOR|SHL|SHR|LT|GT|SLT|SGT|EQ)$/.test(name)) return 2;
+    // Whatever else puts nothing on the stack. All others leave one word.
+    return /^(POP|JUMP|JUMPDEST|MSTORE8|SSTORE|TSTORE|LOG[0-4]|.*COPY)$/.test(name) ? 0 : 1;
+  },
+  loaded: function(writes, start) {
+    for (var at = writes.length - 1; at >= 0; at--) {
+      var write = writes[at];
+      if (write[0] == start && !write[3]) return write[2];
+      if (write[3] && start >= write[0] && start < write[1]) {
+        var more = start - write[0];
+        return 'C(' + (more ? 'ADD(' + write[2] + ',' + more.toString(16) + ')' : write[2]) + ')';
+      }
+    }
+    return null;
+  },
+  follow: function(log, name, pc) {
+    var depth = log.getDepth(), frame = this.frames[depth];
+    if (pc == 0) {
+      if (!this.base) this.base = depth;
+      var input = toHex(log.contract.getInput());
+      if (depth == this.base) { this.call++; this.input = input; }
+      // Code that a proxy borrows reads the same calldata, and a library has its own.
+      frame = this.frames[depth] = input == this.input ? {stack: [], writes: [], visits: {}} : null;
+    }
+    if (!frame || this.formulas.length > 1000) return;
+    var size = log.stack.length(), stack = frame.stack, made = frame.made;
+    var kept = made === undefined ? size : size - 1;
+    if (stack.length > kept) stack.length = kept;
+    while (stack.length < kept) stack.push(null);
+    if (made !== undefined) stack.push(made);
+    frame.made = undefined;
+    var kind = this.kinds[name];
+    if (kind === undefined) kind = this.kinds[name] = this.kindOf(name);
+    if (kind == 0) return;
+    if (kind > 100) {
+      var other = size - 1 - (kind - 100), top = stack[size - 1];
+      stack[size - 1] = stack[other];
+      stack[other] = top;
+      return;
+    }
+    if (kind > 10) { frame.made = stack[size - (kind - 10)]; return; }
+    var word = function(at) { return log.stack.peek(at).toString(16); };
+    var place = function(at) { return parseInt(word(at), 16); };
+    var side = function(at) { return stack[size - 1 - at] || word(at); };
+    var first = stack[size - 1], second = stack[size - 2];
+    if (kind == 7 || kind == 8) {
+      if (kind == 8) frame.writes.push([place(0), place(0) + place(2), side(1), true]);
+      else if (second || frame.writes.length) frame.writes.push([place(0), place(0) + 32, second, false]);
+      if (frame.writes.length > 80) frame.writes.splice(0, 20);
+      return;
+    }
+    if (kind == 9 ? second : /^(LT|GT|SLT|SGT|EQ|ISZERO)$/.test(name) && (first || kind == 2 && second)) {
+      var visit = frame.visits[pc] = (frame.visits[pc] || 0) + 1, left = kind == 9 ? 1 : 0;
+      if (visit <= 4) {
+        var item = [this.call, pc, visit, name, side(left), kind == 2 ? side(1) : '0'];
+        this.formulas.push(item.concat(word(left), kind == 2 ? word(1) : '0'));
+      }
+    }
+    if (kind == 9) return;
+    frame.made = null;
+    if (kind == 2 && (first || second)) frame.made = name + '(' + side(0) + ',' + side(1) + ')';
+    if (kind == 3 && first) frame.made = name + '(' + first + ')';
+    if (kind == 4) frame.made = 'C(' + side(0) + ')';
+    if (kind == 5) frame.made = 'S()';
+    if (kind == 6) frame.made = this.loaded(frame.writes, place(0));
+    if (frame.made && frame.made.length > 300) frame.made = null;
+  },"""
+"""The part of a tracer that lists the `formulas` of what is compared, if the calldata has a part in it.
+
+Each is `[call, pc, visit, opcode, left, right, value of left, value of right]`. A branch is listed as
+`JUMPI` with its condition, which shows what has to be true at once. A value in memory can have been
+overwritten in ways that nobody follows, so a formula is only right if it gives the value next to it.
+"""
+
+
+def parse(text: str) -> Formula:
+    """Read a formula. It is nested as deep as it is long, so nothing here calls itself."""
+    found: list[list[Any]] = [[]]
+    for name, number, _ in re.findall(r"([A-Z]+)\(|([0-9a-f]+)|(\))", text):
+        if name:
+            found.append([name])
+        elif number:
+            found[-1].append(int(number, 16))
+        else:
+            done = tuple(found.pop())
+            found[-1].append(done)
+    return found[0][0]
+
+
+def _signed(word: int) -> int:
+    return word - _WORD if word >> 255 else word
+
+
+_RESULTS: dict[str, Callable[..., int]] = {
+    "ADD": lambda a, b: a + b,
+    "SUB": lambda a, b: a - b,
+    "MUL": lambda a, b: a * b,
+    "DIV": lambda a, b: a // b if b else 0,
+    "MOD": lambda a, b: a % b if b else 0,
+    "AND": lambda a, b: a & b,
+    "OR": lambda a, b: a | b,
+    "XOR": lambda a, b: a ^ b,
+    "NOT": lambda a: ~a,
+    "SHL": lambda by, a: a << by if by < 256 else 0,
+    "SHR": lambda by, a: a >> by if by < 256 else 0,
+    "LT": lambda a, b: a < b,
+    "GT": lambda a, b: a > b,
+    "SLT": lambda a, b: _signed(a) < _signed(b),
+    "SGT": lambda a, b: _signed(a) > _signed(b),
+    "EQ": lambda a, b: a == b,
+    "ISZERO": lambda a: not a,
+}
+
+
+def value_of(formula: Formula, data: bytes) -> int:
+    """Return what the code computes from this calldata."""
+    if isinstance(formula, int):
+        return formula
+    name, *parts = formula
+    if name == "S":
+        return len(data)
+    values = [value_of(part, data) for part in parts]
+    if name == "C":
+        return int.from_bytes(data[values[0] : values[0] + 32].ljust(32, b"\0"), "big")
+    return int(_RESULTS[name](*values)) % _WORD
+
+
+def _factors(wanted: int, factor: int) -> Iterator[int]:
+    """Yield the smallest number whose product with the factor is `wanted` modulo 2**256."""
+    low = factor & -factor
+    if low and wanted % low == 0:
+        rest = _WORD // low
+        yield wanted // low * pow(factor // low, -1, rest) % rest
+
+
+def _operands(name: str, values: Sequence[int], at: int, wanted: int) -> Iterator[int]:
+    """Yield values for the operand `at` that make the result `wanted`, those close to its own first.
+
+    Whatever is no word has no solution, except where the operation wraps around: compilers write
+    `x - 36` as `x + (2**256 - 36)`.
+    """
+    value = values[at]
+    other = values[1 - at] if len(values) > 1 else 0
+    if name in ("LT", "GT", "SLT", "SGT"):
+        # `a < b` as "the smaller side is below the larger one"
+        less = -1 if (at == 0) == name.endswith("LT") else 1
+        for new in (other + less, other + 2 * less) if wanted else (other, other - less):
+            yield new % _WORD if name.startswith("S") else new
+    elif name == "EQ":
+        yield from (other,) if wanted else (other + 1, other - 1)
+    elif name == "ISZERO":
+        yield int(not wanted)
+    elif name == "NOT":
+        yield ~wanted % _WORD
+    elif name == "ADD":
+        yield (wanted - other) % _WORD
+    elif name == "SUB":
+        yield (other - wanted if at else other + wanted) % _WORD
+    elif name == "XOR":
+        yield wanted ^ other
+    elif name == "AND":
+        yield value & ~other | wanted
+        yield wanted
+    elif name == "OR":
+        yield wanted & ~other | value & other & wanted
+        yield wanted
+    elif name == "MUL":
+        yield from (wanted // other,) if other and wanted % other == 0 else ()
+        yield from _factors(wanted, other)
+    elif name == "DIV" and at:
+        yield from (other // wanted, other // (wanted + 1) + 1) if wanted else (other + 1, 0)
+    elif name == "DIV":
+        yield from (wanted * other + value % other, wanted * other) if other else ()
+    elif name == "MOD" and at:
+        yield from (other - wanted, other + 1) if other >= wanted else ()
+    elif name == "MOD":
+        yield from (value + (wanted - value) % other, wanted) if other else ()
+    elif name == "SHL" and at and other < 256:
+        yield wanted >> other | value >> 256 - other << 256 - other
+    elif name == "SHR" and at and other < 256:
+        yield wanted << other | value & (1 << other) - 1
+
+
+def _growing(tried: dict[bytes, int]) -> Iterator[tuple[bytes, int]]:
+    """Yield what has been changed less than `_MAX_TIMES`, also what is added in the meantime."""
+    done = 0
+    while done < len(tried):
+        data, times = next(islice(tried.items(), done, None))
+        done += 1
+        if times < _MAX_TIMES:
+            yield data, times
+
+
+class _Solver:
+    """Looks for calldata with the same kinds of arguments."""
+
+    def __init__(self, members: Sequence[Shape]) -> None:
+        self.members, self.left = members, _MAX_STEPS
+
+    def find(self, formula: Formula, wanted: int, data: bytes) -> Iterator[bytes]:
+        """Yield calldata that may give the formula this value. Words that it needs can have moved."""
+        self.left -= 1
+        if isinstance(formula, int) or self.left < 0 or not 0 <= wanted < _WORD:
+            return
+        if value_of(formula, data) == wanted:
+            yield data
+            return
+        name, *parts = formula
+        if name in "SC":
+            with suppress(ValueError):
+                made = Arguments(self.members, data)
+                yield from (
+                    made.with_word(value_of(parts[0], data), wanted)
+                    if parts
+                    else made.resized(wanted)
+                )
+        elif name in ("AND", "OR") and all(is_truth(part) for part in parts):
+            if (name == "AND") == bool(wanted):  # one after the other
+                for first in self.find(parts[0], wanted, data):
+                    yield from self.find(parts[1], wanted, first)
+            else:
+                for part in parts:
+                    yield from self.find(part, wanted, data)
+        else:
+            values = [value_of(part, data) for part in parts]
+            for at, part in enumerate(parts):
+                for value in _operands(name, values, at, wanted):
+                    yield from self.find(part, value, data)
+
+
+def is_truth(formula: Formula) -> bool:
+    """Whether the formula is a condition, so that it is zero or one."""
+    if isinstance(formula, int):
+        return False
+    name, *parts = formula
+    return name in _TRUTHS or (name in ("AND", "OR") and all(is_truth(part) for part in parts))
+
+
+def _with_room(members: Sequence[Shape], data: bytes) -> Iterator[bytes]:
+    """Yield the calldata with each text or list behind all others, and with all of them empty."""
+    with suppress(ValueError):
+        given = Arguments(members, data)
+        for path, (start, _) in given.stands.items():
+            if made := given.moved({path: len(data) - start}):
+                yield made
+        if made := given.emptied():
+            yield made
+
+
+def solutions(
+    formula: Formula, wanted: int, members: Sequence[Shape], data: bytes
+) -> Iterator[bytes]:
+    """Yield valid calldata for which the formula has the `wanted` value, made from this one.
+
+    A change can move what the formula reads: the call has to be longer once a text stands further
+    behind. So what misses the value is changed again. If that does not help, a text goes behind all
+    others, where nothing limits what follows it, or all of them become empty.
+    """
+    solver, tried = _Solver(members), {data: 0}
+    left = _MAX_FOUND
+    for more in ((), _with_room(members, data)):
+        tried.update((made, 0) for made in more if made not in tried)
+        for start, times in _growing(tried):
+            for made in solver.find(formula, wanted, start):
+                if made in tried:
+                    continue
+                is_good = value_of(formula, made) == wanted
+                tried[made] = _MAX_TIMES if is_good else times + 1
+                if is_good:
+                    yield made
+                    left -= 1
+                if not left:
+                    return
+        if left < _MAX_FOUND:
+            return
+
+
+def _targets(item: Sequence[Any], data: bytes) -> Iterator[tuple[Formula, int]]:
+    """Yield `(formula, value)` that turn a comparison or branch, then those at its limits."""
+    name, left, right, *values = item[3:]
+    sides = [parse(left), parse(right)]
+    values = [int(value, 16) for value in values]
+    if any(value_of(side, data) != value for side, value in zip(sides, values, strict=True)):
+        return  # it was overwritten, or is not from this calldata
+    if name in ("JUMPI", "ISZERO"):
+        yield sides[0], int(not values[0])
+        return
+    whole = (name, *sides)
+    yield whole, 1 - value_of(whole, data)
+    if name != "EQ":
+        for side, other in (sides, values[::-1]), (sides[::-1], values):
+            yield from ((side[0], other[0] + by) for by in (0, 1, -1))
+
+
+def solved(
+    formulas: Iterable[Sequence[Any]], members: Sequence[Shape], datas: Sequence[bytes]
+) -> dict[bytes, tuple[int, set[Spot]]]:
+    """Return calldata that turns comparisons, with its rank and the places that it turns.
+
+    The rank counts the better ones for the same place. Those that only reach the limits of a comparison
+    turn nothing.
+    """
+    found: dict[bytes, tuple[int, set[Spot]]] = {}
+    at_spot: dict[Spot, list[Sequence[Any]]] = {}
+    for item in formulas:
+        if item[0] < len(datas):
+            at_spot.setdefault((item[1], item[2]), []).append(item)
+    for spot, items in at_spot.items():
+        turns: dict[bytes, None] = {}
+        limits: dict[bytes, None] = {}
+        for item in items[:_MAX_CALLS]:
+            data = datas[item[0]]
+            for number, (formula, wanted) in enumerate(_targets(item, data)):
+                made = solutions(formula, wanted, members, data)
+                (limits if number else turns).update(
+                    (new, None) for new in made if new not in datas
+                )
+        ranked = [*enumerate(turns), *enumerate(limits, _MAX_FOUND)]
+        for rank, new in ranked:
+            best, places = found.get(new, (rank, set()))
+            found[new] = min(rank, best), places | ({spot} if new in turns else set())
+    return found

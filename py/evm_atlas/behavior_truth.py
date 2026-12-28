@@ -53,6 +53,7 @@ from .eval_loop import (
     normalize_abi_mutability,
     with_implied_payable,
 )
+from .formulas import Spot, solved
 from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
@@ -567,6 +568,7 @@ def replay_steered(
     # The best change for each comparison first, and of those the one furthest into the function.
     waiting = [(0, 0, 0, list(calls))]
     seen, known, known_asked = {tuple(calls)}, set(), set()
+    turned: set[Spot] = set()  # where a formula was solved
     named: set[str] = set()  # by arguments, although nothing can stand there
     texts: set[str] = set()  # slots
     pairs: Pairs = []
@@ -614,7 +616,11 @@ def replay_steered(
             if (address == first.account or int(address, 16) == 0) and address not in named
         ]
         named.update(f"0x{address}" for _, _, address, *_ in nobody)
-        datas = other_arguments([*nobody, *compared], members, [call.data for call in group])
+        datas = [call.data for call in group]
+        formulas = [item for item in found["formulas"] if (item[1], item[2]) not in turned]
+        exact = solved(formulas, members, datas)
+        datas = other_arguments([*nobody, *compared], members, datas, exact=exact)
+        turned.update(*(exact[data][1] for data in datas if data in exact))
         changes = [
             (at, [first._replace(data=data) for data in datas[at : at + MAX_TOGETHER]])
             for at in range(0, len(datas), MAX_TOGETHER)
@@ -703,6 +709,7 @@ def replay_unused_bits(
     waiting = with_unused_bits([call.data for call in calls], members, "unused")
     wide = [widened(member) for member in members]
     known: set[tuple[int, int]] = set()
+    turned: set[Spot] = set()
     found: Pairs = []
     for _ in range(_MAX_UNUSED):
         if not waiting:
@@ -725,8 +732,12 @@ def replay_unused_bits(
         if accepted or refused:
             compared = [item for item in traces[1]["compared"] if (item[0], item[4]) not in known]
             known.update((item[0], item[4]) for item in compared)
+            datas = [call.data for call in group]
+            formulas = [item for item in traces[1]["formulas"] if (item[1], item[2]) not in turned]
+            exact = solved(formulas, wide, datas)
             datas = [call.data for call in accepted or group]
-            datas = other_arguments(compared, wide, datas, in_parts=True)
+            datas = other_arguments(compared, wide, datas, in_parts=True, exact=exact)
+            turned.update(*(exact[data][1] for data in datas if data in exact))
             waiting += [datas[at : at + MAX_TOGETHER] for at in range(0, len(datas), MAX_TOGETHER)]
     return found
 

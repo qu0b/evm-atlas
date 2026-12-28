@@ -9,14 +9,17 @@ Only the original code is asked. What the skeleton compares would hide the condi
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Container, Iterable, Iterator, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from functools import partial
 from itertools import product
+from math import inf
+from types import MappingProxyType
 from typing import Any
 
 from .arguments import FILLING, LONGEST, Arguments, Path
 from .call_truth import Shape
+from .formulas import FOLLOW
 
 _ORDER, _EQUALITY = ("LT", "GT", "SLT", "SGT"), ("EQ", "SUB", "XOR")
 _WORD = 1 << 256
@@ -49,7 +52,7 @@ def comparison_tracer(account: str) -> str:
   found: [], asked: [], texts: [], seen: {{}}, slots: [], times: {{}}, behind: 0, isAnswer: false,
   account: '{account.lower()}', read: null, word: '', difference: null, gap: '',
   names: {{{names},DIV:1,SHR:1}}, asks: {{SELFBALANCE:0,BALANCE:0,EXTCODESIZE:0,CALL:3,STATICCALL:2}},
-  isHere: function(log) {{ return toHex(log.contract.getAddress()) == this.account; }},
+  isHere: function(log) {{ return toHex(log.contract.getAddress()) == this.account; }},{FOLLOW}
   add: function(item) {{
     var key = item.join();
     if (!this.seen[key]) {{ this.seen[key] = 1; this.found.push(item); }}
@@ -77,6 +80,7 @@ def comparison_tracer(account: str) -> str:
   step: function(log, db) {{
     var name = log.op.toString(), pc = log.getPC();
     if (pc == 0 && this.isHere(log)) {{ this.times = {{}}; this.behind = 0; }}
+    if (this.isHere(log)) this.follow(log, name, pc);
     if (this.word === null) this.word = log.stack.peek(0).toString(16);
     if (this.gap === null) this.gap = log.stack.peek(0).toString(16);
     if (name == 'AND' && this.read !== null) this.test(log);
@@ -125,7 +129,9 @@ def comparison_tracer(account: str) -> str:
   }},
   fault: function(log, db) {{}},
   result: function(ctx, db) {{
-    return {{compared: this.found, asked: this.asked, texts: this.texts}};
+    return {{
+      compared: this.found, asked: this.asked, texts: this.texts, formulas: this.formulas
+    }};
   }}
 }}"""
 
@@ -368,8 +374,12 @@ def other_arguments(
     datas: Sequence[bytes],
     *,
     in_parts: bool = False,
+    exact: Mapping[bytes, tuple[int, Any]] = MappingProxyType({}),
 ) -> list[bytes]:
     """Return calldata with other arguments, which give comparisons another answer.
+
+    What is `exact` comes from `formulas.solved`, with its rank, and goes in front of a guess of the same
+    rank. The guesses are for what no formula describes.
 
     Words change, or the lengths of texts and lists, or what follows the arguments. The first result
     is the first calldata with all that `_joined` finds, and then the best changes for each side of each
@@ -399,8 +409,11 @@ def other_arguments(
                     if changed not in (None, arguments.data) and changed not in found:
                         found[changed] = better[at, pc, time, value]
                         better[at, pc, time, value] += 1
-    kept = [data for data in found if data is not None and data not in datas]
-    return sorted(kept, key=lambda data: found[data])[:MAX_CHANGES]
+    ranks: dict[bytes, float] = {data: rank for data, (rank, _) in exact.items()}
+    for data, rank in found.items():
+        if data is not None and data not in datas:
+            ranks[data] = min(rank + 0.5, ranks.get(data, inf))
+    return sorted(ranks, key=lambda data: ranks[data])[:MAX_CHANGES]
 
 
 def other_amounts(comparisons: Iterable[Sequence[Any]], sent: int, most: int) -> list[int]:
