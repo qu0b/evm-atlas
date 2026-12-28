@@ -66,7 +66,7 @@ fn time_of(code: &[u8]) -> Duration {
 ///
 /// The limits were set for 24,576 bytes, each below the time that some fault took. With [`MAX_CODE_LEN`], a limit is higher
 /// by at most as much as the time of its program, and never by more than the size (2.67 times). So none has more room
-/// than before.
+/// than before. Where a runner of GitHub came close, the limit is higher, and the test says how long its fault took.
 fn assert_fast(name: &str, code: &[u8], limit: u64) {
     let taken = time_of(code);
     println!("{name}, {} bytes: {taken:?}", code.len());
@@ -140,7 +140,7 @@ fn powers_with_large_exponents() {
     const LEN: usize = 24_576;
     // On its own, and as the body of many functions. These took 2.7 and 3.2 s, and more than 25 s each without the guard
     // in `cfa/word.rs`. A slow runner of GitHub takes up to twice as long.
-    for (prefix, limit) in [(Vec::new(), 5), (dispatcher(50), 25)] {
+    for (prefix, limit) in [(Vec::new(), 10), (dispatcher(50), 25)] {
         let code = deepening_loop(prefix, &piece, LEN);
         assert_fast("powers", &code, limit);
     }
@@ -343,7 +343,8 @@ fn instructions_that_look_at_a_deep_stack() {
             code.extend(repeat_to(MAX_CODE_LEN - code.len() - 4, look));
             code.extend(start);
             code.push(JUMP);
-            assert_fast("deep stack", &code, 10);
+            // These took at most 4.4 s. A walk that went on where the stack overflows took 31 s, with 24,576 bytes.
+            assert_fast("deep stack", &code, 20);
         }
     }
 }

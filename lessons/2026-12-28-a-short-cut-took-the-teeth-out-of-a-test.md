@@ -14,3 +14,5 @@
 - **Runners of GitHub differ by a factor of two for the same tests.** In 27 runs of one day, the whole file took 16 to 37 s, and all of them were green. A green run says nothing
   about the margin, because the time is only printed if the test fails.
 - Look at the engine of the last green run before you look for the merge that broke a test. Here it was the same one.
+- **A limit also has to leave room for the next feature.** `deep stack` takes 4.4 s of its 10 s on `main`, and 8.0 s with the pull request that writes function bodies. That one failed on a
+  slow runner with 10.3 s. Time the programs with the open pull requests as well, and compare with the time of the fault (31 s here), not only with today's time.
