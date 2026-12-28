@@ -178,3 +178,36 @@ fn a_key_that_was_exchanged_keeps_its_type() {
     // PUSH1 7; PUSH1 8; EXCHANGE 1 2 puts the value above the 7; POP; SWAP1; POP
     assert_eq!(declared("6007 6008 e88e 50 90 50"), plain);
 }
+
+/// `DUPN`, `SWAPN`, and `EXCHANGE` fail with an operand that would hide a `JUMPDEST`, so nothing runs behind them.
+#[test]
+fn code_behind_an_invalid_operand_shows_no_types() {
+    let declared = |between: &str| {
+        // A function in the manner of solc that returns sload(0) if there is call data. If there is none, `between`
+        // decides whether it returns caller() and compares sload(0) with it as an address.
+        let address = format!("5f54 73{} 16", "ff".repeat(20));
+        let code = format!(
+            "6080 6040 52 5f35 60e0 1c 63aabbccdd 14 610017 57 5f5ffd
+             5b 6004 35 610025 57 {between} 5b 61002e 56 5b 5f54 5f52 6020 5f f3
+             5b {address} 33 14 50 33 5f52 6020 5f f3"
+        );
+        let code: String = code.split_whitespace().collect();
+        let code = hex::decode(code).unwrap();
+        let (names, report) = (BTreeMap::new(), analyze_bytecode(&code).0);
+        let skeleton = emit_solidity_skeleton_with_code(&code, &report, &names, &names);
+        let line = |what: &str| {
+            let mut lines = skeleton.lines().map(str::trim);
+            let line = lines.find(|line| line.contains(what));
+            line.unwrap_or_else(|| panic!("no {what} in {skeleton}"))
+                .to_owned()
+        };
+        (line("aabbccdd("), line(" slot_0;"))
+    };
+    // INVALID fails, too, and a second JUMPDEST does not.
+    let (fails, goes_on) = (declared("fe"), declared("5b"));
+    assert_ne!(fails.0, goes_on.0, "the result has to show");
+    assert_ne!(fails.1, goes_on.1, "the variable has to show");
+    for (name, byte) in [("DUPN", "e6"), ("SWAPN", "e7"), ("EXCHANGE", "e8")] {
+        assert_eq!(declared(byte), fails, "{name}");
+    }
+}

@@ -2664,7 +2664,7 @@ impl Program<'_> {
                 }
                 terms.source(Source::Bool, 1)
             }
-            _ if op.is_unknown() => return Step::Halt,
+            _ if op.is_unknown() || op.has_invalid_operand() => return Step::Halt,
             (0x50, _) => return Step::Next,
             (0x31 | 0x3b | 0x3f, &[account]) => {
                 let account = terms.address(account);

@@ -1404,7 +1404,7 @@ impl Program<'_> {
                 machine.memory.clobber(to, len);
                 Value::FULL
             }
-            _ if op.is_unknown() => return Step::Halt,
+            _ if op.is_unknown() || op.has_invalid_operand() => return Step::Halt,
             _ => Value::FULL,
         };
         machine
