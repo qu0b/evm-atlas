@@ -490,6 +490,14 @@ impl Marks {
         height: usize,
         inputs: &[Bytes],
     ) -> Option<Option<Mark>> {
+        // These may have a mark, or depend on one, although their inputs have none.
+        let is_about_places = matches!(
+            op,
+            0x20 | 0x35..=0x37 | 0x39 | 0x3e | 0x51..=0x53 | 0x5e | 0xa0..=0xa4 | 0xf1 | 0xf3 | 0xfa | 0xfd
+        );
+        if !is_about_places && self.stack.range(height..).next().is_none() {
+            return Some(None);
+        }
         let mut taken = self.stack.split_off(&height);
         let mut marks: [Option<Mark>; 7] = Default::default();
         for (i, mark) in marks.iter_mut().enumerate().take(inputs.len()) {

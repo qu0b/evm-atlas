@@ -42,6 +42,9 @@ const MAX_LOGGED: usize = 1024;
 const MAX_COMPARED: usize = 16;
 /// Jumps of one call that may depend on something unknown.
 pub(super) const MAX_FORKS: usize = 16;
+/// How often a call may go another way than all calls that the ABI wants, because of bits that a type does not have.
+/// Code that looks at them refuses the call the first time.
+const MAX_STRAYED: usize = 16;
 
 /// The number of a word in [`Sources`]: equal words have equal numbers.
 type Term = u32;
@@ -108,6 +111,9 @@ pub(super) const ZERO: Byte = Byte::Literal(0);
 
 /// Bytes of a word from the lowest to the highest.
 pub(super) type Bytes = [Byte; 32];
+
+/// No instruction takes more than seven.
+const NO_INPUTS: [Bytes; 7] = [[ZERO; 32]; 7];
 
 /// Bytes of one source that are next to each other in a word that is zero otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1224,6 +1230,43 @@ enum Outcome {
     Copied(u32, usize),
 }
 
+/// Something that a call does before it ends.
+#[derive(Debug, Clone, Copy)]
+enum Effect {
+    Sent(u32),
+    Wrote(State),
+    Logged(u32),
+}
+
+impl Effect {
+    fn before(self, end: End) -> End {
+        let end = Box::new(end);
+        match self {
+            Self::Sent(call) => End::Sent(call, end),
+            Self::Wrote(state) => End::Wrote(state, end),
+            Self::Logged(event) => End::Logged(event, end),
+        }
+    }
+}
+
+/// Where a call cannot be followed any further in one way only.
+#[derive(Debug)]
+enum Stop {
+    End(End),
+    /// A call that returns `size` bytes to this place in memory, if it succeeds.
+    Asked {
+        asked: u32,
+        to: usize,
+        size: usize,
+    },
+    /// A jump to this instruction, unless the answer to the question is the one to go on.
+    Question {
+        question: Box<Bytes>,
+        to_go_on: bool,
+        target: usize,
+    },
+}
+
 /// What a call has done so far.
 #[derive(Debug, Clone, Default)]
 struct Path {
@@ -1247,6 +1290,10 @@ struct Path {
     /// Bytes of the call that are what the ABI wants on this path, as it has checked them. Vyper reads an argument
     /// again after that. Only if there are [others](Sources::given).
     settled: HashSet<Byte>,
+    /// What it did since the last stop.
+    done: Vec<Effect>,
+    /// How often it went another way than the calls that the ABI wants, with only one way for those.
+    strayed: usize,
 }
 
 impl Path {
@@ -1360,6 +1407,9 @@ impl Program<'_> {
         self.go_on(Path::default(), call, sources, budget, &mut forks)
     }
 
+    /// Follows `path` to its end. This calls itself for each way that it splits into, and a thread has little stack for
+    /// that. So each split takes one of the `forks` or of the [strays](MAX_STRAYED), and the words that instructions work
+    /// with are in [`Self::run`], which has returned by then.
     fn go_on(
         &self,
         mut path: Path,
@@ -1368,6 +1418,171 @@ impl Program<'_> {
         budget: &mut usize,
         forks: &mut usize,
     ) -> Option<End> {
+        let mut done = Vec::new();
+        let end = loop {
+            let stop = self.run(&mut path, call, sources, budget)?;
+            done.append(&mut path.done);
+            path = match stop {
+                Stop::End(end) => break end,
+                Stop::Asked { asked, to, size } => {
+                    break self.answer(&path, (asked, to, size), call, sources, budget, forks)?;
+                }
+                Stop::Question {
+                    question,
+                    to_go_on,
+                    target,
+                } => {
+                    *budget = budget.checked_sub(path.stack.len() + path.memory.len() / 32)?;
+                    let mut jumped = path.clone();
+                    jumped.at = target;
+                    let ways = match to_go_on {
+                        true => [path, jumped],
+                        false => [jumped, path],
+                    };
+                    match sources.wanted_question(&question) {
+                        None => {
+                            break self.either(*question, ways, call, sources, budget, forks)?;
+                        }
+                        Some(wanted) => {
+                            let asked = (*question, wanted);
+                            match self.as_wanted(asked, ways, call, sources, budget, forks)? {
+                                Ok(usual) => usual,
+                                Err(end) => break end,
+                            }
+                        }
+                    }
+                }
+            };
+        };
+        Some((done.into_iter().rev()).fold(end, |end, effect| effect.before(end)))
+    }
+
+    /// How the call goes on if the answer to `question` is yes, and if it is no.
+    fn either(
+        &self,
+        question: Bytes,
+        [yes, no]: [Path; 2],
+        call: &Call<'_>,
+        sources: &mut Sources,
+        budget: &mut usize,
+        forks: &mut usize,
+    ) -> Option<End> {
+        *forks = forks.checked_sub(1)?;
+        let yes = yes.assume(question, true, sources);
+        let yes = self.go_on(yes, call, sources, budget, forks)?;
+        let no = no.assume(question, false, sources);
+        let no = self.go_on(no, call, sources, budget, forks)?;
+        Some(End::Either(Box::new((question, [yes, no]))))
+    }
+
+    /// The same for a question about bits that the caller may choose, if `wanted` is the one about those that the ABI
+    /// wants. The path that goes on if the ABI leaves one answer only, and the end otherwise.
+    fn as_wanted(
+        &self,
+        (question, wanted): (Bytes, Bytes),
+        [yes, no]: [Path; 2],
+        call: &Call<'_>,
+        sources: &mut Sources,
+        budget: &mut usize,
+        forks: &mut usize,
+    ) -> Option<Result<Path, End>> {
+        // One answer is only given to other calls than the ABI wants, or to some of all.
+        let is_known = known(&wanted).map(|wanted| wanted != Word::ZERO);
+        let answer = match is_known {
+            Some(answer) => answer,
+            None => {
+                *forks = forks.checked_sub(1)?;
+                let settles = |answer| !sources.settled(&question, answer).is_empty();
+                [true, false].into_iter().find(|&answer| settles(answer))?
+            }
+        };
+        let (usual, mut other) = if answer { (yes, no) } else { (no, yes) };
+        if is_known.is_some() {
+            other.strayed += 1;
+            if other.strayed > MAX_STRAYED {
+                return None;
+            }
+        }
+        let other = other.assume(question, !answer, sources);
+        let refused = self.go_on(other, call, sources, budget, forks)?;
+        if !refused.is_refusal() {
+            return None;
+        }
+        let mut usual = usual.assume(question, answer, sources);
+        if is_known.is_some() {
+            return Some(Ok(usual));
+        }
+        let (asked, if_one) = sources.question(&wanted)?;
+        usual.answers.push((asked, answer == if_one));
+        let usual = self.go_on(usual, call, sources, budget, forks)?;
+        let ends = match answer == if_one {
+            true => [usual, refused],
+            false => [refused, usual],
+        };
+        Some(Err(End::Either(Box::new((asked, ends)))))
+    }
+
+    /// How the call goes on after another contract was `asked` for `size` bytes, which are in memory from `to` on.
+    fn answer(
+        &self,
+        path: &Path,
+        (asked, to, size): (u32, usize, usize),
+        call: &Call<'_>,
+        sources: &mut Sources,
+        budget: &mut usize,
+        forks: &mut usize,
+    ) -> Option<End> {
+        *forks = forks.checked_sub(1)?;
+        *budget = budget.checked_sub(5 * (path.stack.len() + path.memory.len() / 32))?;
+        let log = call.log;
+        let mut after = |sources: &mut Sources, outcome, flag, written: usize| {
+            let mut path = path.clone();
+            let data = sources.returned(&outcome, written);
+            path.memory[to..to + written].copy_from_slice(&data);
+            path.outcome = outcome;
+            path.stack.push(literal(flag));
+            self.go_on(path, call, sources, budget, forks)
+        };
+        // The data is in memory also if the call fails.
+        let failed = after(sources, Outcome::Failed(asked), Word::ZERO, size)?;
+        let is_silent = failed == End::Revert(Vec::new());
+        if !is_silent && failed != End::Forwarded(asked) {
+            return None;
+        }
+        let mut refuses = |sources: &mut Sources, len: usize| -> Option<Vec<_>> {
+            let start = log.map_or(0, |log| log.borrow().len());
+            let short = after(sources, Outcome::Short(len), Word::ONE, len)?;
+            let decided = log.map_or(Vec::new(), |log| log.borrow()[start..].to_vec());
+            (short == End::Revert(Vec::new())).then_some(decided)
+        };
+        for word in (0..size).step_by(32) {
+            if word == 0 || call.tries_short {
+                refuses(sources, word)?;
+            }
+            if call.tries_short {
+                let lengths = [word + 1, word + 16, word + 31];
+                let [a, b, c] = lengths.map(|len| refuses(sources, len));
+                if !is_same_inside_a_word(lengths, [&a?, &b?, &c?]) {
+                    return None;
+                }
+            }
+        }
+        if size > 0 {
+            refuses(sources, size - 1)?;
+        }
+        let outcome = Outcome::Words(asked, size + call.behind(asked));
+        let end = after(sources, outcome, Word::ONE, size)?;
+        Some(End::Called(asked, is_silent, Box::new(end)))
+    }
+
+    /// Follows `path` until it ends or can go on in several ways.
+    fn run(
+        &self,
+        path: &mut Path,
+        call: &Call<'_>,
+        sources: &mut Sources,
+        budget: &mut usize,
+    ) -> Option<Stop> {
         loop {
             let Path {
                 at,
@@ -1381,7 +1596,9 @@ impl Program<'_> {
                 flags,
                 marks,
                 settled,
-            } = &mut path;
+                done,
+                strayed: _,
+            } = &mut *path;
             *budget = budget.checked_sub(1)?;
             let insn = self.insns.get(*at)?;
             *at += 1;
@@ -1416,7 +1633,7 @@ impl Program<'_> {
                 marks.swap(top, other);
                 continue;
             }
-            let mut inputs = [[ZERO; 32]; 7];
+            let mut inputs = NO_INPUTS;
             for input in inputs.get_mut(..op.inputs.into())? {
                 *input = stack.pop()?;
             }
@@ -1470,7 +1687,7 @@ impl Program<'_> {
                     0xfd if small(a) == Some(start)
                         && *b == sources.word(Source::FailureSize(call), 32) =>
                     {
-                        return Some(End::Forwarded(call));
+                        return Some(Stop::End(End::Forwarded(call)));
                     }
                     0x20
                     | 0x37
@@ -1500,13 +1717,13 @@ impl Program<'_> {
                 Some(from)
             };
             let result = match op.byte {
-                0x00 => return Some(End::Return(Vec::new())),
-                0xfe => return Some(End::Invalid),
+                0x00 => return Some(Stop::End(End::Return(Vec::new()))),
+                0xfe => return Some(Stop::End(End::Invalid)),
                 0xf3 | 0xfd => {
                     let len = small(b)?;
                     let from = room(a, len)?;
                     let data = memory[from..from + len].to_vec();
-                    return Some(match *outcome {
+                    return Some(Stop::End(match *outcome {
                         _ if op.byte == 0xf3 => End::Return(data),
                         Outcome::Any(asked, size)
                             if size == len && len > 0 && data == sources.returned(outcome, len) =>
@@ -1517,7 +1734,7 @@ impl Program<'_> {
                             End::Forwarded(asked)
                         }
                         _ => End::Revert(data),
-                    });
+                    }));
                 }
                 0x01..=0x07 | 0x0a | 0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => {
                     sources.binary(op.byte, a, b)
@@ -1657,54 +1874,13 @@ impl Program<'_> {
                         }
                         *state = sources.state_behind(asked);
                     }
-                    let behind = call.behind(asked);
                     if kind != Kind::Static && size == 0 {
-                        *outcome = Outcome::Any(asked, behind);
-                        stack.push(sources.word(Source::Sent(asked), 1));
-                        let end = self.go_on(path, call, sources, budget, forks)?;
-                        return Some(End::Sent(asked, Box::new(end)));
+                        *outcome = Outcome::Any(asked, call.behind(asked));
+                        done.push(Effect::Sent(asked));
+                        sources.word(Source::Sent(asked), 1)
+                    } else {
+                        return Some(Stop::Asked { asked, to, size });
                     }
-                    *forks = forks.checked_sub(1)?;
-                    *budget =
-                        budget.checked_sub(5 * (path.stack.len() + path.memory.len() / 32))?;
-                    let mut after = |sources: &mut Sources, outcome, flag, written: usize| {
-                        let mut path = path.clone();
-                        let data = sources.returned(&outcome, written);
-                        path.memory[to..to + written].copy_from_slice(&data);
-                        path.outcome = outcome;
-                        path.stack.push(literal(flag));
-                        self.go_on(path, call, sources, budget, forks)
-                    };
-                    // The data is in memory also if the call fails.
-                    let failed = after(sources, Outcome::Failed(asked), Word::ZERO, size)?;
-                    let is_silent = failed == End::Revert(Vec::new());
-                    if !is_silent && failed != End::Forwarded(asked) {
-                        return None;
-                    }
-                    let mut refuses = |sources: &mut Sources, len: usize| -> Option<Vec<_>> {
-                        let start = log.map_or(0, |log| log.borrow().len());
-                        let short = after(sources, Outcome::Short(len), Word::ONE, len)?;
-                        let decided = log.map_or(Vec::new(), |log| log.borrow()[start..].to_vec());
-                        (short == End::Revert(Vec::new())).then_some(decided)
-                    };
-                    for word in (0..size).step_by(32) {
-                        if word == 0 || call.tries_short {
-                            refuses(sources, word)?;
-                        }
-                        if call.tries_short {
-                            let lengths = [word + 1, word + 16, word + 31];
-                            let [a, b, c] = lengths.map(|len| refuses(sources, len));
-                            if !is_same_inside_a_word(lengths, [&a?, &b?, &c?]) {
-                                return None;
-                            }
-                        }
-                    }
-                    if size > 0 {
-                        refuses(sources, size - 1)?;
-                    }
-                    let outcome = Outcome::Words(asked, size + behind);
-                    let end = after(sources, outcome, Word::ONE, size)?;
-                    return Some(End::Called(asked, is_silent, Box::new(end)));
                 }
                 0x30 | 0x32 | 0x33 | 0x41 => sources.word(Source::Environment(op.byte), 20),
                 0x3a | 0x42 | 0x43 | 0x45 | 0x46 => sources.word(Source::Environment(op.byte), 32),
@@ -1756,9 +1932,8 @@ impl Program<'_> {
                         let (before, slot, word) = (*state, *a, *b);
                         let write = Write { before, slot, word };
                         *state = sources.changed(Change::Write(Box::new(write)));
-                        let state = *state;
-                        let end = self.go_on(path, call, sources, budget, forks)?;
-                        return Some(End::Wrote(state, Box::new(end)));
+                        done.push(Effect::Wrote(*state));
+                        continue;
                     }
                     let len = small(b).filter(|&len| len <= MAX_LOGGED)?;
                     let from = room(a, len)?;
@@ -1767,9 +1942,8 @@ impl Program<'_> {
                         topics: inputs[2..usize::from(op.inputs)].to_vec(),
                         data: memory[from..from + len].to_vec(),
                     };
-                    let event = sources.event(event);
-                    let end = self.go_on(path, call, sources, budget, forks)?;
-                    return Some(End::Logged(event, Box::new(end)));
+                    done.push(Effect::Logged(sources.event(event)));
+                    continue;
                 }
                 0x56 | 0x57 => {
                     let is_zero = match op.byte {
@@ -1789,59 +1963,18 @@ impl Program<'_> {
                         continue;
                     }
                     let (question, to_go_on) = sources.question(&is_zero)?;
-                    let asked = path.answers.iter().find(|(asked, _)| *asked == question);
+                    let asked = answers.iter().find(|(asked, _)| *asked == question);
                     if let Some((_, answer)) = asked {
                         if *answer != to_go_on {
-                            path.at = target()?;
+                            *at = target()?;
                         }
                         continue;
                     }
-                    *budget = budget.checked_sub(path.stack.len() + path.memory.len() / 32)?;
-                    let mut jumped = path.clone();
-                    jumped.at = target()?;
-                    let (yes, no) = if to_go_on {
-                        (path, jumped)
-                    } else {
-                        (jumped, path)
-                    };
-                    if let Some(wanted) = sources.wanted_question(&question) {
-                        // One answer is only given to other calls than the ABI wants, or to some of all.
-                        let is_known = known(&wanted).map(|wanted| wanted != Word::ZERO);
-                        let answer = match is_known {
-                            Some(answer) => answer,
-                            None => {
-                                *forks = forks.checked_sub(1)?;
-                                let settles =
-                                    |answer| !sources.settled(&question, answer).is_empty();
-                                [true, false].into_iter().find(|&answer| settles(answer))?
-                            }
-                        };
-                        let (usual, other) = if answer { (yes, no) } else { (no, yes) };
-                        let other = other.assume(question, !answer, sources);
-                        let refused = self.go_on(other, call, sources, budget, forks)?;
-                        if !refused.is_refusal() {
-                            return None;
-                        }
-                        let mut usual = usual.assume(question, answer, sources);
-                        if is_known.is_some() {
-                            path = usual;
-                            continue;
-                        }
-                        let (asked, if_one) = sources.question(&wanted)?;
-                        usual.answers.push((asked, answer == if_one));
-                        let usual = self.go_on(usual, call, sources, budget, forks)?;
-                        let ends = match answer == if_one {
-                            true => [usual, refused],
-                            false => [refused, usual],
-                        };
-                        return Some(End::Either(Box::new((asked, ends))));
-                    }
-                    *forks = forks.checked_sub(1)?;
-                    let yes = yes.assume(question, true, sources);
-                    let yes = self.go_on(yes, call, sources, budget, forks)?;
-                    let no = no.assume(question, false, sources);
-                    let no = self.go_on(no, call, sources, budget, forks)?;
-                    return Some(End::Either(Box::new((question, [yes, no]))));
+                    return Some(Stop::Question {
+                        question: Box::new(question),
+                        to_go_on,
+                        target: target()?,
+                    });
                 }
                 0x58 => literal(Word::new(insn.pc as u128)),
                 // What these give is not known, but they have no effect.

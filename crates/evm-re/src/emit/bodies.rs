@@ -69,7 +69,7 @@ const MAX_CONTRACT_WORK: usize = 1_000_000;
 const MAX_CALL_WORK: usize = 20_000;
 /// So many of those per contract may go into the first call of each function. It shows whether the function can be
 /// followed to its end. Code made to be slow never gets further, while most work for other contracts comes after that.
-const MAX_FIRST_WORK: usize = 500_000;
+const MAX_FIRST_WORK: usize = 200_000;
 /// Texts longer than this are not repeated in the skeleton.
 const MAX_TEXT: usize = 1024;
 /// From this length on, a text of solc is not in its slot but behind the hash of it.
