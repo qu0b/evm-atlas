@@ -318,13 +318,13 @@ def _targets(item: Sequence[Any], data: bytes) -> Iterator[tuple[Formula, int]]:
 
 
 def solved(
-    formulas: Iterable[Sequence[Any]], members: Sequence[Shape], datas: Sequence[bytes]
-) -> dict[bytes, tuple[int, set[Spot]]]:
-    """Return calldata that turns comparisons, with its rank and the places that it turns.
+    formulas: Iterable[Sequence[Any]], members: Sequence[Shape], datas: Sequence[bytes], most: int
+) -> dict[bytes, set[Spot]]:
+    """Return calldata that turns comparisons, the best first, with the places that it turns.
 
-    The rank counts the better ones for the same place. Those that only reach the limits of a comparison
-    turn nothing. They are left out if nothing turns it, like most checks of a decoder: then its limits
-    make no difference either, and there would be new ones in each round.
+    At first comes one for each place. Those that only reach the limits of a comparison turn nothing, and
+    are left out if nothing else does, like at most checks of a decoder: then its limits make no difference
+    either, and there would be new ones in each round.
     """
     found: dict[bytes, tuple[int, set[Spot]]] = {}
     at_spot: dict[Spot, list[Sequence[Any]]] = {}
@@ -349,4 +349,5 @@ def solved(
         for rank, new in ranked:
             best, places = found.get(new, (rank, set()))
             found[new] = min(rank, best), places | ({spot} if new in turns else set())
-    return found
+    best_first = sorted(found.items(), key=lambda item: item[1][0])
+    return {new: places for new, (_, places) in best_first[:most]}

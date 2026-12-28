@@ -14,7 +14,7 @@
   | 90 others, drawn after the last change | not run | 87 |
 
   So 87 is the number to quote. Two of the three misses are products whose factors both have to change, and one divides a word
-  that overlaps two offsets. Nearly all are noticed in the first of eight rounds, so little depends on the order.
+  that overlaps two offsets.
 - Retry of: 2026-12-27-the-caller-also-chooses-the-place (its open points: sums of two places, and bytes between the values)
 - What helped:
   - **Whoever writes the tests by hand writes the formula that the source has.** solc writes `size - (36 + x)` as
@@ -24,7 +24,14 @@
   - The solution is checked by computing the formula again, so a wrong way back costs a try and nothing else. A formula is
     only used if it gives the number that the code compared, as nobody follows all ways to write into memory.
   - A change can move what the formula reads. What misses the value is solved again, up to three times.
-- Trap: a round has room for 24 calls. A condition whose call was cut off counted as done, so it never came back.
+- **What nearly went out: a version with 90 of 90 that was worse on real code.** On 160 functions of real dev contracts, its
+  calls reached 3,009 branch outcomes instead of 3,407 (474 lost, 76 won). Generated functions have one odd condition and little
+  else, so nothing competes there for the 8 rounds of 24 calls. Two causes:
+  - Calls next to the limits of a condition were also made for conditions that nothing turns, such as most checks of a decoder.
+    Each round found new ones, and they pushed out what leads on. Now limits are only tried where the outcome can change.
+  - Solved calls and guesses shared the 24 places. In a loop over a list, 23 of them went to variants of its length, and a guess that
+    is cut off never comes back. Now both have places of their own.
+- Trap: a condition whose call was cut off counted as done, so it never came back.
 - Planted mistakes that no test noticed asked two good questions. A special rule for conditions joined by `and` was not needed,
   because what misses the value is solved again anyway (1,473 of 1,539 formulas with and without it), so it is gone. Changing a call
   up to three times is needed (1,443 with one change), and has a test now.

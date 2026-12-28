@@ -61,6 +61,7 @@ from .small_numbers import Place, doubled, places_of_ones, tells_apart
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
 from .stand_ins import PRESENT, Answer, is_contract, new_answers, other_answers, stand_in
 from .steering import (
+    MAX_CHANGES,
     can_write,
     comparison_tracer,
     has_condition,
@@ -618,12 +619,15 @@ def replay_steered(
         named.update(f"0x{address}" for _, _, address, *_ in nobody)
         datas = [call.data for call in group]
         formulas = [item for item in found["formulas"] if (item[1], item[2]) not in turned]
-        exact = solved(formulas, members, datas)
-        datas = other_arguments([*nobody, *compared], members, datas, exact=exact)
-        turned.update(*(exact[data][1] for data in datas if data in exact))
+        exact = solved(formulas, members, datas, MAX_CHANGES)
+        turned.update(*exact.values())
+        # The guesses keep places of their own. Whatever is cut off here never comes back.
+        guessed = other_arguments([*nobody, *compared], members, datas)
+        guessed = [data for data in guessed if data not in exact]
         changes = [
-            (at, [first._replace(data=data) for data in datas[at : at + MAX_TOGETHER]])
-            for at in range(0, len(datas), MAX_TOGETHER)
+            (at, [first._replace(data=data) for data in found_datas[at : at + MAX_TOGETHER]])
+            for found_datas in ([*exact], guessed)
+            for at in range(0, len(found_datas), MAX_TOGETHER)
         ]
         # Those that a stand-in gave without being told are among them by now.
         changes += [
@@ -734,10 +738,11 @@ def replay_unused_bits(
             known.update((item[0], item[4]) for item in compared)
             datas = [call.data for call in group]
             formulas = [item for item in traces[1]["formulas"] if (item[1], item[2]) not in turned]
-            exact = solved(formulas, wide, datas)
+            exact = solved(formulas, wide, datas, MAX_CHANGES)
+            turned.update(*exact.values())
             datas = [call.data for call in accepted or group]
-            datas = other_arguments(compared, wide, datas, in_parts=True, exact=exact)
-            turned.update(*(exact[data][1] for data in datas if data in exact))
+            guessed = other_arguments(compared, wide, datas, in_parts=True)
+            datas = [*exact, *(data for data in guessed if data not in exact)]
             waiting += [datas[at : at + MAX_TOGETHER] for at in range(0, len(datas), MAX_TOGETHER)]
     return found
 
