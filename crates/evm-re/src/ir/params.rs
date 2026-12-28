@@ -341,7 +341,7 @@ struct Evidence {
     unit_in_memory: Option<u32>,
     /// The same, as the distance between what two rounds of a loop over the elements read first.
     unit_of_rounds: Option<u32>,
-    /// The elements behind the length are copied as they are.
+    /// The elements behind the length are copied as they are, to encode them, and not to a list in memory.
     copied: bool,
     /// Loaded from such a copy.
     is_in_memory: bool,
@@ -436,8 +436,9 @@ impl Evidence {
             _ if self.is_enum && compiler.is_solc && (self.is_rejected || !compiler.checks) => {
                 (self.is_rejected || !self.is_number).then_some(Cleanup::Uint(8))
             }
-            // A cleanup without a check is a conversion in the source.
-            _ if compiler.checks => {
+            // A cleanup without a check is a conversion in the source. solc copies a list from the calldata to
+            // memory without checking the elements, so nothing is known about those until they are used.
+            _ if compiler.checks && !self.is_in_memory => {
                 let is_number =
                     self.is_number || compiler.is_solc && !self.is_rejected && !self.is_open;
                 // Vyper has no `Panic`, and its decoder compares no value that uses all bits.
@@ -1374,7 +1375,7 @@ impl Calldata {
             }
             members[(at % len / 32) as usize].push(id as WordId);
         }
-        // Only words that use all bits can be copied without a check.
+        // Only words that use all bits can be encoded without a check.
         if compiler.checks && evidence.copied && members.iter().all(Vec::is_empty) {
             return if len == 32 { "uint256[]" } else { UNKNOWN_TYPE }.to_string();
         }
@@ -1978,8 +1979,10 @@ impl<'a> Runner<'a> {
                 let len = machine.stack.pop()?;
                 let to_place = calldata.place(address);
                 machine.overwrite_copied(to_place);
+                // solc moves the free memory pointer before it fills a list, and data that it encodes starts there.
+                let is_list = to_place.is_some_and(|to| to.region < machine.region);
                 if op == 0x37
-                    && let Some((source, from)) = copy_calldata(calldata, from, len)
+                    && let Some((source, from)) = copy_calldata(calldata, from, len, is_list)
                     && let Some(to) = to_place.filter(|to| !to.repeated && self.sets_free_pointer)
                     && machine.copied.len() < MAX_COPIED
                 {
@@ -2142,8 +2145,13 @@ fn push_len(op: u8) -> usize {
 }
 
 /// `CALLDATACOPY` of data behind an offset shows what its length counts. If these are the elements of an
-/// array, this is the offset, and where the elements start behind it.
-fn copy_calldata(calldata: &mut Calldata, from: Value, len: Value) -> Option<(WordId, i64)> {
+/// array, this is the offset, and where the elements start behind it. `is_list` if they become a list in memory.
+fn copy_calldata(
+    calldata: &mut Calldata,
+    from: Value,
+    len: Value,
+    is_list: bool,
+) -> Option<(WordId, i64)> {
     let (source, at, _) = calldata.pointer(from)?;
     let (length, unit) = match len {
         Value::Const(size) => {
@@ -2164,7 +2172,7 @@ fn copy_calldata(calldata: &mut Calldata, from: Value, len: Value) -> Option<(Wo
     }
     calldata.evidence(source).is_offset = true;
     calldata.set_unit(length, unit);
-    calldata.evidence(source).copied |= unit > 1;
+    calldata.evidence(source).copied |= unit > 1 && !is_list;
     (unit > 1).then_some((source, at))
 }
 
@@ -2215,7 +2223,8 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
     } else {
         count(|e| e.checked.is_some())
     };
-    let cleaned = count(|e| e.checked.is_none() && e.uses.cleaned.is_some());
+    // Neither decoder of solc looks at the elements of a list that is copied to memory.
+    let cleaned = count(|e| e.checked.is_none() && !e.is_in_memory && e.uses.cleaned.is_some());
     let compares = !is_solc && count(|e| e.below.is_some()) > checked;
     let is_default = has_checking_default(analysis) && (checked > 0 || cleaned == 0);
     let mut compiler = Compiler {

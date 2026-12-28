@@ -102,6 +102,13 @@ const SOLC_MEMBERS: &[(&str, &str)] = &[
     ),
     ("narrow(uint256,address)", "uint256 address"),
 ];
+const SOLC_PASSED: &[(&str, &str)] = &[
+    ("payAll(address[],uint256)", "address[] uint256"),
+    ("markAll(uint256[],address)", "uint256[] address"),
+    ("report(uint16[],bytes4[])", "uint16[] bytes4[]"),
+    ("readHere(address[],uint256)", "address[] uint256"),
+    ("count(address[])", "?[]"),
+];
 const SOLC_NOTES: &[(&str, &str)] = &[
     ("rely(address)", "address"),
     ("hope(address,uint8)", "address uint8"),
@@ -212,6 +219,8 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("isLast(bytes4)" | "report(bytes15)", "OldProbe") if minor < 3 => Some("?"),
         // WRONG: without a check of the size, a word that only assembly reads looks like a parameter.
         ("rely(address)", "NoteProbe") if minor < 5 => Some("address uint256"),
+        // Via-IR code checks each element while it copies the list to memory.
+        ("count(address[])", "PassedProbe") if mode.starts_with("via-ir") => Some("address[]"),
         // Without the optimizer, the check of an enum looks like this too.
         ("low(uint256)", "SolarProbe") if mode == "default" => Some("?"),
         ("either(uint256,uint256)", "SolarProbe") if mode == "default" => Some("uint256 ?"),
@@ -236,6 +245,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "ArrayProbe" => SOLC_ARRAYS,
             "MemberProbe" => SOLC_MEMBERS,
             "NoteProbe" => SOLC_NOTES,
+            "PassedProbe" => SOLC_PASSED,
             "OldProbe" => SOLC_OLD,
             "SolarProbe" => SOLAR_VALUES,
             "VyperListProbe" => VYPER_LISTS,
@@ -255,7 +265,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 111);
+    assert_eq!(rows, 128);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -633,6 +643,28 @@ fn an_element_in_memory_has_not_been_cleaned() {
 }
 
 #[test]
+fn a_decoder_that_checks_does_not_look_at_a_list_in_memory() {
+    // Most of what the decoder loads is checked, so its other values use all bits.
+    let mut checked = checked_address(5);
+    checked.extend(checked_address_at(5 + checked.len() as u8, 68));
+    let with = |rest: &[&[u8]]| {
+        let types = types(&solc(
+            &[&checked[..], &copy_list(), &rest.concat(), &KEEP].concat(),
+        ));
+        let list = types.strip_suffix(" address address").map(str::to_string);
+        list.unwrap_or_else(|| panic!("{types}"))
+    };
+    let cleaned = [&address_mask()[..], &[AND]].concat();
+    // `address[] calldata` that is passed on as `address[] memory`, and the same with other types.
+    assert_eq!(with(&[&FIRST_ELEMENT, &cleaned]), "address[]");
+    assert_eq!(with(&[&FIRST_ELEMENT]), "uint256[]");
+    assert_eq!(with(&[&FIRST_ELEMENT, &[PUSH1, 3, ADD]]), "?[]");
+    // The decoder would have checked an `address` that is read from the calldata, so this is a conversion.
+    let from_calldata = [&first_parameter()[..], &[PUSH1, 36, ADD, CALLDATALOAD]].concat();
+    assert_eq!(with(&[&from_calldata, &cleaned]), "uint256[]");
+}
+
+#[test]
 fn the_evm_ignores_the_upper_bits_of_an_address() {
     let with = |op: u8| list_type(&[&FIRST_ELEMENT[..], &[op], &KEEP].concat());
     assert_eq!(with(EXTCODESIZE), "address[]");
@@ -793,7 +825,11 @@ fn an_enum_is_told_by_what_happens_to_other_numbers() {
 
 /// A second parameter of type `address`, which the decoder checks: `if (y != address(y)) revert`.
 fn checked_address(start: u8) -> Vec<u8> {
-    let mut body = [&[PUSH1, 36, CALLDATALOAD, DUP1][..], &address_mask()].concat();
+    checked_address_at(start, 36)
+}
+
+fn checked_address_at(start: u8, at: u8) -> Vec<u8> {
+    let mut body = [&[PUSH1, at, CALLDATALOAD, DUP1][..], &address_mask()].concat();
     body.extend([DUP1 + 1, AND, EQ]);
     let end = start + 16 + body.len() as u8 + 6;
     body.extend([PUSH1, end, JUMPI, PUSH0, DUP1, REVERT, JUMPDEST, POP]);

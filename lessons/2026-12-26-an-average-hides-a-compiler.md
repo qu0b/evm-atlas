@@ -31,7 +31,8 @@ code comes from a narrow type.
   hash became an `address`. My first repair only forgot the word, and then it could be taken for an element of a list
   that had been copied to memory in front of it. A small program shows this, no contract of dev did.
 - Scoring single values alone, which leaves out all functions with lists and structs. Scored as whole parameter lists, one
-  `address[]` of dev is a `uint256[]` now and was unknown before (solc 0.6, 0x53836f417e). The cause is not known.
+  `address[]` of dev became a `uint256[]` that had been unknown before (solc 0.6, 0x53836f417e). The cause was found two
+  days later: `2026-12-28-a-decoder-that-checks-does-not-check-everything.md`.
 - The first test programs imitated Vyper with one-byte labels, which it never writes (0 of 594 contracts of dev).
 
 **Still wrong:** an index of a narrow type in solc up to 0.3.0 (it is compared with the length uncleaned), a word that
