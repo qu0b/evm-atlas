@@ -229,6 +229,53 @@ fn what_is_not_only_a_write_or_an_event_has_no_body() {
     }
 }
 
+/// Functions of `Unchanged` that store what is there already. A body without that write would do something else in a
+/// `STATICCALL`, where the code has failed.
+const GO_ON: &[&str] = &[
+    "keeps()",
+    "refuses(uint256)",
+    "sometimes(uint256)",
+    "asks(address)",
+];
+
+/// The same with something else that fails there before anything can be seen.
+const FAIL_TOO: &[(&str, &[&str])] = &[
+    ("counts(uint256)", &["slot_0 = arg0;"]),
+    ("tells(uint256)", &["emit Seen(arg0);"]),
+    (
+        "countsFirst(uint256)",
+        &[
+            "slot_0 = arg0; return 5;",
+            "slot_0 = arg0; assembly { mstore(0, 5) return(0, 32) }",
+        ],
+    ),
+    (
+        "either(uint256)",
+        &["if (arg0 > 5) { slot_0 = arg0; return; } emit Seen(arg0);"],
+    ),
+];
+
+#[test]
+fn a_write_that_changes_nothing_still_fails_in_a_static_call() {
+    let builds = builds("Unchanged");
+    assert_eq!(builds.len(), 9);
+    for (build, code) in builds {
+        let twins = FAIL_TOO.iter().map(|(signature, _)| *signature);
+        let known = GO_ON.iter().copied().chain(twins);
+        let skeleton = skeleton(&code, known, &["Seen(uint256)"]);
+        for signature in GO_ON {
+            assert_eq!(body(&skeleton, signature), "", "{build} {signature}");
+        }
+        for (signature, texts) in FAIL_TOO {
+            let found = body(&skeleton, signature);
+            assert!(
+                texts.contains(&found.as_str()),
+                "{build} {signature}: {found}"
+            );
+        }
+    }
+}
+
 /// Runs `code` as the only function `f(uint256,uint256)`, and gives its body.
 fn alone(code: &str) -> String {
     let selector = keccak256_hex(b"f(uint256,uint256)")[2..10].to_string();
@@ -284,6 +331,33 @@ fn a_written_value_is_there_until_the_next_write() {
     // sstore(1, 0); if (sload(1) != 0) return; sstore(2, 7)
     let code = "5f 6001 55 6001 54 601f 57 6007 6002 55 00 5b 00";
     assert_eq!(alone(code), "slot_1 = 0; slot_2 = 7;");
+}
+
+/// What comes behind `sstore(1, sload(1))`, which has no statement of its own.
+#[test]
+fn a_write_is_only_left_out_if_another_one_fails_in_its_place() {
+    let behind = |code: &str| alone(&format!("6001 54 6001 55 {code}"));
+    let (write, log) = ("6007 6002 55", "5f 5f a0");
+    // `if (arg0 != 0) { one } else { other }`, where the first one begins 7 bytes behind its jump.
+    let either = |one: &str, other: &str| {
+        let at = 0x12 + 6 + 6 + other.replace(' ', "").len() / 2;
+        behind(&format!("6004 35 60{at:02x} 57 {other} 5b {one}"))
+    };
+    assert_eq!(behind("00"), "");
+    assert_eq!(behind("5f 5f fd"), "");
+    assert_eq!(behind(&format!("{write} 00")), "slot_2 = 7;");
+    assert_eq!(behind(&format!("{log} 00")), r#"_log0("");"#);
+    // It is enough if it came before.
+    assert_eq!(alone(&format!("{write} 6001 54 6001 55 00")), "slot_2 = 7;");
+    // Both ways have to fail.
+    let (write, log, nothing) = (format!("{write} 00"), format!("{log} 00"), "00");
+    assert_ne!(either(&write, &log), "");
+    assert_eq!(either(&write, nothing), "");
+    assert_eq!(either(nothing, &log), "");
+    // Not the same word, or not the same slot.
+    for code in ["6001 54 6001 01 6001 55 00", "6001 54 6002 55 00"] {
+        assert_ne!(alone(code), "", "{code}");
+    }
 }
 
 /// Nothing shows the type of the word, so it is returned as it is.

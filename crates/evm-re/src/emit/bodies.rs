@@ -14,6 +14,9 @@
 //! used. If a write may have changed the variable since the code read it, the body keeps the old value in a
 //! variable of its own right before that write.
 //!
+//! A write of what the slot has already changes nothing, and the optimizer of solc removes some of them, so there is
+//! no statement for it. In a `STATICCALL` it fails like any other. There is no body if one could go on there.
+//!
 //! The optimizer often removes what shows the type of a result, above all of constants. The word is known
 //! nevertheless, so the body returns it in `assembly`, and no type is claimed.
 //!
@@ -668,6 +671,9 @@ impl<'a> Bodies<'a> {
             .run(function, &usual, &[], (MAX_FORKS, false), &mut speller)
             .unzip();
         if !parts.is_empty() && end.is_none() {
+            return None;
+        }
+        if (end.as_ref()).is_some_and(|end| speller.goes_on_if_static(end, false)) {
             return None;
         }
         let given: Option<Vec<AbiType>> = returns.and_then(|types| types.iter().cloned().collect());
@@ -1528,6 +1534,28 @@ impl<'a> Speller<'a> {
                     )),
                 })
             }
+        }
+    }
+
+    /// Whether the body gets to an end in a `STATICCALL` after a write that it leaves out, where the code has failed.
+    /// `has_failed` says whether there was such a write on the way to `end`.
+    fn goes_on_if_static(&mut self, end: &End, has_failed: bool) -> bool {
+        match end {
+            End::Wrote(state, end) => {
+                let changes_nothing = self.sources.write(*state).is_some_and(|write| {
+                    self.sources.stored(&write.slot, write.before) == write.word
+                });
+                changes_nothing && self.goes_on_if_static(end, true)
+            }
+            // The body fails here, too.
+            End::Logged(..) => false,
+            End::Either(either) => {
+                (either.1.iter()).any(|end| self.goes_on_if_static(end, has_failed))
+            }
+            End::Sent(_, end) => self.goes_on_if_static(end, has_failed),
+            // If this call fails, its data is passed on.
+            End::Called(_, _, end) => has_failed || self.goes_on_if_static(end, false),
+            End::Return(_) | End::Revert(_) | End::Forwarded(_) | End::Invalid => has_failed,
         }
     }
 
