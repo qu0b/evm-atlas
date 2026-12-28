@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
+from pathlib import Path
 
 import pytest
 
 from evm_atlas import skeleton_abi
 from evm_atlas.eval_loop import keccak256_hex
+
+ENCODINGS = Path(__file__).resolve().parents[2] / "crates/evm-eval/tests/encodings.json"
 
 
 def params(*types, indexed=()):
@@ -111,47 +115,14 @@ def struct(*types, suffix=""):
     return {"type": f"tuple{suffix}", "components": params(*types)}
 
 
-@pytest.mark.parametrize(
-    ("one", "other"),
-    [
-        (params("uint256"), params("bytes32")),
-        (params("int256[]"), params("uint[]")),
-        (params("address"), params("uint160")),
-        (params("string"), params("bytes")),
-        (params("uint8[3]"), params("uint8", "uint8", "uint8")),
-        (params("bool[2][2]"), params("bool[4]")),
-        ([struct("uint256", "address")], params("bytes32", "address")),
-        ([struct("bool", "address", suffix="[2]")], params("bool", "address", "bool", "address")),
-        ([struct("bool", "bool", suffix="[]")], params("bool[2][]")),
-        # A dynamic array of fixed length is encoded like a dynamic struct.
-        (params("string[2]"), [struct("string", "bytes")]),
-    ],
-)
-def test_types_with_the_same_encoding(one, other):
-    assert skeleton_abi.encoding(one) == skeleton_abi.encoding(other)
-
-
-@pytest.mark.parametrize(
-    ("one", "other"),
-    [
-        (params("uint256"), params("uint128")),
-        (params("uint32"), params("bytes4")),
-        (params("uint24"), params("int24")),
-        (params("address"), params("bytes20")),
-        (params("bool"), params("uint8")),
-        (params("uint256"), params("uint256", "uint256")),
-        (params("uint256"), []),
-        (params("bytes"), params("uint8[]")),
-        (params("uint256[2]"), params("uint256[]")),
-        # The members of a dynamic struct are behind an offset.
-        ([struct("uint256", "string")], params("uint256", "string")),
-        (params("uint256[][2]"), params("uint256[]", "uint256[]")),
-        (params("bool[2][]"), params("bool[][2]")),
-        ([struct("uint256", suffix="[]"), *params("bool")], [struct("uint256", "bool")]),
-    ],
-)
-def test_types_with_different_encodings(one, other):
-    assert skeleton_abi.encoding(one) != skeleton_abi.encoding(other)
+def test_only_types_with_the_same_encoding_are_encoded_alike():
+    """Each line of the file lists types with one encoding. The gate in Rust reads it as well."""
+    seen = {}
+    for group in json.loads(ENCODINGS.read_text()):
+        encodings = {skeleton_abi.encoding(types) for types in group}
+        assert len(encodings) == 1, group
+        assert seen.setdefault(encodings.pop(), group) is group
+    assert len(seen) >= 40
 
 
 @pytest.mark.parametrize(

@@ -51,8 +51,8 @@ def test_every_declared_item_is_used(version):
 @pytest.mark.parametrize("version", VERSIONS)
 def test_mutability_is_tight(version):
     """What a function does must rule out every stricter declaration."""
-    reads = r"self\.var|msg\.|block\.|IMMUTABLE"
-    effects = r"self\.var.* = |\.append\(|log |notify\(|send\(|create_"
+    reads = r"self\.(?:var|result)|owner\(|msg\.|block\.|IMMUTABLE"
+    effects = r"self\.(?:var|result).* = |\.append\(|log |notify\(|send\(|create_"
     for seed in range(30):
         bodies = {name: body for _, name, _, body in functions(source(seed, version))}
         for decorators, name, _, body in functions(source(seed, version)):
@@ -118,6 +118,9 @@ def test_only_uses_what_the_version_supports(version):
     assert ("DynArray[" in text) == (version >= (0, 3, 2))
     assert ("@deploy" in text) == ("extcall " in text) == (version >= (0, 4, 0))
     assert ('@nonreentrant("' in text) == (version < (0, 4, 0))
+    # Releases up to 0.3.7 refuse names of opcodes. These are the ones that a person would choose.
+    opcodes = {"address", "balance", "caller", "gas", "log", "number", "origin", "timestamp"}
+    assert not opcodes & set(re.findall(r"(?<!-> )\b(\w+): ", text))
     if version < (0, 3, 4):
         internal = [body for d, _, _, body in functions(text) if "@internal" in d]
         assert internal and not any("msg.sender" in body for body in internal)
@@ -127,6 +130,59 @@ def test_only_uses_what_the_version_supports(version):
     assert forks == {f for f, (a, b) in _EVM_VERSIONS.items() if a <= version <= b}
     assert any(s.get("optimize") == "codesize" for s in drawn) == (version >= (0, 3, 10))
     assert any("experimentalCodegen" in s for s in drawn) == (version >= (0, 4, 1))
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_some_values_are_not_compared_after_they_were_computed(version):
+    """The type of such a value cannot be read off a check, so the corpus needs all kinds of them."""
+    text = "\n\n".join(source(seed, version) for seed in range(40))
+    returned = "\n".join(re.findall(r"^    return (.*)$", text, re.M))
+    assert re.search(r"(?:^|[ (])-[a-z(]", returned, re.M)
+    assert re.search(r"(?:^|[ (])convert\((?:free\d+|block\.timestamp), int128\)", returned, re.M)
+    assert "convert(keccak256(convert(" in returned and "% 2**" in returned
+    assert ("unsafe_" in text) == (version >= (0, 3, 3))
+    # What the code knows may never fit, and then the function always fails.
+    narrowed = re.findall(r"convert\((\w+)[\w.]*, u?int(?!256)\d+\)", text)
+    assert {re.sub(r"\d+", "", name) for name in narrowed} <= {"free", "block", "self", "word"}
+    words = re.findall(r"^ +word: \w+ = (?:convert\()*(\w+)", text, re.M)
+    assert words and {re.sub(r"\d+", "", name) for name in words} <= {"free", "block"}
+    for _, name, parameters, body in functions(text):
+        assert set(re.findall(r"free\d+", body)) <= set(re.findall(r"free\d+", parameters)), name
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_every_contract_stores_narrow_values_that_nothing_else_shows(version):
+    """Each of these variables is written in one place, and its getter tells whether its type is known."""
+    narrow = {"int128"} | ({"uint8", "uint64", "uint128"} if version >= (0, 3, 10) else set())
+    for seed in range(20):
+        text = source(seed, version)
+        kept = dict(re.findall(r"^(result\d+): public\((.*)\)$", text, re.M))
+        assert all(len(re.findall(rf"self\.{name}\b", text)) == 1 for name in kept)
+
+        def stored(pattern, kept=kept, text=text):
+            return {kept[name] for name in re.findall(pattern, text, re.M)}
+
+        assert stored(r"^ +for n(?:: \w+)? in range\(\d\):\n +self\.(result\d+) = n$") == narrow
+        # A word as it is, and the same word converted.
+        pairs = re.findall(
+            r"self\.(result\d+) = (.+)\n +self\.(result\d+) = convert\(\2, (\w+)\)", text
+        )
+        pairs += [
+            (raw, word, cut, kind)
+            for cut, word, kind, raw in re.findall(
+                r"self\.(result\d+) = convert\((.+), (\w+)\)(?: \+ 1)?\n +self\.(result\d+) = (?=\2$)",
+                text,
+                re.M,
+            )
+        ]
+        assert {kind for _, _, _, kind in pairs} == narrow | {"address"}, text
+        for raw, _, cut, kind in pairs:
+            source_type = "bytes32" if kind == "address" else "uint256"
+            assert (kept[raw], kept[cut]) == (source_type, kind)
+        operator = r"\^" if version >= (0, 3, 8) else r"bitwise_xor\(|, "
+        assert re.search(rf"self\.result\d+(?:\[| = ).*owner\(\).*(?:{operator}).*owner\(\)", text)
+        assert stored(r"self\.(result\d+)\[by_whom\] = ") == {"HashMap[address, uint256]"}
+        assert text.count("by_whom: address = msg.sender)") == 1
 
 
 def test_default_functions_accept_everything():

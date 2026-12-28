@@ -10,34 +10,56 @@
     {
      "slots": [
       "0x9"
-     ]
+     ],
+     "types": {
+      "/key": "address",
+      "/value": "uint8",
+      "/value+1": "uint8",
+      "/value+2": "uint8"
+     }
     },
     {
      "slots": [
       "0xb"
-     ]
+     ],
+     "types": {
+      "/key": "address",
+      "/value": "uint256"
+     }
     }
    ],
    "values": [
     {
      "slots": [
       "0x0"
-     ]
+     ],
+     "types": {
+      ".28": "bytes4"
+     }
     },
     {
      "slots": [
       "0x1"
-     ]
+     ],
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
       "0x2"
-     ]
+     ],
+     "types": {
+      "": "address"
+     }
     },
     {
      "slots": [
       "0x3"
-     ]
+     ],
+     "types": {
+      "": "bool"
+     }
     },
     {
      "slots": [
@@ -46,12 +68,18 @@
       "0x6",
       "0x7",
       "0x8"
-     ]
+     ],
+     "types": {
+      "": "bool"
+     }
     },
     {
      "slots": [
       "0xa"
-     ]
+     ],
+     "types": {
+      "": "uint8"
+     }
     }
    ],
    "exact": false

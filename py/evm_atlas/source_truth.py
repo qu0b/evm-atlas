@@ -39,6 +39,7 @@ import httpx
 
 from .code_truth import own_code
 from .eval_loop import (
+    LEGACY_TYPE_ALIASES,
     OWN_INSTRUCTIONS_SQL,
     STORAGE_LAYOUT_SQL,
     abi_signature,
@@ -88,8 +89,7 @@ _TEXT = re.compile(r'(?:([\w$]+)\s*=\s*keccak256\s*\(\s*(?:bytes\s*\(\s*)?)?""')
 _ASSIGNED_NAME = re.compile(r"([\w$]+)\s*:?=\s*([A-Za-z_$][\w$]*)\s*[;}\n]")
 _NUMBER = re.compile(r"\b(?:0x[\da-fA-F]+|\d+)\b")
 _PARAMETER = re.compile(r"([\w$.]+)\s*((?:\[[^\]]*\]\s*)*)")
-_ELEMENTARY = re.compile(r"address|bool|string|function|bytes\d*|u?int\d*|u?fixed(?:\d+x\d+)?")
-_ALIASES = {"uint": "uint256", "int": "int256", "fixed": "fixed128x18", "ufixed": "ufixed128x18"}
+_ELEMENTARY = re.compile(r"address|bool|string|function|byte|bytes\d*|u?int\d*|u?fixed(?:\d+x\d+)?")
 
 
 class Sources:
@@ -123,7 +123,7 @@ class Sources:
         for kind, name in re.findall(r"\b(enum|contract|interface|library)\s+([\w$]+)", code):
             self.types.setdefault(name, set()).add("uint8" if kind == "enum" else "address")
         for name, base in re.findall(r"\btype\s+([\w$]+)\s+is\s+([\w$]+)", code):
-            self.types.setdefault(name, set()).add(_ALIASES.get(base, base))
+            self.types.setdefault(name, set()).add(LEGACY_TYPE_ALIASES.get(base, base))
         for name, members in re.findall(r"\bstruct\s+([\w$]+)\s*\{([^{}]*)\}", code):
             self.structs.setdefault(name, set()).add(members)
         self.hashes = {"events": self._hash_texts(66), "errors": self._hash_texts(10)}
@@ -177,7 +177,7 @@ class Sources:
         suffix = "".join(f"[{length}]" for length in lengths)
         name = match[1]
         if _ELEMENTARY.fullmatch(name):
-            return [_ALIASES.get(name, name) + suffix]
+            return [LEGACY_TYPE_ALIASES.get(name, name) + suffix]
         name = name.rsplit(".", 1)[-1]
         types = set(self.types.get(name, ()))
         if name not in inside:  # a struct can contain an array of itself

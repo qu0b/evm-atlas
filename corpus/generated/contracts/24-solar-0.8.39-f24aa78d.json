@@ -15,7 +15,11 @@
      "slots": [
       "0x0"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "address",
+      "/value": "uint256"
+     }
     },
     {
      "slots": [
@@ -41,13 +45,19 @@
      "slots": [
       "0x1"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
       "0x2"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
@@ -56,13 +66,19 @@
       "0x5",
       "0x6"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "address"
+     }
     },
     {
      "slots": [
       "0x7"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint256"
+     }
     }
    ],
    "namespaces": [

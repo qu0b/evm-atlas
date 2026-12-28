@@ -57,6 +57,42 @@ def test_variables_in_one_slot_are_written_together(order):
     assert facts["values"] == [{"slots": ["0x3"], "written": True}]
 
 
+def named(label, size, **more):
+    return {"label": label, "encoding": "inplace", "numberOfBytes": str(size), **more}
+
+
+def test_variables_have_the_types_of_their_first_slot():
+    types = {
+        "address": named("address", 20),
+        "bool": named("bool", 1),
+        "bytes32": named("bytes32", 32),
+        "flags": named("bool[70]", 96, base="bool"),
+        "long": named("bytes32[1000000000]", 32 * 10**9, base="bytes32"),
+        "map": named("mapping", 32, key="address", value="flags") | {"encoding": "mapping"},
+        "huge": named("mapping", 32, key="address", value="long") | {"encoding": "mapping"},
+    }
+    places = [
+        ("address", 0, 0),
+        ("bool", 0, 20),
+        ("map", 1, 0),
+        ("huge", 2, 0),
+        ("flags", 3, 0),
+        ("address", 1 << 64, 0),
+    ]
+    storage = [{"type": t, "slot": str(slot), "offset": offset} for t, slot, offset in places]
+    facts = storage_facts({"storage": storage, "types": types})
+    mapping, huge = facts["mappings"]
+    packed, flags, hashed = facts["values"]
+    assert packed == {"slots": ["0x0"], "types": {"": "address", ".20": "bool"}}
+    assert mapping["types"] == {"/key": "address"} | {
+        f"/value{f'+{n // 32}' * (n > 31)}{f'.{n % 32}' * (n % 32 > 0)}": "bool" for n in range(70)
+    }
+    # The last of its slots has room for more than is there.
+    assert flags["slots"] == ["0x3", "0x4", "0x5"] and len(flags["types"]) == 32
+    # Too long to list, and a slot that no skeleton can declare.
+    assert huge == {"slots": ["0x2"]} and hashed == {"slots": [hex(1 << 64)]}
+
+
 def test_facts_that_are_not_known_are_left_out():
     assert storage_facts(None) is None
     facts = storage_facts(layout((0, "word", None)))
@@ -64,6 +100,14 @@ def test_facts_that_are_not_known_are_left_out():
     namespaced = storage_facts(layout(namespaces=["0x00AB00"]))
     assert namespaced["namespaces"] == ["0xab00"]
     assert fixture(contract(name="vyper"))["truth"] == {}
+
+
+def test_a_layout_with_too_many_slots_is_not_judged():
+    """Vyper has room for an array of a billion elements, and a fixture has a line for each slot."""
+    entries = layout((0, "word", None), (1, "pairs", None))
+    for count, is_judged in ((2000, True), (10**9, False)):
+        types = {**TYPES, "pairs": {**TYPES["pairs"], "numberOfBytes": str(64 * count)}}
+        assert (storage_facts({**entries, "types": types}) is not None) == is_judged
 
 
 def test_fixture_separates_code_from_data():
@@ -151,6 +195,20 @@ def test_same_contracts_give_the_same_files(tmp_path, monkeypatch):
         write_suite(tmp_path, [], seed=1)
         texts.append({p.name: p.read_text() for p in tmp_path.rglob("*.*") if p.is_file()})
     assert texts[0] == texts[1] and len(texts[0]) == 2
+
+
+def test_the_contracts_in_git_have_the_types_of_their_variables():
+    count = 0
+    for file in (SUITE / "contracts").iterdir():
+        storage = json.loads(file.read_text())["truth"].get("storage", {})
+        for kind in ("mappings", "values"):
+            for variable in storage.get(kind, ()):
+                is_mapping = "/key" in variable.get(
+                    "types", {"/key": ""} if kind == "mappings" else {}
+                )
+                assert is_mapping == (kind == "mappings"), (file, variable)
+                count += "types" in variable
+    assert count > 200
 
 
 def test_the_names_in_git_match_the_code():
