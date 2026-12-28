@@ -27,6 +27,7 @@ from .behavior_truth import (
     Execution,
     Pairs,
     Refusal,
+    Tracer,
     failing_calls,
     fill,
     make_up_calls,
@@ -49,12 +50,15 @@ class Watch:
     def __init__(self, rpc: ArchiveRpcClient, code: bytes) -> None:
         self.rpc, self.code, self.activity = rpc, code, Activity()
 
-    def run(self, calls: Sequence[Execution]) -> Pairs:
-        """Make the calls one after the other, and return how each of them ended."""
+    def run(
+        self, calls: Sequence[Execution], tracers: Sequence[Tracer] = ()
+    ) -> tuple[Pairs, list[Any] | Refusal]:
+        """Make the calls one after the other. See `Runner`."""
         account = calls[0].account
-        traces = trace_together(self.rpc, calls, [self.code], OUTCOME_TRACER, {"tracer": TRACER})
+        wanted = (OUTCOME_TRACER, {"tracer": TRACER}, *tracers)
+        traces = trace_together(self.rpc, calls, [self.code], *wanted)
         if isinstance(traces, Refusal):
-            return [(call, traces) for call in calls]
+            return [(call, traces) for call in calls], traces
         root = traces[0]["callTracer"]
         for frame, used in zip(frames(root), traces[1], strict=True):
             frame["slots"] = used
@@ -67,8 +71,9 @@ class Watch:
         self.activity.update(done)
         outcomes = outcomes_of(traces[0], len(calls))
         if outcomes is None:  # what ran before the gas was gone still counts
-            return [(call, Refusal("calls did not finish")) for call in calls]
-        return [(call, [outcome]) for call, outcome in zip(calls, outcomes, strict=True)]
+            return [(call, Refusal("calls did not finish")) for call in calls], traces[2:]
+        pairs = [(call, [outcome]) for call, outcome in zip(calls, outcomes, strict=True)]
+        return pairs, traces[2:]
 
 
 def observe_calls(
@@ -84,16 +89,16 @@ def observe_calls(
     With the `members` of its parameters, the calls are steered.
     """
     watch = Watch(rpc, code)
-    pairs = watch.run(calls)
+    pairs, _ = watch.run(calls)
     again = fill(rpc, calls, code) if all(pair for _, pair in pairs) else []
     if isinstance(again, Refusal):
         pairs += [(call, again) for call in calls]
     elif again:
-        pairs += watch.run(again)
+        pairs += watch.run(again)[0]
     if members is not None:
         pairs += steer(rpc, calls, members, code, watch.run, is_payable=is_payable)
         for group in failing_calls(pairs):
-            pairs += watch.run(group)
+            pairs += watch.run(group)[0]
     return watch.activity, next((pair for _, pair in pairs if isinstance(pair, Refusal)), None)
 
 

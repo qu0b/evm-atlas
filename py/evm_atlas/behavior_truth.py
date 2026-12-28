@@ -274,8 +274,10 @@ class Refusal:
 
 Pairs = list[tuple[Execution, list[Outcome] | Refusal]]
 """Calls with what the original code and the skeleton did, or why the node could not tell."""
-Runner = Callable[[Sequence[Execution]], Pairs]
-"""Makes calls that differ only in value and data, one after the other."""
+Tracer = dict[str, Any]
+Runner = Callable[[Sequence[Execution], Sequence[Tracer]], tuple[Pairs, list[Any] | Refusal]]
+"""Makes calls that differ only in value and data one after the other, and returns how they ended, and
+what the tracers say about the original code. All of that is one request to the node."""
 
 
 class Body(NamedTuple):
@@ -447,14 +449,17 @@ def replay(
 
 
 def trace_together(
-    rpc: ArchiveRpcClient,
-    calls: Sequence[Execution],
-    codes: Sequence[Code],
-    *tracers: dict[str, Any],
+    rpc: ArchiveRpcClient, calls: Sequence[Execution], codes: Sequence[Code], *tracers: Tracer
 ) -> list[Any] | Refusal:
     """Trace calls that differ only in value and data one after the other, with each of the codes."""
+    return _trace_each(rpc, calls, [(code, tracer) for code in codes for tracer in tracers])
+
+
+def _trace_each(
+    rpc: ArchiveRpcClient, calls: Sequence[Execution], wanted: Sequence[tuple[Code, Tracer]]
+) -> list[Any] | Refusal:
     first = calls[0]
-    if _too_old(first.block, codes):
+    if _too_old(first.block, [code for code, _ in wanted]):
         return Refusal("before Byzantium")
     answers: dict[str, dict[str, bytes | None]] = {}
     for answer in first.answers:
@@ -466,7 +471,7 @@ def trace_together(
     rewrites = len(first.rewritten)
     start = "0x" + driver(first.account, made, refuses, rewrites).hex()
     requests = []
-    for code in codes:
+    for code, tracer in wanted:
         accounts = place(code, first.account, first.rewritten)
         for address, answered in answers.items():
             answering = stand_in(answered, first.account, rewrites, wavers=first.waver)
@@ -480,9 +485,8 @@ def trace_together(
         accounts[first.sender] = {"balance": _BALANCE, "code": start}
         gas = hex(TOTAL_GAS)
         message = _message(first.block, **{"from": _ORIGIN}, to=first.sender, gas=gas, data="0x")
-        for tracer in tracers:
-            options = {**tracer, "stateOverrides": accounts}
-            requests.append(("debug_traceCall", [message, hex(first.block - 1), options]))
+        options = {**tracer, "stateOverrides": accounts}
+        requests.append(("debug_traceCall", [message, hex(first.block - 1), options]))
     try:
         return with_rate_limit_backoff(partial(rpc.call_batch, requests))
     except RpcError as error:
@@ -493,11 +497,14 @@ def _run_together(
     rpc: ArchiveRpcClient, calls: Sequence[Execution], codes: Sequence[Code]
 ) -> list[list[Outcome]] | Refusal:
     """Return the outcome of each call with each of the codes."""
-    traces = trace_together(rpc, calls, codes, OUTCOME_TRACER)
+    return _outcomes(trace_together(rpc, calls, codes, OUTCOME_TRACER), len(calls))
+
+
+def _outcomes(traces: list[Any] | Refusal, count: int) -> list[list[Outcome]] | Refusal:
     if not traces:
         return traces
-    outcomes = [found for trace in traces if (found := outcomes_of(trace, len(calls)))]
-    return outcomes if len(outcomes) == len(codes) else Refusal("calls did not finish")
+    outcomes = [found for trace in traces if (found := outcomes_of(trace, count))]
+    return outcomes if len(outcomes) == len(traces) else Refusal("calls did not finish")
 
 
 def _filled(storage: dict[str, str], texts: Container[str]) -> dict[str, str]:
@@ -538,12 +545,28 @@ def _pairs(calls: Sequence[Execution], found: list[list[Outcome]] | Refusal) -> 
 
 def _compare(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code) -> Pairs:
     """Run the calls one after the other, once with each code."""
+    return _compare_and_trace(rpc, code, other, calls, ())[0]
+
+
+def _compare_and_trace(
+    rpc: ArchiveRpcClient,
+    code: Code,
+    other: Code,
+    calls: Sequence[Execution],
+    tracers: Sequence[Tracer],
+) -> tuple[Pairs, list[Any] | Refusal]:
+    """The same, and what the tracers say about the first code. See `Runner`."""
 
     def control(front: Code) -> list[Outcome] | Refusal:
         found = _run_together(rpc, calls, [front])
         return found if isinstance(found, Refusal) else found[0]
 
-    return _blame(_pairs(calls, _run_together(rpc, calls, [code, other])), other, control)
+    wanted = [(code, OUTCOME_TRACER), (other, OUTCOME_TRACER), *((code, t) for t in tracers)]
+    traces = _trace_each(rpc, calls, wanted)
+    if isinstance(traces, Refusal):
+        return _pairs(calls, traces), traces
+    pairs = _pairs(calls, _outcomes(traces[:2], len(calls)))
+    return _blame(pairs, other, control), traces[2:]
 
 
 def replay_together(
@@ -578,7 +601,7 @@ def replay_steered(
     is_payable: bool = False,
 ) -> Pairs:
     """Repeat calls so that they lead the code other ways, and run both codes. See `steer`."""
-    both = partial(_compare, rpc, code=code, other=other)
+    both = partial(_compare_and_trace, rpc, code, other)
     return steer(rpc, calls, members, code, both, is_payable=is_payable)
 
 
@@ -613,13 +636,15 @@ def steer(
         if not queue:
             break
         _, depth, _, group = heappop(queue)
-        made: Pairs = []
-        if tried:
-            made = run(group)
-            pairs += made
-        if tried == limit + _MAX_SOLVED or tried == limit and not later:
+        is_last = tried == limit + _MAX_SOLVED or tried == limit and not later
+        made, traces = run(group, () if is_last else tracers) if tried else ([], None)
+        if not traces and not is_last:
+            # Nobody has asked yet, or all at once is too much for the node.
+            made = run(group, ())[0] if tried else made
+            traces = trace_together(rpc, group, [code], *tracers)
+        pairs += made
+        if is_last:
             break
-        traces = trace_together(rpc, group, [code], *tracers)
         if not traces:
             pairs += _pairs(group, traces)  # it is not known where these calls could lead
             continue
