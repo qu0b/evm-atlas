@@ -153,7 +153,9 @@ def test_who_wavers_says_something_else_when_asked_the_same_again():
     said = {ASK: encoded((7, 0, 1, 1 << 200)), SEND: None, PLAIN: encoded((9,))}
     steady, wavering = stand_in(said), stand_in(said, wavers=True)
     ask, warm = bytes.fromhex(ASK[2:]), set()
-    questions = {ask + b"\1": (0, 1, 0, 0), b"": (0,), b"\1" * 4: (0,) * len(ACCEPT)}
+    # A long question must not show through where an answer is zero.
+    long = ask + b"\xff" * 100
+    questions = {long: (0, 1, 0, 0), b"": (0,), b"\1" * 4: (0,) * len(ACCEPT)}
     for data, again in questions.items():
         at_first = run_stand_in(steady, data)
         assert at_first[0] and at_first[1] != encoded(again)
@@ -162,7 +164,7 @@ def test_who_wavers_says_something_else_when_asked_the_same_again():
             assert run_stand_in(wavering, data, warm) == (True, encoded(again))
             assert run_stand_in(steady, data, warm) == at_first, "unless it stays with what it said"
     # Another question is no repetition, nor is the same one in the next transaction.
-    for other, known in (ask + b"\2", warm), (ask, warm), (ask + b"\1", set()):
+    for other, known in (ask + b"\2", warm), (ask, warm), (long, set()):
         assert run_stand_in(wavering, other, known) == (True, said[ASK])
     refused = bytes.fromhex(SEND[2:])
     assert run_stand_in(wavering, refused, warm) == run_stand_in(wavering, refused, warm)
