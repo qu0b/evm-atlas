@@ -12,8 +12,8 @@
 
   | noticed | guesses | formulas |
   | --- | --- | --- |
-  | encoding, 90 conditions with a fresh seed | @@OLD712@@ | @@NEW712@@ |
-  | storage, 54 conditions with a fresh seed | 21 | @@NEW73@@ |
+  | encoding, 90 conditions with a fresh seed, before storage was added | 42 | 86 |
+  | storage, 54 conditions each, of the same kind but not the same ones | 21 | 52 |
 
 - Retry of: 2026-12-27-the-caller-also-chooses-the-place (its open points: sums of two places, and bytes between the values)
 - What helped:
@@ -24,20 +24,23 @@
   - The solution is checked by computing the formula again, so a wrong way back costs a try and nothing else. A formula is
     only used if it gives the number that the code compared, as nobody follows all ways to write into memory.
   - A change can move what the formula reads. What misses the value is solved again, up to three times.
-- **Twice a version with nearly all generated conditions was worse on real code.** Generated functions have one odd condition and
-  little else, so nothing competes there for the 8 rounds of calls. The measure that showed it needs no bodies: which branch
-  outcomes of real functions do the calls reach?
+- **Three times a version with nearly all generated conditions was worse on real code.** Generated functions have one odd condition
+  and little else, so nothing competes there for the 8 rounds of calls. The measure that showed it needs no bodies: which
+  branch outcomes of real functions do the calls reach?
   - The first version reached 3,009 instead of 3,407 in 160 functions (474 lost, 76 won). It made calls next to the limits of conditions
     that nothing turns, such as most checks of a decoder, and new ones in each round. Solved calls also shared 24 places with
     the guesses, and a guess that is cut off never comes back. Now limits are only tried where the outcome can change, both
     kinds have 24 places, and each round takes some of both.
   - The first version for storage lost 49 of 105 branches of one `transferFrom`. Six calls with other arguments share a round, but
-    each change of a slot takes one or two rounds for itself, and overflow checks got some, although a larger amount turns
-    them as well. Now a slot only changes where no argument helps, and no guess that is tried anyway.
-  - @@EDGES@@
+    each change of a slot takes one or two rounds for itself. Changing a slot only where no argument helps, and no guess that is
+    tried anyway, was not enough: 41 were still lost there. Filling all empty slots opens new parts of a large
+    function, and one solved condition mostly does not. Now solved storage has a queue of its own behind the usual rounds, with up to 4 more
+    rounds. So it cannot take anything from them, and a test compares the usual rounds with and without it.
 - Traps:
-  - Compare two versions on the same block. Half of the losses of the second case were none: the first version had run 45 minutes
-    earlier, and the contracts that the functions ask had changed.
+  - Compare two versions on the same block. In one function, 21 branches seemed lost, and both versions made the very same calls:
+    the first had run 45 minutes earlier, and the contracts that the function asks had changed.
+  - A node that limits the rate looks like a missed condition if its refusals are not counted. 47 workers were too many, 12 are not.
+  - A generator that asks for the time writes other conditions in each run, whatever the seed is.
   - A generator should count the conditions that their own call does not meet. 8 of my first 54 were not met: a call that is
     replayed "in front of block N" sees the number and time of block N - 1.
   - A condition whose call was cut off counted as done, so it never came back.
