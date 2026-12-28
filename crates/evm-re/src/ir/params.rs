@@ -192,6 +192,13 @@ struct Copied {
     to: Place,
 }
 
+impl Copied {
+    /// Whether an element can be among the first `end` bytes of the memory. Nobody knows how many there are.
+    fn starts_before(&self, end: usize) -> bool {
+        self.to.region == 0 && usize::try_from(self.to.at).is_ok_and(|at| at < end)
+    }
+}
+
 const ZERO: Value = Value::Const([0; 32]);
 const ONE: Word = {
     let mut word = [0; 32];
@@ -1649,6 +1656,7 @@ impl Machine {
                 self.memory.insert(at, Stored { len, ..stored });
             } else if at < start || at + stored.len > start.saturating_add(len) {
                 self.is_written = true;
+                self.forget_copied(at + stored.len);
             }
         }
     }
@@ -1699,7 +1707,8 @@ impl Machine {
         element
     }
 
-    /// Something else is stored in the arrays that were copied to around here.
+    /// Something else is stored in the arrays that were copied to around here. A write to a place that is not known at all
+    /// is taken to go to memory of its own, as compilers allocate it.
     fn overwrite_copied(&mut self, place: Option<Place>) {
         if let Some(place) = place
             && (place.region != 0 || place.repeated)
@@ -1710,20 +1719,34 @@ impl Machine {
 
     /// Store the first `len` bytes of the value.
     fn store(&mut self, at: usize, value: Value, len: usize) {
+        if value == Value::Unknown {
+            return self.overwrite(at, len);
+        }
         self.forget(at, len);
-        if value != Value::Unknown && self.memory.len() < MAX_MEMORY_WORDS {
+        if self.memory.len() < MAX_MEMORY_WORDS {
             self.memory.insert(at, Stored { value, len });
         } else {
             self.is_written = true;
+            self.forget_copied(at.saturating_add(len));
         }
     }
 
-    /// Something that is not known is written here, such as the result of a call.
+    /// Something that is not known is written here, such as the result of a call. It is only remembered where an array
+    /// can be, since what is not in `memory` counts as an element of it.
     fn overwrite(&mut self, start: usize, len: usize) {
         self.forget(start, len);
         self.is_written = true;
-        for at in (0..len.min(32 * MAX_MEMORY_WORDS)).step_by(32) {
-            self.store_unknown(start.saturating_add(at), 32.min(len - at));
+        let end = start.saturating_add(len);
+        if !self.copied.iter().any(|c| c.starts_before(end)) {
+            return;
+        }
+        if self.memory.len() + len.div_ceil(32) > MAX_MEMORY_WORDS {
+            return self.forget_copied(end);
+        }
+        for at in (0..len).step_by(32) {
+            let (value, len) = (Value::Unknown, 32.min(len - at));
+            let at = start.saturating_add(at);
+            self.memory.insert(at, Stored { value, len });
         }
     }
 
@@ -1731,14 +1754,12 @@ impl Machine {
     fn overwrite_from(&mut self, start: usize) {
         self.forget(start, usize::MAX);
         self.is_written = true;
+        self.forget_copied(usize::MAX);
     }
 
-    /// Remembered as well, since what is not in `memory` can be an element of an array that was copied there.
-    fn store_unknown(&mut self, at: usize, len: usize) {
-        if self.memory.len() < MAX_MEMORY_WORDS {
-            let value = Value::Unknown;
-            self.memory.insert(at, Stored { value, len });
-        }
+    /// What was written up to `end` is not in `memory`, so nothing would tell it from the elements of an array.
+    fn forget_copied(&mut self, end: usize) {
+        self.copied.retain(|c| !c.starts_before(end));
     }
 
     /// What the code does with a number that is not among those it was compared with. `op` halts.
@@ -2060,7 +2081,8 @@ impl<'a> Runner<'a> {
             0x51 => {
                 let address = machine.stack.pop()?;
                 let at = known(address);
-                let is_stored = at.is_some_and(|at| machine.memory.contains_key(&at));
+                // Also if only some of the bytes were.
+                let is_stored = at.is_some_and(|at| machine.overlapping(at, 32).next().is_some());
                 let stored = at.map_or(Value::Unknown, |at| machine.load(at));
                 if is_stored || stored != Value::Unknown {
                     stored
@@ -2113,7 +2135,11 @@ impl<'a> Runner<'a> {
                 let from = machine.stack.pop()?;
                 let len = machine.stack.pop()?;
                 let to_place = calldata.place(address);
+                // Before the array that is copied here is remembered.
                 machine.overwrite_copied(to_place);
+                if let (Some(to), None) = (to, known(len)) {
+                    machine.overwrite_from(to);
+                }
                 // solc moves the free memory pointer before it fills a list, and data that it encodes starts there.
                 let is_list = to_place.is_some_and(|to| to.region < machine.region);
                 if op == 0x37
@@ -2137,9 +2163,6 @@ impl<'a> Runner<'a> {
                     }
                 }
                 machine.is_written |= to.is_none();
-                if let (Some(to), None) = (to, known(len)) {
-                    machine.overwrite_from(to);
-                }
                 if let (Some(to), Some(len)) = (to, known(len)) {
                     // Vyper copies the selector to the end of a word.
                     let selector = (op == 0x37 && len == 4 && to % 32 == 28)
@@ -2151,13 +2174,18 @@ impl<'a> Runner<'a> {
                             (to - 28, Value::Const(word))
                         });
                     machine.forget(to, len);
-                    machine.is_written |= len > 32 * MAX_MEMORY_WORDS;
+                    if len > 32 * MAX_MEMORY_WORDS {
+                        machine.is_written = true;
+                        machine.forget_copied(to.saturating_add(len));
+                    }
                     if let Some((at, word)) = selector {
                         machine.store(at, word, 32);
+                        return Some(None);
                     }
                     for at in (0..len.min(32 * MAX_MEMORY_WORDS)).step_by(32) {
+                        let to = to.saturating_add(at);
                         let Some(from) = known(from).and_then(|from| from.checked_add(at)) else {
-                            machine.is_written = true;
+                            machine.overwrite(to, len - at);
                             break;
                         };
                         let value = if op == 0x37 && at + 32 <= len {
@@ -2176,10 +2204,10 @@ impl<'a> Runner<'a> {
                             }
                             Value::Const(word)
                         } else {
-                            machine.is_written = true;
+                            machine.overwrite(to, len - at);
                             break;
                         };
-                        machine.store(to.saturating_add(at), value, 32.min(len - at));
+                        machine.store(to, value, 32.min(len - at));
                     }
                 }
                 return Some(None);

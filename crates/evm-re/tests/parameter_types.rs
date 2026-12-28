@@ -627,6 +627,122 @@ fn what_a_call_returns_is_no_element_of_a_list() {
     assert_eq!(program(LIST + 64), "uint256[]");
 }
 
+/// What is not known and stored over a list leaves no element of the list there.
+#[test]
+fn an_unknown_word_over_a_list_is_no_element() {
+    const RETURNDATASIZE: u8 = 0x3d;
+    let cleaned = [&FIRST_ELEMENT[..], &address_mask(), &[AND], &KEEP].concat();
+    let with = |write: &[u8]| list_type(&[write, &cleaned].concat());
+    assert_eq!(with(&[]), "address[]");
+    let unread = list_type(&[]);
+    assert_ne!(unread, "address[]");
+    let store = |to: u8| [GAS, PUSH1, to, MSTORE];
+    let copy = |to: u8| [RETURNDATASIZE, PUSH0, PUSH1, to, RETURNDATACOPY];
+    for to in [LIST, LIST - 31, LIST + 31] {
+        assert_eq!(with(&store(to)), unread, "{to}");
+    }
+    // Next to the element.
+    for to in [LIST - 32, LIST + 32] {
+        assert_eq!(with(&store(to)), "address[]", "{to}");
+    }
+    // As many bytes as a call returned.
+    for to in [LIST, LIST - 32] {
+        assert_eq!(with(&copy(to)), unread, "{to}");
+    }
+    // Bytes from a place that is not known.
+    let from_calldata = |to: u8, from: u8, len: u16| {
+        let [high, low] = len.to_be_bytes();
+        [PUSH2, high, low, from, PUSH1, to, CALLDATACOPY]
+    };
+    for (to, len) in [(LIST, 32), (LIST, 4), (LIST - 32, 64), (0, 0x2000)] {
+        let write = from_calldata(to, GAS, len);
+        assert_eq!(with(&write), unread, "{len} at {to}");
+    }
+    assert_eq!(with(&from_calldata(LIST - 32, GAS, 32)), "address[]");
+    // The selector and more, of which the last four bytes are no whole word.
+    let write = from_calldata(LIST - 32, PUSH0, 36);
+    assert_eq!(with(&write), unread);
+    // An unknown word that lies over two elements. Something else is written over one end of it, and the other element is read.
+    let cut = |byte: u8, element: u8| {
+        let write = [&store(LIST + 16)[..], &[PUSH0, PUSH1, byte, MSTORE8]].concat();
+        let load = [&[PUSH1, element, MLOAD][..], &address_mask(), &[AND], &KEEP].concat();
+        assert_eq!(list_type(&load), "address[]");
+        list_type(&[write, load].concat())
+    };
+    assert_eq!(cut(LIST + 16, LIST + 32), unread);
+    assert_eq!(cut(LIST + 47, LIST), unread);
+    // In front of the list this makes no difference.
+    let below = [
+        &store(0)[..],
+        &store(12),
+        &store(32),
+        &[PUSH0, PUSH0, MSTORE8],
+    ];
+    assert_eq!(with(&below.concat()), "address[]");
+    // More words than are kept track of, and the last one is the element.
+    let mut many = Vec::new();
+    for n in (0..200u16).rev() {
+        let [high, low] = (u16::from(LIST) + 32 * n).to_be_bytes();
+        many.extend([GAS, PUSH2, high, low, MSTORE]);
+    }
+    assert_eq!(with(&many), unread);
+}
+
+/// The same in memory that is allocated while the code runs, whose address nobody knows.
+#[test]
+fn a_list_that_something_is_written_over_shows_nothing_more() {
+    const RETURNDATASIZE: u8 = 0x3d;
+    const MCOPY: u8 = 0x5e;
+    const STATICCALL: u8 = 0xfa;
+    // p = allocate(), and then the pointer is moved once more, as solc does before it fills a list.
+    let allocate = [CALLDATASIZE, PUSH1, 0x40, MSTORE];
+    let list = [&allocate[..], &[PUSH1, 0x40, MLOAD], &allocate].concat();
+    // calldatacopy(p, start + 32, 32 * calldata[start]) with start = 4 + calldata[4]
+    let mut list = [&list[..], &first_parameter(), &[PUSH1, 4, ADD, DUP1]].concat();
+    list.extend([CALLDATALOAD, PUSH1, 32, MUL, SWAP1, PUSH1, 32, ADD]);
+    list.extend([DUP1 + 2, CALLDATACOPY]);
+    let cleaned = [&address_mask()[..], &[AND], &KEEP].concat();
+    // `write`, and mload(p) is cut down to an address.
+    let program = |write: &[u8]| {
+        let body = [&list[..], write, &[MLOAD], &cleaned].concat();
+        types(&solc(&body))
+    };
+    assert_eq!(program(&[]), "address[]");
+    let unread = types(&solc(&[&list[..], &KEEP].concat()));
+    assert_ne!(unread, "address[]");
+    // Each writes 32 bytes, or as many as a call returned, to the address on top of the stack, and keeps it there.
+    let call = |len: u8| {
+        vec![
+            PUSH1,
+            len,
+            DUP1 + 1,
+            PUSH0,
+            PUSH0,
+            CALLER,
+            GAS,
+            STATICCALL,
+            POP,
+        ]
+    };
+    let writes = [
+        ("MSTORE", vec![GAS, DUP1 + 1, MSTORE]),
+        ("MSTORE8", vec![PUSH0, DUP1 + 1, MSTORE8]),
+        (
+            "RETURNDATACOPY",
+            vec![RETURNDATASIZE, PUSH0, DUP1 + 2, RETURNDATACOPY],
+        ),
+        ("MCOPY", vec![PUSH1, 32, PUSH0, DUP1 + 2, MCOPY]),
+        ("STATICCALL", call(32)),
+    ];
+    for (name, write) in writes {
+        assert_eq!(program(&write), unread, "{name}");
+        // To memory that was allocated later.
+        let elsewhere = [&[PUSH1, 0x40, MLOAD][..], &write, &[POP]].concat();
+        assert_eq!(program(&elsewhere), "address[]", "{name}");
+    }
+    assert_eq!(program(&call(0)), "address[]");
+}
+
 #[test]
 fn a_shift_shows_that_more_bits_are_used_than_a_mask_keeps() {
     let load = first_parameter();
@@ -668,6 +784,30 @@ fn a_store_only_overwrites_the_bytes_that_it_covers() {
     assert_eq!(types(&program(32)), "");
     // One byte of the selector is gone, so the comparison can go either way.
     assert_eq!(types(&program(31)), "uint256");
+}
+
+#[test]
+fn a_copied_selector_is_known() {
+    // Vyper 0.3.0 and 0.3.1: calldatacopy(28, 0, 4), if (mload(0) == SELECTOR) stop.
+    // The code behind it reads a parameter, and belongs to other functions.
+    let program = |from: u8, len: u8, then: &[u8]| {
+        let [a, b, c, d] = SELECTOR;
+        let mut code = vec![PUSH1, len, PUSH1, from, PUSH1, 28, CALLDATACOPY];
+        code.extend(then);
+        code.extend([PUSH4, a, b, c, d, PUSH0, MLOAD, EQ, PUSH1]);
+        let rest = [&first_parameter()[..], &KEEP, &[STOP]].concat();
+        code.push((code.len() + 2 + rest.len()) as u8);
+        code.push(JUMPI);
+        code.extend(rest);
+        code.extend([JUMPDEST, STOP]);
+        types(&code)
+    };
+    assert_eq!(program(0, 4, &[]), "");
+    // Something is written next to it.
+    assert_eq!(program(0, 4, &[GAS, PUSH1, 32, MSTORE]), "");
+    // Not all bytes are from the selector, or something is written over one of them.
+    assert_eq!(program(1, 4, &[]), "uint256");
+    assert_eq!(program(0, 4, &[GAS, PUSH1, 31, MSTORE8]), "uint256");
 }
 
 #[test]
@@ -1114,6 +1254,33 @@ fn what_a_run_did_not_reach_is_not_known() {
     assert_eq!(program(10), "uint256 address uint256");
     // The steps end before either is known.
     assert_eq!(program(21_000), "? address ?");
+}
+
+#[test]
+fn elements_that_a_long_loop_did_not_get_to_are_not_known() {
+    // solc: for (i = 0; i != count; i++) if (calldata[4 + 32 * i] is no address) revert, for an `address[count]`.
+    let program = |count: u8| {
+        let mut body = size_check(5, count);
+        body.push(PUSH0);
+        let begin = 21 + body.len() as u8;
+        body.extend([JUMPDEST, DUP1, PUSH1, 5, SHL, PUSH1, 4, ADD, CALLDATALOAD]);
+        body.extend([&[DUP1][..], &address_mask(), &[DUP1 + 1, AND, EQ]].concat());
+        let end = 21 + body.len() as u8 + 6;
+        body.extend([PUSH1, end, JUMPI, PUSH0, DUP1, REVERT, JUMPDEST]);
+        body.extend([POP, PUSH1, 1, ADD, DUP1, PUSH1, count, EQ, ISZERO]);
+        body.extend([PUSH1, begin, JUMPI]);
+        types(&solc(&body))
+    };
+    assert_eq!(program(5), ["address"; 5].join(" "));
+    // The walk leaves the loop before its end. The rest are no numbers only because nothing has read them.
+    let found = program(20);
+    let seen = found
+        .split(' ')
+        .take_while(|name| *name == "address")
+        .count();
+    assert!((5..20).contains(&seen), "{found}");
+    let expected = [vec!["address"; seen], vec!["?"; 20 - seen]].concat();
+    assert_eq!(found, expected.join(" "));
 }
 
 #[test]
