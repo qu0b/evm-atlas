@@ -126,7 +126,11 @@ impl Values {
                     return id;
                 }
             }
-            AbsVal::DeployConst(_) | AbsVal::Region(_) | AbsVal::Range(_) => {}
+            AbsVal::DeployConst(_)
+            | AbsVal::Region(_)
+            | AbsVal::Elements(_)
+            | AbsVal::Range(_)
+            | AbsVal::Loaded(_) => {}
         }
         if let Some(&id) = self.ids.get(&value) {
             return id;

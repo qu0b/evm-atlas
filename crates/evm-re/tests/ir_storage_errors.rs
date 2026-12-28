@@ -1,12 +1,12 @@
 //! Offline integration coverage for `evm_re::ir` storage/error recovery.
 
-use evm_re::analyze_bytecode;
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::{
     StorageAccessKind, StorageSlotSummary, SymExpr, SymbolicSummary, analyze_symbolic,
 };
-use std::time::{Duration, Instant};
+use evm_re::{analyze_bytecode, runnable_cfg};
+use std::time::Duration;
 
 fn analyze(code: &[u8]) -> SymbolicSummary {
     let insns = disassemble(code);
@@ -55,14 +55,17 @@ fn legacy_symbolic_summary_json_remains_compatible() {
     assert_eq!(summary.selfdestruct_count, 5);
     assert!(summary.revert_selectors.is_empty());
     assert!(summary.erc7201_slots.is_empty());
+    assert_eq!(summary.unresolved_storage_writes, 0);
 
     let serialized = serde_json::to_string(&summary).expect("serialize summary");
     assert!(!serialized.contains("revert_selectors"));
     assert!(!serialized.contains("erc7201_slots"));
+    assert!(!serialized.contains("unresolved_storage_writes"));
 
     let mut populated = summary;
     populated.revert_selectors = vec!["0x08c379a0".to_string()];
     populated.erc7201_slots = vec!["0xdeadbeef".to_string()];
+    populated.unresolved_storage_writes = 2;
     let roundtrip: SymbolicSummary =
         serde_json::from_str(&serde_json::to_string(&populated).expect("serialize populated"))
             .expect("roundtrip");
@@ -358,7 +361,7 @@ fn truncated_and_malformed_bytecode_never_panics() {
         let mut sym = None;
         for len in 0..=code.len() {
             let (analysis, insns, cfg) = analyze_bytecode(&code[..len]);
-            let direct = analyze_symbolic(&insns, &cfg);
+            let direct = analyze_symbolic(&insns, &runnable_cfg(&insns, &cfg));
             assert_eq!(analysis.symbolic, direct);
             sym = Some(direct);
         }
@@ -568,16 +571,20 @@ fn exponential_dup_add_bomb_is_bounded_and_fast() {
         }
         code.push(0x00); // STOP
 
-        let started = Instant::now();
-        let sym = analyze(&code);
-        let elapsed = started.elapsed();
+        // The clock for CPU time can move in steps of a few milliseconds, so this measures ten runs.
+        let (sym, elapsed) = timing::timed(|| {
+            for _ in 1..10 {
+                analyze(&code);
+            }
+            analyze(&code)
+        });
 
         assert!(sym.storage_slots.is_empty());
         assert!(sym.revert_selectors.is_empty());
         // Must finish in milliseconds, not exhaust memory or panic.
         assert!(
-            elapsed < Duration::from_millis(5),
-            "exponential DUP1;ADD bomb with {rounds} rounds took {elapsed:?}"
+            elapsed < Duration::from_millis(50),
+            "ten runs of the exponential DUP1;ADD bomb with {rounds} rounds took {elapsed:?}"
         );
     }
 }

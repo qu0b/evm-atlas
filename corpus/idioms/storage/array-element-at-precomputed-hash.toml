@@ -1,0 +1,45 @@
+# The elements of a dynamic array start at a hash that via-ir evaluates at compile time.
+id = "array-element-at-precomputed-hash"
+license = "MIT"
+compilers = ["solc via-ir"]
+
+mechanism = """
+Element `i` of a dynamic array at slot `p` is at `keccak256(p) + i`. Legacy code hashes the slot when it
+runs. The via-ir optimizer replaces the hash by its value, so nothing but a long literal is left:
+
+    legacy   MSTORE(0, p)   ADD(KECCAK256(0, 32), i)   SSTORE
+    via-ir   ADD(PUSH32 <keccak256(p)>, i)             SSTORE
+
+If the index is unknown, so is the sum. An analysis that drops it still finds the array through the
+SLOAD of its length, and then reports a variable that functions write as read-only.
+"""
+
+rule = """
+Keep a long literal plus an unknown offset as an address in the region that starts at the literal. If
+the literal is the hash of a slot that the contract also accesses, the region belongs to that array.
+"""
+
+counterexamples = [
+  "`fixedAfterDeployment` below is only read. Its elements are read the same way, so it must stay read-only.",
+  "A literal that is no hash of an accessed slot, such as a namespace base, does not prove an array.",
+  "A small literal plus an unknown number is a fixed-size array or arithmetic: see `fixed-array-index.toml`.",
+]
+
+[reproduction]
+solc = "0.8.28"
+via_ir = true
+optimizer = true
+values = [0, 1]
+written = [0]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+contract Items {
+    uint256[] items;
+    uint256[] fixedAfterDeployment;
+    function set(uint256 i, uint256 v) external { items[i] = v; }
+    function get(uint256 i) external view returns (uint256) { return fixedAfterDeployment[i]; }
+}
+"""
+runtime = "0x608060405260043610156010575f80fd5b5f3560e01c80631ab06ee514609157639507d39a14602c575f80fd5b34608d576020366003190112608d5760043560015481101560795760015f527fb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf60154604051908152602090f35b634e487b7160e01b5f52603260045260245ffd5b5f80fd5b34608d576040366003190112608d576004355f548110156079575f80526024357f290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563919091015500fea2646970667358221220f3cec42d11c812a693e630f11c4371ba2c61354ce8bc86600671bb304ba16c7764736f6c634300081c0033"
+runtime_legacy = "0x6080604052348015600e575f5ffd5b50600436106030575f3560e01c80631ab06ee51460345780639507d39a146045575b5f5ffd5b6043603f36600460a6565b6066565b005b6054605036600460c5565b6085565b60405190815260200160405180910390f35b805f8381548110607657607660db565b5f918252602090912001555050565b5f60018281548110609657609660db565b905f5260205f2001549050919050565b5f5f6040838503121560b6575f5ffd5b50508035926020909101359150565b5f6020828403121560d4575f5ffd5b5035919050565b634e487b7160e01b5f52603260045260245ffdfea2646970667358221220befd89b78f74bb1d2cee6adc4f62390d73fe78109f66741579dfa63d138a8af764736f6c634300081c0033"

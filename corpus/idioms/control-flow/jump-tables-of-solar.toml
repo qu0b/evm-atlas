@@ -1,0 +1,62 @@
+# Solar computes the address of a jump from the selector. Its target has a bound, although no table is copied.
+id = "jump-tables-of-solar"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+With many optimizer runs and more than a few functions, Solar jumps to a bucket of the selector first. It has two
+tables for that. Neither is read with `CODECOPY`, as Vyper's are:
+
+    jump(row + 5 * and(selector, 15))         each entry of the row is `JUMPDEST PUSH2 bucket JUMP`
+    jump(byte(24 + and(selector, 7), word))   each byte of a constant is the address of a bucket
+
+The index is `selector % n` if n is no power of two. The bytes can also be relative to a constant that is added.
+A third form, with entries of two bytes in a word, is behind a flag (`-Zpack-wide-jump-tables`).
+
+For an analysis that does not know these targets, the first jump of the contract may land anywhere. If it then takes
+appended creation code for code that runs, the contract is reported with the storage, events, and errors of the
+contracts that it deploys.
+"""
+
+rule = """
+Keep the set of values that a computation from a bounded index can have. `and(x, m)` is at most m, `x % n` is below n,
+`byte(i, constant)` is one of the bytes of the constant or 0, and adding or multiplying a constant changes each value.
+If the set is small, the jump lands at one of its members.
+"""
+
+counterexamples = [
+  "Without a bound the target can be any address: `jump(row + 5 * selector)`.",
+  "If the row, or an index behind its last entry, leads into the appended code, then that code runs.",
+  "The factor has to be a constant as well. The caller chooses the target of `jump(row + and(x, 3) * calldataload(32))`.",
+]
+
+# Compiled by Solar 0.3.1 with 1,000,000 runs for Shanghai, without metadata. `Child` has a variable `count` in slot 0,
+# and `Factory` a mapping. The row is from the same source with 18 functions like `f0` instead of 7.
+[reproduction]
+solar = "0.3.1"
+optimizer_runs = 1000000
+mappings = [0]
+values = []
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.0 <0.9.0;
+contract Child {
+    event Hidden(uint256 value);
+    uint256 count;
+    function hide(uint256 value) external { emit Hidden(value); }
+    function next() external { count++; }
+}
+contract Factory {
+    mapping(uint256 => uint256) values;
+    function f0(uint256 x) external { values[x] = 3; }
+    function f1(uint256 x) external { values[x] = 4; }
+    function f2(uint256 x) external { values[x] = 5; }
+    function f3(uint256 x) external { values[x] = 6; }
+    function f4(uint256 x) external { values[x] = 7; }
+    function f5(uint256 x) external { values[x] = 8; }
+    function f6(uint256 x) external { values[x] = 9; }
+    function make() external returns (address) { return address(new Child()); }
+}
+"""
+runtime_word = "0x346031575f3560e01c8060071660180167311c354f68313176901a565b80639adbf69114609d578063d7531d911460e8575b5f5ffd5b80639b7c29621461011a578063c6dad08214610133575f5ffd5b8063cf35f82314610101578063d7b7913b1460cf575f5ffd5b80632ae1431c146084575f5ffd5b8063bf3724af1460b6575f5ffd5b602436106031576004355f525f602052600360405f2055005b602436106031576004355f525f602052600460405f2055005b602436106031576004355f525f602052600560405f2055005b602436106031576004355f525f602052600660405f2055005b602436106031576004355f525f602052600760405f2055005b602436106031576004355f525f602052600860405f2055005b602436106031576004355f525f602052600960405f2055005b6080604052608360808161015982395ff08015610151575f5260205ff35b3d5f5f3e3d5ffd34600d5760728060115f395ff35b5f5ffd34604f575f3560e01c80634c8fe526146065578063e5283cc703604f5760243610604f576004355f527f8313635fe6fe4f629fef2f51d0787a1a893e1eb801f28d53a272f291be36e65d60205fa1005b5f5ffd5b6011602052634e487b715f526024601cfd5b5f5460010180156053575f55"
+runtime_row = "0x346037575f3560e01c80600f166004026102ff01565b8063364605a1146101c65780639adbf69114610130578063d7531d911461017b575b5f5ffd5b80639b7c2962146101ad578063c6dad082146102d9575f5ffd5b8063cf35f82314610194575f5ffd5b8063c28cb1d414610275575f5ffd5b8063d9e5b125146102a7578063fd1871e51461025c575f5ffd5b8063944ee8761461022a575f5ffd5b8063dfaf831714610211575f5ffd5b8063a7b145f9146102c0575f5ffd5b80632f4dc9da1461028e57806368dd531a146101df575f5ffd5b8063d7b7913b14610162575f5ffd5b80632ae1431c146101175780638b2138bc14610243575f5ffd5b80636fec6acf146101f8578063bf3724af14610149575f5ffd5b602436106037576004355f525f602052600360405f2055005b602436106037576004355f525f602052600460405f2055005b602436106037576004355f525f602052600560405f2055005b602436106037576004355f525f602052600660405f2055005b602436106037576004355f525f602052600760405f2055005b602436106037576004355f525f602052600860405f2055005b602436106037576004355f525f602052600960405f2055005b602436106037576004355f525f602052600a60405f2055005b602436106037576004355f525f602052600b60405f2055005b602436106037576004355f525f602052600c60405f2055005b602436106037576004355f525f602052600d60405f2055005b602436106037576004355f525f602052600e60405f2055005b602436106037576004355f525f602052600f60405f2055005b602436106037576004355f525f602052601060405f2055005b602436106037576004355f525f602052601160405f2055005b602436106037576004355f525f602052601260405f2055005b602436106037576004355f525f602052601360405f2055005b602436106037576004355f525f602052601460405f2055005b6080604052608360808161033f82395ff080156102f7575f5260205ff35b3d5f5f3e3d5ffd5b6037565b6015565b603b565b6055565b6064565b6073565b608d565b609c565b6037565b60ab565b60ba565b60d4565b60e3565b6037565b6037565b60fd5634600d5760728060115f395ff35b5f5ffd34604f575f3560e01c80634c8fe526146065578063e5283cc703604f5760243610604f576004355f527f8313635fe6fe4f629fef2f51d0787a1a893e1eb801f28d53a272f291be36e65d60205fa1005b5f5ffd5b6011602052634e487b715f526024601cfd5b5f5460010180156053575f55"

@@ -1,0 +1,42 @@
+# Solar returns one word in scratch memory, from code that functions share. solc does so only in assembly.
+id = "results-in-scratch-memory"
+license = "MIT"
+compilers = ["solar"]
+
+mechanism = """
+Solar compiles Solidity with a code generator of its own. Contracts built with it are on mainnet since 2026.
+It has no ABI encoder for a single word:
+
+    solc     m := mload(64)  mstore(m, x)  return(m, 32)
+    Solar    mstore(0, x)  return(0, 32)
+
+All functions that return the same kind of value jump to one copy of this. Before it, an address is cleaned
+with `shl(96, x)` and `shr(96, ..)`, not with a mask. Arguments are checked together:
+
+    if or(shr(160, calldataload(4)), lt(calldatasize(), 36)) { revert(0, 0) }
+
+An analysis that takes `return(0, 32)` for assembly written by hand declares no type for such results. One that
+expects a check of its own for each argument does not see that it is an address.
+"""
+
+rule = """
+Where a result is stored says nothing about its type. What was done to the word does: cut to 160 bits, it is an
+address. If all functions of a contract return like this, 256 bits that were not cut are an ordinary word, too.
+"""
+
+counterexamples = [
+  "One function with `return(0, 32)` among others that use the encoder is assembly. Its result may have any type.",
+  "`raw` below reads the slot that the caller names. No compiler writes this for a declared variable.",
+  "`shr(160, x)` alone extracts a field of a packed slot. It is a check only if a nonzero result reverts.",
+]
+
+# Written by hand in the layout of Solar 0.3.1 (0.8.39). Executed with other code and storage in place: `owner`
+# returns the low 160 bits of slot 0, `totalSupply` all of slot 1, and `balanceOf` reverts for a dirty address.
+[reproduction]
+evm = "shanghai"
+mappings = [2]
+values = [0, 1]
+returns = { owner = "address", totalSupply = "uint256", balanceOf = "uint256" }
+types = { 2 = "mapping(address => uint256)" }
+selectors = { owner = "0x8da5cb5b", totalSupply = "0x18160ddd", balanceOf = "0x70a08231", raw = "0x3408e470" }
+runtime = "0x346031575f3560e01c80638da5cb5b14604957806318160ddd14604f57806370a082311460565780633408e470146077575b5f5ffd5b5f5260205ff35b60601b60601c5f5260205ff35b5f54603c565b6001546035565b60043560a01c60243610176031576004355f52600260205260405f20546035565b600435545f5260205ff3"

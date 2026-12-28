@@ -1,16 +1,17 @@
-use super::bounds::{BlockTest, Comparison};
+use super::bounds::{BlockTest, Comparison, MAX_STORED_BOUND, StoredBounds};
 use super::domain::{
-    AbsState, AbsVal, HashOrder, HashedRange, Layout, MAX_STACK, OrderEvidence, Position, Region,
-    ResolvedLogTopic, StorageAccess, is_likely_bitmask,
+    AbsState, AbsVal, Extent, HashOrder, HashedRange, InPlace, Layout, Loaded, LoadedKind,
+    MAX_STACK, OrderEvidence, Position, Region, ResolvedLogTopic, StorageAccess, UNKNOWN_OFFSET,
+    both, gcd, is_likely_bitmask,
 };
 use super::hash::Seeded;
 use super::hash_end::{Hashed, hash_ends};
 use super::values::{ValueId, Values, return_pcs};
-use super::word::{Word, fold_binary, fold_unary, is_namespace};
+use super::word::{Word, fold_binary, fold_unary, is_namespace, keccak};
 use crate::disasm::Instruction;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ops::{Range, RangeInclusive};
+use std::ops::{Bound, Range, RangeInclusive};
 use std::rc::Rc;
 
 /// What a whole-contract exploration observes along the way.
@@ -18,7 +19,19 @@ use std::rc::Rc;
 pub(super) struct Facts {
     seen_topics: BTreeSet<(Word, u8)>,
     pub(super) log_topics: Vec<ResolvedLogTopic>,
+    /// Addresses of the `LOG`s that were reached with a first topic that is not known, or that have none.
+    pub(super) unlisted_logs: BTreeSet<usize>,
     pub(super) storage: BTreeSet<StorageAccess>,
+    /// Addresses of the `SSTORE`s that were reached with a slot that is not known.
+    pub(super) unknown_writes: BTreeSet<usize>,
+    /// The arrays in place whose index has a bound, and the `SSTORE`s to each.
+    pub(super) in_place: BTreeMap<InPlace, BTreeSet<usize>>,
+    /// Where the numbers are stored that bound the address of a write, such as the length of a list.
+    lengths: BTreeSet<Extent>,
+    /// Whether it is not known for one of them where it is stored.
+    has_unknown_length: bool,
+    /// Slots in which a number was stored that may be larger than any length.
+    pub(super) large_numbers: BTreeSet<Extent>,
     /// Words loaded from the code: literals that solc keeps behind it.
     pub(super) data_words: BTreeSet<Word>,
     pub(super) hash_order: OrderEvidence,
@@ -27,6 +40,108 @@ pub(super) struct Facts {
     /// Constants that are stored where solc keeps the pointer to free memory.
     pub(super) free_pointers: BTreeSet<u64>,
 }
+
+impl Facts {
+    /// A write goes to a place that is only known if the number at `slot` is small.
+    fn trust(&mut self, mut slot: ValueId, values: &Values) {
+        while slot != ValueId::TOP {
+            let address = values.get(slot);
+            let extent = address.extent();
+            self.has_unknown_length |= extent.is_none();
+            if extent.is_none_or(|extent| !self.lengths.insert(extent)) {
+                return;
+            }
+            // The length of a list in a list is only known if it is where it should be.
+            slot = address.trusts();
+        }
+    }
+
+    /// Whether somebody may have stored a number that is no length where one of `lengths` is.
+    ///
+    /// If no store that was seen can do that, none can: up to the first one that did, all numbers were small, as every
+    /// store was seen with. The constructor may do it, and the code here does not show that.
+    pub(super) fn has_broken_length(&self) -> bool {
+        if self.large_numbers.is_empty() || self.lengths.is_empty() {
+            return self.has_unknown_length && !self.large_numbers.is_empty();
+        }
+        let lists = self.known_lists();
+        let resolved = |extent: &Extent| {
+            let list = extent.start().and_then(|start| list_at(&lists, start));
+            list.map_or(*extent, Extent::of_elements)
+        };
+        let lengths: BTreeSet<Extent> = self.lengths.iter().map(resolved).collect();
+        let stores: BTreeSet<Extent> = self.large_numbers.iter().map(resolved).collect();
+        self.has_unknown_length
+            || lengths.len().saturating_mul(stores.len()) > MAX_COMPARED_ARRAYS
+            || (stores.iter()).any(|store| lengths.iter().any(|length| length.may_meet(store)))
+    }
+
+    /// The slots that are accessed and may be those of lists, by the hash behind which a list has its elements. The
+    /// optimizer turns that into a literal.
+    fn known_lists(&self) -> BTreeMap<Word, Word> {
+        let plain = self.storage.iter().filter(|a| !a.is_mapping);
+        plain.map(|a| (keccak(&[&a.slot]), a.slot)).collect()
+    }
+
+    /// The `SSTORE`s to an array in place whose index can be larger than the array, because it reaches another variable.
+    ///
+    /// The members of the structs in an array are arrays that overlap. Their elements are as far apart as the structs
+    /// are, so no element of one is an element of another.
+    pub(super) fn writes_beyond_arrays(&self) -> BTreeSet<usize> {
+        let accessed = || {
+            let variables = self.storage.iter().filter(|a| !a.is_mapping);
+            variables.map(|a| a.slot)
+        };
+        // How far apart the elements of a variable are, and 0 for one that is accessed at its slot.
+        let mut strides: BTreeMap<Word, BTreeSet<u128>> = BTreeMap::new();
+        for slot in accessed() {
+            strides.entry(slot).or_default().insert(0);
+        }
+        for array in self.in_place.keys() {
+            strides.entry(array.first).or_default().insert(array.stride);
+        }
+        // `list[at]` looks like an array in place if the hash is a literal, and `list[0]` like a variable in it. The report
+        // shows both as that list.
+        let lists = OnceCell::new();
+        let list_of = |slot: &Word| list_at(lists.get_or_init(|| self.known_lists()), slot);
+        let mut left = MAX_COMPARED_ARRAYS;
+        let mut is_beyond = |array: &InPlace| {
+            if array.first >= array.last {
+                return false;
+            }
+            let list = list_of(&array.first);
+            let behind = strides.range((Bound::Excluded(array.first), Bound::Included(array.last)));
+            let mut others =
+                behind.flat_map(|(slot, of)| of.iter().map(move |stride| (slot, stride)));
+            others.any(|(slot, &stride)| {
+                left = left.saturating_sub(1);
+                let distance = fold_binary(0x03, slot, &array.first);
+                let distance = distance.and_then(|word| AbsVal::Const(word).range());
+                let step = gcd(array.stride, stride);
+                let meets = |(n, _): (u128, u128)| n.is_multiple_of(step);
+                let is_same_list = || list.is_some() && list_of(slot) == list;
+                left == 0 || distance.is_none_or(meets) && !is_same_list()
+            })
+        };
+        let written = self
+            .in_place
+            .iter()
+            .filter(|(_, writes)| !writes.is_empty());
+        let beyond = written.filter(|(array, _)| is_beyond(array));
+        beyond.flat_map(|(_, writes)| writes).copied().collect()
+    }
+}
+
+/// The slot of the list that has an element at `address`.
+fn list_at(lists: &BTreeMap<Word, Word>, address: &Word) -> Option<Word> {
+    let (start, slot) = lists.range::<Word, _>(..=address).next_back()?;
+    let distance = fold_binary(0x03, address, start).map(AbsVal::Const)?;
+    distance.as_u64().map(|_| *slot)
+}
+
+/// Pairs of an array in place that is written and a variable behind its start. Hostile code can have thousands of
+/// both, and then the rest of the writes count as if they reached another variable.
+const MAX_COMPARED_ARRAYS: usize = 1 << 16;
 
 /// Bytes of call data that are recorded in `Facts`. Heads of arguments are shorter.
 const CALLDATA_ARGUMENTS: RangeInclusive<u64> = 4..=4096;
@@ -44,6 +159,7 @@ pub(super) struct Program<'a> {
     return_pcs: OnceCell<Rc<[u64]>>,
     /// Memory that is assumed to be reached by literal addresses only.
     private_memory: Range<u64>,
+    pub(super) stored_bounds: StoredBounds,
 }
 
 impl<'a> Program<'a> {
@@ -57,6 +173,14 @@ impl<'a> Program<'a> {
             hash_order,
             return_pcs: OnceCell::new(),
             private_memory: 0..0,
+            stored_bounds: StoredBounds::Assumed,
+        }
+    }
+
+    pub(super) fn with_stored_bounds(self, stored_bounds: StoredBounds) -> Self {
+        Self {
+            stored_bounds,
+            ..self
         }
     }
 
@@ -234,6 +358,9 @@ pub(super) struct Exit {
     pub(super) condition: Option<AbsVal>,
     /// The last `LT` or `GT`.
     pub(super) compared: Option<Comparison>,
+    /// Address of the last `SLOAD` and its slot, if that is a constant whose number cannot have changed since. Only with
+    /// `StoredBounds::Checked`.
+    pub(super) loaded: Option<(usize, ValueId)>,
 }
 
 pub(super) fn step_insn(
@@ -280,7 +407,11 @@ pub(super) fn step_insn(
         0x50 => {
             state.pop();
         }
-        0x34 => state.stack.push(ValueId::CALL_VALUE),
+        0x34 => state.stack.push(if state.callvalue_guarded {
+            ValueId::ZERO
+        } else {
+            ValueId::CALL_VALUE
+        }),
         // Cheaper than `PUSH1 0`, so compilers and hand-written code use it as a zero.
         0x3d if state.nothing_returned => state.stack.push(ValueId::ZERO),
         0x15 | 0x19 => {
@@ -304,7 +435,9 @@ pub(super) fn step_insn(
                     operands: [a, c],
                 });
             }
-            let result = fold_hashes(b, operands, values).unwrap_or_else(|| fold(b, a, c));
+            let result = fold_loaded(b, operands, values)
+                .or_else(|| fold_hashes(b, operands, values))
+                .unwrap_or_else(|| fold(b, forget_load(a), forget_load(c)));
             state.stack.push(values.id(result));
         }
         0x35 => {
@@ -321,6 +454,9 @@ pub(super) fn step_insn(
         0x52 => {
             let off = values.get(state.pop());
             let val = state.pop();
+            // Not worth its room in memory.
+            let is_loaded = matches!(values.get(val), AbsVal::Loaded(_));
+            let val = if is_loaded { ValueId::TOP } else { val };
             if let Some(facts) = facts
                 && off.as_u64() == Some(FREE_POINTER_SLOT)
             {
@@ -361,43 +497,105 @@ pub(super) fn step_insn(
                 state.hash_region(&hashed, program.hash_order, values, is_namespaced)
             };
             let address = region.map_or(constant, |region| {
+                let offset = if program.stored_bounds == StoredBounds::Checked {
+                    0
+                } else {
+                    UNKNOWN_OFFSET
+                };
+                // The hash is no numbered slot, but it may be that of another list.
+                if let Some(facts) = facts {
+                    facts.trust(region.trusts, values);
+                }
                 values.id(AbsVal::Region(Region {
                     position: Position::Start(constant),
+                    offset,
+                    trusts: ValueId::TOP,
                     ..region
                 }))
             });
             state.stack.push(address);
         }
         0x54 | 0x55 => {
-            let slot = values.get(state.pop());
-            if b == 0x54 {
-                state.stack.push(ValueId::TOP);
+            let slot_id = state.pop();
+            let slot = values.get(slot_id);
+            let is_checked = program.stored_bounds == StoredBounds::Checked;
+            let extent = slot.extent().filter(|_| is_checked);
+            let stored = if b == 0x54 {
+                let kind = if state.not_zero == slot_id && slot_id != ValueId::TOP {
+                    LoadedKind::Positive
+                } else {
+                    LoadedKind::Same
+                };
+                let loaded = AbsVal::Loaded(Loaded {
+                    slot: slot_id,
+                    kind,
+                });
+                let loaded = extent.map_or(AbsVal::Top, |_| loaded);
+                let is_constant = extent.is_some() && slot.as_word32().is_some();
+                exit.loaded = is_constant.then_some((insn.pc, slot_id));
+                state.stack.push(values.id(loaded));
+                None
             } else {
-                state.pop();
-            }
+                let is_other = |slot: Extent| {
+                    let tested = values.get(state.not_zero).extent();
+                    tested.is_some_and(|tested| !tested.may_meet(&slot))
+                };
+                if !extent.is_some_and(is_other) {
+                    state.not_zero = ValueId::TOP;
+                }
+                exit.loaded = None;
+                Some(values.get(state.pop()))
+            };
             if let Some(facts) = facts {
-                facts.storage.extend(StorageAccess::new(slot, b == 0x55));
+                let is_write = b == 0x55;
+                if is_write && slot.may_be_any_slot() {
+                    facts.unknown_writes.insert(insn.pc);
+                }
+                if let Some(stored) = stored.filter(|_| extent.is_some()) {
+                    facts.trust(slot.trusts(), values);
+                    let is_small = match stored {
+                        AbsVal::Loaded(l) => {
+                            l.kind != LoadedKind::Scaled && values.get(l.slot).extent() == extent
+                        }
+                        // One that was only assumed to be small may be as large as another stored number.
+                        _ => {
+                            stored.trusts() == ValueId::TOP
+                                && stored
+                                    .range()
+                                    .is_some_and(|(_, high)| high < MAX_STORED_BOUND)
+                        }
+                    };
+                    facts.large_numbers.extend(extent.filter(|_| !is_small));
+                }
+                if let Some(slots) = slot.slots_in_place() {
+                    let writes = facts.in_place.entry(slots).or_default();
+                    writes.extend(is_write.then_some(insn.pc));
+                }
+                facts.storage.extend(StorageAccess::new(slot, is_write));
                 facts.hash_order.observe(slot);
             }
         }
-        0xa1..=0xa4 => {
+        0xa0..=0xa4 => {
             let arity = b - 0xa0;
             state.pop();
             state.pop();
-            let topic0 = values.word(state.pop());
-            for _ in 1..arity {
-                state.pop();
-            }
-            if let Some(facts) = facts
-                && let Some(w) = topic0
-                && !is_likely_bitmask(&w)
-                && facts.seen_topics.insert((w, arity))
-            {
-                facts.log_topics.push(ResolvedLogTopic {
-                    topic0: format!("0x{}", hex::encode(w)),
-                    log_arity: arity,
-                    pc: insn.pc,
-                });
+            let mut topics = [ValueId::TOP; 4];
+            topics[..arity.into()].fill_with(|| state.pop());
+            let topic0 = values.word(topics[0]);
+            let topic0 = topic0.filter(|w| !is_likely_bitmask(w));
+            if let Some(facts) = facts {
+                if topic0.is_none() {
+                    facts.unlisted_logs.insert(insn.pc);
+                }
+                if let Some(w) = topic0
+                    && facts.seen_topics.insert((w, arity))
+                {
+                    facts.log_topics.push(ResolvedLogTopic {
+                        topic0: format!("0x{}", hex::encode(w)),
+                        log_arity: arity,
+                        pc: insn.pc,
+                    });
+                }
             }
         }
         0x56 => exit.target = Some(values.get(state.pop())),
@@ -433,6 +631,11 @@ pub(super) fn step_insn(
                 }
             }
             state.nothing_returned &= !returns_data(b);
+            // The other contract may call back.
+            if returns_data(b) {
+                state.not_zero = ValueId::TOP;
+                exit.loaded = None;
+            }
             for _ in 0..insn.opcode.inputs {
                 state.pop();
             }
@@ -447,20 +650,113 @@ pub(super) fn step_insn(
     }
 }
 
+/// Largest number that is added to a length at once, or by which one is multiplied. Then it takes 2^64 calls to make it
+/// longer than `MAX_STORED_BOUND`.
+const MAX_LENGTH_STEP: u64 = u32::MAX as u64;
+
+/// What the other operations take a loaded word for.
+fn forget_load(value: AbsVal) -> AbsVal {
+    match value {
+        AbsVal::Loaded(_) => AbsVal::Top,
+        _ => value,
+    }
+}
+
+/// What is computed from the length of a list: the next length, or an address in this list. `None` for anything else, also
+/// if the result may be below zero.
+fn fold_loaded(op: u8, operands: [ValueId; 2], values: &mut Values) -> Option<AbsVal> {
+    let [a, c] = operands.map(|v| values.number(v));
+    let (length, other, is_first) = match (a, c) {
+        (AbsVal::Loaded(length), other) => (length, other, true),
+        (other, AbsVal::Loaded(length)) => (length, other, false),
+        _ => return None,
+    };
+    let small = other.as_u64().filter(|n| *n <= MAX_LENGTH_STEP);
+    let is_minus_one = other.as_word32() == Some([0xff; 32]);
+    let of_kind = |kind| Some(AbsVal::Loaded(Loaded { kind, ..length }));
+    let (is_scaled, is_positive) = (
+        length.kind == LoadedKind::Scaled,
+        length.kind == LoadedKind::Positive,
+    );
+    match (op, small) {
+        (0x01 | 0x03, Some(0)) if op == 0x01 || is_first => of_kind(length.kind),
+        (0x01, Some(_)) if is_scaled => of_kind(LoadedKind::Scaled),
+        (0x01, Some(_)) => of_kind(LoadedKind::Positive),
+        (0x01, None) if is_minus_one && is_positive => of_kind(LoadedKind::Same),
+        (0x03, Some(1)) if is_first && is_positive => of_kind(LoadedKind::Same),
+        // Several factors could lead anywhere.
+        (0x02, Some(_)) if !is_scaled => of_kind(LoadedKind::Scaled),
+        // `length / n`, `length >> n`, `length << n`
+        (0x04, Some(1..)) if is_first => of_kind(LoadedKind::Scaled),
+        (0x1b, Some(0..32)) if !is_first && !is_scaled => of_kind(LoadedKind::Scaled),
+        (0x1c, Some(0..256)) if !is_first => of_kind(LoadedKind::Scaled),
+        (0x01, None) => element_behind(length, other, values),
+        _ => None,
+    }
+}
+
+/// The address `start + length`, if the elements of the list with this length begin at `start`, or next to it.
+fn element_behind(length: Loaded, start: AbsVal, values: &mut Values) -> Option<AbsVal> {
+    let slot = values.get(length.slot);
+    let position = Position::Anywhere;
+    if let AbsVal::Region(start) = start {
+        let is_in_list = match slot {
+            AbsVal::Region(slot) => {
+                let is_deeper = slot.depth > 0 && slot.depth.checked_add(1) == Some(start.depth);
+                (slot.root, slot.layout) == (start.root, start.layout) && is_deeper
+            }
+            _ => {
+                let is_list = start.layout == Layout::Array && start.depth == 1;
+                is_list && slot.as_word32() == Some(start.root)
+            }
+        };
+        let is_known = is_in_list && start.position != Position::Unbounded;
+        return is_known.then_some(AbsVal::Region(Region {
+            position,
+            offset: UNKNOWN_OFFSET,
+            trusts: both(start.trusts, length.slot),
+            ..start
+        }));
+    }
+    // The optimizer computes the hash of a slot.
+    let (start, root) = (start.as_word32()?, slot.as_word32()?);
+    let words = [length.slot, ValueId::ZERO, ValueId::ZERO, ValueId::ZERO];
+    let hash = values.hash(words, 0x20);
+    let distance = fold_binary(0x03, &start, &values.word(hash)?)?;
+    is_distance(&distance).then_some(AbsVal::Region(Region {
+        root,
+        layout: Layout::Array,
+        shows_order: false,
+        position,
+        depth: 1,
+        offset: UNKNOWN_OFFSET,
+        trusts: length.slot,
+    }))
+}
+
 /// Whether this is a small negative number. solc subtracts a constant by adding one.
 fn is_negative(value: AbsVal) -> bool {
     value.as_word32().is_some_and(|word| word[..8] == [0xff; 8])
 }
 
-/// What a formula computes from the hash of constants, such as the slot of a struct with a namespace. A sum is the
-/// address of an element or a member, and so stays one.
+/// Whether a member or an element can be this far from the address of its variable. Vyper's gauges have arrays of 10^30
+/// words. A number that leads from a hash to a slot of somebody's choice is as long as the hash, and to find a hash that
+/// is this close to such a slot takes 2^128 attempts.
+fn is_distance(number: &Word) -> bool {
+    [[0; 16], [0xff; 16]].contains(&std::array::from_fn(|at| number[at]))
+}
+
+/// What a formula computes from the hash of constants, such as the slot of a struct with a namespace. The sum with a
+/// small number is the address of an element or a member, and so stays one. Nobody needs the sum of two hashes.
 fn fold_hashes(op: u8, operands: [ValueId; 2], values: &Values) -> Option<AbsVal> {
-    let is_hash = |&v: &ValueId| matches!(values.get(v), AbsVal::Region(_));
-    if !operands.iter().any(is_hash) {
+    let is_hash = |v: ValueId| matches!(values.get(v), AbsVal::Region(_));
+    let are_hashes = operands.map(is_hash);
+    if are_hashes == [false; 2] {
         return None;
     }
     let [a, c] = operands.map(|v| values.number(v));
-    if op == 0x01 && !is_negative(a) && !is_negative(c) {
+    let is_offset = |v: AbsVal| v.as_u64().is_some();
+    if op == 0x01 && (are_hashes == [true; 2] || is_offset(a) || is_offset(c)) {
         return None;
     }
     a.as_word32().and(c.as_word32()).map(|_| fold(op, a, c))
@@ -489,17 +785,29 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
             element
         }
         (AbsVal::Region(_), AbsVal::Region(_)) => AbsVal::Top,
-        (AbsVal::Region(r), _) | (_, AbsVal::Region(r)) if r.layout == Layout::InPlace => {
-            AbsVal::Top
-        }
+        (AbsVal::Elements(_), _) | (_, AbsVal::Elements(_)) => AbsVal::Top,
         // A struct member or array element stays within its variable.
         (AbsVal::Region(r), other) | (other, AbsVal::Region(r)) if op == 0x01 => {
             // In front of the variable. `a[index - 1]` adds the index first.
             if is_negative(*other) && matches!(r.position, Position::Start(_)) {
                 return AbsVal::Top;
             }
-            let position = Position::Anywhere;
-            AbsVal::Region(Region { position, ..*r })
+            let is_near = other.as_word32().is_some_and(|number| is_distance(&number));
+            let has_bound = is_near || matches!(other, AbsVal::Range(_));
+            let position = match r.position {
+                Position::Start(_) | Position::Anywhere if has_bound => Position::Anywhere,
+                _ => Position::Unbounded,
+            };
+            let offset = match other.as_u64().map(u32::try_from) {
+                Some(Ok(more)) => r.offset.saturating_add(more),
+                _ => UNKNOWN_OFFSET,
+            };
+            AbsVal::Region(Region {
+                position,
+                offset,
+                trusts: both(r.trusts, other.trusts()),
+                ..*r
+            })
         }
         (AbsVal::Const(x), AbsVal::Const(y)) => {
             fold_binary(op, x, y).map_or(AbsVal::Top, AbsVal::Const)
@@ -537,6 +845,7 @@ fn fold(op: u8, a: AbsVal, c: AbsVal) -> AbsVal {
 
 #[cfg(test)]
 mod tests {
+    use super::super::domain::Layout;
     use super::*;
 
     const MAX: Word = [0xff; 32];

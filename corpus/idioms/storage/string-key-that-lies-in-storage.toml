@@ -1,0 +1,49 @@
+# The key of a mapping is a text in storage. If that text is empty, the hash looks like the start of an array.
+id = "string-key-that-lies-in-storage"
+license = "MIT"
+compilers = ["solc legacy"]
+
+mechanism = """
+`ids[names[id]]` copies a text from storage to memory and stores the slot of `ids` behind it. Up to 0.7.6, solc writes the
+copy into the function itself, with one path for each form of a text:
+
+    empty                 nothing is copied, KECCAK256 of 32 bytes: the slot alone
+    up to 31 bytes        one word, KECCAK256 of the length + 32 bytes
+    longer                a loop
+
+The hash of the slot alone is also where the elements of a dynamic array at that slot begin. From 0.8.0 on, the copy is
+in a function of its own, with one hash behind it for all three.
+"""
+
+rule = """
+A slot that is the last word of a longer hash belongs to a mapping. solc puts nothing else there: the slot of a mapping
+holds no value, and no array begins behind it. So the short hash on the path of the empty text is an access to the same
+mapping, with an empty key, and no variable of its own.
+"""
+
+counterexamples = [
+  "`uint256[] list; list[i]` hashes the slot alone as well, and reads the length from the slot itself.",
+  "`ids[\"\"]` with a literal, without any other key: only the short hash is left, and nothing shows the mapping.",
+]
+
+# The merge of 2026-12-26 reports slot 2 as a mapping and as a value, and its skeleton declares `uint256[]` there. The same
+# with 0.4.11 to 0.7.6, with and without the optimizer, and right with 0.8.0 to 0.8.28.
+[reproduction]
+solc = "0.7.6"
+optimizer_runs = 200
+mappings = [2, 3]
+values = [0, 1]
+types = { "0.0" = "uint256", "1.0" = "string", "2.0" = "mapping(string => uint256)", "3.0" = "mapping(uint256 => string)" }
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.7.0;
+contract Names {
+    uint256 internal total;
+    string internal current;
+    mapping(string => uint256) internal ids;
+    mapping(uint256 => string) internal names;
+    function register(uint256 id) external { ids[names[id]] = id; total += 1; }
+    function currentId() external view returns (uint256) { return ids[current]; }
+}
+"""
+runtime_legacy = "0x608060405234801561001057600080fd5b50600436106100365760003560e01c8063e00dd1611461003b578063f207564e14610055575b600080fd5b610043610074565b60408051918252519081900360200190f35b6100726004803603602081101561006b57600080fd5b50356100ee565b005b60006002600160405180828054600181600116156101000203166002900480156100d55780601f106100b35761010080835404028352918201916100d5565b820191906000526020600020905b8154815290600101906020018083116100c1575b5050915050908152602001604051809103902054905090565b80600260036000848152602001908152602001600020604051808280546001816001161561010002031660029004801561015f5780601f1061013d57610100808354040283529182019161015f565b820191906000526020600020905b81548152906001019060200180831161014b575b50509283525050604051908190036020019020555060008054600101905556fea164736f6c6343000706000a"

@@ -20,12 +20,27 @@ use storage::summarize_storage;
 pub struct SymbolicSummary {
     /// Recovered static storage slots & mapping base slots.
     pub storage_slots: Vec<StorageSlotSummary>,
+    /// How many `SSTORE`s may write to a slot that is not known, for example because the caller chooses it. If there is
+    /// one, any slot above may be written, also if its access is only `read`.
+    ///
+    /// A list whose length only the constructor stored is taken for an honest one. No runtime code can tell whether that is
+    /// a length, but the slot on chain shows it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unresolved_storage_writes: usize,
     /// Static calldata byte offsets loaded via `CALLDATALOAD` (excluding 0x0 selector read).
     pub calldata_offsets: Vec<u64>,
     /// Count of `CALL` / `STATICCALL` / `DELEGATECALL` instructions.
     pub external_call_count: usize,
     pub staticcall_count: usize,
     pub delegatecall_count: usize,
+    /// Count of `CALLCODE` instructions. They run the code of another contract on the storage of this one, as
+    /// `DELEGATECALL` does. solc called libraries with it before there was `DELEGATECALL`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub callcode_count: usize,
+    /// Count of the `LOG`s whose event is not in the list of events: their first topic is not a constant, as in some
+    /// anonymous events, or they have none. Behind a jump that nobody could follow, there may be more.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unlisted_logs: usize,
     pub create_count: usize,
     pub selfdestruct_count: usize,
     /// 4-byte revert/custom-error selectors found feeding `REVERT`.
@@ -34,6 +49,10 @@ pub struct SymbolicSummary {
     /// ERC-7201 namespaced storage base constants (`PUSH32 <slot>` feeding storage).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub erc7201_slots: Vec<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// Recover storage slots, ERC-7201 namespaces, revert selectors, and calldata argument offsets from
@@ -57,10 +76,13 @@ pub(crate) fn symbolic_and_topics(
 
     let summary = SymbolicSummary {
         storage_slots,
+        unresolved_storage_writes: facts.unknown_writes.len(),
         calldata_offsets: facts.calldata_offsets.iter().copied().collect(),
         external_call_count: count(0xf1),
         staticcall_count: count(0xfa),
         delegatecall_count: count(0xf4),
+        callcode_count: count(0xf2),
+        unlisted_logs: facts.unlisted_logs.len(),
         create_count: count(0xf0) + count(0xf5),
         selfdestruct_count: count(0xff),
         revert_selectors: recover_revert_selectors(insns, cfg, &facts),
