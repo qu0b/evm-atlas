@@ -157,7 +157,8 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, json.as_bytes())
 }
 
-fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+/// Replace `path` with `content`, see [`write_json_atomic`].
+pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let (temp, mut file) = TempFile::create(parent_dir(path))?;
     file.write_all(content)
         .with_context(|| format!("failed to write {}", path.display()))?;
