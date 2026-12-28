@@ -523,6 +523,86 @@ fn an_interface_of_vyper_is_in_the_submission() {
     assert_eq!(submission["compiler_settings"], settings);
 }
 
+/// It says which contract it is for and which version made it, and has some settings of 0.5 in a form that
+/// Vyper does not read.
+#[test]
+fn what_vyper_exports_needs_no_more_options() {
+    let output = json!({"compiler": "vyper-0.5.0b1", "contracts": {"src/Token.vy": {"Token": {
+        "evm": {"deployedBytecode": {"object": format!("0x{CODE}")}},
+    }}}});
+    let dir = TempDir::new("solc_json", &output, &output);
+    let export = |settings: Value| {
+        let sources = json!({
+            "src/Token.vy": {"content": "import ledger\n", "sha256sum": "00"},
+            "src/ledger.vy": {"content": "# a module\n", "sha256sum": "00"},
+        });
+        let mut export = json!({
+            "language": "Vyper",
+            "sources": sources,
+            "settings": {"outputSelection": {"src/Token.vy": ["*"]}, "search_paths": ["src"]},
+            "compiler_version": "v0.5.0b1+commit.577d2534",
+            "integrity": "00",
+        });
+        let given = settings.as_object().unwrap().clone();
+        export["settings"].as_object_mut().unwrap().extend(given);
+        dir.write("export.json", &export.to_string());
+        dir.submit("export.json", &["--vyper", "./compiler"])
+    };
+    let (submission, _) = export(json!({
+        "evmVersion": "cancun",
+        "disable_static_exceptions": true,
+        "venom_flags": {
+            "level": "gas",
+            "disable_inlining": true,
+            "disable_cse": false,
+            "disable_sccp": false,
+            "disable_load_elimination": false,
+            "disable_dead_store_elimination": false,
+            "disable_algebraic_optimization": false,
+            "disable_branch_optimization": false,
+            "disable_assert_elimination": false,
+            "disable_mem2var": false,
+            "disable_simplify_cfg": false,
+            "disable_remove_unused_variables": false,
+            "inline_threshold": 15,
+        },
+    }))
+    .unwrap();
+    assert_eq!(submission["contract_name"], "src/Token.vy:Token");
+    assert_eq!(submission["compiler_version"], "v0.5.0b1+commit.577d2534");
+    let settings = json!({
+        "evmVersion": "cancun",
+        "search_paths": ["src"],
+        "disableStaticExceptions": true,
+        "venom": {
+            "disableInlining": true,
+            "disableCSE": false,
+            "disableSCCP": false,
+            "disableLoadElimination": false,
+            "disableDeadStoreElimination": false,
+            "disableAlgebraicOptimization": false,
+            "disableBranchOptimization": false,
+            "disableAssertElimination": false,
+            "disableMem2Var": false,
+            "disableSimplifyCFG": false,
+            "disableRemoveUnusedVariables": false,
+            "inlineThreshold": 15,
+        },
+    });
+    assert_eq!(submission["compiler_settings"], settings);
+
+    // Ignoring one would compile something else without a word.
+    let error = export(json!({"venom_flags": {"disable_all": true}})).unwrap_err();
+    assert!(error.contains("disable_all"), "{error}");
+    // Two contracts are none.
+    let both = json!({"src/Token.vy": ["*"], "src/ledger.vy": ["*"]});
+    let error = export(json!({"outputSelection": both})).unwrap_err();
+    assert!(error.contains("--contract"), "{error}");
+    let (submission, _) = export(json!({})).unwrap();
+    let settings = json!({"search_paths": ["src"]});
+    assert_eq!(submission["compiler_settings"], settings);
+}
+
 #[test]
 fn nothing_is_written_that_would_not_be_accepted() {
     let right = solc_output(CODE, &[TOKEN.0]);

@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// What was compiled: the input of `solc --standard-json` or `vyper --standard-json`, a
-    /// build-info file of Foundry (`forge build --build-info`) or Hardhat, or one .sol or .vy file.
+    /// What was compiled: the input of `solc --standard-json` or `vyper --standard-json`, as
+    /// `vyper -f solc_json` writes it, too, a build-info file of Foundry (`forge build --build-info`)
+    /// or Hardhat, or one .sol or .vy file.
     pub input: PathBuf,
     /// The contract, as `Name` or `path/File.sol:Name`. Only needed if there are several.
     #[arg(long)]
@@ -34,7 +35,7 @@ pub struct Args {
     pub codehash: Option<String>,
     #[arg(long, default_value = "data/atlas.db")]
     pub db: PathBuf,
-    /// Compiler version, such as 0.8.28. A build-info file states it.
+    /// Compiler version, such as 0.8.28. A build-info file and `vyper -f solc_json` state it.
     #[arg(long)]
     pub compiler_version: Option<String>,
     /// solc binary, or directory with one per version, as for verify-submission.
@@ -77,7 +78,7 @@ pub struct Args {
 #[derive(Default, Deserialize)]
 struct Input {
     input: Option<Box<Input>>,
-    #[serde(rename = "solcLongVersion")]
+    #[serde(rename = "solcLongVersion", alias = "compiler_version")]
     version: Option<String>,
     /// From Hardhat 3: the name that a file has in the project, and the one in the input.
     #[serde(rename = "userSourceNameMap", default)]
@@ -151,6 +152,56 @@ fn contract_in_input(contract: &str, input: &Input) -> Result<String> {
     Ok(format!("{file}:{name}"))
 }
 
+/// The contract that the input asks for. `vyper -f solc_json` writes every file that a contract needs, but
+/// names only that one in `outputSelection`.
+fn selected_contract(input: &Input) -> Option<String> {
+    let settings = input.settings.as_ref()?;
+    let mut files = settings.get("outputSelection")?.as_object()?.keys();
+    let file = files.next().filter(|_| files.next().is_none())?;
+    let name = file.rsplit('/').next()?.strip_suffix(".vy")?;
+    Some(format!("{file}:{name}"))
+}
+
+/// What `venom` can have in the settings of Vyper 0.5.
+const VENOM: [&str; 12] = [
+    "disableAlgebraicOptimization",
+    "disableAssertElimination",
+    "disableBranchOptimization",
+    "disableCSE",
+    "disableDeadStoreElimination",
+    "disableInlining",
+    "disableLoadElimination",
+    "disableMem2Var",
+    "disableRemoveUnusedVariables",
+    "disableSCCP",
+    "disableSimplifyCFG",
+    "inlineThreshold",
+];
+
+/// `vyper -f solc_json` of 0.5 writes some settings with names that Vyper itself does not read, such as
+/// `disable_cse` in `venom_flags`. Without them, it would compile something else.
+fn rename_settings(settings: &mut Map<String, Value>) -> Result<()> {
+    if let Some(value) = settings.remove("disable_static_exceptions") {
+        settings.insert("disableStaticExceptions".into(), value);
+    }
+    let Some(Value::Object(mut flags)) = settings.remove("venom_flags") else {
+        return Ok(());
+    };
+    // The one that `optimize` sets.
+    flags.remove("level");
+    let mut venom = Map::new();
+    for (flag, value) in flags {
+        let letters = flag.replace('_', "");
+        let name = VENOM
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(&letters));
+        let name = name.with_context(|| format!("unknown setting {flag:?} in venom_flags"))?;
+        venom.insert((*name).into(), value);
+    }
+    settings.insert("venom".into(), venom.into());
+    Ok(())
+}
+
 /// Context, prefix, and target of the remapping `context:prefix=target`.
 fn parts(remapping: &str) -> (&str, &str, &str) {
     let (import, target) = remapping.split_once('=').unwrap_or((remapping, ""));
@@ -189,9 +240,16 @@ fn cut_common_directory(submission: &mut SubmissionBundle) -> Option<String> {
         }
         common
     })?;
-    // Without `/` or `C:/` alone, the names would still tell where things are on this machine.
+    // Without `/` or `C:/` alone, the names would still tell where things are on this machine, and without
+    // `/home/` they would start with the name of a user.
+    let is_shared = |directory: &str| {
+        let above = ["/home/", "/Users/"]
+            .iter()
+            .any(|users| directory.ends_with(users));
+        above || directory.matches('/').count() < 2
+    };
     let common = Some(common)
-        .filter(|common| common.matches('/').count() > 1)?
+        .filter(|common| !is_shared(common))?
         .to_string();
 
     let cut = |path: &str| path.strip_prefix(&common).unwrap_or(path).to_string();
@@ -307,11 +365,12 @@ fn verify(
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let input = read_input(&args.input)?;
+    let mut input = read_input(&args.input)?;
     let contract_name = match &args.contract {
         Some(contract) => Some(contract_in_input(contract, &input)?),
-        None => None,
+        None => selected_contract(&input),
     };
+    input.settings.as_mut().map_or(Ok(()), rename_settings)?;
     let mut sources = BTreeMap::new();
     for (name, source) in input.sources.into_iter().chain(input.interfaces) {
         let abi = source.abi.map(|abi| abi.to_string());
@@ -494,12 +553,14 @@ mod tests {
 
     #[test]
     fn names_stay_if_a_cut_would_not_help() {
-        let cases: [&[&str]; 7] = [
+        let cases: [&[&str]; 9] = [
             &["src/A.sol", "lib/B.sol"],
             &["../lib/B.sol", "src/A.sol"],
             // Only the root is common. One of the directories can have the name of a user.
             &["/srv/a/A.sol", "/opt/lib/B.sol"],
             &["C:/a/A.sol", "C:/lib/B.sol"],
+            &["/home/alice/A.sol", "/home/shared/B.sol"],
+            &["C:/Users/alice/A.sol", "C:/Users/Public/B.sol"],
             // Different drives do not even have that.
             &["/srv/a/A.sol", "C:/a/B.sol"],
             &["C:/a/A.sol", "D:/a/B.sol"],
