@@ -93,6 +93,7 @@ _MAX_CALLED_BACK = 2  # states in which those who are called change the storage
 _MAX_REWRITTEN = 6  # slots
 _MAX_WAVERING = 4  # states in which those who are called answer the same question in two ways
 _MAX_FAILING = 12  # rounds in which a question fails that was answered before
+_MAX_STATIC = 6  # states in which accepted calls are asked for with `STATICCALL`
 # Ignores bits that belong to no value, as decoders did before solc 0.8.
 _OLD_CODER = "pragma abicoder v1;\n"
 _MAX_UNUSED = 8  # rounds of calls with bits that belong to no value
@@ -164,7 +165,7 @@ class Execution(NamedTuple):
     `stored` slots of it hold other words than on the chain, and what `answers` lists is said by
     stand-ins, not by the contracts that are there. The `rewritten` slots get new words as soon as one
     of them, or the sender, is called. If they `waver`, they say something else when they are asked the
-    same again.
+    same again. If it `is_static`, nothing that runs in it can change a state.
     """
 
     block: int
@@ -176,6 +177,7 @@ class Execution(NamedTuple):
     answers: tuple[Answer, ...] = ()
     rewritten: tuple[tuple[str, str], ...] = ()
     waver: bool = False
+    is_static: bool = False
 
 
 class Skeleton(NamedTuple):
@@ -469,7 +471,7 @@ def _trace_each(
     answers.pop(first.account, None)  # which looked at its own ether
     made = [(call.value, call.data) for call in calls]
     rewrites = len(first.rewritten)
-    start = "0x" + driver(first.account, made, refuses, rewrites).hex()
+    start = driver(first.account, made, refuses, rewrites, is_static=first.is_static)
     requests = []
     for code, tracer in wanted:
         accounts = place(code, first.account, first.rewritten)
@@ -482,7 +484,7 @@ def _trace_each(
         if first.answers:
             accounts[first.account]["balance"] = _OWN_BALANCE
         accounts[_ORIGIN] = {"balance": _BALANCE}
-        accounts[first.sender] = {"balance": _BALANCE, "code": start}
+        accounts[first.sender] = {"balance": _BALANCE, "code": "0x" + start.hex()}
         gas = hex(TOTAL_GAS)
         message = _message(first.block, **{"from": _ORIGIN}, to=first.sender, gas=gas, data="0x")
         options = {**tracer, "stateOverrides": accounts}
@@ -961,6 +963,20 @@ def failing_calls(pairs: Pairs) -> Iterator[list[Execution]]:
     return islice(filter(None, groups), _MAX_FAILING)
 
 
+def replay_static(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code) -> Pairs:
+    """Repeat calls that the original code accepted with `STATICCALL`, in which every write fails.
+
+    `x = x` changes nothing that a usual call shows, so a body without it looks right. But whoever asks
+    with `STATICCALL`, like a contract whose interface says `view`, gets an answer from it, and none from
+    the original.
+    """
+    found: Pairs = []
+    for calls in _most_telling(_by_state(pairs), _MAX_STATIC):
+        asked = [call._replace(is_static=True) for call in calls if not call.value]
+        found += _compare(rpc, asked, code, other) if asked else []
+    return found
+
+
 def _double(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code) -> Pairs:
     """Repeat accepted calls with a 2 for each 1 that they read.
 
@@ -1213,6 +1229,8 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
         "asked_again": {name: counts[f"asked_again_{name}"] for name in names[:4]},
         # The same if a question fails that was answered before.
         "failing": {name: counts[f"failing_{name}"] for name in names[:4]},
+        # Of those that are the `same`, how many still are if nothing may change a state.
+        "static": {name: counts[f"static_{name}"] for name in names[:4]},
         # Of the functions that are the `same` for good calls: what happens to malformed arguments.
         "malformed": {
             kind: {name: counts[f"{kind}_{name}"] for name in _DECODING}
@@ -1235,6 +1253,7 @@ def shown(codehash: str, call: Execution, pair: Sequence[Outcome]) -> dict[str, 
         "answers": [list(answer) for answer in call.answers],
         "rewritten": dict(call.rewritten),
         "waver": call.waver,
+        "is_static": call.is_static,
         "data": "0x" + call.data.hex()[:_MAX_SHOWN],
         "original": original,
         "skeleton": skeleton,
@@ -1427,13 +1446,13 @@ def evaluate_behavior(
 
     def run(
         job: tuple[str, str, Body, list[Execution]],
-    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs, Pairs, Pairs, Pairs]:
+    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs, Pairs, Pairs, Pairs, Pairs]:
         codehash, selector, body, seen = job
         code = codes[codehash]
         other = Skeleton(skeletons[codehash].runtime, selector, body.selector, code)
         if not made_up:
             pairs = [(call, replay(rpc, call, code, other)) for call in seen]
-            return pairs, {}, [], [], [], [], [], []
+            return pairs, {}, [], [], [], [], [], [], []
         pairs = replay_together(rpc, seen, code, other)
         is_payable = selector in payable_functions(known[codehash][1])
         if any(call.value and pair and pair[0].succeeded for call, pair in pairs):
@@ -1445,7 +1464,7 @@ def evaluate_behavior(
         # Always: a body that lost its condition looks as if there was nothing to steer.
         pairs += replay_steered(rpc, seen, members, code, other, is_payable=is_payable)
         if judge(pair for _, pair in pairs) != "same":
-            return pairs, {}, [], [], [], [], [], []
+            return pairs, {}, [], [], [], [], [], [], []
         malformed = replay_malformed(rpc, pairs, members, code, other)
         is_clean = cleans_flags(strata[codehash], releases.get(codehash))
         twos = replay_doubled(rpc, pairs, code, other) if is_clean else []
@@ -1460,7 +1479,8 @@ def evaluate_behavior(
         called_back = replay_called_back(rpc, pairs, code, other)
         again = replay_asked_again(rpc, pairs, code, other)
         fails = replay_failing(rpc, pairs, code, other)
-        return pairs, malformed, called_back, twos, elsewhere, unused, again, fails
+        static = replay_static(rpc, pairs, code, other)
+        return pairs, malformed, called_back, twos, elsewhere, unused, again, fails, static
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         results = list(zip(pending, pool.map(run, pending), strict=True))
@@ -1474,7 +1494,7 @@ def evaluate_behavior(
     misread = []
     for (codehash, selector, *_), (pairs, malformed, called_back, *more) in results:
         judged.setdefault((codehash, selector), []).extend(pairs)
-        kinds = ("doubled", "moved", "unused_bits", "asked_again", "failing")
+        kinds = ("doubled", "moved", "unused_bits", "asked_again", "failing", "static")
         for kind, others in zip(kinds, more, strict=True):
             if others:
                 verdict = judge(pair for _, pair in others)
