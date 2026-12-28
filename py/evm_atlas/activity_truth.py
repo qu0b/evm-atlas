@@ -96,18 +96,12 @@ class Activity:
             values.update(getattr(other, name))
 
     def fold_slots(self, code: bytes) -> None:
-        """Attribute slots that the compiler hashed to the variables of `code` they belong to.
-
-        A slot that is hashed with a key holds a mapping and nothing else. If the key is an empty text, only
-        the slot is hashed, and that looks like an array.
-        """
+        """Attribute slots that the compiler hashed to the variables of `code` they belong to."""
         for prefix in ("", "stored_"):
             names = {kind: prefix + kind for kind in STORAGE_KINDS}
             used = {kind: {int(s, 16) for s in getattr(self, name)} for kind, name in names.items()}
             for kind, slots in fold_precomputed(used, code).items():
                 setattr(self, names[kind], set(map(hex, slots)))
-        self.values -= self.mappings
-        self.stored_values -= self.mappings
 
     def __bool__(self) -> bool:
         return any(vars(self).values())

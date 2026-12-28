@@ -185,14 +185,21 @@ def used_variables(trace: dict[str, Any], code: bytes, calldata: str) -> dict[st
 
     A slot that is also a word of the calldata is dropped: an external library is passed the slots
     of its caller's variables, and only the caller declares those.
+
+    A hashed word is not called an array. Whoever reads an element reads the length as well, and that
+    is at the slot itself. Without it, the word can be the slot of a mapping whose key was an empty
+    text, or a key and a number that assembly packed into one word.
     """
     resolver = SlotResolver(code, (bytes.fromhex(raw[2:]) for raw in trace["hashed"]))
     words = {calldata[at : at + 64] for at in range(10, len(calldata), 64)}
     found: dict[str, set[int]] = {"mappings": set(), "values": set()}
     for slot in {int(s, 16) for s in (*trace["read"], *trace["written"])}:
         variable = resolver.resolve(slot)
-        if variable and f"{variable[1]:064x}" not in words:
-            found[variable[0]].add(variable[1])
+        if variable is None or f"{variable[1]:064x}" in words:
+            continue
+        kind, base = variable
+        if kind == "mappings" or base == slot:
+            found[kind].add(base)
     return found
 
 

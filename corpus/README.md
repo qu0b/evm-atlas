@@ -186,8 +186,6 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     that it asks, and with calls that fail. On 62 functions of 25 random dev contracts, 59 instead of 41 accepted a call,
     26 instead of 9 were seen writing, and 20 instead of 8 events were logged. No state on the chain has to lead there, but
     the code can do it, and an analysis claims no more than that. It takes several times as long.
-    An empty text as a key makes `keccak(key . slot)` the start of an array at that slot, so a mapping with `string` keys
-    can be listed under missed `values`, unless another call showed the mapping.
 - `flow-eval` compares the code that the engine reaches from each function's entry with the jumps that
   traced calls took. Everything else is recovered from reached code only, so look here first when several
   scores drop together. `trace-flow` records the jumps, in seconds for 60 blocks.

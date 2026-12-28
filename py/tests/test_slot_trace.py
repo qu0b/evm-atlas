@@ -8,7 +8,6 @@ import subprocess
 
 import pytest
 
-from evm_atlas.activity_truth import Activity
 from evm_atlas.slot_trace import (
     TRACER,
     can_declare,
@@ -63,11 +62,15 @@ def test_an_element_of_an_array_is_no_variable_of_its_own():
     assert only_computed([{2}, {3}, {5}]) == only_computed([]) == only_computed([set()]) == set()
 
 
-def test_a_mapping_is_no_array_if_the_key_is_empty():
-    code = push(5, 6) + SOLC
-    seen = Activity(mappings={"0x5"}, values={"0x5", "0x6"}, stored_values={"0x5"})
-    seen.fold_slots(code)
-    assert (seen.mappings, seen.values, seen.stored_values) == ({"0x5"}, {"0x6"}, set())
+def test_a_hashed_word_alone_is_no_array():
+    """A mapping whose key is an empty text hashes only its slot, and assembly packs keys into a word."""
+    code, element = push(5) + SOLC, keccak(word(5)) + 1
+    assert used(code, [element], [word(5)]) == set()
+    assert used(code, [element, 5], [word(5)]) == {("values", 5)}
+    # The length of a list in a mapping is behind a hash, and the mapping is certain without it.
+    entry = word(KEY) + word(5)
+    list_in_mapping = word(keccak(entry))
+    assert used(code, [keccak(list_in_mapping)], [entry, list_in_mapping]) == {("mappings", 5)}
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")
@@ -103,7 +106,7 @@ def test_mappings_arrays_and_nesting(offset):
     code = push(5) + SOLC
     mapping, array = word(KEY) + word(5), word(5)
     assert used(code, [keccak(mapping) + offset], [mapping]) == {("mappings", 5)}
-    assert used(code, [keccak(array) + offset], [array]) == {("values", 5)}
+    assert used(code, [5, keccak(array) + offset], [array]) == {("values", 5)}
 
     # mapping(address => mapping(address => S)), mapping(address => uint[]), S[] with a mapping in S
     nested = word(KEY + 1) + word(keccak(mapping))
@@ -113,7 +116,7 @@ def test_mappings_arrays_and_nesting(offset):
         ("mappings", 5)
     }
     mapping_in_list = word(KEY) + word(keccak(array) + 1)
-    assert used(code, [keccak(mapping_in_list)], [array, mapping_in_list]) == {("values", 5)}
+    assert used(code, [5, keccak(mapping_in_list)], [array, mapping_in_list]) == {("values", 5)}
 
 
 def test_mapping_in_a_namespace_and_with_a_string_key():
