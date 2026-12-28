@@ -26,11 +26,12 @@
   - A change can move what the formula reads. What misses the value is solved again, up to three times.
 - **What nearly went out: a version with 90 of 90 that was worse on real code.** On 160 functions of real dev contracts, its
   calls reached 3,009 branch outcomes instead of 3,407 (474 lost, 76 won). Generated functions have one odd condition and little
-  else, so nothing competes there for the 8 rounds of 24 calls. Two causes:
+  else, so nothing competes there for the 8 rounds of 24 calls. The causes:
   - Calls next to the limits of a condition were also made for conditions that nothing turns, such as most checks of a decoder.
     Each round found new ones, and they pushed out what leads on. Now limits are only tried where the outcome can change.
   - Solved calls and guesses shared the 24 places. In a loop over a list, 23 of them went to variants of its length, and a guess that
-    is cut off never comes back. Now both have places of their own.
+    is cut off never comes back. With groups of their own, a single solved call then used up a whole round of six. Now both have
+    24 places, and each round takes some of both.
 - Trap: a condition whose call was cut off counted as done, so it never came back.
 - Planted mistakes that no test noticed asked two good questions. A special rule for conditions joined by `and` was not needed,
   because what misses the value is solved again anyway (1,473 of 1,539 formulas with and without it), so it is gone. Changing a call
