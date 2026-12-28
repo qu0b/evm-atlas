@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from math import inf
 from typing import Any
 
@@ -88,6 +88,10 @@ class _Reader:
         """From where the offset of each text and list counts, and the offset."""
         self.offsets: dict[Path, int] = {}
         """Those of them that `encode` needs to write the same."""
+        self.pointers: dict[Path, int] = {}
+        """Where in the data the offset of each text and list is."""
+        self.counts: dict[Path, int] = {}
+        """Where its length is."""
 
     def _take(self, at: int, size: int) -> bytes:
         self.left -= size
@@ -115,12 +119,14 @@ class _Reader:
                 values.append(self._number(here))
                 continue
             if size is None:
+                self.pointers[*path, number] = here
                 here = start + self._number(here)
                 if here != end and not self.follows:
                     raise ValueError("another place than an encoder chooses")
                 self.stands[*path, number] = start, here - start
             first, count = here, 0
             if kind in LONGEST:
+                self.counts[*path, number] = here
                 count, here = self._number(here), here + 32
                 if count > len(self.data) - here:
                     raise ValueError("the data ends too early")
@@ -233,6 +239,7 @@ class Arguments:
         reader = _Reader(data, follows=True)
         self.values, end = reader.read(members, 4)
         self.stands, self._offsets = reader.stands, reader.offsets
+        self._pointers, self._counts = reader.pointers, reader.counts
         if self._offsets and data[4:end] != encode(members, self.values, self._offsets):
             raise ValueError("bytes that belong to no value")
         self.places = places(members, self.values)
@@ -276,8 +283,50 @@ class Arguments:
             return None
         wanted = {**self._offsets, **offsets}
         data = self.data[:4] + encode(self.members, self.values, wanted) + self.behind
+        return data if self._is_valid(data) else None
+
+    def _is_valid(self, data: bytes) -> bool:
         found = _values_in(self.members, data)
         if found is None:
-            return None
+            return False
         words = [place for place in places(self.members, found) if place[1] not in LONGEST]
-        return data if all(in_range(word, kind) for _, kind, word in words) else None
+        return all(in_range(word, kind) for _, kind, word in words)
+
+    def with_word(self, at: int, word: int) -> Iterator[bytes]:
+        """Yield valid calldata with this word at a place in it, which need not be that of an argument.
+
+        If an offset or a length is there, its text or list goes to the new place, or gets this length.
+        Then the bytes are what they should be if nothing else is there.
+        """
+        if not 4 <= at <= LONGEST["bytes"]:
+            return
+
+        def overwritten(data: bytes) -> bytes:
+            return data[:at].ljust(at, b"\0") + word.to_bytes(32, "big") + data[at + 32 :]
+
+        plain = overwritten(self.data)
+
+        def changed(where: Mapping[Path, int]) -> dict[Path, int]:
+            """Return the new numbers in the words that the bytes touch."""
+            near = {path: place for path, place in where.items() if abs(place - at) < 32}
+            read = {path: plain[place : place + 32] for path, place in near.items()}
+            return {path: int.from_bytes(new.ljust(32, b"\0"), "big") for path, new in read.items()}
+
+        moved = self.moved(offsets) if (offsets := changed(self._pointers)) else None
+        longer = self.written(lengths) if (lengths := changed(self._counts)) else None
+        for data in (moved, longer, self.data):
+            if data is not None and self._is_valid(made := overwritten(data)):
+                yield made
+
+    def emptied(self) -> bytes | None:
+        """Return the calldata with all texts and lists empty, or None if there are none."""
+        return self.written(dict.fromkeys(self._counts, 0))
+
+    def resized(self, size: int) -> Iterator[bytes]:
+        """Yield valid calldata of this size. Its texts and lists are empty if they leave no room."""
+        if not 4 <= size <= LONGEST["bytes"]:
+            return
+        for data in (self.data, self.emptied()):
+            made = b"" if data is None else (data + FILLING)[:size]
+            if made and self._is_valid(made):
+                yield made

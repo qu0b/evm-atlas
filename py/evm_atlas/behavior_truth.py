@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import cache, partial
 from heapq import heappop, heappush
-from itertools import chain
+from itertools import chain, zip_longest
 from pathlib import Path
 from threading import Lock
 from typing import Any, NamedTuple
@@ -53,13 +53,24 @@ from .eval_loop import (
     normalize_abi_mutability,
     with_implied_payable,
 )
+from .formulas import Spot, State, solved
 from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
 from .small_numbers import Place, doubled, places_of_ones, tells_apart
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
-from .stand_ins import PRESENT, Answer, is_contract, new_answers, other_answers, stand_in
+from .stand_ins import (
+    PRESENT,
+    Answer,
+    is_contract,
+    new_answers,
+    other_answers,
+    saying,
+    stand_in,
+    words_said,
+)
 from .steering import (
+    MAX_CHANGES,
     can_write,
     comparison_tracer,
     has_condition,
@@ -76,6 +87,7 @@ _MAX_DATA = 1 << 15
 _MAX_SHOWN = 200
 _MAX_STATES = 8  # to which calls to a function with conditions are steered
 _MAX_ASKING = 6  # more of them, if the function calls other contracts
+_MAX_SOLVED = 4  # and more, for numbers that are computed from storage or from answers
 _MAX_CALLED_BACK = 2  # states in which those who are called change the storage
 _MAX_REWRITTEN = 6  # slots
 _MAX_WAVERING = 4  # states in which those who are called answer the same question in two ways
@@ -564,25 +576,30 @@ def replay_steered(
     """Repeat calls with other arguments, storage, answers, or callers, to lead the code other ways.
 
     A place in the code that such a call is the first to reach leads further, until `_MAX_STATES`
-    were tried. The first call to another contract puts a stand-in there.
+    were tried. The first call to another contract puts a stand-in there. Words that only a formula finds
+    for storage or an answer come last, as each needs a state of its own, and others open more of a large
+    function.
     """
     tracers = ({"tracer": comparison_tracer(calls[0].account)}, {"tracer": "prestateTracer"})
     # The best change for each comparison first, and of those the one furthest into the function.
     waiting = [(0, 0, 0, list(calls))]
+    later: list[tuple[int, int, int, list[Execution]]] = []
     seen, known, known_asked = {tuple(calls)}, set(), set()
+    turned: set[Spot] = set()  # where a formula was solved
     named: set[str] = set()  # by arguments, although nothing can stand there
     texts: set[str] = set()  # slots
     pairs: Pairs = []
     limit = _MAX_STATES
-    for tried in range(_MAX_STATES + _MAX_ASKING + 1):
-        if not waiting:
+    for tried in range(_MAX_STATES + _MAX_ASKING + _MAX_SOLVED + 1):
+        queue = waiting if waiting and tried <= limit else later
+        if not queue:
             break
-        _, depth, _, group = heappop(waiting)
+        _, depth, _, group = heappop(queue)
         made: Pairs = []
         if tried:  # the calls that were given have been replayed
             made = _compare(rpc, group, code, other)
             pairs += made
-        if tried == limit:
+        if tried == limit + _MAX_SOLVED or tried == limit and not later:
             break
         traces = trace_together(rpc, group, [code], *tracers)
         if not traces:
@@ -617,7 +634,33 @@ def replay_steered(
             if (address == first.account or int(address, 16) == 0) and address not in named
         ]
         named.update(f"0x{address}" for _, _, address, *_ in nobody)
-        datas = other_arguments([*nobody, *compared], members, [call.data for call in group])
+        datas = [call.data for call in group]
+        texts.update(f"0x{slot.zfill(64)}" for slot in found["texts"])
+        # Few words are a valid text, and only `other_storage` knows them.
+        of_texts = [f"L({int(slot, 16):x})" for slot in texts]
+        formulas = [
+            item
+            for item in found["formulas"]
+            if (item[1], item[2]) not in turned
+            and not any(text in item[4] or text in item[5] for text in of_texts)
+        ]
+        readable = {int(slot, 16): int(word, 16) for slot, word in storage.items()}
+        readable |= words_said(found["asked"], first.answers)
+        words = tuple(sorted(readable.items()))
+        states = [State(data, words) for data in datas]
+        changed_slots = other_storage(compared, storage, texts)
+        changed_answers = other_answers(compared, first.answers)
+        changed_words = [{int(slot, 16): int(word, 16)} for _, slot, word in changed_slots]
+        changed_words += [words_said(found["asked"], said) for _, said in changed_answers]
+        storages = [tuple(sorted({**readable, **changed}.items())) for changed in changed_words]
+        turning, turned_anyway = solved(formulas, members, states, MAX_CHANGES, storages)
+        turned.update(turned_anyway, *turning.values())
+        exact = [state.data for state in turning if state.storage == words]
+        elsewhere = [state for state in turning if state.storage != words]
+        # Neither pushes out the other, as what is cut off here never comes back. They share the rounds.
+        guessed = other_arguments([*nobody, *compared], members, datas)
+        guessed = [data for data in guessed if data not in exact]
+        datas = [data for pair in zip_longest(exact, guessed) for data in pair if data is not None]
         changes = [
             (at, [first._replace(data=data) for data in datas[at : at + MAX_TOGETHER]])
             for at in range(0, len(datas), MAX_TOGETHER)
@@ -625,7 +668,7 @@ def replay_steered(
         # Those that a stand-in gave without being told are among them by now.
         changes += [
             (rank, [call._replace(answers=said) for call in group])
-            for rank, said in chain(enumerate(answered), other_answers(compared, first.answers))
+            for rank, said in chain(enumerate(answered), changed_answers)
         ]
         sent = max(call.value for call in group)
         if is_payable and sent:
@@ -638,7 +681,6 @@ def replay_steered(
             for sender in other_callers(compared, first.sender, storage)
             if is_contract(sender) and sender != first.account
         ]
-        texts.update(f"0x{slot.zfill(64)}" for slot in found["texts"])
         empty = _filled(storage, texts)
         is_idle = any(pair and pair[0].succeeded and pair[0].is_idle for _, pair in made)
         asks_nobody = any(int(address, 16) == 0 for address, _ in found["asked"])
@@ -646,15 +688,28 @@ def replay_steered(
             # What it returns is in a slot that nobody has set, or whom it calls.
             filled = tuple(sorted({**empty, **stored}.items()))
             changes.append((int(not asks_nobody), [call._replace(stored=filled) for call in group]))
-        for rank, slot, word in other_storage(compared, storage, texts):
+        only_solved = []
+        for rank, state in enumerate(elsewhere):
+            by_solver = {*state.storage} - {*words}
+            slots = [(slot, word) for slot, word in by_solver if slot < 1 << 256]
+            new = {f"0x{slot:064x}": f"0x{word:064x}" for slot, word in slots}
+            answers = saying(found["asked"], first.answers, dict(by_solver))
+            is_given = any(call.data == state.data for call in group)
+            who = group if is_given else [first._replace(data=state.data)]
+            for around in (empty, {}):
+                changed = tuple(sorted({**around, **stored, **new}.items()))
+                told = [call._replace(stored=changed, answers=answers) for call in who]
+                only_solved.append((rank, told))
+        for rank, slot, word in changed_slots:
             # A condition is easy to miss if what is returned then is empty.
             for around in (empty, {}):
                 changed = tuple(sorted({**around, **stored, slot: word}.items()))
                 changes.append((rank, [call._replace(stored=changed) for call in group]))
-        for rank, changed_group in changes:
-            if tuple(changed_group) not in seen:
-                seen.add(tuple(changed_group))
-                heappush(waiting, (rank, depth - 1, len(seen), changed_group))
+        for queue, found_changes in (waiting, changes), (later, only_solved):
+            for rank, changed_group in found_changes:
+                if tuple(changed_group) not in seen:
+                    seen.add(tuple(changed_group))
+                    heappush(queue, (rank, depth - 1, len(seen), changed_group))
     return pairs
 
 
@@ -706,6 +761,7 @@ def replay_unused_bits(
     waiting = with_unused_bits([call.data for call in calls], members, "unused")
     wide = [widened(member) for member in members]
     known: set[tuple[int, int]] = set()
+    turned: set[Spot] = set()
     found: Pairs = []
     for _ in range(_MAX_UNUSED):
         if not waiting:
@@ -728,8 +784,14 @@ def replay_unused_bits(
         if accepted or refused:
             compared = [item for item in traces[1]["compared"] if (item[0], item[4]) not in known]
             known.update((item[0], item[4]) for item in compared)
+            datas = [call.data for call in group]
+            formulas = [item for item in traces[1]["formulas"] if (item[1], item[2]) not in turned]
+            turning, _ = solved(formulas, wide, [State(data) for data in datas], MAX_CHANGES)
+            turned.update(*turning.values())
+            exact = [state.data for state in turning]
             datas = [call.data for call in accepted or group]
-            datas = other_arguments(compared, wide, datas, in_parts=True)
+            guessed = other_arguments(compared, wide, datas, in_parts=True)
+            datas = [*exact, *(data for data in guessed if data not in exact)]
             waiting += [datas[at : at + MAX_TOGETHER] for at in range(0, len(datas), MAX_TOGETHER)]
     return found
 
