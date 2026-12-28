@@ -507,7 +507,7 @@
           "minimum": 0
         },
         "verified": {
-          "description": "Whether the catalog now has the row's `verified`, null if it has none. An exact match is not replaced\nby another source for the same bytecode.",
+          "description": "Whether the catalog now has the row's `verified`, null if it has none. What the catalog has for this\nbytecode stays if it is better: an exact match counts first, then sources.",
           "type": [
             "boolean",
             "null"

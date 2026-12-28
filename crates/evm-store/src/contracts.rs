@@ -136,9 +136,10 @@ fn json<'a, T: Deserialize<'a>>(text: &'a str) -> serde_json::Result<T> {
     serde_json::from_str(text)
 }
 
-/// The names and comments of an exact match are the ones that the digest in the bytecode confirms. Another
-/// source for the same bytecode does not replace it, so the order in which they arrive decides nothing.
-/// `full_match` is the former name.
+/// Of two records about the same bytecode, the better one stays, so the order in which they arrive decides
+/// nothing. An exact match is better than any other, even if only the other one has sources: its names and
+/// labels are the ones that the digest in the bytecode confirms. `full_match` is its former name. Among those
+/// that are equal in this, one with sources is better. If they are equal in both, the last one stays.
 const VERIFIED_SQL: &str = r#"
 INSERT INTO verified_ground_truth
     (codehash, source_provider, contract_name, compiler, compiler_version, match_type, abi_json, sources_json)
@@ -152,8 +153,10 @@ ON CONFLICT(codehash) DO UPDATE SET
     abi_json = excluded.abi_json,
     sources_json = excluded.sources_json,
     fetched_at = datetime('now')
-WHERE COALESCE(verified_ground_truth.match_type, '') NOT IN ('exact_match', 'full_match')
-    OR excluded.match_type IN ('exact_match', 'full_match')
+WHERE (COALESCE(excluded.match_type, '') IN ('exact_match', 'full_match'),
+        excluded.sources_json IS NOT NULL)
+    >= (COALESCE(verified_ground_truth.match_type, '') IN ('exact_match', 'full_match'),
+        verified_ground_truth.sources_json IS NOT NULL)
 "#;
 
 const DECOMPILATION_SQL: &str = r#"
@@ -217,7 +220,7 @@ impl AtlasStore {
     }
 
     /// Stores what a service knows about the source of a contract that the catalog has. Returns whether it is
-    /// stored: an exact match stays if this is none.
+    /// stored: a better one stays.
     pub fn put_verified(&self, codehash: &str, verified: &VerifiedEntry) -> Result<bool> {
         verified.check()?;
         let stored = self.conn.prepare_cached(VERIFIED_SQL)?.execute(params![
@@ -520,7 +523,7 @@ mod tests {
             compiler_version: None,
             match_type: None,
             abi_json: Some(abi.into()),
-            sources_json: None,
+            sources_json: Some("{}".into()),
         };
         let is_fault = |result: Result<bool>| {
             let err = result.context("some context").unwrap_err();

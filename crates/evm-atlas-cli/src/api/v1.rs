@@ -244,8 +244,8 @@ pub struct Ingested {
     /// `0x` + lowercase keccak256 of the bytecode that the row is about. Null if that is empty, as for an
     /// account without code: nothing is stored then.
     pub codehash: Option<String>,
-    /// Whether the catalog now has the row's `verified`, null if it has none. An exact match is not replaced
-    /// by another source for the same bytecode.
+    /// Whether the catalog now has the row's `verified`, null if it has none. What the catalog has for this
+    /// bytecode stays if it is better: an exact match counts first, then sources.
     pub verified: Option<bool>,
 }
 

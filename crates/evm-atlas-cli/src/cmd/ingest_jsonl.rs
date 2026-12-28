@@ -235,7 +235,13 @@ fn ingest(args: &Args, mut each: impl FnMut(Result<Done>) -> Result<()>) -> Resu
             Some((row, analyzed)) => store_row(&mut store, &row, analyzed.as_ref(), &args.source),
             None => Ok(Done::default()),
         });
-        each(done.with_context(|| format!("invalid row on line {number}")))?;
+        each(done.map_err(|err| {
+            let what = match AtlasStore::is_fault_of_database(&err) {
+                true => "failed to store the row on line",
+                false => "invalid row on line",
+            };
+            err.context(format!("{what} {number}"))
+        }))?;
     }
     Ok(store)
 }
@@ -264,9 +270,8 @@ fn run_for_people(args: &Args) -> Result<ExitCode> {
     let st = store.stats()?;
     let mut about = String::new();
     if verified + kept > 0 {
-        about += &format!(
-            " Stored {verified} verified sources, and left {kept} out for an exact match."
-        );
+        about +=
+            &format!(" Stored {verified} verified sources, and left {kept} out for better ones.");
     }
     if decompilations > 0 {
         about += &format!(" Stored {decompilations} decompilations.");

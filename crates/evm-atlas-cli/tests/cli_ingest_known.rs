@@ -261,7 +261,8 @@ fn an_exact_match_stays_in_whatever_order_sources_arrive() {
         );
     }
     // The new one replaces all of the old one, also where it knows less.
-    let less = json!({"bytecode": "0x6001", "verified": {"provider": "other", "abi_json": "[{}]"}});
+    let less = json!({"provider": "other", "abi_json": "[{}]", "sources_json": "{}"});
+    let less = json!({"bytecode": "0x6001", "verified": less});
     assert_eq!(dir.ingest("5.db", &[less]).1, 0);
     let [contract] = &dir.export("5.db")[..] else {
         panic!("one contract");
@@ -273,7 +274,7 @@ fn an_exact_match_stays_in_whatever_order_sources_arrive() {
         compiler_version: None,
         match_type: None,
         abi_json: Some("[{}]".into()),
-        sources_json: None,
+        sources_json: Some("{}".into()),
     };
     assert_eq!(contract.verified, Some(empty));
     // One without a type of match is no better than any other.
@@ -288,8 +289,53 @@ fn an_exact_match_stays_in_whatever_order_sources_arrive() {
 
     let output = dir.for_people("0.db", &[row("B", "match"), row("C", "exact_match")]);
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let text = "Stored 1 verified sources, and left 1 out for an exact match.";
+    let text = "Stored 1 verified sources, and left 1 out for better ones.";
     assert!(stdout.contains(text), "{stdout}");
+}
+
+/// `export` leaves the sources out unless they are asked for, and its records can be sent back.
+#[test]
+fn the_better_of_two_records_stays_in_whatever_order_they_arrive() {
+    let dir = Dir::new("sources");
+    // From the worst to the best. No digest confirms the names in the sources of a `match`.
+    let kinds = [
+        ("match", false),
+        ("match", true),
+        ("exact_match", false),
+        ("exact_match", true),
+    ];
+    let row = |name: &str, (kind, sources): (&str, bool)| {
+        let mut verified = verified(name, kind);
+        if !sources {
+            verified.as_object_mut().unwrap().remove("sources_json");
+        }
+        json!({"bytecode": "0x6001", "verified": verified})
+    };
+    for (first, old) in kinds.into_iter().enumerate() {
+        for (second, new) in kinds.into_iter().enumerate() {
+            let db = format!("{first}{second}.db");
+            let taken = second >= first;
+            let expected = [true, taken];
+            let expected = (0..)
+                .zip(expected)
+                .map(|(n, taken)| ingested(n, Some("0x6001"), Some(taken)));
+            let rows = [row("old", old), row("new", new)];
+            assert_eq!(
+                dir.ingest(&db, &rows),
+                (expected.collect(), 0),
+                "{old:?} {new:?}"
+            );
+            let [contract] = &dir.export(&db)[..] else {
+                panic!("one contract");
+            };
+            let mut better = match taken {
+                true => row("new", new),
+                false => row("old", old),
+            };
+            let stored = serde_json::to_value(&contract.verified).unwrap();
+            assert_eq!(stored, better["verified"].take(), "{old:?} {new:?}");
+        }
+    }
 }
 
 #[test]
@@ -593,6 +639,8 @@ fn a_full_disk_is_no_fault_of_a_row() {
         "{error:?}"
     );
     let good = &records[..records.len() - 1];
+    let context = format!("failed to store the row on line {}: ", good.len() + 1);
+    assert!(error.message.starts_with(&context), "{error:?}");
     assert!(
         good.iter()
             .all(|record| matches!(record, Record::Ingested(_)))
