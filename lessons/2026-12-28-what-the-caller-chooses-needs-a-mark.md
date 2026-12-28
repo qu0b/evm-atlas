@@ -37,3 +37,7 @@
    the mark of the whole word. No program that I wrote for the rule showed it.
 9. **Work that a rule adds has to cost something.** Each load looks at everything that was written before, and nothing
    counted that: 7.7 s of CPU time instead of 0.3 s for a program of 18 KB with many places in memory.
+10. **A label says what the ABI allows, not what the code refuses.** The walk set the call value to zero for each function
+    that is not `payable`. The functions of a library never are, no compiler makes them refuse a value, and they run with
+    the one of their caller: `return msg.value` had the body `return 0`. The report knows both facts, and only the check
+    in the code may decide.

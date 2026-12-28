@@ -1295,7 +1295,8 @@ pub(super) type Log = RefCell<Vec<(usize, Decision)>>;
 
 pub(super) struct Call<'a> {
     pub(super) calldata: &'a [Byte],
-    pub(super) is_payable: bool,
+    /// Whether it may come with a value. Otherwise it has none.
+    pub(super) may_have_value: bool,
     /// What is in some slots.
     pub(super) storage: &'a [(Bytes, Bytes)],
     /// Number of bytes that each call of another contract returns behind what it is asked for, or at all if it is
@@ -1516,7 +1517,7 @@ impl Program<'_> {
                         _ => sources.packed(data),
                     }
                 }
-                0x34 if call.is_payable => sources.word(Source::Environment(op.byte), 32),
+                0x34 if call.may_have_value => sources.word(Source::Environment(op.byte), 32),
                 0x34 => literal(Word::ZERO),
                 0x35 => {
                     // Arguments that are not there read as zero, but then the call is not well-formed.
@@ -1847,7 +1848,7 @@ mod tests {
         };
         let call = Call {
             calldata,
-            is_payable: false,
+            may_have_value: false,
             storage: &[],
             behind: &[],
             tries_short: false,
@@ -1956,7 +1957,7 @@ mod tests {
         };
         let call = Call {
             calldata: &calldata,
-            is_payable: false,
+            may_have_value: false,
             storage: &[],
             behind: &[],
             tries_short: false,
@@ -2260,7 +2261,7 @@ mod tests {
         };
         let call = Call {
             calldata: &[],
-            is_payable: false,
+            may_have_value: false,
             storage: &[],
             behind: &[],
             tries_short: false,

@@ -291,6 +291,9 @@ struct Speller<'a> {
     divide: &'a [String; 2],
     ask: &'a [String; 16],
     signatures: &'a BTreeMap<String, Vec<String>>,
+    /// Whether the function is declared `payable`. The functions of a library are not, but do not refuse a value
+    /// either, and there is no way to write what they do with it.
+    is_payable: bool,
     sources: Sources,
     uses_state: bool,
     uses_arguments: bool,
@@ -613,6 +616,7 @@ impl<'a> Bodies<'a> {
             divide,
             ask,
             signatures: self.signatures,
+            is_payable: function.mutability == Mutability::Payable,
             sources: Sources::default(),
             uses_state: false,
             uses_arguments: false,
@@ -900,7 +904,7 @@ impl<'a> Bodies<'a> {
         let log = Log::default();
         let call = Call {
             calldata: &calldata,
-            is_payable: function.mutability == Mutability::Payable,
+            may_have_value: !function.has_nonpayable_guard,
             storage,
             behind: &sizes.answers,
             tries_short,
@@ -2619,7 +2623,7 @@ impl<'a> Speller<'a> {
             }
             Source::Environment(op) => {
                 let (expression, ty) = match op {
-                    0x34 => ("msg.value", "uint256"),
+                    0x34 if self.is_payable => ("msg.value", "uint256"),
                     0x30 => ("address(this)", "address"),
                     0x32 => ("tx.origin", "address"),
                     0x33 => ("msg.sender", "address"),
@@ -3210,6 +3214,7 @@ mod tests {
             asks: [false; 16],
             answers: Vec::new(),
             signatures: &NO_SIGNATURES,
+            is_payable: false,
             can_wrap: false,
             is_checked: false,
             may_divide: false,
@@ -3783,7 +3788,7 @@ mod tests {
             mutability,
             reachable_blocks: 1,
             has_dynamic_jumps: false,
-            has_nonpayable_guard: false,
+            has_nonpayable_guard: mutability != Mutability::Payable,
         }
     }
 
