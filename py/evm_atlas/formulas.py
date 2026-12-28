@@ -199,8 +199,8 @@ def _operands(name: str, values: Sequence[int], at: int, wanted: int) -> Iterato
         for new in (other + less, other + 2 * less) if wanted else (other, other - less):
             yield new % _WORD if name.startswith("S") else new
     elif name == "EQ":
-        # Zero and one are valid for each type, and no other number is for a `bool` in storage.
-        yield from (other,) if wanted else (int(not other), other + 1)
+        # Zero and one are valid for each type. An enum or a `bool` with any other value makes some compilers panic.
+        yield other if wanted else int(not other)
     elif name == "ISZERO":
         yield int(not wanted)
     elif name == "NOT":

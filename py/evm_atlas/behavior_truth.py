@@ -622,11 +622,16 @@ def replay_steered(
         ]
         named.update(f"0x{address}" for _, _, address, *_ in nobody)
         datas = [call.data for call in group]
-        formulas = [item for item in found["formulas"] if (item[1], item[2]) not in turned]
         texts.update(f"0x{slot.zfill(64)}" for slot in found["texts"])
-        words = tuple(
-            sorted((int(s, 16), int(word, 16)) for s, word in storage.items() if s not in texts)
-        )
+        # Few words are a valid text, and only `other_storage` knows them.
+        of_texts = [f"L({int(slot, 16):x})" for slot in texts]
+        formulas = [
+            item
+            for item in found["formulas"]
+            if (item[1], item[2]) not in turned
+            and not any(text in item[4] or text in item[5] for text in of_texts)
+        ]
+        words = tuple(sorted((int(slot, 16), int(word, 16)) for slot, word in storage.items()))
         states = [State(data, words) for data in datas]
         changed_slots = other_storage(compared, storage, texts)
         storages = [

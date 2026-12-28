@@ -23,7 +23,7 @@ from evm_atlas.behavior_truth import (
 )
 from evm_atlas.call_truth import shape
 from evm_atlas.formulas import _RESULTS, State, _operands, parse
-from evm_atlas.steering import comparison_tracer
+from evm_atlas.steering import comparison_tracer, stored_length
 
 HERE, OTHER = "0x" + "ab" * 20, "0x" + "cd" * 20
 WORD = 1 << 256
@@ -736,10 +736,28 @@ def test_solved_storage_takes_no_round_from_anything_else(monkeypatch):
         words = {int(slot, 16): int(word, 16) for slot, word in state}
         return any(abs(words.get(n, 0) + 86400 - 1_700_000_000 - n) < 2 for n in range(3))
 
-    usual, more = states(0), states(4)
+    most = behavior_truth._MAX_SOLVED
+    usual, more = states(0), states(most)
     assert len(usual) == behavior_truth._MAX_STATES and not any(map(is_near, usual))
-    assert more[: len(usual)] == usual and len(more) == len(usual) + 4
+    assert more[: len(usual)] == usual and len(more) == len(usual) + most > len(usual)
     assert all(map(is_near, more[len(usual) :]))
+
+
+@needs_node
+def test_the_words_of_a_stored_text_are_left_to_the_guesses(monkeypatch):
+    """Half of 64 is no length of a short text. Old code returns 32 bytes then, and new code panics."""
+    monkeypatch.setattr(behavior_truth, "other_storage", lambda *_: [])  # as if they were cut off
+
+    def stored(*reads):
+        """The words that the slot gets where its half is compared with 31."""
+        code = [7, "SLOAD", *reads, 1, "SHR", 31, "LT"]
+        node = Running(code, code, slots=(7,), lists=True)
+        pairs = replay_steered(node, [Execution(9, A, OWNER, 0, bytes(4))], [], b"\x01", b"\x02")
+        return {int(word, 16) for call, _ in pairs for _, word in call.stored}
+
+    assert 64 in stored(), "a number"
+    is_long = ["DUP1", 1, "AND", "POP"]
+    assert all(stored_length(word) is not None for word in stored(*is_long))
 
 
 @needs_node

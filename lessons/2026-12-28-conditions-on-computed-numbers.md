@@ -37,6 +37,9 @@
     function, and one solved condition mostly does not. Now solved storage has a queue of its own behind the usual rounds, with up to 4 more
     rounds. So it cannot take anything from them, and a test compares the usual rounds with and without it.
 - Traps:
+  - More ways to change storage are more ways to make a state that no contract can have. Of 100 right bodies of real contracts, one looked
+    wrong: the word that solved a condition on a stored text was no valid text, old code returned 33 bytes of it, and the
+    skeleton panicked. All generated conditions were on numbers, so only real bodies showed it. Formulas with a text are left out now.
   - Compare two versions on the same block. In one function, 21 branches seemed lost, and both versions made the very same calls:
     the first had run 45 minutes earlier, and the contracts that the function asks had changed.
   - A node that limits the rate looks like a missed condition if its refusals are not counted. 47 workers were too many, 12 are not.
