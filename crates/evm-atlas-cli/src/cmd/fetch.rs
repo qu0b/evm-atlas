@@ -237,7 +237,9 @@ impl Fetcher<'_> {
             }
             return Some(normalized);
         }
-        let mut beacon = None;
+        // The addresses in storage, the one first that the proxy prefers, and which slot has it.
+        let mut held: Vec<(&String, String)> = Vec::new();
+        let mut unread = false;
         for slot in &proxy.slots_to_probe {
             // Admin slots hold the proxy admin, not an implementation address.
             if is_admin_slot(slot) {
@@ -256,12 +258,31 @@ impl Fetcher<'_> {
                         "warning: {addr}: failed to read slot {slot}: {err}"
                     ));
                     // The later slots only count if this one is empty.
+                    unread = true;
                     break;
                 }
             };
-            let Some(probed) = value.as_str().and_then(parse_storage_address) else {
-                continue;
-            };
+            if let Some(probed) = value.as_str().and_then(parse_storage_address)
+                && held.iter().all(|(_, other)| *other != probed)
+            {
+                held.push((slot, probed));
+            }
+        }
+        // Some proxies have one implementation for their admin and another for everybody else, and some
+        // keep an old one. The node knows which of them gets a call, if it supports tracing.
+        if held.len() > 1 || (unread && !held.is_empty()) {
+            match self.trace_implementation(addr, analysis) {
+                Ok(Some(target)) => return Some(target),
+                Ok(None) => {}
+                Err(err) => print_err(format_args!(
+                    "warning: {addr}: storage names more than one implementation, or not all of it could \
+                     be read; recording the first one, because tracing a call failed: {}",
+                    printable(&format!("{err:#}"))
+                )),
+            }
+        }
+        let mut beacon = None;
+        if let Some((slot, probed)) = held.into_iter().next() {
             if !slot.eq_ignore_ascii_case(EIP1967_BEACON_SLOT) {
                 return Some(probed);
             }
@@ -275,7 +296,6 @@ impl Fetcher<'_> {
                     ));
                 }
             }
-            break;
         }
         if proxy.kind == ProxyKind::None {
             return beacon;

@@ -1474,7 +1474,8 @@ fn an_unreadable_slot_does_not_lead_to_an_older_implementation() {
     assert!(said.contains("state is not available"), "{said}");
 
     // Nor does it replace what the catalog knows.
-    let working = MockRpc::start(node());
+    let forwarded = traced("DELEGATECALL", &proxy, &new, "DATA");
+    let working = MockRpc::start(node().with_traced_calls(&proxy, &[forwarded]));
     let output = run_fetch(working.url(), &dir.db(), &[&proxy]);
     assert_eq!(stderr(&output), "");
     assert_eq!(implementation(&dir.db()), Some(new.clone()));
@@ -1650,6 +1651,57 @@ fn fetch_traces_only_when_storage_gives_no_answer() {
         fetch_implementation(&mock, "known-slot", &proxy).0,
         Some(implementation)
     );
+    assert!(mock.requests_for("debug_traceCall").is_empty());
+}
+
+/// Seen on mainnet: a proxy with one implementation for its admin and another for everybody else.
+#[test]
+fn fetch_asks_the_node_if_two_slots_name_an_implementation() {
+    let (proxy, first, second) = (
+        pad_address("2511"),
+        pad_address("2512"),
+        pad_address("2513"),
+    );
+    let code = [EIP1967_IMPL_SLOT, ZEPPELINOS_IMPL_SLOT]
+        .map(slot_bytecode)
+        .concat();
+    let node = |other: &str| {
+        MockState::new()
+            .with_code(&proxy, &code.replace("0x", ""))
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, &word(&first[2..]))
+            .with_storage(&proxy, ZEPPELINOS_IMPL_SLOT, &word(&other[2..]))
+    };
+    let forwards_to = |target: &str| traced("DELEGATECALL", &proxy, target, "DATA");
+
+    // The one that gets the call, whichever slot it is in.
+    for target in [&first, &second] {
+        let mock = MockRpc::start(node(&second).with_traced_calls(&proxy, &[forwards_to(target)]));
+        let (found, warnings) = fetch_implementation(&mock, "two-slots", &proxy);
+        assert_eq!(found.as_ref(), Some(target));
+        assert_eq!(warnings, "");
+    }
+    // Neither, if the proxy stops this call. The first one is as good an answer as before then.
+    let library = traced("DELEGATECALL", &proxy, &pad_address("bad"), "0x5266c492");
+    let mock = MockRpc::start(node(&second).with_traced_calls(&proxy, &[library]));
+    let answer = fetch_implementation(&mock, "two-slots-stopped", &proxy);
+    assert_eq!(answer, (Some(first.clone()), String::new()));
+
+    // A node that cannot trace.
+    let mock = MockRpc::start(node(&second));
+    let (found, warnings) = fetch_implementation(&mock, "two-slots-no-trace", &proxy);
+    assert_eq!(found.as_ref(), Some(&first));
+    assert!(warnings.contains("more than one"), "{warnings}");
+    // A slot that cannot be read may have another one.
+    let unread = || node(&second).with_unreadable_slot(ZEPPELINOS_IMPL_SLOT);
+    let mock = MockRpc::start(unread().with_traced_calls(&proxy, &[forwards_to(&second)]));
+    let (found, warnings) = fetch_implementation(&mock, "second-unread", &proxy);
+    assert_eq!(found.as_ref(), Some(&second));
+    assert!(warnings.contains("failed to read slot"), "{warnings}");
+
+    // Twice the same address leaves nothing to ask.
+    let mock = MockRpc::start(node(&first));
+    let answer = fetch_implementation(&mock, "two-slots-same", &proxy);
+    assert_eq!(answer, (Some(first.clone()), String::new()));
     assert!(mock.requests_for("debug_traceCall").is_empty());
 }
 
