@@ -3,7 +3,7 @@ use crate::cmd::{Format, fail};
 use crate::util::print_err;
 use anyhow::Result;
 use evm_store::AtlasStore;
-use evm_store::contracts::{CatalogEntry, CatalogInfo, Columns};
+use evm_store::contracts::{CatalogEntry, CatalogInfo, Columns, DecompilationEntry};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 
@@ -32,6 +32,8 @@ pub enum Include {
     Abi,
     /// The verified source files with their settings, as they were stored
     Sources,
+    /// What passes made of the contract, a model for example
+    Decompilations,
 }
 
 pub fn run(args: Args) -> Result<ExitCode> {
@@ -44,6 +46,7 @@ pub fn run(args: Args) -> Result<ExitCode> {
         bytecode: args.include.contains(&Include::Bytecode),
         abi: args.include.contains(&Include::Abi),
         sources: args.include.contains(&Include::Sources),
+        decompilations: args.include.contains(&Include::Decompilations),
     };
     let opened = AtlasStore::open_existing(&args.db).and_then(|store| Ok((store.info()?, store)));
     let (info, store) = match opened {
@@ -112,6 +115,22 @@ fn stored_record(index: u64, entry: CatalogEntry) -> v1::Stored {
         bytecode: entry
             .bytecode
             .map(|code| format!("0x{}", hex::encode(code))),
+        decompilations: entry
+            .decompilations
+            .map(|all| all.into_iter().map(decompilation).collect()),
+    }
+}
+
+fn decompilation(entry: DecompilationEntry) -> v1::Decompilation {
+    v1::Decompilation {
+        pass_name: entry.pass_name,
+        model: entry.model,
+        source_code: entry.source_code,
+        reasoning_effort: entry.reasoning_effort,
+        summary_json: entry.summary_json,
+        prompt_tokens: entry.prompt_tokens,
+        completion_tokens: entry.completion_tokens,
+        elapsed_ms: entry.elapsed_ms,
     }
 }
 
@@ -154,6 +173,16 @@ mod tests {
                 abi_json: Some(abi_json.into()),
                 sources_json: Some(r#"{"files": {}}"#.into()),
             }),
+            decompilations: Some(vec![DecompilationEntry {
+                pass_name: "semantic_v1".into(),
+                model: "m".into(),
+                source_code: "contract A {\n}".into(),
+                reasoning_effort: Some("low".into()),
+                summary_json: Some("{}".into()),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(2),
+                elapsed_ms: Some(3),
+            }]),
         }
     }
 
@@ -182,6 +211,16 @@ mod tests {
                     "abi_json": abi,
                     "sources_json": r#"{"files": {}}"#,
                 },
+                "decompilations": [{
+                    "pass_name": "semantic_v1",
+                    "model": "m",
+                    "source_code": "contract A {\n}",
+                    "reasoning_effort": "low",
+                    "summary_json": "{}",
+                    "prompt_tokens": 1,
+                    "completion_tokens": 2,
+                    "elapsed_ms": 3,
+                }],
             })
         );
     }

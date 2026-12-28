@@ -73,6 +73,19 @@
       "properties": {
         "type": {
           "type": "string",
+          "const": "ingested"
+        }
+      },
+      "$ref": "#/$defs/Ingested",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
           "const": "error"
         }
       },
@@ -258,6 +271,64 @@
         "proxy"
       ]
     },
+    "Decompilation": {
+      "description": "What a pass, a model for example, has made of a contract. A row for `ingest-jsonl` can have the same.",
+      "type": "object",
+      "properties": {
+        "completion_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "elapsed_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "model": {
+          "type": "string"
+        },
+        "pass_name": {
+          "description": "What the pass is called, such as `semantic_v1`. A catalog keeps one text for each pass and model.",
+          "type": "string"
+        },
+        "prompt_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reasoning_effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_code": {
+          "type": "string"
+        },
+        "summary_json": {
+          "description": "Whatever else the pass has to say, as a JSON text. Its fields are not part of this contract.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pass_name",
+        "model",
+        "source_code"
+      ]
+    },
     "Diagnostic": {
       "type": "object",
       "properties": {
@@ -309,6 +380,11 @@
           "description": "Input is not valid hex bytecode.",
           "type": "string",
           "const": "invalid_hex"
+        },
+        {
+          "description": "A row is not what the command takes, contradicts itself, or does not fit to the catalog.",
+          "type": "string",
+          "const": "invalid_row"
         },
         {
           "description": "Reading an input failed.",
@@ -413,6 +489,35 @@
         "engine_version"
       ]
     },
+    "Ingested": {
+      "description": "A row that `ingest-jsonl` has stored, in the order of the input.",
+      "type": "object",
+      "properties": {
+        "codehash": {
+          "description": "`0x` + lowercase keccak256 of the bytecode that the row is about. Null if that is empty, as for an\naccount without code: nothing is stored then.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "index": {
+          "description": "0-based position of the row. Empty lines are not rows.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "verified": {
+          "description": "Whether the catalog now has the row's `verified`, null if it has none. An exact match is not replaced\nby another source for the same bytecode.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "index"
+      ]
+    },
     "Metadata": {
       "type": "object",
       "properties": {
@@ -497,6 +602,16 @@
           "description": "`0x` + lowercase keccak256 of the raw runtime bytecode.",
           "type": "string"
         },
+        "decompilations": {
+          "description": "What passes made of the contract, in the order of pass and model (`--include decompilations`).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Decompilation"
+          }
+        },
         "index": {
           "description": "0-based position in this stream.",
           "type": "integer",
@@ -562,7 +677,7 @@
       ]
     },
     "Verified": {
-      "description": "What a service that verifies sources says about a contract.",
+      "description": "What a service that verifies sources says about a contract. A row for `ingest-jsonl` can have the same.",
       "type": "object",
       "properties": {
         "abi_json": {

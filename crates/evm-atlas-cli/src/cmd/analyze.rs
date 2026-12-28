@@ -1,13 +1,14 @@
 use crate::api::v1::{self, ErrorCode, ExitCode, Record, Stream};
 use crate::cmd::{Format, fail};
+use crate::lines::{self, Answers};
 use crate::util::{load_bytecode_arg, print, print_err};
 use anyhow::Result;
 use evm_re::emit::emit_solidity_skeleton_with_code;
 use evm_re::selector::Mutability;
 use evm_re::{ContractAnalysis, analyze_bytecode, decode_hex_bytecode};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::sync::mpsc::{self, Receiver};
+use std::io::{self, BufRead, Read, Write};
+use std::path::Path;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -52,15 +53,11 @@ pub fn run(args: Args) -> Result<ExitCode> {
     match (&args.bytecode, args.input.as_deref()) {
         (Some(arg), _) => stream.emit(analyze_item(0, load_item(arg), &args.include))?,
         (None, Some(path)) => {
-            let reader: Box<dyn BufRead + Send> = if path == "-" {
-                Box::new(BufReader::new(std::io::stdin()))
-            } else {
-                match std::fs::File::open(path) {
-                    Ok(file) => Box::new(BufReader::new(file)),
-                    Err(err) => {
-                        let message = format!("failed to open {path}: {err}");
-                        return fail(stream, ExitCode::Fatal, ErrorCode::Io, message);
-                    }
+            let reader = match lines::open(Path::new(path)) {
+                Ok(reader) => reader,
+                Err(err) => {
+                    let message = format!("failed to open {path}: {err}");
+                    return fail(stream, ExitCode::Fatal, ErrorCode::Io, message);
                 }
             };
             let answers = analyze_lines(reader, args.include);
@@ -74,13 +71,10 @@ pub fn run(args: Args) -> Result<ExitCode> {
     Ok(stream.finish()?)
 }
 
-/// The records of all items in the order of the input, then `None`, or the error that ended the input.
-type Answers = Receiver<io::Result<Option<Receiver<Record>>>>;
-
 /// Writes the records. The inner result is the one of reading the input.
 fn write_in_order(
     stream: &mut Stream<impl Write>,
-    answers: &Answers,
+    answers: &Answers<Record>,
 ) -> io::Result<io::Result<()>> {
     // A client that has stopped reading can leave the input open, so do not wait for it then.
     while !stream.is_closed() {
@@ -94,47 +88,10 @@ fn write_in_order(
     Ok(Ok(()))
 }
 
-/// How many items per core can be on their way. A slow one holds back the records of all behind it, and so
-/// many can be done meanwhile. The rest of the input waits outside, however long it is.
-const ITEMS_PER_CORE: usize = 16;
-
-/// Analyzes the lines of `reader` on all cores. Each line is on its way as soon as it is there: a client may
-/// wait for the record of one before it sends the next.
-fn analyze_lines(mut reader: impl BufRead + Send + 'static, include: Vec<Include>) -> Answers {
-    let (answers, in_order) = mpsc::sync_channel(ITEMS_PER_CORE * rayon::current_num_threads());
-    // Nobody waits for this thread. It can be in a `read` that does not return.
-    std::thread::spawn(move || {
-        let mut index = 0;
-        loop {
-            // Bytes, not text: a damaged line must not end the run for all lines behind it.
-            let mut line = Vec::new();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) => {
-                    let _ = answers.send(Ok(None));
-                    break;
-                }
-                Ok(_) if line.trim_ascii().is_empty() => {}
-                Ok(_) => {
-                    let (done, answer) = mpsc::channel();
-                    if answers.send(Ok(Some(answer))).is_err() {
-                        break;
-                    }
-                    let include = include.clone();
-                    rayon::spawn(move || {
-                        let record = analyze_item(index, decode_item(&line), &include);
-                        // Nobody waits for it if the client has stopped reading.
-                        let _ = done.send(record);
-                    });
-                    index += 1;
-                }
-                Err(err) => {
-                    let _ = answers.send(Err(err));
-                    break;
-                }
-            }
-        }
-    });
-    in_order
+fn analyze_lines(reader: impl BufRead + Send + 'static, include: Vec<Include>) -> Answers<Record> {
+    lines::on_all_cores(reader, move |line| {
+        analyze_item(line.index, decode_item(&line.text), &include)
+    })
 }
 
 /// The bytecode of one input item, or what is wrong with it.
@@ -277,9 +234,10 @@ fn contract_record(index: u64, analysis: &ContractAnalysis) -> v1::Contract {
 mod tests {
     use super::*;
     use evm_re::analysis::{Diagnostic, DiagnosticKind};
-    use std::io::Cursor;
+    use std::io::{BufReader, Cursor};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     fn index_of(record: &Record) -> Option<u64> {
@@ -291,7 +249,7 @@ mod tests {
     }
 
     /// The next record of a stream that has one.
-    fn next(answers: &Answers) -> Record {
+    fn next(answers: &Answers<Record>) -> Record {
         let answer = answers.recv().unwrap().unwrap().expect("another record");
         answer.recv().unwrap()
     }
@@ -385,7 +343,7 @@ mod tests {
             taken: taken.clone(),
         };
         let answers = analyze_lines(input, Vec::new());
-        let on_their_way = ITEMS_PER_CORE * rayon::current_num_threads();
+        let on_their_way = lines::LINES_PER_CORE * rayon::current_num_threads();
         for wanted in 0..3 {
             // One more is in the hands of the thread that reads.
             let limit = wanted + on_their_way + 1;

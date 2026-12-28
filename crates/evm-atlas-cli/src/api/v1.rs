@@ -37,6 +37,7 @@ pub enum Record {
     Contract(Box<Contract>),
     Catalog(Catalog),
     Stored(Box<Stored>),
+    Ingested(Ingested),
     Error(Error),
     Summary(Summary),
 }
@@ -185,6 +186,9 @@ pub struct Stored {
     /// `0x` + lowercase hex (`--include bytecode`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytecode: Option<String>,
+    /// What passes made of the contract, in the order of pass and model (`--include decompilations`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decompilations: Option<Vec<Decompilation>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -197,7 +201,7 @@ pub struct Address {
     pub source: String,
 }
 
-/// What a service that verifies sources says about a contract.
+/// What a service that verifies sources says about a contract. A row for `ingest-jsonl` can have the same.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Verified {
     /// Where this is from, such as `sourcify_v2`.
@@ -217,6 +221,34 @@ pub struct Verified {
     pub sources_json: Option<String>,
 }
 
+/// What a pass, a model for example, has made of a contract. A row for `ingest-jsonl` can have the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Decompilation {
+    /// What the pass is called, such as `semantic_v1`. A catalog keeps one text for each pass and model.
+    pub pass_name: String,
+    pub model: String,
+    pub source_code: String,
+    pub reasoning_effort: Option<String>,
+    /// Whatever else the pass has to say, as a JSON text. Its fields are not part of this contract.
+    pub summary_json: Option<String>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+}
+
+/// A row that `ingest-jsonl` has stored, in the order of the input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Ingested {
+    /// 0-based position of the row. Empty lines are not rows.
+    pub index: u64,
+    /// `0x` + lowercase keccak256 of the bytecode that the row is about. Null if that is empty, as for an
+    /// account without code: nothing is stored then.
+    pub codehash: Option<String>,
+    /// Whether the catalog now has the row's `verified`, null if it has none. An exact match is not replaced
+    /// by another source for the same bytecode.
+    pub verified: Option<bool>,
+}
+
 /// An item error (`index` set) or a fatal error for the whole run (`index` null).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Error {
@@ -230,6 +262,8 @@ pub struct Error {
 pub enum ErrorCode {
     /// Input is not valid hex bytecode.
     InvalidHex,
+    /// A row is not what the command takes, contradicts itself, or does not fit to the catalog.
+    InvalidRow,
     /// Reading an input failed.
     Io,
     /// Invalid command-line arguments.
@@ -307,7 +341,7 @@ impl<W: Write> Stream<W> {
     /// Writes a record, counting contracts as ok items and indexed errors as failed items.
     pub fn emit(&mut self, record: Record) -> io::Result<()> {
         match &record {
-            Record::Contract(_) | Record::Stored(_) => self.ok += 1,
+            Record::Contract(_) | Record::Stored(_) | Record::Ingested(_) => self.ok += 1,
             Record::Error(Error { index: Some(_), .. }) => self.errors += 1,
             _ => {}
         }

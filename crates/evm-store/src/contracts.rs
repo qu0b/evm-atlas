@@ -1,8 +1,9 @@
-//! The contracts of a catalog, one at a time.
+//! The contracts of a catalog, one at a time, and what others know about them.
 
-use crate::{AtlasStore, chain_of_addresses, checked_bytecode};
-use anyhow::Result;
-use rusqlite::OptionalExtension;
+use crate::{AtlasStore, chain_of_addresses, checked_bytecode, normalize_hex_lower};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, Row, params};
+use serde::de::{Deserialize, IgnoredAny};
 use std::ops::ControlFlow;
 
 /// Which of the large columns to read.
@@ -11,6 +12,7 @@ pub struct Columns {
     pub bytecode: bool,
     pub abi: bool,
     pub sources: bool,
+    pub decompilations: bool,
 }
 
 /// What is said about a catalog as a whole.
@@ -31,6 +33,7 @@ pub struct CatalogEntry {
     pub address: Option<AddressEntry>,
     pub bytecode: Option<Vec<u8>>,
     pub verified: Option<VerifiedEntry>,
+    pub decompilations: Option<Vec<DecompilationEntry>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +56,125 @@ pub struct VerifiedEntry {
     pub abi_json: Option<String>,
     pub sources_json: Option<String>,
 }
+
+impl VerifiedEntry {
+    /// Fails if a reader of the catalog could not use this.
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            !self.provider.is_empty(),
+            "the verified source has no provider"
+        );
+        let abi = self
+            .abi_json
+            .as_deref()
+            .context("the verified source has no ABI")?;
+        json::<Vec<IgnoredAny>>(abi).context("the ABI is not a JSON list")?;
+        // What is in there is up to whoever stores it.
+        let sources = self.sources_json.as_deref().map(json::<IgnoredAny>);
+        sources.transpose().context("the sources are not JSON")?;
+        Ok(())
+    }
+}
+
+/// What a pass, a model for example, has made of a contract. There is one for each pass and model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecompilationEntry {
+    pub pass_name: String,
+    pub model: String,
+    pub source_code: String,
+    pub reasoning_effort: Option<String>,
+    pub summary_json: Option<String>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+}
+
+impl DecompilationEntry {
+    /// Fails if a reader of the catalog could not use this.
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            !self.pass_name.is_empty(),
+            "the decompilation names no pass"
+        );
+        // A stored one counts as done, and nobody asks for it again.
+        ensure!(
+            !self.source_code.trim().is_empty(),
+            "the decompilation has no source code"
+        );
+        let summary = self.summary_json.as_deref().map(json::<IgnoredAny>);
+        summary
+            .transpose()
+            .context("the summary of the decompilation is not JSON")?;
+        for number in [self.prompt_tokens, self.completion_tokens, self.elapsed_ms] {
+            number
+                .map(i64::try_from)
+                .transpose()
+                .context("a number of the decompilation is too large")?;
+        }
+        Ok(())
+    }
+
+    fn read(row: &Row) -> rusqlite::Result<Self> {
+        let number = |column| -> rusqlite::Result<Option<u64>> {
+            let number: Option<i64> = row.get(column)?;
+            Ok(number.and_then(|n| u64::try_from(n).ok()))
+        };
+        Ok(Self {
+            pass_name: row.get(0)?,
+            model: row.get(1)?,
+            source_code: row.get(2)?,
+            reasoning_effort: row.get(3)?,
+            summary_json: row.get(4)?,
+            prompt_tokens: number(5)?,
+            completion_tokens: number(6)?,
+            elapsed_ms: number(7)?,
+        })
+    }
+}
+
+fn json<'a, T: Deserialize<'a>>(text: &'a str) -> serde_json::Result<T> {
+    serde_json::from_str(text)
+}
+
+/// The names and comments of an exact match are the ones that the digest in the bytecode confirms. Another
+/// source for the same bytecode does not replace it, so the order in which they arrive decides nothing.
+/// `full_match` is the former name.
+const VERIFIED_SQL: &str = r#"
+INSERT INTO verified_ground_truth
+    (codehash, source_provider, contract_name, compiler, compiler_version, match_type, abi_json, sources_json)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+ON CONFLICT(codehash) DO UPDATE SET
+    source_provider = excluded.source_provider,
+    contract_name = excluded.contract_name,
+    compiler = excluded.compiler,
+    compiler_version = excluded.compiler_version,
+    match_type = excluded.match_type,
+    abi_json = excluded.abi_json,
+    sources_json = excluded.sources_json,
+    fetched_at = datetime('now')
+WHERE COALESCE(verified_ground_truth.match_type, '') NOT IN ('exact_match', 'full_match')
+    OR excluded.match_type IN ('exact_match', 'full_match')
+"#;
+
+const DECOMPILATION_SQL: &str = r#"
+INSERT INTO decompilations (codehash, pass_name, model, source_code, reasoning_effort, summary_json,
+    prompt_tokens, completion_tokens, elapsed_ms)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+ON CONFLICT(codehash, pass_name, model) DO UPDATE SET
+    source_code = excluded.source_code,
+    reasoning_effort = excluded.reasoning_effort,
+    summary_json = excluded.summary_json,
+    prompt_tokens = excluded.prompt_tokens,
+    completion_tokens = excluded.completion_tokens,
+    elapsed_ms = excluded.elapsed_ms,
+    created_at = datetime('now')
+"#;
+
+const DECOMPILATIONS_SQL: &str = r#"
+SELECT pass_name, model, source_code, reasoning_effort, summary_json, prompt_tokens, completion_tokens,
+    elapsed_ms
+FROM decompilations WHERE codehash = ?1 ORDER BY pass_name, model
+"#;
 
 const CONTRACTS_SQL: &str = r#"
 SELECT b.codehash, b.raw_len,
@@ -87,6 +209,63 @@ impl AtlasStore {
         })
     }
 
+    /// Stores what a service knows about the source of a contract that the catalog has. Returns whether it is
+    /// stored: an exact match stays if this is none.
+    pub fn put_verified(&self, codehash: &str, verified: &VerifiedEntry) -> Result<bool> {
+        verified.check()?;
+        let stored = self.conn.prepare_cached(VERIFIED_SQL)?.execute(params![
+            self.known(codehash)?,
+            verified.provider,
+            verified.contract_name,
+            verified.compiler,
+            verified.compiler_version,
+            verified.match_type,
+            verified.abi_json,
+            verified.sources_json,
+        ])?;
+        Ok(stored == 1)
+    }
+
+    /// Stores a decompilation of a contract that the catalog has. The last one of a pass and model stays.
+    pub fn put_decompilation(&self, codehash: &str, entry: &DecompilationEntry) -> Result<()> {
+        entry.check()?;
+        let number = |n: Option<u64>| n.map(i64::try_from).transpose();
+        self.conn
+            .prepare_cached(DECOMPILATION_SQL)?
+            .execute(params![
+                self.known(codehash)?,
+                entry.pass_name,
+                entry.model,
+                entry.source_code,
+                entry.reasoning_effort,
+                entry.summary_json,
+                number(entry.prompt_tokens)?,
+                number(entry.completion_tokens)?,
+                number(entry.elapsed_ms)?,
+            ])?;
+        Ok(())
+    }
+
+    /// Whether the database could not do its work, because the disk is full or another process holds a lock.
+    /// No other row would help then.
+    pub fn is_fault_of_database(err: &anyhow::Error) -> bool {
+        err.chain().any(|cause| cause.is::<rusqlite::Error>())
+    }
+
+    /// The codehash as the catalog writes it, if it has the contract.
+    fn known(&self, codehash: &str) -> Result<String> {
+        let codehash = normalize_hex_lower(codehash);
+        let known = self
+            .conn
+            .prepare_cached("SELECT 1 FROM bytecodes WHERE codehash = ?1")?
+            .exists([&codehash])?;
+        ensure!(
+            known,
+            "the catalog has no contract with the codehash {codehash}"
+        );
+        Ok(codehash)
+    }
+
     /// Calls `each` with every contract, or only the verified ones, in the order of their codehash, until it
     /// breaks. Keeps one at a time. A damaged bytecode is an error for that contract alone.
     pub fn for_each_contract(
@@ -99,7 +278,9 @@ impl AtlasStore {
             bytecode,
             abi,
             sources,
+            decompilations,
         } = columns;
+        let mut decompiled = self.conn.prepare(DECOMPILATIONS_SQL)?;
         let mut statement = self.conn.prepare(CONTRACTS_SQL)?;
         let mut rows = statement.query([bytecode, abi, sources, only_verified])?;
         while let Some(row) = rows.next()? {
@@ -127,12 +308,21 @@ impl AtlasStore {
                     sources_json: row.get(12)?,
                 }),
             };
+            let codehash: String = row.get(0)?;
+            let decompilations = match decompilations {
+                false => None,
+                true => {
+                    let entries = decompiled.query_map([&codehash], DecompilationEntry::read)?;
+                    Some(entries.collect::<rusqlite::Result<_>>()?)
+                }
+            };
             let entry = CatalogEntry {
-                codehash: row.get(0)?,
+                codehash,
                 raw_len: row.get::<_, i64>(1)? as u64,
                 address,
                 bytecode: None,
                 verified,
+                decompilations,
             };
             let entry = match compressed {
                 None => Ok(entry),
@@ -159,6 +349,7 @@ mod tests {
         bytecode: true,
         abi: true,
         sources: true,
+        decompilations: true,
     };
 
     /// `STOP` with one byte behind it.
@@ -264,11 +455,12 @@ mod tests {
     #[test]
     fn large_columns_are_only_read_on_demand() {
         let store = catalog();
-        for n in 0..4 {
+        for n in 0..5 {
             let columns = Columns {
                 bytecode: n == 1,
                 abi: n == 2,
                 sources: n == 3,
+                decompilations: n == 4,
             };
             let [entry] = &entries(&store, columns, true)[..] else {
                 panic!("one contract is verified");
@@ -277,6 +469,7 @@ mod tests {
             assert_eq!(entry.bytecode.is_some(), n == 1);
             assert_eq!(verified.abi_json.is_some(), n == 2);
             assert_eq!(verified.sources_json.is_some(), n == 3);
+            assert_eq!(entry.decompilations.is_some(), n == 4);
         }
     }
 
@@ -307,6 +500,30 @@ mod tests {
         assert_eq!((good, errors.len()), (9, 1));
         assert!(errors[0].contains(&damaged), "{}", errors[0]);
         assert_eq!(count(Columns::default()), (10, Vec::new()));
+    }
+
+    #[test]
+    fn a_row_that_does_not_fit_is_no_fault_of_the_database() {
+        let store = catalog();
+        let codehash = evm_re::keccak256_hex(&code(2));
+        let verified = |abi: &str| VerifiedEntry {
+            provider: "p".into(),
+            contract_name: None,
+            compiler: None,
+            compiler_version: None,
+            match_type: None,
+            abi_json: Some(abi.into()),
+            sources_json: None,
+        };
+        let is_fault = |result: Result<bool>| {
+            let err = result.context("some context").unwrap_err();
+            AtlasStore::is_fault_of_database(&err)
+        };
+        assert!(!is_fault(store.put_verified(&codehash, &verified("{}"))));
+        assert!(!is_fault(store.put_verified("0x00", &verified("[]"))));
+        assert!(store.put_verified(&codehash, &verified("[]")).unwrap());
+        store.conn.execute_batch("PRAGMA query_only = 1").unwrap();
+        assert!(is_fault(store.put_verified(&codehash, &verified("[]"))));
     }
 
     #[test]

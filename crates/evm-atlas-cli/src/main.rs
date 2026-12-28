@@ -1,5 +1,6 @@
 mod api;
 mod cmd;
+mod lines;
 mod util;
 
 use api::v1::{self, ErrorCode, ExitCode, Stream};
@@ -32,7 +33,8 @@ enum Command {
     Emit(cmd::emit::Args),
     /// Fetch bytecode for one or more mainnet addresses from archive RPC, analyze, and store.
     Fetch(cmd::fetch::Args),
-    /// Bulk-ingest a JSONL dump of {"address": "0x...", "bytecode": "0x...", "block_number": 123} rows.
+    /// Bulk-ingest a JSONL dump of {"address": "0x...", "bytecode": "0x...", "block_number": 123} rows,
+    /// with verified sources and decompilations if they have some.
     IngestJsonl(cmd::ingest_jsonl::Args),
     /// Add function, event, and custom error signatures to a signature database (`sigs.redb`).
     ImportSignatures(cmd::import_signatures::Args),
@@ -107,7 +109,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitCode> {
         Command::Analyze(args) => return cmd::analyze::run(args),
         Command::Emit(args) => cmd::emit::run(args),
         Command::Fetch(args) => cmd::fetch::run(args),
-        Command::IngestJsonl(args) => cmd::ingest_jsonl::run(args),
+        Command::IngestJsonl(args) => return cmd::ingest_jsonl::run(args),
         Command::ImportSignatures(args) => cmd::import_signatures::run(args),
         Command::Reanalyze(args) => cmd::reanalyze::run(args),
         Command::Stats(args) => cmd::stats::run(args),
