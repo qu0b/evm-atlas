@@ -4,6 +4,8 @@
 #[path = "../src/api/v1.rs"]
 mod v1;
 
+use std::ffi::OsStr;
+use std::fmt::Debug;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -13,7 +15,7 @@ use v1::{ErrorCode, Mutability, Record};
 const TOTAL_SUPPLY: &str =
     "0x366004106026575f3560e01c806318160ddd146019576026565b34156022575f5ffd5b5f54005b5f5ffd";
 
-fn engine(args: &[&str], stdin: &str) -> Output {
+fn engine(args: &[impl AsRef<OsStr>], stdin: impl AsRef<[u8]>) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_evm-atlas"))
         .args(args)
         .stdin(Stdio::piped())
@@ -25,7 +27,7 @@ fn engine(args: &[&str], stdin: &str) -> Output {
         .stdin
         .take()
         .unwrap()
-        .write_all(stdin.as_bytes())
+        .write_all(stdin.as_ref())
         .unwrap();
     child.wait_with_output().unwrap()
 }
@@ -33,7 +35,11 @@ fn engine(args: &[&str], stdin: &str) -> Output {
 /// Runs an NDJSON command and returns its records after checking the framing: every line
 /// round-trips through `Record`, the stream starts with a v1 header and ends with a summary
 /// whose `exit_code` is the process exit code.
-fn ndjson(args: &[&str], stdin: &str, expected_exit: i32) -> Vec<Record> {
+fn ndjson(
+    args: &[impl AsRef<OsStr> + Debug],
+    stdin: impl AsRef<[u8]>,
+    expected_exit: i32,
+) -> Vec<Record> {
     let out = engine(args, stdin);
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(
@@ -158,6 +164,8 @@ fn at_path_errors_distinguish_io_from_bad_hex() {
     std::fs::create_dir_all(&dir).unwrap();
     let bad_hex = dir.join("bad.hex");
     std::fs::write(&bad_hex, "0xzz").unwrap();
+    let no_text = dir.join("no-text.hex");
+    std::fs::write(&no_text, b"0x\xff").unwrap();
     let cases = [
         // Exists but cannot be read as a file.
         (format!("@{}", dir.display()), ErrorCode::Io),
@@ -166,6 +174,7 @@ fn at_path_errors_distinguish_io_from_bad_hex() {
             ErrorCode::Io,
         ),
         (format!("@{}", bad_hex.display()), ErrorCode::InvalidHex),
+        (format!("@{}", no_text.display()), ErrorCode::InvalidHex),
     ];
     let codes: Vec<_> = cases
         .iter()
@@ -212,6 +221,41 @@ fn input_stream_keeps_going_after_item_errors() {
     assert_eq!((s.items, s.ok, s.errors), (3, 2, 1));
 }
 
+/// One damaged line of a large dump costs that line, not everything behind it.
+#[test]
+fn a_line_that_is_not_text_fails_alone() {
+    let args = ["analyze", "--format", "ndjson", "--input", "-"];
+    let records = ndjson(&args, b"0x00\n\xff\xfe\n\r\n0x6001\r\n0x", 3);
+    let good: Vec<_> = contracts(&records)
+        .iter()
+        .map(|c| (c.index, c.raw_len))
+        .collect();
+    assert_eq!(good, [(0, 1), (2, 2), (3, 0)]);
+    let errors = errors(&records);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        (errors[0].index, errors[0].code),
+        (Some(1), ErrorCode::InvalidHex)
+    );
+}
+
+/// The compiler version is a text in the bytecode, so its author decides what is in it.
+#[test]
+fn text_from_the_bytecode_stays_in_its_line() {
+    let version = "0.8.19\u{2028}\u{85}\r\n\"{";
+    let mut metadata = b"\xa1\x64solc".to_vec();
+    metadata.push(0x60 + u8::try_from(version.len()).unwrap());
+    metadata.extend(version.bytes());
+    let mut code = vec![0x00, 0xfe];
+    code.extend(&metadata);
+    code.extend(u16::try_from(metadata.len()).unwrap().to_be_bytes());
+    let hex: String = code.iter().map(|byte| format!("{byte:02x}")).collect();
+
+    let records = ndjson(&["analyze", "--format", "ndjson", &hex], "", 0);
+    let found = contracts(&records)[0].metadata.as_ref().unwrap();
+    assert_eq!(found.compiler_version.as_deref(), Some(version));
+}
+
 #[test]
 fn unreadable_input_is_fatal() {
     let records = ndjson(
@@ -243,6 +287,27 @@ fn bad_flags_exit_2() {
             .code(),
         Some(2)
     );
+}
+
+/// Such an argument is refused before any command starts, so this is about all of them.
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_text_exits_2() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = OsStr::from_bytes(b"/tmp/\xff");
+    let text = OsStr::new;
+    for option in ["--input", "--include"] {
+        let args = ["analyze", "--format", "ndjson", option].map(text);
+        let records = ndjson(&[&args[..], &[bad]].concat(), "", 2);
+        assert_eq!(errors(&records)[0].code, ErrorCode::Usage);
+        let Record::Header(header) = &records[0] else {
+            unreachable!("checked by ndjson()");
+        };
+        assert_eq!(header.command, "analyze");
+    }
+    let human = engine(&[text("disasm"), bad], "");
+    assert_eq!(human.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&human.stderr).contains("panicked"));
 }
 
 #[test]

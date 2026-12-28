@@ -5,6 +5,9 @@
 //! `"type"`, starting with a [`Header`] and ending with a [`Summary`]. A stream without a trailing
 //! summary is truncated, whatever the exit code. Human-readable logs go to stderr.
 //!
+//! Split the stream at `\n` only. Strings can come from the bytecode, such as a compiler version, and
+//! contain U+2028 or U+0085, where some libraries end a line, too (`str.splitlines` in Python).
+//!
 //! Compatibility: adding optional fields, record types, or error codes keeps `CONTRACT_VERSION`;
 //! clients must ignore what they do not know. Removing or changing the meaning of a field bumps it.
 //! `schemas/cli-v1.schema.json` is generated from these types (`evm-atlas schema --write schemas`).
@@ -57,7 +60,7 @@ pub struct Version {
 /// Analysis result for one input bytecode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Contract {
-    /// 0-based position of the input item.
+    /// 0-based position of the input item. Empty lines are not items.
     pub index: u64,
     /// `0x` + lowercase keccak256 of the raw runtime bytecode.
     pub codehash: String,
@@ -78,7 +81,8 @@ pub struct Contract {
     /// One disassembled instruction per entry (`--include disasm`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disasm: Option<Vec<String>>,
-    /// Full `evm-re` `ContractAnalysis` JSON, versioned by `evm-re` (`--include analysis`).
+    /// Everything that `evm-re` found (`--include analysis`), as `analyze` prints it without
+    /// `--format`. Its fields are not part of this contract and can change with every build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<serde_json::Value>,
 }

@@ -112,7 +112,11 @@ fn run(cli: Cli) -> ExitCode {
 /// Ends a run before its command starts. In NDJSON mode the client still gets a complete
 /// stream (header, run-level error, summary); the human message already went to stderr.
 fn refuse(code: ExitCode, error_code: ErrorCode, message: &str) -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Not `args()`, which panics if one is not UTF-8. That is a reason to be here.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let ndjson = args
         .iter()
         .zip(args.iter().skip(1).map(Some).chain([None]))

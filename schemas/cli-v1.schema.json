@@ -75,7 +75,7 @@
       "type": "object",
       "properties": {
         "analysis": {
-          "description": "Full `evm-re` `ContractAnalysis` JSON, versioned by `evm-re` (`--include analysis`)."
+          "description": "Everything that `evm-re` found (`--include analysis`), as `analyze` prints it without\n`--format`. Its fields are not part of this contract and can change with every build."
         },
         "block_count": {
           "type": "integer",
@@ -118,7 +118,7 @@
           "type": "boolean"
         },
         "index": {
-          "description": "0-based position of the input item.",
+          "description": "0-based position of the input item. Empty lines are not items.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0

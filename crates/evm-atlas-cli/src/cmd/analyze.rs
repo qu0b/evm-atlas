@@ -2,11 +2,11 @@ use crate::api::v1::{self, ErrorCode, ExitCode, Record, Stream};
 use crate::cmd::Format;
 use crate::util::{load_bytecode_arg, print, print_err};
 use anyhow::Result;
-use evm_re::emit::emit_solidity_skeleton;
+use evm_re::emit::emit_solidity_skeleton_with_code;
 use evm_re::selector::Mutability;
 use evm_re::{ContractAnalysis, analyze_bytecode, decode_hex_bytecode};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -48,15 +48,9 @@ pub fn run(args: Args) -> Result<ExitCode> {
 
     let mut stream = Stream::start(std::io::stdout().lock(), "analyze")?;
     match (&args.bytecode, args.input.as_deref()) {
-        (Some(arg), _) => {
-            let record = match load_item(arg) {
-                Ok(bytes) => analyze_item(0, &bytes, &args.include),
-                Err((code, message)) => item_error(0, code, message),
-            };
-            stream.emit(record)?;
-        }
+        (Some(arg), _) => stream.emit(analyze_item(0, load_item(arg), &args.include))?,
         (None, Some(path)) => {
-            let reader: Box<dyn BufRead> = if path == "-" {
+            let mut reader: Box<dyn BufRead> = if path == "-" {
                 Box::new(std::io::stdin().lock())
             } else {
                 match std::fs::File::open(path) {
@@ -68,26 +62,22 @@ pub fn run(args: Args) -> Result<ExitCode> {
                 }
             };
             let mut index = 0;
-            let mut lines = reader.lines();
-            while !stream.is_closed()
-                && let Some(line) = lines.next()
-            {
-                let line = match line {
-                    Ok(line) => line,
+            // Bytes, not text: a damaged line must not end the run for all lines behind it.
+            let mut line = Vec::new();
+            while !stream.is_closed() {
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) => break,
+                    Ok(_) if line.trim_ascii().is_empty() => {}
+                    Ok(_) => {
+                        stream.emit(analyze_item(index, decode_item(&line), &args.include))?;
+                        index += 1;
+                    }
                     Err(err) => {
                         let message = format!("failed to read {path}: {err}");
                         return fail(stream, ExitCode::Fatal, ErrorCode::Io, message);
                     }
-                };
-                if line.trim().is_empty() {
-                    continue;
                 }
-                let record = match decode_hex_bytecode(&line) {
-                    Ok(bytes) => analyze_item(index, &bytes, &args.include),
-                    Err(err) => item_error(index, ErrorCode::InvalidHex, err.to_string()),
-                };
-                stream.emit(record)?;
-                index += 1;
             }
         }
         (None, None) => unreachable!("clap requires bytecode or --input"),
@@ -106,22 +96,36 @@ fn fail(
     Ok(stream.finish()?)
 }
 
-/// Loads a positional hex, `@path`, or `-` (stdin) argument, like `load_bytecode_arg`. Failing to read the file (missing, a directory,
-/// no permission) is an I/O error; anything that reads but does not decode is bad hex.
-fn load_item(arg: &str) -> Result<Vec<u8>, (ErrorCode, String)> {
-    let hex = match arg.strip_prefix('@') {
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|err| (ErrorCode::Io, format!("failed to read {path}: {err}")))?,
-        None if arg == "-" => std::io::read_to_string(std::io::stdin())
-            .map_err(|err| (ErrorCode::Io, format!("failed to read stdin: {err}")))?,
-        None => arg.to_owned(),
-    };
-    decode_hex_bytecode(&hex).map_err(|err| {
-        (
-            ErrorCode::InvalidHex,
-            format!("invalid hex bytecode: {err}"),
-        )
-    })
+/// The bytecode of one input item, or what is wrong with it.
+type Item = Result<Vec<u8>, (ErrorCode, String)>;
+
+/// Loads a positional hex, `@path`, or `-` (stdin) argument, like `load_bytecode_arg`. A file that
+/// cannot be read (missing, a directory, no permission) is an I/O error.
+fn load_item(arg: &str) -> Item {
+    let io = |what, err: io::Error| (ErrorCode::Io, format!("failed to read {what}: {err}"));
+    if let Some(path) = arg.strip_prefix('@') {
+        decode_item(&std::fs::read(path).map_err(|err| io(path, err))?)
+    } else if arg == "-" {
+        let mut hex = Vec::new();
+        let read = io::stdin().read_to_end(&mut hex);
+        read.map_err(|err| io("stdin", err))?;
+        decode_item(&hex)
+    } else {
+        decode_item(arg.as_bytes())
+    }
+}
+
+/// Whatever can be read but is not hex is the fault of this item, also if it is not text at all.
+fn decode_item(hex: &[u8]) -> Item {
+    std::str::from_utf8(hex)
+        .map_err(|err| err.to_string())
+        .and_then(|hex| decode_hex_bytecode(hex).map_err(|err| err.to_string()))
+        .map_err(|err| {
+            (
+                ErrorCode::InvalidHex,
+                format!("invalid hex bytecode: {err}"),
+            )
+        })
 }
 
 fn item_error(index: u64, code: ErrorCode, message: String) -> Record {
@@ -132,20 +136,27 @@ fn item_error(index: u64, code: ErrorCode, message: String) -> Record {
     })
 }
 
-fn analyze_item(index: u64, bytes: &[u8], include: &[Include]) -> Record {
+fn analyze_item(index: u64, item: Item, include: &[Include]) -> Record {
+    let bytes = match item {
+        Ok(bytes) => bytes,
+        Err((code, message)) => return item_error(index, code, message),
+    };
     // A panic in the analysis engine fails this item, not the whole stream.
     let result = std::panic::catch_unwind(|| {
-        let (analysis, insns, _) = analyze_bytecode(bytes);
+        let (analysis, insns, _) = analyze_bytecode(&bytes);
         let mut record = contract_record(index, &analysis);
         if include.contains(&Include::Skeleton) {
             let none = BTreeMap::new();
-            record.skeleton = Some(emit_solidity_skeleton(&analysis, &none, &none));
+            record.skeleton = Some(emit_solidity_skeleton_with_code(
+                &bytes, &analysis, &none, &none,
+            ));
         }
         if include.contains(&Include::Disasm) {
             record.disasm = Some(insns.iter().map(ToString::to_string).collect());
         }
         if include.contains(&Include::Analysis) {
-            record.analysis = serde_json::to_value(&analysis).ok();
+            let json = serde_json::to_value(&analysis);
+            record.analysis = Some(json.expect("an analysis has a JSON form"));
         }
         record
     });
