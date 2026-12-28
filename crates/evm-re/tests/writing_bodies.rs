@@ -435,6 +435,36 @@ fn only_so_many_effects_are_written() {
     assert_eq!(kept(9), "");
 }
 
+/// A function that takes too long uses up 20,000 steps. All first calls together have 500,000 of them, in the order of
+/// the selectors.
+#[test]
+fn functions_that_take_too_long_use_up_the_steps_for_first_calls() {
+    let last = |slow: usize| {
+        let selector = keccak256_hex(b"f(uint256,uint256)")[2..10].to_string();
+        let selectors = (1..=slow).map(|n| format!("{n:08x}")).chain([selector]);
+        // PUSH0 CALLDATALOAD 224 SHR, 11 bytes for each function, STOP
+        let mut code = String::from("5f3560e01c");
+        let start = code.len() / 2 + 11 * (slow + 1) + 1;
+        let mut bodies = String::new();
+        for (number, selector) in selectors.enumerate() {
+            let at = start + bodies.len() / 2;
+            code += &format!("8063{selector}1461{at:04x}57");
+            bodies += &match number == slow {
+                // sstore(1, 7)
+                true => "5b600760015500".to_string(),
+                // for (i = 0; i < 0xffff; i++) {}
+                false => format!("5b5f5b6001018061ffff1161{:04x}5700", at + 2),
+            };
+        }
+        let code = hex::decode(code + "00" + &bodies).unwrap();
+        let skeleton = skeleton(&code, ["f(uint256,uint256)"], &[]);
+        assert_eq!(skeleton.matches("selector=").count(), slow + 1);
+        body(&skeleton, "f(uint256,uint256)")
+    };
+    assert_eq!(last(24), "slot_1 = 7;");
+    assert_eq!(last(25), "");
+}
+
 /// A function that is declared `view` cannot write. The label comes from the same code, so nothing but a
 /// caller of this library can disagree.
 #[test]

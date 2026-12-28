@@ -64,9 +64,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-/// Instructions followed per contract and per call. Of 493 deployed contracts, two take more than the first.
-const MAX_CONTRACT_WORK: usize = 500_000;
+/// Instructions followed per contract and per call.
+const MAX_CONTRACT_WORK: usize = 1_000_000;
 const MAX_CALL_WORK: usize = 20_000;
+/// So many of those per contract may go into the first call of each function. It shows whether the function can be
+/// followed to its end. Code made to be slow never gets further, while most work for other contracts comes after that.
+const MAX_FIRST_WORK: usize = 500_000;
 /// Texts longer than this are not repeated in the skeleton.
 const MAX_TEXT: usize = 1024;
 /// From this length on, a text of solc is not in its slot but behind the hash of it.
@@ -165,6 +168,8 @@ pub(super) struct Bodies<'a> {
     /// The signatures that are known, by selector.
     signatures: &'a BTreeMap<String, Vec<String>>,
     budget: usize,
+    /// What is left of [`MAX_FIRST_WORK`].
+    first_budget: usize,
 }
 
 /// Something whose size others choose: a part of the arguments, the bytes in front of its data, the data behind all
@@ -422,6 +427,7 @@ impl<'a> Bodies<'a> {
             .map(unique),
             signatures,
             budget: MAX_CONTRACT_WORK,
+            first_budget: MAX_FIRST_WORK,
         }
     }
 
@@ -667,9 +673,13 @@ impl<'a> Bodies<'a> {
             are_given: true,
             ..usual.clone()
         });
+        let later = self.budget.saturating_sub(self.first_budget);
+        self.budget -= later;
         let (end, decided) = self
             .run(function, &usual, &[], (MAX_FORKS, false), &mut speller)
             .unzip();
+        self.first_budget = self.budget;
+        self.budget += later;
         if !parts.is_empty() && end.is_none() {
             return None;
         }
