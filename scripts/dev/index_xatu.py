@@ -120,7 +120,7 @@ def main():
                 if row["codehash"] not in codes:
                     codes.add(row["codehash"])
                     if codes_out:
-                        new = {k: row[k] for k in ("address", "block_number", "codehash")}
+                        new = {k: v for k, v in row.items() if k != "bytecode_ref"}
                         codes_out.write(json.dumps(new | {"bytecode": code}) + "\n")
     print(
         f"{count} contracts with {len(codes)} different bytecodes in blocks {args.first} to {args.last}"

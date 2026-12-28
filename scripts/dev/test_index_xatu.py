@@ -102,10 +102,16 @@ class IndexXatu(unittest.TestCase):
 
     def test_the_chain_is_the_one_of_the_file(self):
         files = {7000: [(7001, 0, address(1), "0x6000", "0x00")]}
-        out = self.dir / "a.ndjson"
-        self.run_script(files, 7000, 7999, out, "--network", "holesky", network_id=17000)
+        out, codes = self.dir / "a.ndjson", self.dir / "codes.jsonl"
+        args = [out, "--network", "holesky", "--codes", codes]
+        self.run_script(files, 7000, 7999, *args, network_id=17000)
         [row] = self.rows("a.ndjson")
         self.assertEqual((row["chain_id"], row["bytecode_ref"]["network"]), (17000, "holesky"))
+        # `ingest-jsonl` takes a row that names no chain for one of mainnet.
+        [code] = self.rows("codes.jsonl")
+        self.assertEqual(
+            code, {k: row[k] for k in row if k != "bytecode_ref"} | {"bytecode": "0x00"}
+        )
 
     def test_only_contracts_with_code_in_the_range(self):
         files = {
