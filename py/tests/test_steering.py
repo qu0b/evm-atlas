@@ -345,8 +345,14 @@ def run_tracer(steps, account="0x" + "ab" * 20, what="compared", runs_at=None):
         tracer.step({{
           op: {{ toString: function() {{ return step[1]; }} }},
           getPC: function() {{ return step[0]; }},
-          contract: {{ getAddress: function() {{ return {where}; }} }},
-          stack: {{ peek: function(at) {{ return BigInt(step[2 + at] || 0); }} }},
+          getDepth: function() {{ return 1; }},
+          contract: {{
+            getAddress: function() {{ return {where}; }}, getInput: function() {{ return '0x'; }}
+          }},
+          stack: {{
+            peek: function(at) {{ return BigInt(step[2 + at] || 0); }},
+            length: function() {{ return Math.max(1, step.length - 2); }}
+          }},
           memory: {{ slice: function(from, to) {{
             var bytes = []; for (var at = from; at < to; at++) bytes.push(at % 256); return bytes;
           }} }},
@@ -546,7 +552,7 @@ class Chain:
                 for _, seen in results
                 for time, (pc, name, a, b, *read) in with_times(seen)
             ]
-            return {"compared": compared, "asked": [], "texts": []}
+            return {"compared": compared, "asked": [], "texts": [], "formulas": []}
         return together(*((word(value), {}) for value, _ in results))
 
 

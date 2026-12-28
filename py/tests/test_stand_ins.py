@@ -512,7 +512,7 @@ class Market:
         if options["tracer"] == "prestateTracer":
             return {A: {"storage": {SLOT: slot}}}
         if options["tracer"].startswith("{"):
-            return {"compared": compared, "asked": asked, "texts": []}
+            return {"compared": compared, "asked": asked, "texts": [], "formulas": []}
         if TOKEN in overrides:
             assert overrides[A]["balance"] == behavior_truth._OWN_BALANCE
         return together(*found)
@@ -1164,7 +1164,7 @@ class Payer:
         if options["tracer"] == "prestateTracer":
             return {A: {"storage": {SLOT: word(3)}}}
         if options["tracer"].startswith("{"):
-            return {"compared": [], "asked": [[TOKEN, SEND]], "texts": []}
+            return {"compared": [], "asked": [[TOKEN, SEND]], "texts": [], "formulas": []}
         front = bytes.fromhex(overrides[A]["code"][2:])
         is_skeleton = (overrides.get(behavior_truth._SKELETON) or {}).get("code") == "0xaa"
         new = bytes.fromhex("01" * 31 + "00")

@@ -11,6 +11,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 from .abi_calls import call_back
+from .formulas import answered_at
 from .steering import ASKED, MAX_CHANGES, other_values, with_value
 
 _WORDS = 8  # more than hardly any function returns; what is too much is ignored
@@ -189,6 +190,33 @@ def failing(answers: Sequence[Answer], *without: str) -> list[tuple[Answer, ...]
         others = [a for a in answers if a.selector != PRESENT or a.address not in nobody]
         found.append((*others, *(Answer(address, PRESENT, None) for address in sorted(nobody))))
     return list(dict.fromkeys(found))
+
+
+def words_said(asked: Iterable[Sequence[str]], answers: Sequence[Answer]) -> dict[int, int]:
+    """Return the words of the answers to what was `asked`, by the numbers that formulas have for them."""
+    given = {answer[:2]: answer.words or () for answer in answers}
+    return {
+        answered_at(question, 32 * at): word
+        for question, asked_for in enumerate(asked, 1)
+        for at, word in enumerate(given.get(tuple(asked_for), ()))
+    }
+
+
+def saying(
+    asked: Sequence[Sequence[str]], answers: Sequence[Answer], words: Mapping[int, int]
+) -> tuple[Answer, ...]:
+    """Return the answers with other `words`, by the numbers from `words_said`. Those of slots have no effect."""
+    questions = {tuple(asked_for): question for question, asked_for in enumerate(asked, 1)}
+
+    def changed(answer: Answer) -> Answer:
+        question = questions.get(answer[:2])
+        if question is None or answer.words is None:
+            return answer
+        said = enumerate(answer.words)
+        new = (words.get(answered_at(question, 32 * at), word) for at, word in said)
+        return answer._replace(words=tuple(new))
+
+    return tuple(map(changed, answers))
 
 
 def new_answers(

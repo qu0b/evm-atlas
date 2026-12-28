@@ -360,7 +360,7 @@ def steering_trace(options):
     if options["tracer"] == "prestateTracer":
         return {}
     if options["tracer"].startswith("{"):
-        return {"compared": [], "asked": [], "texts": []}
+        return {"compared": [], "asked": [], "texts": [], "formulas": []}
     return None
 
 
