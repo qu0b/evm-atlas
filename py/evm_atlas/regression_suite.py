@@ -9,19 +9,22 @@ from __future__ import annotations
 
 import json
 import shutil
-from itertools import product
+from itertools import islice, product
 from math import prod
 from pathlib import Path
 from typing import Any
 
 from .code_truth import OPERATIONS, own_code
 from .generated import Compiler, Generated, generate_contracts
+from .skeleton_storage import typed_variables, value_places
 from .split import keccak_hex
-from .storage_truth import KINDS, Slots, declared_variables
+from .storage_truth import FIRST_HASHED_SLOT, KINDS, Slots, declared_variables
 
 _ITEM_KEYS = ("type", "name", "stateMutability", "payable", "constant", "anonymous")
 # Each slot is a line of its own, and Vyper has room for an array of a billion elements.
 _MAX_SLOTS = 4096
+# The same for the values behind one key, which may be such an array.
+_MAX_PLACES = 256
 
 
 def _compact_parameters(parameters: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -47,8 +50,24 @@ def _places(slots: Slots) -> list[str]:
     return [hex(slots.start + sum(offset)) for offset in offsets]
 
 
+def _types(layout: Any) -> dict[tuple[str, int], dict[str, str]]:
+    """The encoding of each value inside a variable, by its kind and first slot, see `value_places`.
+
+    A variable with too many values to list them is left out, and so is one that no skeleton can declare.
+    """
+    found: dict[tuple[str, int], dict[str, str]] = {}
+    for variable in typed_variables(layout, "same_encoding") or ():
+        if variable.slots.start >= FIRST_HASHED_SLOT:
+            continue
+        places = value_places(layout["types"], variable.type_id, 0, variable.offset)
+        listed = dict(islice(places, _MAX_PLACES + 1))
+        if len(listed) <= _MAX_PLACES:
+            found.setdefault((variable.kind, variable.slots.start), {}).update(listed)
+    return found
+
+
 def storage_facts(layout: Any) -> dict[str, Any] | None:
-    """Flatten a layout into the slots of each variable and whether some function writes it.
+    """Flatten a layout into the slots of each variable, its types, and whether some function writes it.
 
     None if there is no layout, as for solc before 0.5.13, or if it has too many slots to list them.
     """
@@ -63,8 +82,11 @@ def storage_facts(layout: Any) -> dict[str, Any] | None:
             merged[key] = entry.get("written") or merged.get(key, entry.get("written"))
     if sum(prod(count for count, _ in slots.arrays) for _, slots in merged) > _MAX_SLOTS:
         return None
+    types = _types(layout)
     for (kind, slots), written in sorted(merged.items(), key=lambda i: (i[0][0], i[0][1].start)):
-        known = {} if written is None else {"written": written}
+        known: dict[str, Any] = {} if written is None else {"written": written}
+        if (kind, slots.start) in types:
+            known["types"] = types[kind, slots.start]
         facts[kind].append({"slots": _places(slots)} | known)
     if "namespaces" in layout:
         facts["namespaces"] = [hex(int(slot, 16)) for slot in layout["namespaces"]]

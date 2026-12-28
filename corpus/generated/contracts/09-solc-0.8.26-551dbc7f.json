@@ -15,31 +15,55 @@
      "slots": [
       "0x2"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "uint256",
+      "/value/key": "uint256",
+      "/value/value": "uint256"
+     }
     },
     {
      "slots": [
       "0x3"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "uint8",
+      "/value/key": "address",
+      "/value/value": "uint256"
+     }
     },
     {
      "slots": [
       "0x4"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "uint8",
+      "/value/key": "bytes",
+      "/value/value/element/key": "address",
+      "/value/value/element/value": "uint256"
+     }
     },
     {
      "slots": [
       "0x7"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "uint256",
+      "/value/element": "address"
+     }
     },
     {
      "slots": [
       "0xc"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "bool",
+      "/value": "uint256"
+     }
     },
     {
      "slots": [
@@ -71,25 +95,37 @@
      "slots": [
       "0x0"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "bool"
+     }
     },
     {
      "slots": [
       "0x1"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/element": "uint256"
+     }
     },
     {
      "slots": [
       "0x5"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint8"
+     }
     },
     {
      "slots": [
       "0x6"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/element": "uint256"
+     }
     },
     {
      "slots": [
@@ -98,19 +134,28 @@
       "0xa",
       "0xb"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
       "0xd"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "bytes"
+     }
     },
     {
      "slots": [
       "0xe"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "bool"
+     }
     },
     {
      "slots": [

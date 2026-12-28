@@ -570,6 +570,11 @@ cargo run --release -p evm-eval -- known-errors --record
   and `bytes32`; `(uint8*2)[]` is a list of pairs. For them it is the other way around: a wrong type or a wrong number
   of words may become `missed`, and a `missed` one must not become wrong, because whoever reads the emitted source
   believes the type.
+- Items named `type of` are the values in storage, by the same rules and by their place: `type of value 0x5.16` is
+  byte 16 of slot 5, and `type of mapping 0x2/value+1.20` is byte 20 of the second word behind a key. `/key` and
+  `/element` (of a list) work alike. They are read from the text of the skeleton, which says `uint256` where it does
+  not know a type, so that counts as `missed`. **A false `uint256` therefore only shows in a result,** such as that of
+  the variable's getter. Slots from 2^64 up are not judged, because no skeleton can declare them.
 - `--record` never adds an error to a contract that it knows. If a change is right and still causes one, add
   the line by hand and explain it in the pull request. This happens when the old answer was right by accident.
 - Do not aim changes at these contracts. They catch what breaks; whether a change generalizes shows on the

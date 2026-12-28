@@ -5,6 +5,7 @@
 //! not reach from the function's entry is an engine error, whatever the source code declares. The
 //! reverse does not hold: code that no traced call ran is not proof of anything.
 
+use crate::parallel::on_threads;
 use evm_re::analyze_bytecode;
 use evm_re::cfa::{CfaResult, run_rc_cfa};
 use evm_re::cfg::ControlFlowGraph;
@@ -12,7 +13,6 @@ use evm_re::disasm::Instruction;
 use evm_re::selector::FunctionEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const JUMP: u8 = 0x56;
 const JUMPI: u8 = 0x57;
@@ -307,25 +307,11 @@ fn score_function(
 /// Score one JSON-encoded [`TracedContract`] per line, in order, on `jobs` threads.
 pub fn score_lines(input: &str, jobs: usize) -> Result<Vec<FlowReport>, String> {
     let lines: Vec<&str> = input.lines().filter(|l| !l.trim().is_empty()).collect();
-    let next = AtomicUsize::new(0);
-    let work = || {
-        let mut done = Vec::new();
-        while let Some(line) = lines.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let contract = serde_json::from_str(line).map_err(|err| err.to_string());
-            done.push(contract.and_then(|c: TracedContract| score_flow(&c)));
-        }
-        done
+    let score = |line: &&str| {
+        let contract: Result<TracedContract, _> = serde_json::from_str(line);
+        score_flow(&contract.map_err(|err| err.to_string())?)
     };
-    let reports: Result<Vec<FlowReport>, String> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..jobs.max(1)).map(|_| scope.spawn(work)).collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| match worker.join() {
-                Ok(done) => done,
-                Err(panic) => std::panic::resume_unwind(panic),
-            })
-            .collect()
-    });
+    let reports: Result<Vec<_>, String> = on_threads(&lines, jobs, score).into_iter().collect();
     let mut reports = reports?;
     reports.sort_by(|a, b| a.codehash.cmp(&b.codehash));
     Ok(reports)

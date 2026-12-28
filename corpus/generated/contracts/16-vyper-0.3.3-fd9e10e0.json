@@ -8,30 +8,54 @@
     {
      "slots": [
       "0x2"
-     ]
+     ],
+     "types": {
+      "/key": "uint256",
+      "/value": "uint256",
+      "/value+1": "uint256",
+      "/value+2": "uint256",
+      "/value+3": "uint256",
+      "/value+4": "uint256"
+     }
     }
    ],
    "values": [
     {
      "slots": [
       "0x0"
-     ]
+     ],
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
       "0x1"
-     ]
+     ],
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
       "0x3",
       "0x4",
       "0x5"
-     ]
+     ],
+     "types": {
+      "": "address"
+     }
     },
     {
      "slots": [
-      "0x6",
+      "0x6"
+     ],
+     "types": {
+      "": "uint256"
+     }
+    },
+    {
+     "slots": [
       "0x7",
       "0x8",
       "0x9",
@@ -82,13 +106,26 @@
       "0x36",
       "0x37",
       "0x38"
-     ]
+     ],
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
-      "0x39",
+      "0x39"
+     ],
+     "types": {
+      "": "uint256"
+     }
+    },
+    {
+     "slots": [
       "0x3a"
-     ]
+     ],
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
@@ -96,7 +133,10 @@
       "0x3c",
       "0x3d",
       "0x3e"
-     ]
+     ],
+     "types": {
+      "": "uint256"
+     }
     }
    ],
    "exact": false

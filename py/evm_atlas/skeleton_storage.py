@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .skeleton_abi import SAME_ENCODING, is_mostly_wrong
@@ -38,6 +38,7 @@ class Typed:
     slots: Slots
     offset: int  # of its lowest byte in the slot
     type: str
+    type_id: str = field(default="", compare=False)  # in the layout
 
 
 def _name(type_id: str, kind: dict[str, Any], grade: str) -> str:
@@ -122,7 +123,7 @@ def _variables(
     else:
         name = "mappings" if kind["encoding"] == "mapping" else "values"
         text = _describe(types, type_id, grade, around)
-        yield Typed(name, Slots(slot, arrays), offset, text)
+        yield Typed(name, Slots(slot, arrays), offset, text, type_id)
 
 
 def typed_variables(layout: Any, grade: str) -> list[Typed] | None:
@@ -137,6 +138,37 @@ def typed_variables(layout: Any, grade: str) -> list[Typed] | None:
         ]
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
+
+
+def value_places(
+    types: dict[str, Any], type_id: str, word: int = 0, byte: int = 0
+) -> Iterator[tuple[str, str]]:
+    """Yield the place and the encoding of each value inside a type, for whoever has no types to compare.
+
+    `+2.16` is byte 16 of the third word. A mapping has a `/key` and a `/value`, and a list an `/element`,
+    whose own words are counted from zero again: `/value/element+2.16`. There is no end to some types.
+    """
+    kind = types[type_id]
+    here = f"+{word}" * (word > 0) + f".{byte}" * (byte > 0)
+    if "members" in kind:
+        for member in kind["members"]:
+            place = word + int(member["slot"]), int(member["offset"])
+            yield from value_places(types, member["type"], *place)
+    elif kind["encoding"] == "inplace" and "base" in kind:
+        size = int(types[kind["base"]]["numberOfBytes"])
+        shared = max(32 // size, 1)
+        for n in range(int(_LENGTH.search(kind["label"])[1])):
+            place = word + n // shared * ((size + 31) // 32), n % shared * size
+            yield from value_places(types, kind["base"], *place)
+    elif kind["encoding"] == "mapping":
+        yield f"{here}/key", _key(types, kind["key"], "same_encoding")
+        for place, name in value_places(types, kind["value"]):
+            yield f"{here}/value{place}", name
+    elif kind["encoding"] == "dynamic_array":
+        for place, name in value_places(types, kind["base"]):
+            yield f"{here}/element{place}", name
+    else:
+        yield here, _name(type_id, kind, "same_encoding")
 
 
 def _is_gap(entry: dict[str, Any]) -> bool:

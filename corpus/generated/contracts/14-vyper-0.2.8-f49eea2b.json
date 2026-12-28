@@ -4,7 +4,80 @@
  "settings": {
   "evmVersion": "istanbul"
  },
- "truth": {},
+ "truth": {
+  "storage": {
+   "mappings": [
+    {
+     "slots": [
+      "0x3"
+     ],
+     "types": {
+      "/key": "address",
+      "/value/element": "bool"
+     }
+    }
+   ],
+   "values": [
+    {
+     "slots": [
+      "0x0"
+     ],
+     "types": {
+      "/element": "uint256"
+     }
+    },
+    {
+     "slots": [
+      "0x1"
+     ],
+     "types": {
+      "": "uint256"
+     }
+    },
+    {
+     "slots": [
+      "0x2"
+     ],
+     "types": {
+      "/element": "uint256"
+     }
+    },
+    {
+     "slots": [
+      "0x4"
+     ],
+     "types": {
+      "": "bool"
+     }
+    },
+    {
+     "slots": [
+      "0x5"
+     ],
+     "types": {
+      "/element": "uint256"
+     }
+    },
+    {
+     "slots": [
+      "0xffffff"
+     ],
+     "types": {
+      "": "uint256"
+     }
+    },
+    {
+     "slots": [
+      "0x1000000"
+     ],
+     "types": {
+      "": "uint256"
+     }
+    }
+   ],
+   "exact": false
+  }
+ },
  "abi": [
   {
    "type": "event",

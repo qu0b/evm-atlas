@@ -5,29 +5,49 @@
     "result 1 of 0x1d731a5a": "missed address",
     "result 2 of 0x1d731a5a": "missed uint256[]"
   },
-  "01-solc-0.5.17-a6cacabe": {},
+  "01-solc-0.5.17-a6cacabe": {
+    "type of mapping 0x0/key": "predicted int128, expected uint256",
+    "type of mapping 0x0/value/element": "predicted bytes16, expected uint256"
+  },
   "02-solc-0.6.12-3ea47e33": {
     "function 0x756e9882": "predicted nonpayable, expected pure",
     "result 0 of 0x0b886e30": "missed uint256",
     "result 1 of 0x0b886e30": "missed uint256",
     "result 2 of 0x0b886e30": "missed uint256",
     "result 3 of 0x0b886e30": "missed uint256",
-    "result 4 of 0x0b886e30": "missed uint256"
+    "result 4 of 0x0b886e30": "missed uint256",
+    "type of mapping 0x1/value/key": "predicted uint8, expected uint256",
+    "type of mapping 0x1/value/value": "predicted uint96, expected uint256",
+    "type of mapping 0x5/key": "predicted uint128, expected address",
+    "type of mapping 0x5/value+3": "missed uint256",
+    "type of mapping 0x5/value+4": "missed uint256",
+    "type of mapping 0x6/key": "predicted uint8, expected uint256"
   },
-  "03-solc-0.7.6-2339d7a8": {},
+  "03-solc-0.7.6-2339d7a8": {
+    "type of value 0x5": "predicted uint32, expected bytes4"
+  },
   "04-solc-0.8.4-4d4a584b": {
     "function 0x659e4dce": "predicted nonpayable, expected view",
     "function 0xfd06d037": "predicted nonpayable, expected pure",
     "result 0 of 0x78413e9f": "missed address",
     "result 1 of 0x78413e9f": "missed (bytes4*2)[]",
-    "result 1 of 0x8bdf32dc": "missed uint256"
+    "result 1 of 0x8bdf32dc": "missed uint256",
+    "type of mapping 0x6/key": "predicted uint8, expected bool",
+    "type of value 0x1": "missed address",
+    "type of value 0x1.20": "missed bool",
+    "type of value 0xb": "predicted uint32, expected bytes4",
+    "type of value 0xb.12": "predicted uint32, expected bytes4",
+    "type of value 0xb.16": "predicted uint32, expected bytes4",
+    "type of value 0xb.4": "predicted uint32, expected bytes4",
+    "type of value 0xb.8": "predicted uint32, expected bytes4"
   },
   "05-solc-0.8.13-85eed8b0": {
     "function 0x67e14b75": "predicted nonpayable, expected view",
     "function 0xdcd1b4a3": "predicted nonpayable, expected view",
     "result 0 of 0x67e14b75": "missed bytes",
     "result 0 of 0x67e919b6": "missed int24",
-    "result 1 of 0x7743b59f": "missed uint256"
+    "result 1 of 0x7743b59f": "missed uint256",
+    "type of mapping 0x5/value": "predicted bytes8, expected uint64"
   },
   "06-solc-0.8.19-ca43be4a": {
     "function 0x32e4f499": "predicted nonpayable, expected view",
@@ -35,16 +55,37 @@
     "result 0 of 0x1c4a1204": "missed bytes20",
     "result 0 of 0xb328566c": "missed bytes4",
     "result 1 of 0xb328566c": "missed address",
-    "result 1 of 0xf2d23dde": "missed uint128"
+    "result 1 of 0xf2d23dde": "missed uint128",
+    "type of mapping 0x1/value/value": "predicted uint32, expected bytes4",
+    "type of mapping 0x6/key": "predicted uint8, expected uint256",
+    "type of mapping 0x6/value/element+1/key": "missed uint256",
+    "type of mapping 0x6/value/element+1/value": "missed uint256",
+    "type of mapping 0x6/value/element/element": "missed uint256",
+    "type of mapping 0x7/key": "predicted uint32, expected uint256",
+    "type of mapping 0x7/value/value+2": "extra bytes",
+    "type of mapping 0x8/key": "predicted address, expected uint256",
+    "type of value 0x5": "predicted uint24, expected int24",
+    "type of value 0x5.3": "predicted uint24, expected int24",
+    "type of value 0x5.6": "predicted uint24, expected int24",
+    "type of value 0x9/element+1/key": "missed uint256",
+    "type of value 0x9/element+1/value": "missed uint256"
   },
   "07-solc-0.8.21-26b88b9b": {
     "result 0 of 0x49744cb6": "missed uint256",
-    "result 1 of 0x49744cb6": "missed uint32[]"
+    "result 1 of 0x49744cb6": "missed uint32[]",
+    "type of mapping 0x0/key": "predicted address, expected uint256",
+    "type of mapping 0x2/key": "predicted uint128, expected uint256",
+    "type of mapping 0x2/value": "predicted uint8, expected uint128"
   },
   "08-solc-0.8.24-08fc5d60": {
     "result 0 of 0xb809dd62": "missed uint8",
     "result 0 of 0xd0f7d338": "missed (uint256,address,bool)[]",
-    "result 1 of 0xd0f7d338": "missed uint64"
+    "result 1 of 0xd0f7d338": "missed uint64",
+    "type of mapping 0xb/value/key": "predicted address, expected uint256",
+    "type of mapping 0xd/value/key": "predicted uint8, expected uint256",
+    "type of mapping 0xd/value/value/value": "predicted uint8, expected uint256",
+    "type of mapping 0xe/key": "predicted int24, expected uint256",
+    "type of mapping 0xe/value/value+1/key": "predicted address, expected uint256"
   },
   "09-solc-0.8.26-551dbc7f": {
     "result 0 of 0x385308ab": "missed bytes",
@@ -52,13 +93,15 @@
     "result 1 of 0x385308ab": "missed bool[]",
     "result 1 of 0xdb8145d2": "missed uint256",
     "result 2 of 0x385308ab": "missed uint256",
-    "result 2 of 0xdb8145d2": "missed (int24,bytes,uint256[])"
+    "result 2 of 0xdb8145d2": "missed (int24,bytes,uint256[])",
+    "type of mapping 0x7/key": "predicted uint32, expected uint256"
   },
   "10-solc-0.8.28-bc7db8d2": {
     "function 0x6bf5ed95": "predicted nonpayable, expected view",
     "result 0 of 0xad277d94": "missed address",
     "result 0 of 0xe518ff4a": "missed uint32",
-    "result 1 of 0xad277d94": "missed bytes20"
+    "result 1 of 0xad277d94": "missed bytes20",
+    "type of mapping 0x2/value": "predicted uint32, expected address"
   },
   "11-solc-0.8.28-f2bc8287": {
     "function 0xbc913acd": "predicted nonpayable, expected view",
@@ -69,7 +112,11 @@
   "13-solc-0.8.35-614691ce": {
     "result 0 of 0xb98ed8b8": "missed address",
     "result 0 of 0xe64f4338": "missed uint128",
-    "result 0 of 0xe6f2621e": "missed uint24"
+    "result 0 of 0xe6f2621e": "missed uint24",
+    "type of mapping 0x1/key": "predicted uint64, expected address",
+    "type of mapping 0x1/value": "predicted uint32, expected bytes4",
+    "type of mapping 0x2/value": "predicted uint24, expected uint256",
+    "type of value 0x7": "predicted uint32, expected bytes4"
   },
   "14-vyper-0.2.8-f49eea2b": {
     "result 0 of 0x0e42c31d": "missed bool",
@@ -78,7 +125,13 @@
     "result 0 of 0xe42d2ecf": "missed uint256",
     "result 0 of 0xf8f1458a": "missed bytes",
     "result 1 of 0xb8800ef9": "missed uint256",
-    "result 1 of 0xe42d2ecf": "missed uint256"
+    "result 1 of 0xe42d2ecf": "missed uint256",
+    "type of mapping 0x3/key": "missed address",
+    "type of mapping 0x3/value/element": "missed bool",
+    "type of value 0x0/element": "missed uint256",
+    "type of value 0x2/element": "missed uint256",
+    "type of value 0x4": "missed bool",
+    "type of value 0x5/element": "missed uint256"
   },
   "15-vyper-0.2.16-6ea74626": {
     "function 0xbb02718a": "predicted nonpayable, expected view",
@@ -93,7 +146,20 @@
     "result 2 of 0x69a291a2": "missed address",
     "result 2 of 0xdcdbb2bb": "missed address",
     "result 3 of 0x69a291a2": "missed address",
-    "result 3 of 0xdcdbb2bb": "missed bool"
+    "result 3 of 0xdcdbb2bb": "missed bool",
+    "type of mapping 0x0/key": "missed bytes",
+    "type of mapping 0x0/value+1": "missed uint256",
+    "type of mapping 0x1/value": "missed address",
+    "type of mapping 0x2/key": "missed bool",
+    "type of mapping 0x2/value": "missed address",
+    "type of mapping 0x3/key": "missed address",
+    "type of mapping 0x3/value/key": "missed address",
+    "type of mapping 0x3/value/value": "missed bool",
+    "type of mapping 0x5/key": "missed address",
+    "type of mapping 0x5/value/key": "missed bool",
+    "type of mapping 0x5/value/value": "missed uint256",
+    "type of mapping 0x7/key": "missed address",
+    "type of mapping 0x7/value": "missed int128"
   },
   "16-vyper-0.3.3-fd9e10e0": {
     "result 0 of 0x997f087c": "missed uint256",
@@ -105,7 +171,12 @@
     "result 2 of 0x997f087c": "missed int128",
     "result 2 of 0xff643c5d": "missed address",
     "result 3 of 0x997f087c": "missed int128",
-    "result 3 of 0xff643c5d": "missed bool"
+    "result 3 of 0xff643c5d": "missed bool",
+    "type of mapping 0x2/value+1": "missed uint256",
+    "type of mapping 0x2/value+2": "missed uint256",
+    "type of mapping 0x2/value+3": "missed uint256",
+    "type of mapping 0x2/value+4": "missed uint256",
+    "type of value 0x3": "missed address"
   },
   "17-vyper-0.3.10-71ca1d50": {
     "result 0 of 0x17f38879": "missed uint256",
@@ -119,7 +190,17 @@
     "result 2 of 0xcafabc57": "missed uint128",
     "result 2 of 0xd55d3f63": "missed bool",
     "result 3 of 0xcafabc57": "missed uint128",
-    "result 4 of 0xcafabc57": "missed address"
+    "result 4 of 0xcafabc57": "missed address",
+    "type of mapping 0x9/key": "missed address",
+    "type of mapping 0x9/value": "missed uint8",
+    "type of mapping 0x9/value+1": "missed uint8",
+    "type of mapping 0x9/value+2": "missed uint8",
+    "type of mapping 0xb/key": "missed address",
+    "type of value 0x0.28": "missed bytes4",
+    "type of value 0x2": "missed address",
+    "type of value 0x3": "missed bool",
+    "type of value 0x4": "missed bool",
+    "type of value 0xa": "missed uint8"
   },
   "18-vyper-0.4.0-0ebeacbe": {
     "result 0 of 0x8eabfaf3": "missed uint256",
@@ -131,7 +212,71 @@
     "result 1 of 0xe77226a8": "missed uint256",
     "result 2 of 0xe77226a8": "missed uint256",
     "result 3 of 0xe77226a8": "missed uint256",
-    "result 4 of 0xe77226a8": "missed address"
+    "result 4 of 0xe77226a8": "missed address",
+    "type of mapping 0x0/key": "missed address",
+    "type of mapping 0x0/value/key": "missed address",
+    "type of mapping 0x0/value/value": "missed uint256",
+    "type of mapping 0x1/value/key": "missed uint256",
+    "type of mapping 0x1/value/value": "missed uint256",
+    "type of mapping 0x1/value/value+1": "missed uint256",
+    "type of mapping 0x2/key": "missed bytes",
+    "type of mapping 0x2/value+1": "missed uint128",
+    "type of mapping 0x2/value+10": "missed uint128",
+    "type of mapping 0x2/value+11": "missed uint128",
+    "type of mapping 0x2/value+12": "missed uint128",
+    "type of mapping 0x2/value+13": "missed uint128",
+    "type of mapping 0x2/value+14": "missed uint128",
+    "type of mapping 0x2/value+15": "missed uint128",
+    "type of mapping 0x2/value+16": "missed uint128",
+    "type of mapping 0x2/value+17": "missed uint128",
+    "type of mapping 0x2/value+18": "missed uint128",
+    "type of mapping 0x2/value+19": "missed uint128",
+    "type of mapping 0x2/value+2": "missed uint128",
+    "type of mapping 0x2/value+20": "missed uint128",
+    "type of mapping 0x2/value+21": "missed uint128",
+    "type of mapping 0x2/value+22": "missed uint128",
+    "type of mapping 0x2/value+23": "missed uint128",
+    "type of mapping 0x2/value+24": "missed uint128",
+    "type of mapping 0x2/value+25": "missed uint128",
+    "type of mapping 0x2/value+26": "missed uint128",
+    "type of mapping 0x2/value+27": "missed uint128",
+    "type of mapping 0x2/value+28": "missed uint128",
+    "type of mapping 0x2/value+29": "missed uint128",
+    "type of mapping 0x2/value+3": "missed uint128",
+    "type of mapping 0x2/value+30": "missed uint128",
+    "type of mapping 0x2/value+31": "missed uint128",
+    "type of mapping 0x2/value+32": "missed uint128",
+    "type of mapping 0x2/value+33": "missed uint128",
+    "type of mapping 0x2/value+34": "missed uint128",
+    "type of mapping 0x2/value+35": "missed uint128",
+    "type of mapping 0x2/value+36": "missed uint128",
+    "type of mapping 0x2/value+37": "missed uint128",
+    "type of mapping 0x2/value+38": "missed uint128",
+    "type of mapping 0x2/value+39": "missed uint128",
+    "type of mapping 0x2/value+4": "missed uint128",
+    "type of mapping 0x2/value+40": "missed uint128",
+    "type of mapping 0x2/value+41": "missed uint128",
+    "type of mapping 0x2/value+42": "missed uint128",
+    "type of mapping 0x2/value+43": "missed uint128",
+    "type of mapping 0x2/value+44": "missed uint128",
+    "type of mapping 0x2/value+45": "missed uint128",
+    "type of mapping 0x2/value+46": "missed uint128",
+    "type of mapping 0x2/value+47": "missed uint128",
+    "type of mapping 0x2/value+48": "missed uint128",
+    "type of mapping 0x2/value+49": "missed uint128",
+    "type of mapping 0x2/value+5": "missed uint128",
+    "type of mapping 0x2/value+50": "missed uint128",
+    "type of mapping 0x2/value+6": "missed uint128",
+    "type of mapping 0x2/value+7": "missed uint128",
+    "type of mapping 0x2/value+8": "missed uint128",
+    "type of mapping 0x2/value+9": "missed uint128",
+    "type of mapping 0x8/key": "missed int128",
+    "type of mapping 0x8/value": "missed uint64",
+    "type of mapping 0x9/key": "missed address",
+    "type of mapping 0x9/value/key": "missed int128",
+    "type of mapping 0x9/value/value": "missed int128",
+    "type of value 0x4.28": "missed bytes4",
+    "type of value 0xa": "missed uint128"
   },
   "19-vyper-0.4.3-51e0e377": {
     "mapping 0x2": "missed",
@@ -153,13 +298,36 @@
     "result 1 of 0xa8434989": "missed bytes",
     "result 1 of 0xcee0045a": "missed bytes",
     "result 1 of 0xe94bd230": "missed bytes",
-    "result 1 of 0xf591def3": "missed bool"
+    "result 1 of 0xf591def3": "missed bool",
+    "type of mapping 0x10/value/key": "missed int128",
+    "type of mapping 0x10/value/value": "missed uint64",
+    "type of mapping 0xa/key": "missed address",
+    "type of mapping 0xa/value": "missed address",
+    "type of mapping 0xa/value+1": "missed address",
+    "type of mapping 0xa/value+2": "missed address",
+    "type of mapping 0xa/value+3": "missed address",
+    "type of value 0x11": "missed address",
+    "type of value 0x12": "missed uint128",
+    "type of value 0x3": "missed address",
+    "type of value 0x9": "missed address"
   },
   "20-solar-0.8.39-50da99d5": {
     "function 0x4a496bef": "predicted nonpayable, expected view",
     "result 0 of 0x27d78a60": "missed uint8",
     "result 1 of 0x27d78a60": "missed uint128[]",
-    "result 1 of 0x44e91ec9": "missed uint64"
+    "result 1 of 0x44e91ec9": "missed uint64",
+    "type of mapping 0x0/value/key": "predicted address, expected uint256",
+    "type of mapping 0x0/value/value": "missed uint64",
+    "type of mapping 0x1/value": "predicted uint32, expected address",
+    "type of mapping 0x4/value/element": "missed uint128",
+    "type of mapping 0x6/value/element+1.20": "predicted uint8, expected bool",
+    "type of mapping 0x6/value/element+1.21": "extra bytes11",
+    "type of mapping 0xb/value+1": "predicted uint168, expected address",
+    "type of mapping 0xb/value+1.20": "missed bool",
+    "type of value 0x7": "predicted uint32, expected bytes4",
+    "type of value 0x7.4": "missed bytes4",
+    "type of value 0x7.8": "missed bytes4",
+    "type of value 0x9/element+1": "missed address"
   },
   "21-solar-0.8.38-fd0f7b06": {
     "result 0 of 0x50a3b2e5": "missed bytes4",
@@ -167,20 +335,38 @@
     "result 0 of 0xa4afd74b": "missed bytes4",
     "result 0 of 0xbbb638fd": "missed address",
     "result 0 of 0xd4110774": "missed bytes1",
-    "result 5 of 0x9aca30e1": "missed int8"
+    "result 5 of 0x9aca30e1": "missed int8",
+    "type of mapping 0x1/value/value+1": "missed address",
+    "type of mapping 0x1/value/value+2": "missed address",
+    "type of mapping 0x2/value/value": "predicted uint8, expected uint128",
+    "type of mapping 0x3/value/value/value": "predicted bytes1, expected uint256",
+    "type of mapping 0x9/value": "predicted uint24, expected int24"
   },
   "22-solar-0.8.39-dcf52a2d": {
+    "type of mapping 0x3/value+1/key": "predicted address, expected uint256",
+    "type of mapping 0x3/value+2/element": "missed uint256",
+    "type of mapping 0x3/value+3/key": "missed uint256",
+    "type of mapping 0x3/value+3/value": "missed uint256",
+    "type of mapping 0x3/value+4/element": "missed uint256",
+    "type of mapping 0x3/value+5/key": "missed uint256",
+    "type of mapping 0x3/value+5/value": "missed uint256",
+    "type of value 0x6/element": "predicted uint24, expected int24",
     "value 0x0": "missed"
   },
   "23-solar-0.8.38-b00641b5": {
-    "result 0 of 0x83144f89": "missed bytes4"
+    "result 0 of 0x83144f89": "missed bytes4",
+    "type of mapping 0x1/key": "predicted uint64, expected uint256",
+    "type of mapping 0x1/value": "predicted uint24, expected int24",
+    "type of mapping 0x2/key": "predicted uint112, expected uint256",
+    "type of mapping 0x2/value/value+1": "missed address"
   },
   "24-solar-0.8.39-f24aa78d": {
     "function 0xf1318bbe": "predicted nonpayable, expected view",
     "result 0 of 0x687c53a3": "missed int8",
     "result 0 of 0xc9804f1e": "missed (uint256,address,bool)[]",
     "result 1 of 0x687c53a3": "missed (uint256,address,bool)[]",
-    "result 1 of 0xc9804f1e": "missed uint64"
+    "result 1 of 0xc9804f1e": "missed uint64",
+    "type of mapping 0x0/key": "predicted uint32, expected address"
   },
   "25-solar-0.8.38-e707e9bb": {
     "result 0 of 0x4a6d108a": "missed bytes20",
@@ -191,13 +377,28 @@
     "result 1 of 0xc7fc49c8": "missed uint256",
     "result 1 of 0xe0e27fba": "missed uint64",
     "result 2 of 0x4a6d108a": "missed address",
-    "result 2 of 0xe0e27fba": "predicted bool, expected int24"
+    "result 2 of 0xe0e27fba": "predicted bool, expected int24",
+    "type of mapping 0x3/value/element": "missed bool",
+    "type of mapping 0x5/key": "missed address"
   },
   "26-solar-0.8.39-9fecae8a": {
     "function 0x90191c02": "predicted nonpayable, expected view",
     "result 0 of 0x90191c02": "missed uint8",
     "result 1 of 0xa7e11e5c": "missed bytes1",
-    "result 2 of 0xa7e11e5c": "missed uint8"
+    "result 2 of 0xa7e11e5c": "missed uint8",
+    "type of mapping 0x1/value/value": "missed address",
+    "type of mapping 0x1/value/value+1": "missed address",
+    "type of mapping 0x2/value+1/key": "missed uint256",
+    "type of mapping 0x2/value+1/value": "missed uint256",
+    "type of mapping 0x2/value+2/element": "missed uint256",
+    "type of mapping 0x2/value+3/key": "missed uint256",
+    "type of mapping 0x2/value+3/value": "missed uint256",
+    "type of mapping 0x2/value+4/element": "missed uint256",
+    "type of mapping 0x2/value+5/key": "missed uint256",
+    "type of mapping 0x2/value+5/value": "missed uint256",
+    "type of mapping 0x2/value+6/element": "missed uint256",
+    "type of mapping 0x2/value+7/key": "predicted uint16, expected uint256",
+    "type of mapping 0x2/value/element": "missed uint256"
   },
   "27-solar-0.8.38-201db615": {
     "function 0x3c8c47b9": "predicted pure, expected view",
@@ -245,7 +446,17 @@
     "result 6 of 0x7eba0b31": "missed address",
     "result 7 of 0x7eba0b31": "missed address",
     "result 8 of 0x7eba0b31": "missed address",
-    "result 9 of 0x7eba0b31": "missed uint256"
+    "result 9 of 0x7eba0b31": "missed uint256",
+    "type of mapping 0x1/value/key": "missed bool",
+    "type of mapping 0x1/value/value/element": "missed uint256",
+    "type of mapping 0x3/value": "missed bool",
+    "type of mapping 0x7/key": "missed int128",
+    "type of mapping 0x7/value/element": "missed bool",
+    "type of mapping 0x9/key": "missed address",
+    "type of mapping 0x9/value": "missed bool",
+    "type of value 0x4/element": "missed uint256",
+    "type of value 0x6/element": "missed uint256",
+    "type of value 0x8/element": "missed int128"
   },
   "29-vyper-0.2.16-fe81b432": {
     "result 0 of 0x2fa7c155": "missed uint256",
@@ -318,7 +529,21 @@
     "result 2 of 0xa03ad812": "missed bytes4",
     "result 3 of 0x22ede885": "missed int128",
     "result 3 of 0xa03ad812": "missed bytes4",
-    "result 4 of 0xa03ad812": "missed address"
+    "result 4 of 0xa03ad812": "missed address",
+    "type of mapping 0x1/key": "missed address",
+    "type of mapping 0x1/value/key": "missed address",
+    "type of mapping 0x1/value/value": "missed uint256",
+    "type of mapping 0x2/value/key": "missed bool",
+    "type of mapping 0x2/value/value": "missed uint256",
+    "type of mapping 0x2/value/value+1": "missed uint256",
+    "type of mapping 0x2/value/value+2": "missed uint256",
+    "type of mapping 0x3/value": "missed uint128",
+    "type of mapping 0x3/value+1": "missed uint128",
+    "type of mapping 0x3/value+2": "missed uint128",
+    "type of mapping 0x3/value+3": "missed uint128",
+    "type of mapping 0x4/key": "missed address",
+    "type of mapping 0x4/value+1": "missed uint256",
+    "type of value 0x0.28": "missed bytes4"
   },
   "32-vyper-0.4.0-cb213cb3": {
     "result 0 of 0x0951ffbb": "missed address",
@@ -378,7 +603,21 @@
     "result 6 of 0x66f54dd3": "missed uint8",
     "result 6 of 0xd0d687d5": "missed uint8",
     "result 7 of 0x66f54dd3": "missed uint64",
-    "result 7 of 0xd0d687d5": "missed uint64"
+    "result 7 of 0xd0d687d5": "missed uint64",
+    "type of mapping 0x1/key": "missed int128",
+    "type of mapping 0x1/value+1": "missed uint8",
+    "type of mapping 0x1/value+2": "missed uint8",
+    "type of mapping 0x1/value+3": "missed uint8",
+    "type of mapping 0x1/value+4": "missed uint8",
+    "type of mapping 0x1/value+5": "missed uint8",
+    "type of mapping 0x2/key": "missed address",
+    "type of mapping 0x2/value+1": "missed uint128",
+    "type of mapping 0x2/value+2": "missed uint128",
+    "type of mapping 0x2/value+3": "missed uint128",
+    "type of mapping 0x2/value+4": "missed uint128",
+    "type of mapping 0x2/value+5": "missed uint128",
+    "type of value 0x3": "missed uint8",
+    "type of value 0x6": "missed uint64"
   },
   "33-vyper-0.4.3-72615e31": {
     "result 0 of 0x00c1428e": "missed uint8",
@@ -440,6 +679,21 @@
     "result 3 of 0xbad7310a": "missed int128",
     "result 4 of 0x497059d1": "missed uint256",
     "result 4 of 0x71a26c88": "missed uint128",
-    "result 5 of 0x497059d1": "missed address"
+    "result 5 of 0x497059d1": "missed address",
+    "type of mapping 0x5/key": "missed address",
+    "type of mapping 0x9/key": "missed bool",
+    "type of mapping 0x9/value+1": "missed uint256",
+    "type of mapping 0xe/key": "missed bool",
+    "type of mapping 0xe/value/key": "missed bool",
+    "type of mapping 0xe/value/value": "missed uint256",
+    "type of mapping 0xe/value/value+1": "missed uint256",
+    "type of mapping 0xf/key": "missed address",
+    "type of mapping 0xf/value/key": "missed bytes",
+    "type of mapping 0xf/value/value": "missed uint8",
+    "type of mapping 0xf/value/value+1": "missed uint8",
+    "type of value 0x2": "missed address",
+    "type of value 0x3": "missed bool",
+    "type of value 0x4": "missed bool",
+    "type of value 0xa": "missed int128"
   }
 }

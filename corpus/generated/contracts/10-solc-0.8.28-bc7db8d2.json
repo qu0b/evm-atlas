@@ -16,7 +16,11 @@
      "slots": [
       "0x2"
      ],
-     "written": false
+     "written": false,
+     "types": {
+      "/key": "uint8",
+      "/value": "address"
+     }
     },
     {
      "slots": [
@@ -30,13 +34,19 @@
      "slots": [
       "0x0"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "address"
+     }
     },
     {
      "slots": [
       "0x1"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
