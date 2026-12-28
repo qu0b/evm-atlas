@@ -1,12 +1,14 @@
 //! Return types of code from Vyper, which returns words without cleaning them.
 //!
-//! `fixtures/vyper_returns/matrix.txt` holds runtimes compiled from `types.vy` next to it.
+//! `fixtures/vyper_returns/matrix.txt` holds runtimes compiled from `types.vy` next to it, and `conversions.txt`
+//! those of `conversions.vy`.
 
 use evm_re::emit::{emit_solidity_skeleton_with_code, return_types};
 use evm_re::{analyze_bytecode, keccak256_hex};
 use std::collections::BTreeMap;
 
 const MATRIX: &str = include_str!("fixtures/vyper_returns/matrix.txt");
+const CONVERSIONS: &str = include_str!("fixtures/vyper_returns/conversions.txt");
 
 /// Functions of `types.vy` and what is found out about their results. `None` if nothing is claimed.
 const EXPECTED: &[(&str, Option<&str>)] = &[
@@ -46,8 +48,8 @@ const EXPECTED: &[(&str, Option<&str>)] = &[
     ("no_text()", None),
 ];
 
-fn rows() -> impl Iterator<Item = (&'static str, Vec<u8>)> {
-    (MATRIX.lines().filter(|line| !line.starts_with('#'))).map(|line| {
+fn rows(matrix: &'static str) -> impl Iterator<Item = (&'static str, Vec<u8>)> {
+    (matrix.lines().filter(|line| !line.starts_with('#'))).map(|line| {
         let (compiler, runtime) = line.split_once('|').expect("compiler|runtime");
         (compiler, hex::decode(runtime).expect("hex runtime"))
     })
@@ -64,7 +66,7 @@ fn types(code: &[u8]) -> BTreeMap<String, String> {
 fn types_follow_from_what_is_written_and_checked() {
     let mut wrong = Vec::new();
     let mut count = 0;
-    for (compiler, code) in rows() {
+    for (compiler, code) in rows(MATRIX) {
         let found = types(&code);
         // Before 0.3.0, nothing checks what a call returned.
         let is_checked = !compiler.contains(" 0.2.");
@@ -84,6 +86,113 @@ fn types_follow_from_what_is_written_and_checked() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!(count, 15 * (EXPECTED.len() + 2));
+}
+
+/// Functions of `conversions.vy`, the type in the source with `uint256` for all that take a whole word, and
+/// whether code from the older one of the two code generators shows it.
+const CONVERTED: &[(&str, &str, bool)] = &[
+    ("small()", "int128", true),
+    ("other()", "int128", true),
+    ("total()", "uint256", true),
+    ("given()", "int128", true),
+    ("who()", "address", true),
+    // A word is stored as it is, and also what it is converted to.
+    ("whole()", "uint256", true),
+    ("moment()", "int128", true),
+    ("raw()", "uint256", true),
+    ("raw_cut()", "int128", true),
+    ("late()", "uint256", true),
+    ("late_cut()", "int128", true),
+    ("answer()", "uint256", true),
+    ("answer_cut()", "int128", true),
+    ("added()", "uint256", true),
+    ("added_cut()", "int128", true),
+    // The argument has a default value. 0.2.4 leaves the copy that it has checked on the stack then.
+    ("last()", "address", true),
+    ("last_value()", "uint256", true),
+    ("negative()", "int128", true),
+    ("minus()", "int128", true),
+    ("minus_sum()", "int128", true),
+    ("now_as_int()", "int128", true),
+    ("hash_as_address()", "address", true),
+    ("no_now()", "uint256", true),
+    ("no_now_after()", "uint256", true),
+    ("no_pair()", "uint256,int128", true),
+    ("no_other_pair()", "int128,uint256", true),
+    ("no_hash()", "uint256", true),
+    ("no_difference(uint256)", "uint256", true),
+    ("no_product(uint256)", "uint256", true),
+    ("no_triple(uint256)", "uint256", true),
+    ("no_time_of_int()", "uint256", true),
+    // The source compares these with 2**160.
+    ("bounded()", "uint256", true),
+    ("no_limit()", "uint256", true),
+    // `(a + b) % 2**64` is also how `unsafe_add` of two `uint64` looks.
+    ("part()", "uint256", false),
+    ("no_rest()", "uint256", false),
+    // The compiler knows that the counter of a loop fits, so there is no check.
+    ("counter()", "int128", false),
+    // Since 0.3.4. Whether a check with a sign is one of the argument itself is not known.
+    ("wide()", "uint256", false),
+    ("wide_cut()", "int128", true),
+    // `a ^ b` of two addresses that were checked is no comparison.
+    ("mixed()", "uint256", false),
+    ("short()", "uint64", true),
+    ("deadline()", "uint64", true),
+    ("wrapped()", "uint64", false),
+    ("two_conversions()", "uint64", true),
+    ("twice()", "int128", true),
+    ("no_minus()", "uint256", true),
+];
+
+/// What the code shows is not the type in the source here.
+const EXCEPTIONS: &[(&str, &str, &str)] = &[
+    // Before 0.3.0, nothing checks what a call returned.
+    ("vyper 0.2.4", "answer()", "?"),
+    ("vyper 0.2.8", "answer()", "?"),
+    ("vyper 0.2.16", "answer()", "?"),
+    // This release returns the hash as it is.
+    ("vyper 0.2.4", "hash_as_address()", "uint256"),
+    // The same code as for an argument of type `int128`.
+    ("vyper 0.4.3 Venom", "wide()", "int128"),
+];
+
+#[test]
+fn only_what_a_conversion_results_in_has_its_type() {
+    let mut wrong = Vec::new();
+    let (mut missing, mut known_with_venom) = (0, 0);
+    for (compiler, code) in rows(CONVERSIONS) {
+        let found = types(&code);
+        for &(signature, declared, is_shown) in CONVERTED {
+            let Some(actual) = found.get(&keccak256_hex(signature.as_bytes())[..10]) else {
+                missing += 1;
+                continue;
+            };
+            let exception = (EXCEPTIONS.iter())
+                .find(|(release, function, _)| (*release, *function) == (compiler, signature));
+            let is_right = match exception {
+                Some((_, _, shown)) => actual == shown,
+                // Venom keeps a variable and what it is converted to in one word, so less is known.
+                None if compiler.contains("Venom") => {
+                    known_with_venom += usize::from(actual == declared);
+                    let words = actual.split(',').zip(declared.split(','));
+                    words
+                        .into_iter()
+                        .all(|(actual, declared)| [declared, "?"].contains(&actual))
+                }
+                None => actual == if is_shown { declared } else { "?" },
+            };
+            if !is_right {
+                wrong.push(format!(
+                    "{compiler}: {signature} is {actual}, not {declared}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Five releases do not have the last nine functions.
+    assert_eq!(missing, 5 * 9);
+    assert!(known_with_venom >= 30, "{known_with_venom}");
 }
 
 fn types_hex(code: &str) -> Vec<String> {
@@ -125,6 +234,36 @@ fn only_a_check_that_can_fail_shows_a_type() {
     assert_eq!(stored("6002 81 10 15 60fail 57"), ["uint256"]);
     // Compared with 5 as a number with a sign, which is no check of its size.
     assert_eq!(stored("80 6005 12 50"), ["?"]);
+}
+
+#[test]
+fn a_check_says_something_about_the_copy_that_is_used_behind_it() {
+    // Writes to slot 0 what `check` leaves of the argument, and the argument itself to slot 1. Returns both.
+    let body = |check: &str| {
+        format!("600435 {check} 5f55 600435 600155 5f54 604052 600154 606052 60406040f3")
+    };
+    let stored = |check: &str| types_hex(&contract(&body(check)));
+    assert_eq!(stored(""), ["uint256,uint256"]);
+    assert_eq!(stored("80 60a01c 60fail 57"), ["address,uint256"]);
+    assert_eq!(stored("80 607f1c 60fail 57"), ["int128,uint256"]);
+    // The copy is dropped, so this was the check of the argument, which is loaded again.
+    assert_eq!(stored("80 60a01c 60fail 57 50 600435"), ["address,address"]);
+    assert_eq!(stored("60a01c 60fail 57 600435"), ["address,address"]);
+    // It is left on the stack, and nothing uses it.
+    assert_eq!(stored("80 60a01c 60fail 57 600435"), ["address,address"]);
+    // It is dropped after it was used: `x + 1`, which is checked again.
+    let sum = "6001 81 01 80 60a01c 60fail 57 90 50";
+    assert_eq!(
+        stored(&format!("80 60a01c 60fail 57 {sum}")),
+        ["address,uint256"]
+    );
+    // Only the copy for the check is dropped, and the one below it is used.
+    assert_eq!(stored("80 80 60a01c 60fail 57 50"), ["address,uint256"]);
+    // Another word is on top of the stack, so nothing says which copy was checked.
+    assert_eq!(stored("80 5f 81 60a01c 60fail 57 50 50"), ["?,?"]);
+    // Both sides go on.
+    let goes_on = format!("80 60a01c 60{:02x} 57 5b", 21 + 3 + 7);
+    assert_eq!(stored(&goes_on), ["uint256,uint256"]);
 }
 
 #[test]
@@ -202,7 +341,7 @@ fn code_from_others_is_not_judged_by_the_rules_of_vyper() {
 
 #[test]
 fn broken_code_does_not_panic() {
-    for (number, (_, code)) in rows().enumerate() {
+    for (number, (_, code)) in rows(MATRIX).chain(rows(CONVERSIONS)).enumerate() {
         for end in (number..code.len()).step_by(397) {
             types(&code[..end]);
         }

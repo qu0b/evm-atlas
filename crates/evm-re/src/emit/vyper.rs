@@ -124,6 +124,8 @@ enum Place {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Origin {
     Kind(Kind),
+    /// A copy of a word that was checked to be of a type, or converted to it: its number in [`Program::copies`].
+    Copy(u32),
     Literal(Word),
     Variable(PlaceId),
     /// The argument of the function with this number, at this offset in the calldata.
@@ -133,6 +135,14 @@ enum Origin {
     /// The result of the arithmetic at this PC.
     Sum(usize),
     Unknown,
+}
+
+impl Origin {
+    /// Whether a word from here can be anything, so that Vyper checks it before its first use if its type is
+    /// narrow. It only checks any other word when it converts it.
+    fn is_input(self) -> bool {
+        matches!(self, Self::Argument(..) | Self::Output(..) | Self::Sum(_))
+    }
 }
 
 /// Different origins in order. Nearly always there is one, which needs no allocation.
@@ -269,12 +279,20 @@ struct Facts {
     /// Where the values that are written to it come from.
     sources: BTreeSet<Origin>,
     checks: BTreeSet<Kind>,
+    /// A copy was found to be of a type of its own, so `checks` can be those of the copy.
+    has_other_copy: bool,
     /// Used as an account, or compared with one.
     is_account: bool,
     /// Used in signed arithmetic, or checked in a way that is not understood.
     is_odd: bool,
     /// Added, subtracted, or multiplied, which has to be followed by a check for narrow types.
     is_sum: bool,
+    /// The instruction that this is the result of.
+    op: u8,
+    /// Checked for whether it is too large for 256 bits.
+    is_whole: bool,
+    /// What this is the first operand of, if it is a quotient.
+    dividend: Option<Origin>,
     /// Compared by size with `LT` or `GT`.
     is_ordered: bool,
     /// Compared by size with `SLT` or `SGT`.
@@ -282,11 +300,21 @@ struct Facts {
 }
 
 impl Facts {
+    /// Whether the sum from `origin` can be the counter of a loop, which is a sum of itself and a literal. The
+    /// compiler knows that it fits, so there is no check. It leaves out no other one: `unsafe_add` of a narrow type
+    /// is followed by `% 2**64`.
+    fn may_count(&self, origin: Origin) -> bool {
+        let is_value = |source: &Origin| !matches!(source, Origin::Literal(_) | Origin::Sum(_));
+        self.sources.contains(&origin) || !self.sources.iter().any(is_value)
+    }
+
     /// The type of a variable, `found` from its sources, after what comparisons say about it: a flag, an
     /// account, or bytes that were converted to a number look like one from then on.
     fn compared(&self, found: Finding) -> Finding {
         let is_number = self.is_ordered || self.is_ordered_with_sign;
         match found {
+            // A counter that starts with `convert(x, uint256)` can be wider than `x`.
+            Finding::Known(kind) if self.is_sum && kind != Kind::Full => Finding::Unclear,
             Finding::Known(Kind::Address) if self.is_ordered_with_sign && !self.is_ordered => {
                 Finding::Known(Kind::Uint(160))
             }
@@ -342,6 +370,23 @@ impl Machine {
         }
     }
 
+    /// The word from `origin` was checked, or converted, which looks the same. The copy on top of the stack is
+    /// `copy` from now on, and no other one: variables are in memory, and arguments in the calldata. If it is not
+    /// on top, none of the copies has a known type. Returns whether it was on top, if there is one at all.
+    fn narrow(&mut self, origin: Origin, copy: Origin) -> Option<bool> {
+        let is_copy = |value: &Value| value.origin() == Some(origin);
+        if let Some(top) = self.stack.last_mut().filter(|top| is_copy(top)) {
+            top.origins = Origins::One([copy]);
+            return Some(true);
+        }
+        let mut is_on_top = None;
+        for value in self.stack.iter_mut().filter(|value| is_copy(value)) {
+            *value = Value::unknown();
+            is_on_top = Some(false);
+        }
+        is_on_top
+    }
+
     /// Merge `other` into this state. Returns whether that changed anything.
     fn join(&mut self, other: &Self) -> bool {
         let len = self.stack.len().min(other.stack.len());
@@ -383,6 +428,15 @@ enum Returned {
     Text,
 }
 
+/// A word that was checked to be of a type, or converted to it.
+#[derive(Debug, Clone, Copy)]
+struct Copied {
+    from: Origin,
+    kind: Kind,
+    /// Something else than the check takes this copy.
+    is_used: bool,
+}
+
 struct Program<'a> {
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
@@ -390,13 +444,22 @@ struct Program<'a> {
     constants: BTreeMap<usize, Word>,
     /// Since 0.3.0, what a call returns is checked like an argument.
     checks_outputs: bool,
+    /// See [`keeps_variables`].
+    keeps_variables: bool,
     places: HashMap<Place, PlaceId>,
     facts: BTreeMap<Origin, Facts>,
+    copies: Vec<Copied>,
+    copy_numbers: HashMap<(Origin, Kind), u32>,
+    /// Numbers that were compared by size with `LT` or `GT`.
+    ordered: HashSet<(Origin, Origin)>,
     /// Where the keys of the mapping at a place come from.
     keys: BTreeMap<PlaceId, BTreeSet<Origin>>,
     /// The function that is run changes the state, or calls something that may do so.
     has_effects: bool,
 }
+
+/// `if msg.value: revert`, as [`shape`] shows it.
+const PAYABLE_CHECK: [u8; 8] = [0x34, 0x15, 0x60, 0x57, 0x60, 0x80, 0xfd, 0x5b];
 
 /// The bytes of the instructions that `insns` starts with. `PUSH1` stands for all kinds of `PUSH`.
 fn shape(insns: &[Instruction]) -> Vec<u8> {
@@ -415,9 +478,7 @@ fn is_vyper(insns: &[Instruction], analysis: &ContractAnalysis) -> bool {
         return name == "vyper";
     }
     let shape = shape(insns);
-    // if msg.value: revert
-    let payable_check = [0x34, 0x15, 0x60, 0x57, 0x60, 0x80, 0xfd, 0x5b];
-    let shape = shape.strip_prefix(&payable_check).unwrap_or(&shape);
+    let shape = shape.strip_prefix(&PAYABLE_CHECK).unwrap_or(&shape);
     // if calldatasize < 4: goto fallback, with a second jump instead of a negated condition
     let tests_size = shape.starts_with(&[0x60, 0x36, 0x10, 0x15, 0x60, 0x57, 0x60, 0x56])
         || shape.starts_with(&[0x60, 0x36, 0x11, 0x60, 0x57, 0x60, 0x56])
@@ -431,6 +492,22 @@ fn is_vyper(insns: &[Instruction], analysis: &ContractAnalysis) -> bool {
             || (rest.starts_with(&[0x60]) && rest.iter().take(16).any(|&op| op == 0x39))
     });
     has_table || tests_size || copies_table_entry(insns)
+}
+
+/// Whether the code comes from the older one of Vyper's code generators, which keeps local variables in memory
+/// and loads a copy for each use. Venom keeps them on the stack.
+///
+/// Only its dispatcher tests the size of the calldata with a second jump, or leaves the selector on the stack
+/// below what it pushes next.
+fn keeps_variables(insns: &[Instruction]) -> bool {
+    let shape = shape(insns);
+    let shape = shape.strip_prefix(&PAYABLE_CHECK).unwrap_or(&shape);
+    shape.starts_with(&[0x60, 0x36, 0x10, 0x15, 0x60, 0x57, 0x60, 0x56])
+        || shape.starts_with(&[0x60, 0x36, 0x11, 0x60, 0x57, 0x60, 0x56])
+        || (shape.strip_prefix(&[0x60, 0x35, 0x60, 0x1c, 0x60])).is_some_and(|rest| {
+            let next = rest.iter().find(|&&op| op != 0x60);
+            matches!(next, Some(0x39 | 0x81..=0x83))
+        })
 }
 
 /// Whether the first block looks a selector up in a table behind the code: it copies the 2 bytes of a
@@ -482,8 +559,12 @@ fn explore<'a>(
         cfg,
         constants: constants.collect(),
         checks_outputs: !keeps_selector,
+        keeps_variables: keeps_variables(insns),
         places: HashMap::new(),
         facts: BTreeMap::new(),
+        copies: Vec::new(),
+        copy_numbers: HashMap::new(),
+        ordered: HashSet::new(),
         keys: BTreeMap::new(),
         has_effects: false,
     };
@@ -494,6 +575,8 @@ fn explore<'a>(
         let found = program.run(number, function.entry_pc, &mut budget);
         returned.push((found, program.has_effects));
     }
+    program.settle_copies();
+    program.settle_sums();
     (program, returned)
 }
 
@@ -804,6 +887,7 @@ impl Program<'_> {
         }
         let mut checks = facts.checks.iter();
         match (checks.next(), checks.next()) {
+            (Some(_), None) if facts.has_other_copy => return Some(Finding::Unclear),
             (Some(&kind), None) => return Some(Finding::Known(kind)),
             (Some(_), Some(_)) => return Some(Finding::Unclear),
             _ if facts.is_odd => return Some(Finding::Unclear),
@@ -814,7 +898,9 @@ impl Program<'_> {
             _ => {}
         }
         match origin {
-            Origin::Sum(_) if facts.is_sum => Some(Finding::Known(Kind::Full)),
+            Origin::Sum(_) if facts.is_sum && (facts.is_whole || !facts.may_count(origin)) => {
+                Some(Finding::Known(Kind::Full))
+            }
             Origin::Sum(_) | Origin::Variable(_) => {
                 let is_literal = |source: &Origin| matches!(source, Origin::Literal(_));
                 let mut sources = facts.sources.iter().filter(|&&source| source != origin);
@@ -828,6 +914,7 @@ impl Program<'_> {
     fn unchecked(&self, origin: Origin) -> Finding {
         match origin {
             Origin::Kind(kind) => Finding::Known(kind),
+            Origin::Copy(number) => Finding::Known(self.copies[number as usize].kind),
             Origin::Literal(_) => Finding::Nothing,
             // Everything narrower is checked before it is used.
             Origin::Argument(..) => Finding::Known(Kind::Full),
@@ -862,7 +949,12 @@ impl Program<'_> {
             return None;
         };
         // Hardly anything returns its argument as it is.
-        let is_argument = |origin: &Origin| matches!(origin, Origin::Argument(..));
+        let is_argument = |origin: &Origin| match *origin {
+            Origin::Copy(number) => {
+                matches!(self.copies[number as usize].from, Origin::Argument(..))
+            }
+            origin => matches!(origin, Origin::Argument(..)),
+        };
         let is_converted = kind != Kind::Full && origins.iter().any(is_argument);
         (!is_converted).then_some(kind)
     }
@@ -880,6 +972,93 @@ impl Program<'_> {
         }
     }
 
+    /// The word from `origin` is no larger than those of `kind`, or the call fails.
+    fn fits(&mut self, machine: &mut Machine, origin: Origin, kind: Kind) {
+        if !self.keeps_variables {
+            // One word on the stack can be a variable, and what it was converted to.
+            if origin.is_input() {
+                self.facts(origin).checks.insert(kind);
+            } else {
+                machine.widen(origin);
+            }
+            return;
+        }
+        let copy = self.copy(origin, kind);
+        match machine.narrow(origin, copy) {
+            Some(true) => {}
+            // Something else is on top, so nothing says which copy was checked.
+            Some(false) => {
+                self.use_copy(copy);
+                if origin.is_input() {
+                    self.facts(origin).is_odd = true;
+                }
+            }
+            None => {
+                if origin.is_input() {
+                    self.facts(origin).checks.insert(kind);
+                }
+            }
+        }
+    }
+
+    /// Something else than the check takes the copy.
+    fn use_copy(&mut self, copy: Origin) {
+        if let Origin::Copy(number) = copy {
+            self.copies[number as usize].is_used = true;
+        }
+    }
+
+    /// A copy of the word from `origin` that is of type `kind`.
+    fn copy(&mut self, origin: Origin, kind: Kind) -> Origin {
+        let from = match origin {
+            Origin::Copy(number) => self.copies[number as usize].from,
+            _ => origin,
+        };
+        let next = self.copies.len() as u32;
+        let number = *self.copy_numbers.entry((from, kind)).or_insert(next);
+        if number == next {
+            self.copies.push(Copied {
+                from,
+                kind,
+                is_used: false,
+            });
+        }
+        Origin::Copy(number)
+    }
+
+    /// What the copies say about the words that they were made of. If nothing uses a copy, the check was one of the
+    /// word itself: before 0.3.0, an argument is loaded only to check it, and again for each use.
+    fn settle_copies(&mut self) {
+        let checks_outputs = self.checks_outputs;
+        for number in 0..self.copies.len() {
+            let copied = self.copies[number];
+            if !copied.from.is_input() {
+                continue;
+            }
+            let facts = self.facts(copied.from);
+            if copied.is_used {
+                facts.has_other_copy |= checks_outputs;
+            } else {
+                facts.checks.insert(copied.kind);
+            }
+        }
+    }
+
+    /// Before 0.3.0, a sum is computed twice, once to check it.
+    fn settle_sums(&mut self) {
+        let whole: HashSet<(u8, &BTreeSet<Origin>)> = (self.facts.values())
+            .filter(|facts| facts.is_whole)
+            .map(|facts| (facts.op, &facts.sources))
+            .collect();
+        let same: Vec<Origin> = (self.facts.iter())
+            .filter(|(_, facts)| facts.is_sum && whole.contains(&(facts.op, &facts.sources)))
+            .map(|(&origin, _)| origin)
+            .collect();
+        for origin in same {
+            self.facts(origin).is_whole = true;
+        }
+    }
+
     fn facts(&mut self, origin: Origin) -> &mut Facts {
         self.facts.entry(origin).or_default()
     }
@@ -889,7 +1068,7 @@ impl Program<'_> {
         for &origin in value.origins.iter() {
             if !matches!(
                 origin,
-                Origin::Kind(_) | Origin::Unknown | Origin::Literal(_)
+                Origin::Kind(_) | Origin::Copy(_) | Origin::Unknown | Origin::Literal(_)
             ) {
                 change(self.facts(origin));
             }
@@ -980,7 +1159,7 @@ impl Program<'_> {
                         let joined = condition.as_ref().and_then(|c| c.joined.clone());
                         if next.last().is_some_and(|&pc| fails(cfg, insns, pc)) {
                             for &(origin, kind) in joined.iter().flat_map(|all| all.iter()) {
-                                self.facts(origin).checks.insert(kind);
+                                self.fits(&mut machine, origin, kind);
                             }
                         }
                         if let Some((origin, kind, is_negated)) = condition.and_then(|c| c.test) {
@@ -991,7 +1170,7 @@ impl Program<'_> {
                                 next.last()
                             };
                             if failure.is_some_and(|&pc| fails(cfg, insns, pc)) {
-                                self.facts(origin).checks.insert(kind);
+                                self.fits(&mut machine, origin, kind);
                             }
                         }
                         break;
@@ -1075,8 +1254,17 @@ impl Program<'_> {
         self.has_effects |=
             matches!(op.byte, 0x55 | 0x5d | 0xa0..=0xa4 | 0xf0..=0xf2 | 0xf4 | 0xf5);
         let inputs: Vec<Value> = (0..op.inputs).map(|_| machine.pop()).collect();
+        for &origin in inputs.iter().flat_map(|input| input.origins.iter()) {
+            if op.byte != 0x50 {
+                self.use_copy(origin);
+            }
+        }
         let kind = |kind| Value::of(Origin::Kind(kind));
-        let result = match (op.byte, inputs.as_slice()) {
+        let compared = compared_with_a_limit(op.byte, &inputs).filter(|_| !self.keeps_variables);
+        if let Some(origin) = compared {
+            machine.widen(origin);
+        }
+        let mut result = match (op.byte, inputs.as_slice()) {
             (0x00, _) => return Step::Return(Some(Returned::Words(Vec::new()))),
             (0xf3, [from, len]) => return Step::Return(returned(machine, from, len)),
             (0xfd..=0xff, _) => return Step::Halt,
@@ -1139,6 +1327,16 @@ impl Program<'_> {
             },
             // Before 0.3.0, the return address of an internal function is a number of bytes from here.
             (0x58, _) => Value::literal(Word::new(insn.pc as u128)),
+            (0x50, [value]) => {
+                // The copy was only made to check it, and the one below is used.
+                if let Some(copy @ Origin::Copy(number)) = value.origin()
+                    && let Some(top) = machine.stack.last_mut()
+                    && top.origin() == Some(self.copies[number as usize].from)
+                {
+                    top.origins = Origins::One([copy]);
+                }
+                return Step::Next;
+            }
             (0x51, [from]) => machine.load(from.small()),
             (0x52, [to, value]) => {
                 if let Some(to) = to.small() {
@@ -1207,6 +1405,12 @@ impl Program<'_> {
             }
             _ => Value::unknown(),
         };
+        // A conversion compares a copy of the word that it leaves on the stack, an `assert` of the source does not.
+        let top = machine.stack.last().and_then(Value::origin);
+        let is_comparison = matches!(op.byte, 0x10 | 0x11);
+        if compared.is_some() || is_comparison && result.test.is_some_and(|t| Some(t.0) != top) {
+            result.test = None;
+        }
         machine
             .stack
             .extend(std::iter::repeat_n(result, op.outputs.into()));
@@ -1222,34 +1426,42 @@ impl Program<'_> {
         }
         let is_zero = |value: &Value| value.word == Some(Word::ZERO);
         // What is checked is the only origin of a word, and not a variable.
-        let checked = |value: &Value| {
-            let origin = value.origin()?;
-            let is_input = matches!(
-                origin,
-                Origin::Argument(..) | Origin::Output(..) | Origin::Sum(_)
-            );
-            is_input.then_some(origin)
+        let checked = |value: &Value| value.origin().filter(|origin| origin.is_input());
+        // Anything else is only compared like this when it is converted to a narrower type.
+        let tested = |value: &Value| {
+            let is_known =
+                |origin: &Origin| !matches!(origin, Origin::Literal(_) | Origin::Unknown);
+            value.origin().filter(is_known)
+        };
+        // `x == signextend(15, x)`
+        let extended = || {
+            [(a, b), (b, a)].into_iter().find_map(|(value, other)| {
+                let Origin::Kind(kind @ Kind::Int(_)) = other.origin()? else {
+                    return None;
+                };
+                let origin = tested(value).filter(|&origin| origin != Origin::Kind(kind))?;
+                Some((origin, kind))
+            })
         };
         let truth = Value::of(Origin::Kind(Kind::Bool));
+        self.compare(op, a, b);
         match op {
             0x10 | 0x11 => {
                 // Before 0.2.5: `x < 2**160` and `x < 2`, with the former from memory.
                 let (low, high) = if op == 0x10 { (a, b) } else { (b, a) };
                 let limit = high.word.and_then(power_of_two).and_then(Kind::uint);
-                let below = checked(low)
-                    .zip(limit)
-                    .map(|(from, kind)| (from, kind, true));
+                let below = (tested(low).zip(limit)).map(|(from, kind)| (from, kind, true));
                 // The same for `x > 2**127 - 1`, which converts to a number with a sign.
                 let limit = low.word.and_then(sign_limit).and_then(Kind::int);
-                let above = (checked(high).zip(limit)).map(|(from, kind)| (from, kind, false));
-                let is_old = self.constants.contains_key(&0x20);
+                let above = (tested(high).zip(limit)).map(|(from, kind)| (from, kind, false));
                 for value in [a, b] {
                     if value.origin().is_some() {
                         self.note(value, |facts| facts.is_ordered = true);
                     }
                 }
                 Value {
-                    test: below.or(above).filter(|_| is_old),
+                    // Up to 0.3.0, a conversion to a number with a sign still compares.
+                    test: above.or(below.filter(|_| self.constants.contains_key(&0x20))),
                     ..truth
                 }
             }
@@ -1290,15 +1502,29 @@ impl Program<'_> {
                 test: match (is_zero(a), is_zero(b)) {
                     (true, _) => b.test.map(|(origin, kind, flag)| (origin, kind, !flag)),
                     (_, true) => a.test.map(|(origin, kind, flag)| (origin, kind, !flag)),
-                    _ => None,
+                    _ => extended().map(|(origin, kind)| (origin, kind, true)),
                 },
                 ..truth
             },
+            0x18 if let Some((origin, kind)) = extended() => Value {
+                test: Some((origin, kind, false)),
+                ..Value::unknown()
+            },
             0x01 if is_zero(a) => b.clone(),
             0x01 | 0x03 if is_zero(b) => a.clone(),
+            // The negative of a number has its type. That it is not the smallest one is checked before, so
+            // that no check follows, unlike behind other differences.
+            0x03 if is_zero(a) => Value {
+                origins: b.origins.clone(),
+                ..Value::default()
+            },
             0x01..=0x07 | 0x0a => {
                 let origin = Origin::Sum(pc);
                 let is_signed = matches!(op, 0x05 | 0x07);
+                // `unsafe_add` of a narrow type looks like this, and so does `(x + y) % 2**64`.
+                let modulus = b.word.and_then(power_of_two).filter(|_| op == 0x06);
+                let may_wrap = modulus.is_some_and(|bits| bits > 0 && bits.is_multiple_of(8))
+                    && matches!(a.origin(), Some(sum @ Origin::Sum(_)) if self.facts(sum).is_sum);
                 let sources = united(&a.origins, &b.origins);
                 let place = (op == 0x01).then(|| self.moved(a, b)).flatten();
                 let is = |value: &Value, rounding| value.rounding == rounding;
@@ -1310,10 +1536,16 @@ impl Program<'_> {
                     }
                     _ => Rounding::None,
                 };
+                let is_ordered = (a.origin().zip(b.origin()))
+                    .is_some_and(|operands| self.ordered.contains(&operands));
+                let dividend = a.origin().filter(|_| matches!(op, 0x04 | 0x05));
                 let facts = self.facts(origin);
                 facts.sources.extend(sources.iter());
-                facts.is_odd |= is_signed;
+                facts.is_odd |= is_signed || may_wrap;
                 facts.is_sum |= matches!(op, 0x01..=0x03);
+                facts.op = op;
+                facts.is_whole |= op == 0x03 && is_ordered;
+                facts.dividend = dividend;
                 Value {
                     place,
                     rounding,
@@ -1340,7 +1572,7 @@ impl Program<'_> {
                         .then_some(Kind::Bytes(bits as u16 / 8)),
                 });
                 Value {
-                    test: (checked(b).zip(kind)).map(|(origin, kind)| (origin, kind, false)),
+                    test: (tested(b).zip(kind)).map(|(origin, kind)| (origin, kind, false)),
                     ..Value::unknown()
                 }
             }
@@ -1384,6 +1616,36 @@ impl Program<'_> {
             }
             0x16 | 0x18 if a.origins == truth.origins && b.origins == truth.origins => truth,
             _ => Value::unknown(),
+        }
+    }
+
+    /// Note how `a` and `b` are compared, which is how the compiler checks arithmetic with 256 bits.
+    fn compare(&mut self, op: u8, a: &Value, b: &Value) {
+        let is_literal = |value: &Value| matches!(value.origin(), Some(Origin::Literal(_)));
+        for (value, operand) in [(a, b), (b, a)] {
+            let Some(origin) = value.origin() else {
+                continue;
+            };
+            let sum = match op {
+                // `a + b < a` and `a - b > a`
+                0x10 | 0x11 if !is_literal(operand) => origin,
+                // `a * b / a == b`
+                0x14 | 0x18 => match self.facts.get(&origin).and_then(|facts| facts.dividend) {
+                    Some(product) => product,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            if let Some(facts) = self.facts.get_mut(&sum) {
+                let mut operands = operand.origins.iter();
+                facts.is_whole |= facts.is_sum && operands.all(|o| facts.sources.contains(o));
+            }
+        }
+        // `a < b` before `a - b`
+        if matches!(op, 0x10 | 0x11)
+            && let Some((a, b)) = a.origin().zip(b.origin())
+        {
+            self.ordered.extend([(a, b), (b, a)]);
         }
     }
 
@@ -1454,6 +1716,34 @@ fn power_of_two(word: Word) -> Option<usize> {
     let at = bytes.iter().position(|&b| b != 0)?;
     let is_power = bytes[at].is_power_of_two() && bytes[at + 1..].iter().all(|&b| b == 0);
     is_power.then(|| 8 * (31 - at) + bytes[at].trailing_zeros() as usize)
+}
+
+/// The word that is compared with the first or last value of a type, or tested for the size of one with a sign.
+fn compared_with_a_limit(op: u8, inputs: &[Value]) -> Option<Origin> {
+    let [a, b] = inputs else {
+        return None;
+    };
+    let has_sign = matches!(op, 0x12 | 0x13);
+    let is_limit = |value: &Value| {
+        value.word.is_some_and(|word| {
+            let next = Word::apply(0x01, word, Word::ONE);
+            let negative = Word::apply(0x03, Word::ZERO, word);
+            let last = Word::apply_unary(0x19, word);
+            let mut near = [Some(word), next, negative, last].into_iter().flatten();
+            has_sign && word == Word::ZERO
+                || near.any(|word| {
+                    power_of_two(word).is_some_and(|bits| bits > 6 && matches!(bits % 8, 0 | 7))
+                })
+        })
+    };
+    let value = match op {
+        0x10..=0x13 if is_limit(a) => b,
+        0x10..=0x13 if is_limit(b) => a,
+        0x1c if a.small().is_some_and(|bits| bits % 8 == 7) => b,
+        _ => return None,
+    };
+    let is_known = |origin: &Origin| !matches!(origin, Origin::Literal(_) | Origin::Unknown);
+    value.origin().filter(is_known)
 }
 
 /// The size of the numbers with a sign of which `word` is the lowest or highest one.
