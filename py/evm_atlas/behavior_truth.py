@@ -596,7 +596,7 @@ def replay_steered(
         if tried:  # the calls that were given have been replayed
             made = _compare(rpc, group, code, other)
             pairs += made
-        if tried == limit + _MAX_SOLVED:
+        if tried == limit + _MAX_SOLVED or tried == limit and not later:
             break
         traces = trace_together(rpc, group, [code], *tracers)
         if not traces:
