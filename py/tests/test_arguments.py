@@ -8,7 +8,15 @@ import pytest
 from test_abi_calls import EVERYTHING
 
 from evm_atlas.abi_calls import make_calls
-from evm_atlas.arguments import FILLING, LONGEST, Arguments, decode, encode, places
+from evm_atlas.arguments import (
+    FILLING,
+    LONGEST,
+    Arguments,
+    _values_in,
+    decode,
+    encode,
+    places,
+)
 from evm_atlas.call_truth import compare, shape
 
 NESTED = {
@@ -153,3 +161,47 @@ def test_the_data_behind_the_arguments_gets_another_size():
     assert longer.written({(0,): 8}) == bytes(4) + word(8) + b"abcdef"
     assert longer.written({}, 36 + 3) == bytes(4) + word(7) + b"abc"
     assert longer.written({}, 36 + 8) == bytes(4) + word(7) + b"abcdef" + FILLING[:2]
+
+
+def test_a_word_goes_anywhere_in_the_calldata():
+    shapes = members("address", "bytes", "uint256[]")
+    data = bytes(4) + encode(shapes, [5, b"abc", [7, 8]])
+    given = Arguments(shapes, data)
+
+    def written(at, word):
+        found = list(given.with_word(at, word))
+        assert all(new[at : at + 32] == word.to_bytes(32, "big") for new in found)
+        return [_values_in(shapes, new) for new in found if new != data]
+
+    assert written(4, 9) == [[9, b"abc", [7, 8]]]
+    assert written(4, 1 << 160) == [], "no address"
+    assert written(4, 5) == [], "it has been there before"
+    # An offset takes its text along. What else has this offset now is read from there, too.
+    assert written(36, 288)[0] == [5, b"abc", [7, 8]]
+    # A length gets as many bytes, and what stands behind them makes room.
+    assert written(100, 40)[0] == [5, b"abc" + FILLING[3:40], [7, 8]]
+    assert written(164, 3)[0] == [5, b"abc", [7, 8, 7]]
+    # Bytes of the text itself, and a word that only ends in it
+    assert written(132, 0x41 << 248)[0] == [5, b"A\0\0", [7, 8]]
+    assert written(103, int.from_bytes(bytes(28) + b"\3xyz", "big"))[0] == [5, b"xyz", [7, 8]]
+    # Behind the end, where nothing has been
+    longer = list(given.with_word(len(data) + 5, 6))
+    assert longer == [data + bytes(5) + (6).to_bytes(32, "big")]
+    for at in (0, 3, LONGEST["bytes"] + 1, 1 << 200):
+        assert list(given.with_word(at, 1)) == [], "the selector, or more than a call has"
+
+
+def test_calldata_of_each_size_is_valid():
+    shapes = members("bytes", "uint256[]")
+    data = bytes(4) + encode(shapes, [b"x" * 40, [7, 8]])
+    given, empty = Arguments(shapes, data), Arguments(shapes, data).emptied()
+    assert empty == bytes(4) + encode(shapes, [b"", []])
+    for size in range(len(data) + 70):
+        found = list(given.resized(size))
+        assert all(len(new) == size for new in found)
+        values = [_values_in(shapes, new) for new in found]
+        # Only the zeros that fill up the last word of a text can be missing.
+        assert ([b"x" * 40, [7, 8]] in values) == (size >= len(data))
+        assert ([b"", []] in values) == (size >= len(empty))
+    assert list(given.resized(LONGEST["bytes"] + 1)) == []
+    assert Arguments(members("uint256"), bytes(36)).emptied() is None

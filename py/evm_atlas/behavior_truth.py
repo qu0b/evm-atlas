@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from functools import cache, partial
 from heapq import heappop, heappush
-from itertools import chain
+from itertools import chain, zip_longest
 from pathlib import Path
 from threading import Lock
 from typing import Any, NamedTuple
@@ -53,13 +53,24 @@ from .eval_loop import (
     normalize_abi_mutability,
     with_implied_payable,
 )
+from .formulas import Spot, State, solved
 from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
 from .small_numbers import Place, doubled, places_of_ones, tells_apart
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
-from .stand_ins import PRESENT, Answer, is_contract, new_answers, other_answers, stand_in
+from .stand_ins import (
+    PRESENT,
+    Answer,
+    is_contract,
+    new_answers,
+    other_answers,
+    saying,
+    stand_in,
+    words_said,
+)
 from .steering import (
+    MAX_CHANGES,
     can_write,
     comparison_tracer,
     has_condition,
@@ -76,8 +87,10 @@ _MAX_DATA = 1 << 15
 _MAX_SHOWN = 200
 _MAX_STATES = 8  # to which calls to a function with conditions are steered
 _MAX_ASKING = 6  # more of them, if the function calls other contracts
+_MAX_SOLVED = 4  # and more, for numbers that are computed from storage or from answers
 _MAX_CALLED_BACK = 2  # states in which those who are called change the storage
 _MAX_REWRITTEN = 6  # slots
+_MAX_WAVERING = 4  # states in which those who are called answer the same question in two ways
 # Ignores bits that belong to no value, as decoders did before solc 0.8.
 _OLD_CODER = "pragma abicoder v1;\n"
 _MAX_UNUSED = 8  # rounds of calls with bits that belong to no value
@@ -148,7 +161,8 @@ class Execution(NamedTuple):
 
     `stored` slots of it hold other words than on the chain, and what `answers` lists is said by
     stand-ins, not by the contracts that are there. The `rewritten` slots get new words as soon as one
-    of them, or the sender, is called.
+    of them, or the sender, is called. If they `waver`, they say something else when they are asked the
+    same again.
     """
 
     block: int
@@ -159,6 +173,7 @@ class Execution(NamedTuple):
     stored: tuple[tuple[str, str], ...] = ()
     answers: tuple[Answer, ...] = ()
     rewritten: tuple[tuple[str, str], ...] = ()
+    waver: bool = False
 
 
 class Skeleton(NamedTuple):
@@ -450,7 +465,7 @@ def trace_together(
     for code in codes:
         accounts = place(code, first.account, first.rewritten)
         for address, answered in answers.items():
-            answering = stand_in(answered, first.account, rewrites)
+            answering = stand_in(answered, first.account, rewrites, wavers=first.waver)
             accounts[address] = {"code": "0x" + answering.hex()}
             if rewrites:
                 accounts[address]["balance"] = _BALANCE  # to send some of it back
@@ -561,25 +576,30 @@ def replay_steered(
     """Repeat calls with other arguments, storage, answers, or callers, to lead the code other ways.
 
     A place in the code that such a call is the first to reach leads further, until `_MAX_STATES`
-    were tried. The first call to another contract puts a stand-in there.
+    were tried. The first call to another contract puts a stand-in there. Words that only a formula finds
+    for storage or an answer come last, as each needs a state of its own, and others open more of a large
+    function.
     """
     tracers = ({"tracer": comparison_tracer(calls[0].account)}, {"tracer": "prestateTracer"})
     # The best change for each comparison first, and of those the one furthest into the function.
     waiting = [(0, 0, 0, list(calls))]
+    later: list[tuple[int, int, int, list[Execution]]] = []
     seen, known, known_asked = {tuple(calls)}, set(), set()
+    turned: set[Spot] = set()  # where a formula was solved
     named: set[str] = set()  # by arguments, although nothing can stand there
     texts: set[str] = set()  # slots
     pairs: Pairs = []
     limit = _MAX_STATES
-    for tried in range(_MAX_STATES + _MAX_ASKING + 1):
-        if not waiting:
+    for tried in range(_MAX_STATES + _MAX_ASKING + _MAX_SOLVED + 1):
+        queue = waiting if waiting and tried <= limit else later
+        if not queue:
             break
-        _, depth, _, group = heappop(waiting)
+        _, depth, _, group = heappop(queue)
         made: Pairs = []
         if tried:  # the calls that were given have been replayed
             made = _compare(rpc, group, code, other)
             pairs += made
-        if tried == limit:
+        if tried == limit + _MAX_SOLVED or tried == limit and not later:
             break
         traces = trace_together(rpc, group, [code], *tracers)
         if not traces:
@@ -614,7 +634,33 @@ def replay_steered(
             if (address == first.account or int(address, 16) == 0) and address not in named
         ]
         named.update(f"0x{address}" for _, _, address, *_ in nobody)
-        datas = other_arguments([*nobody, *compared], members, [call.data for call in group])
+        datas = [call.data for call in group]
+        texts.update(f"0x{slot.zfill(64)}" for slot in found["texts"])
+        # Few words are a valid text, and only `other_storage` knows them.
+        of_texts = [f"L({int(slot, 16):x})" for slot in texts]
+        formulas = [
+            item
+            for item in found["formulas"]
+            if (item[1], item[2]) not in turned
+            and not any(text in item[4] or text in item[5] for text in of_texts)
+        ]
+        readable = {int(slot, 16): int(word, 16) for slot, word in storage.items()}
+        readable |= words_said(found["asked"], first.answers)
+        words = tuple(sorted(readable.items()))
+        states = [State(data, words) for data in datas]
+        changed_slots = other_storage(compared, storage, texts)
+        changed_answers = other_answers(compared, first.answers)
+        changed_words = [{int(slot, 16): int(word, 16)} for _, slot, word in changed_slots]
+        changed_words += [words_said(found["asked"], said) for _, said in changed_answers]
+        storages = [tuple(sorted({**readable, **changed}.items())) for changed in changed_words]
+        turning, turned_anyway = solved(formulas, members, states, MAX_CHANGES, storages)
+        turned.update(turned_anyway, *turning.values())
+        exact = [state.data for state in turning if state.storage == words]
+        elsewhere = [state for state in turning if state.storage != words]
+        # Neither pushes out the other, as what is cut off here never comes back. They share the rounds.
+        guessed = other_arguments([*nobody, *compared], members, datas)
+        guessed = [data for data in guessed if data not in exact]
+        datas = [data for pair in zip_longest(exact, guessed) for data in pair if data is not None]
         changes = [
             (at, [first._replace(data=data) for data in datas[at : at + MAX_TOGETHER]])
             for at in range(0, len(datas), MAX_TOGETHER)
@@ -622,7 +668,7 @@ def replay_steered(
         # Those that a stand-in gave without being told are among them by now.
         changes += [
             (rank, [call._replace(answers=said) for call in group])
-            for rank, said in chain(enumerate(answered), other_answers(compared, first.answers))
+            for rank, said in chain(enumerate(answered), changed_answers)
         ]
         sent = max(call.value for call in group)
         if is_payable and sent:
@@ -635,7 +681,6 @@ def replay_steered(
             for sender in other_callers(compared, first.sender, storage)
             if is_contract(sender) and sender != first.account
         ]
-        texts.update(f"0x{slot.zfill(64)}" for slot in found["texts"])
         empty = _filled(storage, texts)
         is_idle = any(pair and pair[0].succeeded and pair[0].is_idle for _, pair in made)
         asks_nobody = any(int(address, 16) == 0 for address, _ in found["asked"])
@@ -643,15 +688,28 @@ def replay_steered(
             # What it returns is in a slot that nobody has set, or whom it calls.
             filled = tuple(sorted({**empty, **stored}.items()))
             changes.append((int(not asks_nobody), [call._replace(stored=filled) for call in group]))
-        for rank, slot, word in other_storage(compared, storage, texts):
+        only_solved = []
+        for rank, state in enumerate(elsewhere):
+            by_solver = {*state.storage} - {*words}
+            slots = [(slot, word) for slot, word in by_solver if slot < 1 << 256]
+            new = {f"0x{slot:064x}": f"0x{word:064x}" for slot, word in slots}
+            answers = saying(found["asked"], first.answers, dict(by_solver))
+            is_given = any(call.data == state.data for call in group)
+            who = group if is_given else [first._replace(data=state.data)]
+            for around in (empty, {}):
+                changed = tuple(sorted({**around, **stored, **new}.items()))
+                told = [call._replace(stored=changed, answers=answers) for call in who]
+                only_solved.append((rank, told))
+        for rank, slot, word in changed_slots:
             # A condition is easy to miss if what is returned then is empty.
             for around in (empty, {}):
                 changed = tuple(sorted({**around, **stored, slot: word}.items()))
                 changes.append((rank, [call._replace(stored=changed) for call in group]))
-        for rank, changed_group in changes:
-            if tuple(changed_group) not in seen:
-                seen.add(tuple(changed_group))
-                heappush(waiting, (rank, depth - 1, len(seen), changed_group))
+        for queue, found_changes in (waiting, changes), (later, only_solved):
+            for rank, changed_group in found_changes:
+                if tuple(changed_group) not in seen:
+                    seen.add(tuple(changed_group))
+                    heappush(queue, (rank, depth - 1, len(seen), changed_group))
     return pairs
 
 
@@ -703,6 +761,7 @@ def replay_unused_bits(
     waiting = with_unused_bits([call.data for call in calls], members, "unused")
     wide = [widened(member) for member in members]
     known: set[tuple[int, int]] = set()
+    turned: set[Spot] = set()
     found: Pairs = []
     for _ in range(_MAX_UNUSED):
         if not waiting:
@@ -725,8 +784,14 @@ def replay_unused_bits(
         if accepted or refused:
             compared = [item for item in traces[1]["compared"] if (item[0], item[4]) not in known]
             known.update((item[0], item[4]) for item in compared)
+            datas = [call.data for call in group]
+            formulas = [item for item in traces[1]["formulas"] if (item[1], item[2]) not in turned]
+            turning, _ = solved(formulas, wide, [State(data) for data in datas], MAX_CHANGES)
+            turned.update(*turning.values())
+            exact = [state.data for state in turning]
             datas = [call.data for call in accepted or group]
-            datas = other_arguments(compared, wide, datas, in_parts=True)
+            guessed = other_arguments(compared, wide, datas, in_parts=True)
+            datas = [*exact, *(data for data in guessed if data not in exact)]
             waiting += [datas[at : at + MAX_TOGETHER] for at in range(0, len(datas), MAX_TOGETHER)]
     return found
 
@@ -796,6 +861,42 @@ def replay_called_back(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: C
     return found
 
 
+def _most_telling(states: dict[Any, dict[Execution, str]], most: int) -> Iterator[list[Execution]]:
+    """Yield the calls of a state, next always those that do the most that no others did before.
+
+    `states` has for each what its calls did.
+    """
+    left, shown = dict(states), set[str]()
+    for _ in range(min(most, len(states))):
+        best = max(left, key=lambda state: len({*left[state].values()} - shown))
+        calls = left.pop(best)
+        shown.update(calls.values())
+        yield list(calls)[:MAX_TOGETHER]
+
+
+def _by_state(pairs: Pairs) -> dict[tuple[Any, ...], dict[Execution, str]]:
+    """Return what each call did that the original code accepted, by what the calls find there."""
+    states: dict[tuple[Any, ...], dict[Execution, str]] = {}
+    for call, pair in pairs:
+        if pair and pair[0].succeeded:
+            states.setdefault((call.sender, *call[5:]), {})[call] = repr(pair[0])
+    return states
+
+
+def replay_asked_again(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code) -> Pairs:
+    """Repeat calls that asked others, who now say something else when they are asked the same again.
+
+    Nobody has to give the same answer twice, not even in a `STATICCALL`: whoever is asked can tell by
+    the gas. So a body that asks once and uses the answer twice is wrong, although it looks right as
+    long as the answers stay the same.
+    """
+    asking = {state: calls for state, calls in _by_state(pairs).items() if state[2]}
+    found: Pairs = []
+    for calls in _most_telling(asking, _MAX_WAVERING):
+        found += _compare(rpc, [call._replace(waver=True) for call in calls], code, other)
+    return found
+
+
 def _double(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code) -> Pairs:
     """Repeat accepted calls with a 2 for each 1 that they read.
 
@@ -852,18 +953,9 @@ def replay_doubled(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code)
 
     That shows a body that reads a number as a `bool`. See `small_numbers`.
     """
-    states: dict[tuple[Any, ...], dict[Execution, str]] = {}
-    for call, pair in pairs:
-        if pair and pair[0].succeeded:
-            states.setdefault((call.sender, *call[5:]), {})[call] = repr(pair[0])
-    shown: set[str] = set()
     found: Pairs = []
-    for _ in range(min(_MAX_DOUBLED, len(states))):
-        # Next the state in which the calls do the most that they did not do in the others.
-        best = max(states, key=lambda state: len({*states[state].values()} - shown))
-        calls = states.pop(best)
-        shown.update(calls.values())
-        found += _double(rpc, list(calls)[:MAX_TOGETHER], code, other)
+    for calls in _most_telling(_by_state(pairs), _MAX_DOUBLED):
+        found += _double(rpc, calls, code, other)
     return found
 
 
@@ -1052,6 +1144,9 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
         # Of those that are the `same`, how many still are with bits that belong to no value of an
         # argument, if the original code takes them.
         "unused_bits": {name: counts[f"unused_bits_{name}"] for name in names[:4]},
+        # Of those that are the `same` and call others, how many still are if whoever is asked the same
+        # again says something else.
+        "asked_again": {name: counts[f"asked_again_{name}"] for name in names[:4]},
         # Of the functions that are the `same` for good calls: what happens to malformed arguments.
         "malformed": {
             kind: {name: counts[f"{kind}_{name}"] for name in _DECODING}
@@ -1073,6 +1168,7 @@ def shown(codehash: str, call: Execution, pair: Sequence[Outcome]) -> dict[str, 
         "stored": dict(call.stored),
         "answers": [list(answer) for answer in call.answers],
         "rewritten": dict(call.rewritten),
+        "waver": call.waver,
         "data": "0x" + call.data.hex()[:_MAX_SHOWN],
         "original": original,
         "skeleton": skeleton,
@@ -1265,12 +1361,13 @@ def evaluate_behavior(
 
     def run(
         job: tuple[str, str, Body, list[Execution]],
-    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs, Pairs]:
+    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs, Pairs, Pairs]:
         codehash, selector, body, seen = job
         code = codes[codehash]
         other = Skeleton(skeletons[codehash].runtime, selector, body.selector, code)
         if not made_up:
-            return [(call, replay(rpc, call, code, other)) for call in seen], {}, [], [], [], []
+            pairs = [(call, replay(rpc, call, code, other)) for call in seen]
+            return pairs, {}, [], [], [], [], []
         pairs = replay_together(rpc, seen, code, other)
         is_payable = selector in payable_functions(known[codehash][1])
         if any(call.value and pair and pair[0].succeeded for call, pair in pairs):
@@ -1282,7 +1379,7 @@ def evaluate_behavior(
         # Always: a body that lost its condition looks as if there was nothing to steer.
         pairs += replay_steered(rpc, seen, members, code, other, is_payable=is_payable)
         if judge(pair for _, pair in pairs) != "same":
-            return pairs, {}, [], [], [], []
+            return pairs, {}, [], [], [], [], []
         malformed = replay_malformed(rpc, pairs, members, code, other)
         is_clean = cleans_flags(strata[codehash], releases.get(codehash))
         twos = replay_doubled(rpc, pairs, code, other) if is_clean else []
@@ -1295,7 +1392,8 @@ def evaluate_behavior(
 
         unused = replay_unused_bits(rpc, pairs, members, code, taking_all)
         called_back = replay_called_back(rpc, pairs, code, other)
-        return pairs, malformed, called_back, twos, elsewhere, unused
+        again = replay_asked_again(rpc, pairs, code, other)
+        return pairs, malformed, called_back, twos, elsewhere, unused, again
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         results = list(zip(pending, pool.map(run, pending), strict=True))
@@ -1309,7 +1407,8 @@ def evaluate_behavior(
     misread = []
     for (codehash, selector, *_), (pairs, malformed, called_back, *more) in results:
         judged.setdefault((codehash, selector), []).extend(pairs)
-        for kind, others in zip(("doubled", "moved", "unused_bits"), more, strict=True):
+        kinds = ("doubled", "moved", "unused_bits", "asked_again")
+        for kind, others in zip(kinds, more, strict=True):
             if others:
                 verdict = judge(pair for _, pair in others)
                 if verdict == "wrong":

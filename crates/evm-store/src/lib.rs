@@ -428,6 +428,24 @@ impl AtlasStore {
             .transpose()
     }
 
+    /// Pass every stored bytecode of `len` bytes to `visit`, in the order of the codehashes.
+    pub(crate) fn each_bytecode_of_len(
+        &self,
+        len: usize,
+        mut visit: impl FnMut(String, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT codehash, bytecode_zstd FROM bytecodes WHERE raw_len = ?1 ORDER BY codehash",
+        )?;
+        let mut rows = stmt.query([i64::try_from(len)?])?;
+        while let Some(row) = rows.next()? {
+            let codehash: String = row.get(0)?;
+            let code = checked_bytecode(&codehash, &row.get::<_, Vec<u8>>(1)?)?;
+            visit(codehash, &code)?;
+        }
+        Ok(())
+    }
+
     /// The first `limit` codehashes with a function of this selector (e.g. `0xa9059cbb`), in order,
     /// each with the address that was added first, or an empty text if it has none.
     pub fn find_by_selector(&self, selector: &str, limit: usize) -> Result<Vec<(String, String)>> {

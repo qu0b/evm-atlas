@@ -1,0 +1,914 @@
+//! Runs lifted functions and compares them with the bytecode they come from: the same effects with the same
+//! operands in the same order, and the same end. Memory, storage, and return data are then equal, too.
+
+use crate::oracle::generate::{Rng, interesting_words, program};
+use crate::oracle::{Halt, Input, Machine, U256};
+use crate::{CONTRACT_STEPS, Claims, GENERATED_STEPS, compiled, in_parallel, parse};
+use evm_re::cfg::ControlFlowGraph;
+use evm_re::disasm::disassemble;
+use evm_re::ir::ssa::{Exit, Function, LiftError, Program, Value, ValueId, lift, lift_with_calls};
+use evm_re::ir::structure::{Condition, Statement, StructureError, structure};
+use evm_re::opcode::decode_opcode;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+type Trace = Vec<(u8, Vec<U256>)>;
+
+/// Instructions that `Function` keeps as effects or ends with.
+fn is_effect(op: u8) -> bool {
+    matches!(op, 0x00 | 0x20 | 0x31 | 0x37 | 0x39 | 0x3b..=0x3f | 0x47 | 0x51..=0x55 | 0x59 | 0x5a | 0x5c..=0x5e | 0xa0..=0xff)
+}
+
+/// Also tells whether it failed because the stack was full.
+fn run_bytecode(code: &[u8], input: &Input, max_steps: usize) -> (Trace, Halt, bool) {
+    let mut machine = Machine::new(code, input);
+    let mut trace = Trace::new();
+    for _ in 0..max_steps {
+        let op = machine.opcode();
+        let info = decode_opcode(op);
+        let args = (0..info.inputs.into()).map_while(|n| machine.peek(n));
+        let args: Vec<U256> = args.collect();
+        // What fails for lack of operands has no effect.
+        if is_effect(op)
+            && !info.is_unknown()
+            && op != 0xfe
+            && args.len() == usize::from(info.inputs)
+        {
+            trace.push((op, args));
+        }
+        let is_full = info.outputs > info.inputs && machine.peek(1_023).is_some();
+        if let Some(halt) = machine.step() {
+            let is_full = is_full && halt == Halt::Exception;
+            return (trace, halt, is_full);
+        }
+    }
+    (trace, Halt::StepLimit, false)
+}
+
+/// Functions with their statements. The first one is the external function.
+#[derive(Clone)]
+struct Lifted {
+    functions: Vec<(Function, Vec<Statement>)>,
+}
+
+/// Calls that wait for each other. Each takes some of the stack that this test runs on.
+const MAX_CALLS: usize = 200;
+
+/// Where control goes after a statement.
+enum Flow {
+    Next,
+    Return(Vec<U256>),
+    Leave(usize),
+    Continue(usize),
+    Break(usize),
+}
+
+/// One activation of a function.
+struct Frame<'a> {
+    function: &'a Function,
+    arguments: Vec<U256>,
+    /// What the call at the end of a block returned.
+    returned: HashMap<usize, Vec<U256>>,
+    /// Parameters and results of effects.
+    variables: HashMap<ValueId, U256>,
+    /// What follows from them. Emptied whenever one changes.
+    computed: HashMap<ValueId, U256>,
+}
+
+struct Runner<'a> {
+    lifted: &'a Lifted,
+    frame: Frame<'a>,
+    calls: usize,
+    machine: Machine<'a>,
+    trace: Trace,
+    /// What a function must not do whatever the bytecode does.
+    defect: Option<String>,
+    /// Statements left.
+    steps: usize,
+}
+
+impl<'a> Frame<'a> {
+    fn new(function: &'a Function, arguments: Vec<U256>) -> Self {
+        Self {
+            function,
+            arguments,
+            returned: HashMap::new(),
+            variables: HashMap::new(),
+            computed: HashMap::new(),
+        }
+    }
+
+    /// What was assigned to a value that is not computed.
+    fn variable(&self, id: ValueId) -> Option<U256> {
+        match self.function.value(id) {
+            Value::Argument(n) => self.arguments.get(*n).copied(),
+            Value::Returned { block, index } => self.returned.get(block)?.get(*index).copied(),
+            _ => self.variables.get(&id).copied(),
+        }
+    }
+}
+
+impl Runner<'_> {
+    fn value(&mut self, id: ValueId) -> U256 {
+        let function = self.frame.function;
+        match function.value(id) {
+            Value::Const(word) => U256::from_be(word),
+            Value::Op { op, args } => {
+                if let Some(&known) = self.frame.computed.get(&id) {
+                    return known;
+                }
+                let args: Vec<U256> = args.iter().map(|&arg| self.value(arg)).collect();
+                let result = self.machine.apply(*op, &args);
+                let result = result.ok().flatten().expect("pure operations succeed");
+                self.frame.computed.insert(id, result);
+                result
+            }
+            value => self.frame.variable(id).unwrap_or_else(|| {
+                self.defect = Some(format!("{value:?} is read before it is set"));
+                U256::ZERO
+            }),
+        }
+    }
+
+    fn set(&mut self, id: ValueId, value: U256) {
+        self.frame.variables.insert(id, value);
+        self.frame.computed.clear();
+    }
+
+    /// Run another function with its own values.
+    fn call(&mut self, block: usize, callee: usize, args: &[ValueId]) -> Result<(), Halt> {
+        if self.calls == MAX_CALLS {
+            return Err(Halt::StepLimit);
+        }
+        let args: Vec<U256> = args.iter().map(|&arg| self.value(arg)).collect();
+        let (function, body) = &self.lifted.functions[callee];
+        if args.len() != function.arguments {
+            self.defect = Some(format!("{} arguments", args.len()));
+        }
+        let caller = std::mem::replace(&mut self.frame, Frame::new(function, args));
+        self.calls += 1;
+        let flow = self.statements(body)?;
+        self.calls -= 1;
+        self.frame = caller;
+        match flow {
+            Flow::Return(items) if Some(items.len()) == function.results => {
+                self.frame.returned.insert(block, items);
+                self.frame.computed.clear();
+            }
+            _ => self.defect = Some(format!("function {callee} does not return its results")),
+        }
+        Ok(())
+    }
+
+    fn effect(&mut self, op: u8, args: &[ValueId]) -> Result<Option<U256>, Halt> {
+        let args: Vec<U256> = args.iter().map(|&arg| self.value(arg)).collect();
+        if op == 0xfe {
+            return Err(Halt::Exception);
+        }
+        let result = self.machine.apply(op, &args);
+        self.trace.push((op, args));
+        result
+    }
+
+    fn block(&mut self, number: usize) -> Result<Flow, Halt> {
+        let function = self.frame.function;
+        let block = &function.blocks[number];
+        for effect in &block.effects {
+            let result = self.effect(effect.op, &effect.args)?;
+            if let Some(id) = effect.result {
+                self.set(id, result.expect("the operation has a result"));
+            }
+        }
+        match &block.exit {
+            Exit::Halt { op, args } => {
+                self.effect(*op, args)?;
+            }
+            Exit::Call {
+                function,
+                args,
+                next,
+            } => {
+                self.call(number, *function, args)?;
+                if next.is_none() {
+                    self.defect = Some(format!("function {function} returns"));
+                }
+            }
+            Exit::Return(items) => {
+                let items = items.iter().map(|&item| self.value(item));
+                return Ok(Flow::Return(items.collect()));
+            }
+            Exit::Goto(_) | Exit::Branch { .. } => {}
+        }
+        Ok(Flow::Next)
+    }
+
+    fn holds(&mut self, condition: &Condition) -> Result<bool, Halt> {
+        Ok(match condition {
+            Condition::IsNotZero(id) => !self.value(*id).is_zero(),
+            Condition::IsZero(id) => self.value(*id).is_zero(),
+            Condition::All(pair) | Condition::Any(pair) => {
+                let left = self.holds(&pair.left)?;
+                if left != matches!(condition, Condition::All(_)) {
+                    return Ok(left);
+                }
+                self.block(pair.block)?;
+                self.holds(&pair.right)?
+            }
+        })
+    }
+
+    fn statements(&mut self, statements: &[Statement]) -> Result<Flow, Halt> {
+        for statement in statements {
+            self.steps = self.steps.checked_sub(1).ok_or(Halt::StepLimit)?;
+            let flow = match statement {
+                Statement::Run(block) => self.block(*block)?,
+                Statement::Assign(pairs) => {
+                    let new: Vec<U256> = pairs.iter().map(|&(_, id)| self.value(id)).collect();
+                    for (&(param, _), new) in pairs.iter().zip(new) {
+                        self.set(param, new);
+                    }
+                    Flow::Next
+                }
+                Statement::If {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    let taken = self.holds(condition)?;
+                    self.statements(if taken { then } else { otherwise })?
+                }
+                Statement::Loop { block, body } => loop {
+                    self.steps = self.steps.checked_sub(1).ok_or(Halt::StepLimit)?;
+                    match self.statements(body)? {
+                        Flow::Next => {}
+                        Flow::Continue(to) if to == *block => {}
+                        Flow::Break(from) if from == *block => break Flow::Next,
+                        flow => break flow,
+                    }
+                },
+                Statement::Labeled { next, body } => match self.statements(body)? {
+                    Flow::Leave(to) if to == *next => Flow::Next,
+                    flow => flow,
+                },
+                Statement::Continue(block) => Flow::Continue(*block),
+                Statement::Break(block) => Flow::Break(*block),
+                Statement::Leave(next) => Flow::Leave(*next),
+            };
+            if !matches!(flow, Flow::Next) {
+                return Ok(flow);
+            }
+        }
+        Ok(Flow::Next)
+    }
+}
+
+fn run_lifted(
+    code: &[u8],
+    input: &Input,
+    lifted: &Lifted,
+    steps: usize,
+) -> Result<(Trace, Halt), String> {
+    let (function, body) = &lifted.functions[0];
+    let mut runner = Runner {
+        lifted,
+        frame: Frame::new(function, Vec::new()),
+        calls: 0,
+        machine: Machine::new(code, input),
+        trace: Trace::new(),
+        defect: None,
+        steps,
+    };
+    let end = runner.statements(body);
+    match (runner.defect, end) {
+        (Some(defect), _) => Err(defect),
+        (None, Err(halt)) => Ok((runner.trace, halt)),
+        (None, Ok(_)) => Err("the function ends without a halt".into()),
+    }
+}
+
+/// The number of effects on this input, or the first difference.
+fn difference(
+    code: &[u8],
+    input: &Input,
+    lifted: &Lifted,
+    max_steps: usize,
+) -> Result<usize, String> {
+    let (expected, mut end, is_full) = run_bytecode(code, input, max_steps);
+    // Only copies know how many items all callers have on the stack.
+    if is_full && lifted.functions.len() > 1 {
+        end = Halt::StepLimit;
+    }
+    let (mut found, mut found_end) = run_lifted(code, input, lifted, 4 * max_steps)?;
+    // Steps are counted differently, so if one of them was cut off, only what both did can be compared.
+    let is_cut_off = end == Halt::StepLimit || found_end == Halt::StepLimit;
+    let common = found.len().min(expected.len());
+    if is_cut_off && found[..common] == expected[..common] {
+        return Ok(common);
+    }
+    if is_cut_off {
+        found.truncate(common);
+        found_end = Halt::StepLimit;
+    }
+    if found == expected && found_end == end {
+        return Ok(expected.len());
+    }
+    let at = expected.iter().zip(&found).position(|(a, b)| a != b);
+    let at = at.unwrap_or(common);
+    let show = |trace: &Trace, end: &Halt| format!("{:x?} {end:?}", trace.get(at));
+    let (expected, found) = (show(&expected, &end), show(&found, &found_end));
+    Err(format!("effect {at}: {expected} became {found}"))
+}
+
+/// `LIFT_SCALE=100` runs a hundred times as many cases.
+fn scaled(count: u64) -> u64 {
+    let scale = std::env::var("LIFT_SCALE").map_or(1, |n| n.parse().expect("a number"));
+    count * scale
+}
+
+#[derive(Default, Debug)]
+struct Tally {
+    functions: usize,
+    unknown_jumps: usize,
+    recursive: usize,
+    too_large: usize,
+    several_entries: usize,
+    too_deep: usize,
+    runs: usize,
+    effects: usize,
+    labels: usize,
+    loops: usize,
+    /// Branches with two arms.
+    alternatives: usize,
+    /// Conditions with `&&` or `||`.
+    joined: usize,
+    /// Internal functions, counted for each external one that calls them.
+    helpers: usize,
+    calls: usize,
+    blocks: usize,
+    params: usize,
+    /// Functions that were not lifted, and why.
+    failures: Vec<String>,
+    differences: Vec<String>,
+    /// The longest time that one function took, and all of them.
+    slowest: Duration,
+    time: Duration,
+}
+
+impl Tally {
+    fn add(&mut self, other: Self) {
+        self.functions += other.functions;
+        self.unknown_jumps += other.unknown_jumps;
+        self.recursive += other.recursive;
+        self.too_large += other.too_large;
+        self.several_entries += other.several_entries;
+        self.too_deep += other.too_deep;
+        self.runs += other.runs;
+        self.effects += other.effects;
+        self.labels += other.labels;
+        self.loops += other.loops;
+        self.alternatives += other.alternatives;
+        self.joined += other.joined;
+        self.helpers += other.helpers;
+        self.calls += other.calls;
+        self.blocks += other.blocks;
+        self.params += other.params;
+        self.failures.extend(other.failures);
+        self.differences.extend(other.differences);
+        self.slowest = self.slowest.max(other.slowest);
+        self.time += other.time;
+    }
+
+    fn sum(tallies: impl IntoIterator<Item = Self>) -> Self {
+        let mut total = Self::default();
+        tallies.into_iter().for_each(|tally| total.add(tally));
+        total
+    }
+
+    /// Run both on `input`.
+    fn compare(&mut self, code: &[u8], input: &Input, lifted: &Lifted, max_steps: usize) {
+        self.runs += 1;
+        match difference(code, input, lifted, max_steps) {
+            Ok(effects) => self.effects += effects,
+            Err(found) => {
+                let selector = hex::encode(&input.calldata[..4]);
+                self.differences.push(format!("{selector}: {found}"));
+            }
+        }
+    }
+
+    fn count(&mut self, statements: &[Statement]) {
+        for statement in statements {
+            match statement {
+                Statement::Labeled { body, .. } => {
+                    self.labels += 1;
+                    self.count(body);
+                }
+                Statement::Loop { body, .. } => {
+                    self.loops += 1;
+                    self.count(body);
+                }
+                Statement::If {
+                    condition,
+                    then,
+                    otherwise,
+                } => {
+                    let is_joined = matches!(condition, Condition::All(_) | Condition::Any(_));
+                    self.joined += usize::from(is_joined);
+                    self.alternatives += usize::from(!then.is_empty() && !otherwise.is_empty());
+                    self.count(then);
+                    self.count(otherwise);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn lift(&mut self, code: &[u8], selector: [u8; 4], mode: Mode) -> Option<Lifted> {
+        let insns = disassemble(code);
+        let cfg = ControlFlowGraph::build(&insns);
+        self.functions += 1;
+        let name = hex::encode(selector);
+        let start = Instant::now();
+        let program = match mode {
+            Mode::Copies => lift(&insns, &cfg, selector).map(|function| Program {
+                functions: vec![function],
+            }),
+            Mode::Calls => lift_with_calls(&insns, &cfg, selector),
+        };
+        let bodies = program.map(|program| {
+            let functions = program.functions.into_iter();
+            let functions = functions.map(|function| {
+                let body = structure(&function)?;
+                Ok((function, body))
+            });
+            functions.collect::<Result<Vec<_>, StructureError>>()
+        });
+        self.slowest = self.slowest.max(start.elapsed());
+        self.time += start.elapsed();
+        let (count, reason) = match bodies {
+            Ok(Ok(functions)) => {
+                self.helpers += functions.len() - 1;
+                for (function, body) in &functions {
+                    self.count_function(function);
+                    self.count(body);
+                }
+                return Some(Lifted { functions });
+            }
+            Ok(Err(reason)) => {
+                let count = match reason {
+                    StructureError::SeveralEntries(_) => &mut self.several_entries,
+                    StructureError::TooDeep => &mut self.too_deep,
+                };
+                (count, reason.to_string())
+            }
+            Err(reason) => {
+                let count = match reason {
+                    LiftError::UnknownJump(_) | LiftError::UnknownInstruction(_) => {
+                        &mut self.unknown_jumps
+                    }
+                    LiftError::Recursion(_) => &mut self.recursive,
+                    LiftError::TooLarge | LiftError::ContractTooLarge => &mut self.too_large,
+                    LiftError::NoFunction(_) => panic!("{name}: {reason}"),
+                };
+                (count, reason.to_string())
+            }
+        };
+        *count += 1;
+        self.failures.push(format!("{name}: {reason}"));
+        None
+    }
+
+    fn count_function(&mut self, function: &Function) {
+        self.blocks += function.blocks.len();
+        let edges = function.blocks.iter().flat_map(|b| b.exit.edges());
+        let params: BTreeMap<_, _> = edges.flat_map(|e| e.assign.iter().copied()).collect();
+        self.params += params.len();
+        let calls = function.blocks.iter();
+        let calls = calls.filter(|b| matches!(b.exit, Exit::Call { .. }));
+        self.calls += calls.count();
+    }
+}
+
+/// What becomes of internal functions.
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    Copies,
+    Calls,
+}
+
+const MODES: [Mode; 2] = [Mode::Copies, Mode::Calls];
+
+/// Every function that the dispatcher analysis finds. If it finds none, all literals of four bytes that
+/// are compared with `EQ`, for unoptimized code from Yul. `LIFT_FOUND_ONLY=1` leaves those out.
+fn selectors(code: &[u8], claims: &Claims) -> Vec<[u8; 4]> {
+    let selectors = claims.functions.iter().filter_map(|(function, ..)| {
+        let mut out = [0; 4];
+        hex::decode_to_slice(function.selector.strip_prefix("0x")?, &mut out).ok()?;
+        Some(out)
+    });
+    let selectors: Vec<_> = selectors.collect();
+    if !selectors.is_empty() || std::env::var_os("LIFT_FOUND_ONLY").is_some() {
+        return selectors;
+    }
+    let insns = disassemble(code);
+    let compared = insns
+        .windows(3)
+        .filter(|w| w[1..].iter().any(|insn| insn.opcode.byte == 0x14));
+    let literals = compared.filter_map(|w| w[0].imm_as_selector4());
+    let literals: BTreeSet<[u8; 4]> = literals.collect();
+    literals.into_iter().collect()
+}
+
+/// Each of them on `runs` inputs.
+fn check(code: &[u8], runs: usize, mode: Mode) -> Tally {
+    let claims = Claims::new(code);
+    let pool = &claims.pool();
+    let mut tally = Tally::default();
+    let mut rng = Rng(code.len() as u64);
+    for selector in selectors(code, &claims) {
+        let Some(lifted) = tally.lift(code, selector, mode) else {
+            continue;
+        };
+        for n in 0..runs {
+            let mut input = Input::random(&mut rng, &[selector], pool);
+            for _ in 0..n % 3 {
+                input.mutate(&mut rng);
+            }
+            tally.compare(code, &input, &lifted, CONTRACT_STEPS);
+        }
+    }
+    tally
+}
+
+/// Vyper since 0.3.10 finds a function with a table that it copies out of the code. What a copy leaves in memory is not
+/// known yet, so nothing behind it can be lifted.
+fn has_jump_table(label: &str) -> bool {
+    let versions = [" 0.3.10 ", " 0.4.0 ", " 0.4.3 "];
+    label.starts_with("Vyper") && versions.iter().any(|version| label.contains(version))
+}
+
+#[test]
+fn lifted_functions_do_what_the_bytecode_does() {
+    let contracts = compiled();
+    let total = MODES.map(|mode| {
+        let results = in_parallel(&contracts, |(label, code)| (label, check(code, 12, mode)));
+        for (label, tally) in &results {
+            if has_jump_table(label) {
+                assert_eq!(tally.unknown_jumps, tally.functions, "{mode:?} {label}");
+                continue;
+            }
+            // Copies of a function that calls itself would not end.
+            let is_expected = matches!(mode, Mode::Copies) && label.starts_with("CallsProbe");
+            let mut failures = tally.failures.iter();
+            let is_expected = |f: &&String| is_expected && f.contains("recursive call");
+            assert_eq!(failures.find(|f| !is_expected(f)), None, "{mode:?} {label}");
+            assert_eq!(tally.differences, [""; 0], "{mode:?} {label}");
+        }
+        let total = Tally::sum(results.into_iter().map(|(_, tally)| tally));
+        assert!(total.functions > 800 && total.effects > 80_000, "{total:?}");
+        assert!(total.loops > 300 && total.alternatives > 300, "{total:?}");
+        total
+    });
+    let [copies, calls] = total;
+    assert!(copies.recursive > 20 && calls.recursive == 0, "{copies:?}");
+    assert!(calls.helpers > 4_000, "{calls:?}");
+}
+
+/// Programs with random jumps, whose first block can be a loop.
+#[test]
+fn lifted_programs_do_what_the_bytecode_does() {
+    let pool = interesting_words();
+    let seeds: Vec<u64> = (0..scaled(1_500)).collect();
+    let results = in_parallel(&seeds, |&seed| {
+        let mut rng = Rng(seed);
+        let code = program(&mut rng);
+        let mut tally = Tally::default();
+        for mode in MODES {
+            let Some(lifted) = tally.lift(&code, [0; 4], mode) else {
+                continue;
+            };
+            for _ in 0..8 {
+                let input = Input::random(&mut rng, &[], &pool);
+                tally.compare(&code, &input, &lifted, GENERATED_STEPS);
+            }
+        }
+        tally
+    });
+    let total = Tally::sum(results);
+    assert_eq!(total.differences, [""; 0]);
+    assert!(total.runs > 8_000 && total.effects > 5_000, "{total:?}");
+}
+
+/// Compiled contracts with a few bytes changed: loops with several entries, stacks that do not fit, and jumps
+/// into other functions, but close enough to real code to run.
+#[test]
+fn lifted_mutants_do_what_the_bytecode_does() {
+    let contracts = compiled();
+    let seeds: Vec<u64> = (0..scaled(1_200)).collect();
+    let results = in_parallel(&seeds, |&seed| {
+        let mut rng = Rng(seed);
+        let mut code = contracts[rng.below(contracts.len())].1.clone();
+        let insns = disassemble(&code);
+        let literals = insns.iter().filter_map(|insn| insn.imm_as_selector4());
+        let selectors: Vec<[u8; 4]> = literals.filter(|s| s[0] != 0).collect();
+        for _ in 0..1 + rng.below(6) {
+            let at = rng.below(code.len());
+            code[at] = match rng.below(3) {
+                0 => rng.next() as u8,
+                1 => code[rng.below(code.len())],
+                _ => rng.pick(&[
+                    0x56, 0x57, 0x5b, 0x50, 0x80, 0x81, 0x90, 0x91, 0x15, 0x52, 0x51,
+                ]),
+            };
+        }
+        let mut tally = Tally::default();
+        let selector = if selectors.is_empty() {
+            [0; 4]
+        } else {
+            rng.pick(&selectors)
+        };
+        for mode in MODES {
+            let Some(lifted) = tally.lift(&code, selector, mode) else {
+                continue;
+            };
+            for _ in 0..20 {
+                let input = Input::random(&mut rng, &[selector], &interesting_words());
+                tally.compare(&code, &input, &lifted, CONTRACT_STEPS);
+            }
+        }
+        tally
+    });
+    let total = Tally::sum(results);
+    assert_eq!(total.differences, [""; 0]);
+    assert!(total.runs > 15_000 && total.effects > 80_000, "{total:?}");
+}
+
+/// Each way to damage a lifted function has to be noticed, or the tests above would show nothing.
+#[test]
+fn wrong_functions_are_noticed() {
+    let mut noticed: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (_, code) in compiled().iter().step_by(7) {
+        let claims = Claims::new(code);
+        for (entry, ..) in &claims.functions {
+            let mut selector = [0; 4];
+            let digits = entry.selector.trim_start_matches("0x");
+            hex::decode_to_slice(digits, &mut selector).expect("selector");
+            let mut rng = Rng(7);
+            let pool = claims.pool();
+            let inputs = (0..60).map(|_| Input::random(&mut rng, &[selector], &pool));
+            let inputs: Vec<Input> = inputs.collect();
+            for mode in MODES {
+                let Some(lifted) = Tally::default().lift(code, selector, mode) else {
+                    continue;
+                };
+                for (kind, lifted) in damaged(&lifted) {
+                    let differs = |input| difference(code, input, &lifted, 5_000).is_err();
+                    let count = noticed.entry(format!("{kind}, {mode:?}")).or_default();
+                    count.0 += usize::from(inputs.iter().any(differs));
+                    count.1 += 1;
+                }
+            }
+        }
+    }
+    println!("{noticed:?}");
+    assert_eq!(noticed.len(), 7 + 9);
+    for (kind, (noticed, all)) in noticed {
+        // It takes an input that reaches the damage, and for loops one with a second turn.
+        assert!(noticed * 3 > all, "{kind}: {noticed} of {all}");
+    }
+}
+
+/// `lifted` with one thing changed, for every kind of change that applies to one of its functions.
+fn damaged(lifted: &Lifted) -> Vec<(&'static str, Lifted)> {
+    let mut out = Vec::new();
+    let mut change = |kind, edit: &dyn Fn(&mut Function, &mut Vec<Statement>) -> bool| {
+        let mut lifted = lifted.clone();
+        if lifted.functions.iter_mut().any(|(f, body)| edit(f, body)) {
+            out.push((kind, lifted));
+        }
+    };
+    // The first item that differs from the one before it, and that one.
+    let swap = |items: &mut Vec<ValueId>| {
+        let at = items.windows(2).position(|pair| pair[0] != pair[1]);
+        at.is_some_and(|at| {
+            items.swap(at, at + 1);
+            true
+        })
+    };
+    change("swapped arguments", &|function, _| {
+        function
+            .blocks
+            .iter_mut()
+            .any(|block| match &mut block.exit {
+                Exit::Call { args, .. } => swap(args),
+                _ => false,
+            })
+    });
+    change("swapped results", &|function, _| {
+        function
+            .blocks
+            .iter_mut()
+            .any(|block| match &mut block.exit {
+                Exit::Return(items) => swap(items),
+                _ => false,
+            })
+    });
+    change("missing effect", &|function, _| {
+        let mut blocks = function.blocks.iter_mut();
+        let block = blocks.find(|b| b.effects.iter().any(|e| e.result.is_none()));
+        block.is_some_and(|block| {
+            let at = block.effects.iter().position(|e| e.result.is_none());
+            block.effects.remove(at.expect("an effect without result"));
+            true
+        })
+    });
+    change("swapped operands", &|function, _| {
+        let effects = function.blocks.iter_mut().flat_map(|b| &mut b.effects);
+        let mut effects = effects.filter(|e| e.args.len() == 2 && e.args[0] != e.args[1]);
+        effects.next().is_some_and(|effect| {
+            effect.args.swap(0, 1);
+            true
+        })
+    });
+    change("swapped arms", &|_, body| {
+        first(body, &mut |statement| match statement {
+            Statement::If {
+                then, otherwise, ..
+            } => {
+                std::mem::swap(then, otherwise);
+                true
+            }
+            _ => false,
+        })
+    });
+    change("other operator", &|_, body| {
+        first(body, &mut |statement| match statement {
+            Statement::If { condition, .. } => match condition {
+                Condition::All(pair) => {
+                    *condition = Condition::Any(pair.clone());
+                    true
+                }
+                Condition::Any(pair) => {
+                    *condition = Condition::All(pair.clone());
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+    });
+    change("missing right side", &|_, body| {
+        first(body, &mut |statement| match statement {
+            Statement::If { condition, .. } => match condition {
+                Condition::All(pair) | Condition::Any(pair) => {
+                    *condition = pair.left.clone();
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+    });
+    change("missing assignment", &|_, body| {
+        first(body, &mut |statement| match statement {
+            Statement::Assign(pairs) => {
+                pairs.clear();
+                true
+            }
+            _ => false,
+        })
+    });
+    change("loop that ends", &|_, body| {
+        first(body, &mut |statement| match statement {
+            Statement::Loop { block, body } => {
+                let next = *block;
+                let again = Statement::Continue(next);
+                while first(body, &mut |statement| {
+                    let is_found = *statement == again;
+                    if is_found {
+                        *statement = Statement::Break(next);
+                    }
+                    is_found
+                }) {}
+                body.push(Statement::Leave(next));
+                let body = vec![std::mem::replace(statement, Statement::Continue(0))];
+                *statement = Statement::Labeled { next, body };
+                true
+            }
+            _ => false,
+        })
+    });
+    out
+}
+
+/// Apply `edit` to the first statement that it accepts.
+fn first(statements: &mut [Statement], edit: &mut dyn FnMut(&mut Statement) -> bool) -> bool {
+    statements.iter_mut().any(|statement| {
+        edit(statement)
+            || match statement {
+                Statement::If {
+                    then, otherwise, ..
+                } => first(then, edit) || first(otherwise, edit),
+                Statement::Loop { body, .. } | Statement::Labeled { body, .. } => first(body, edit),
+                _ => false,
+            }
+    })
+}
+
+#[test]
+#[ignore = "needs ORACLE_CORPUS"]
+fn lifted_corpus() {
+    let path = std::env::var("ORACLE_CORPUS").expect("ORACLE_CORPUS");
+    let text = std::fs::read_to_string(path).expect("corpus file");
+    let totals_only = std::env::var_os("ORACLE_TOTALS_ONLY").is_some();
+    let contracts = parse(text.lines());
+    let mode = match std::env::var_os("LIFT_COPIES") {
+        Some(_) => Mode::Copies,
+        None => Mode::Calls,
+    };
+    let results = in_parallel(&contracts, |(label, code)| (label, check(code, 10, mode)));
+    let mut total = Tally::default();
+    for (label, tally) in results {
+        if !totals_only {
+            println!("{label}: {tally:?}");
+        }
+        total.add(tally);
+    }
+    let differences = std::mem::take(&mut total.differences).len();
+    total.failures.clear();
+    println!(
+        "{} contracts, {differences} functions differ, {total:?}",
+        contracts.len()
+    );
+}
+
+/// solc says where its internal functions are and how many items they take and return.
+#[test]
+fn internal_functions_are_the_ones_that_the_compiler_made() {
+    let rows = include_str!("../fixtures/internal_functions/matrix.txt").lines();
+    let contracts = parse(rows.filter(|row| !row.starts_with('#')));
+    let mut count = 0;
+    for (label, code) in &contracts {
+        let (label, truth) = label.rsplit_once(' ').expect("functions");
+        let mut found = internal_functions(code);
+        for function in truth.split(',') {
+            let fields: Vec<&str> = function.split(':').collect();
+            let [name, address, arguments, results] = fields[..] else {
+                panic!("{function}");
+            };
+            let [address, mut arguments, mut results] =
+                [address, arguments, results].map(|n| n.parse::<usize>().expect("a number"));
+            // solc has no numbers for the getters of legacy code and says 0.
+            let getters = [("@total_", 0), ("@balances_", 1), ("@grid_", 2)];
+            if let Some((_, keys)) = getters.iter().find(|(getter, _)| name.starts_with(getter)) {
+                (arguments, results) = (*keys, 1);
+            }
+            let here: Vec<_> = found.iter().filter(|f| f.0 == address).copied().collect();
+            // Code from Yul jumps to these without an address to return to.
+            let can_be_missed = ["external_fun_", "revert_error_", "panic_error_"]
+                .iter()
+                .any(|kind| name.starts_with(kind));
+            // It gets the selector out of the calldata, and what does that is always copied.
+            let can_be_missed = can_be_missed || name == "shift_right_unsigned";
+            assert!(!here.is_empty() || can_be_missed, "{label} {function}");
+            for f in here {
+                let is_same = f.1 == arguments && f.2.is_none_or(|n| n == results);
+                assert!(is_same, "{label} {function}: {f:?}");
+                found.remove(&f);
+                count += 1;
+            }
+        }
+        assert!(found.is_empty(), "{label}: no functions of solc: {found:?}");
+    }
+    assert!(count > 500, "{count}");
+}
+
+/// Prints the internal functions of each contract: address, arguments, and results (`-` if it never returns).
+#[test]
+#[ignore = "needs ORACLE_CORPUS"]
+fn internal_functions_corpus() {
+    let path = std::env::var("ORACLE_CORPUS").expect("ORACLE_CORPUS");
+    let text = std::fs::read_to_string(path).expect("corpus file");
+    let contracts = parse(text.lines());
+    let results = in_parallel(&contracts, |(label, code)| {
+        let functions = internal_functions(code)
+            .into_iter()
+            .map(|(pc, args, results)| {
+                let results = results.map_or("-".into(), |n| n.to_string());
+                format!(" {pc}:{args}:{results}")
+            });
+        format!("{label}{}", functions.collect::<String>())
+    });
+    results.iter().for_each(|line| println!("{line}"));
+}
+
+/// Address, arguments, and results, if it returns.
+fn internal_functions(code: &[u8]) -> BTreeSet<(usize, usize, Option<usize>)> {
+    let insns = disassemble(code);
+    let cfg = ControlFlowGraph::build(&insns);
+    let programs = Claims::new(code).selectors().into_iter();
+    let programs = programs.filter_map(|s| lift_with_calls(&insns, &cfg, s).ok());
+    let functions = programs.flat_map(|p| p.functions.into_iter().skip(1));
+    let functions = functions.map(|f| (f.blocks[0].pc, f.arguments, f.results));
+    functions.collect()
+}

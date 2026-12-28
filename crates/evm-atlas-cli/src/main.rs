@@ -44,6 +44,9 @@ enum Command {
     Export(cmd::export::Args),
     /// Query stored contracts implementing a 4-byte selector (e.g. 0xa9059cbb).
     QuerySelector(cmd::query_selector::Args),
+    /// Turn a compiler input, a build of Foundry or Hardhat, or a source file into a submission for a
+    /// stored contract. It is verified first, as by verify-submission.
+    NewSubmission(cmd::new_submission::Args),
     /// Deterministically verify a source/decompilation submission against target runtime bytecode.
     /// The report lists what this does not check, such as the constructor.
     VerifySubmission(cmd::verify_submission::Args),
@@ -110,6 +113,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitCode> {
         Command::Stats(args) => cmd::stats::run(args),
         Command::Export(args) => return cmd::export::run(args),
         Command::QuerySelector(args) => cmd::query_selector::run(args),
+        Command::NewSubmission(args) => cmd::new_submission::run(args),
         Command::VerifySubmission(args) => cmd::verify_submission::run(args),
         Command::Progress(args) => cmd::progress::run(args),
         Command::Dataset(args) => cmd::dataset::run(args),

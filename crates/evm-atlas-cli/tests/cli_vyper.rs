@@ -190,3 +190,119 @@ fn a_record_names_only_a_compiler_that_ran_and_starts_a_line_of_its_own() {
     assert!(stderr.contains("leave out .zst"), "{stderr}");
     assert!(!compressed.exists());
 }
+
+/// A factory gives every contract its own immutable, so each has another codehash.
+#[test]
+fn a_submission_for_one_contract_makes_those_for_its_siblings() {
+    let dir = TempDir::new("siblings");
+    let with_owner = |digit: &str| hex::decode(format!("{RUNTIME}{}", digit.repeat(64))).unwrap();
+    let siblings = [with_owner("2"), with_owner("3")];
+    let mut unrelated = with_owner("4");
+    unrelated[0] = 0x60;
+    let db = dir.0.join("atlas.db");
+    let mut store = AtlasStore::open(&db).unwrap();
+    for code in siblings.iter().chain([&unrelated, &target()]) {
+        store
+            .upsert_bytecode(code, None, None, "rpc", None)
+            .unwrap();
+    }
+    drop(store);
+
+    let mut submission: serde_json::Value = serde_json::from_str(&bundle()).unwrap();
+    submission["compiled_runtime_hex"] = json!(hex::encode(target()));
+    let sources = submission["sources"].clone();
+    // The contract does not use this file, so it is not in the submissions for the others.
+    submission["sources"]["Token2.vy"] = json!("# nobody owns this");
+    submission["contract_name"] = json!("Token");
+    let submission = dir.write("token.json", &submission.to_string());
+    let (db, vyper) = (db.to_str().unwrap(), fake_vyper());
+    let vyper = ["--vyper", vyper.to_str().unwrap()];
+    let staging = dir.0.join("staging");
+    let bundles = staging.join("bundles");
+    let verify = |submission: &str, options: &[&str]| {
+        let mut args = vec!["verify-submission", "--submission", submission, "--db", db];
+        args.extend(["--siblings-out", bundles.to_str().unwrap()]);
+        args.extend(options);
+        run(&args)
+    };
+    let written = || {
+        let files = fs::read_dir(&bundles).into_iter().flatten();
+        let mut names: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let mut codehashes = siblings.each_ref().map(|code| keccak256_hex(code));
+    codehashes.sort();
+    let files = codehashes.each_ref().map(|hash| format!("{hash}.json"));
+
+    // Without a compiler the sources prove nothing.
+    let out = verify(&submission, &[]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--solc or --vyper"), "{stderr}");
+    // A submission that does not prove its own contract proves no other.
+    let mut wrong: serde_json::Value = serde_json::from_str(&bundle()).unwrap();
+    wrong["codehash"] = json!(keccak256_hex(&unrelated));
+    let wrong = dir.write("wrong.json", &wrong.to_string());
+    let out = verify(&wrong, &vyper);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("siblings: 0\n"), "{stdout}");
+    assert!(written().is_empty());
+
+    let out = verify(
+        &submission,
+        &[&vyper[..], &["--siblings-limit", "1"]].concat(),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected = "siblings: 1, 1 more left out (--siblings-limit)\n";
+    assert!(stdout.ends_with(expected), "{stdout}");
+    assert_eq!(written(), [files[0].as_str()]);
+
+    // The next run goes on there. Whoever has a better submission for the first one keeps it.
+    let first = bundles.join(&files[0]);
+    let ours = fs::read(&first).unwrap();
+    fs::write(&first, "the original source").unwrap();
+    let options = [&vyper[..], &["--siblings-limit", "1", "--json"]].concat();
+    let out = verify(&submission, &options);
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["siblings"], json!([codehashes[1]]));
+    assert_eq!(report["siblings_kept"], 1);
+    assert_eq!(report["siblings_omitted"], 0);
+    assert_eq!(report["tier"], "bytecode_exec_match");
+    assert_eq!(written(), files.each_ref().map(String::as_str));
+    assert_eq!(fs::read(&first).unwrap(), b"the original source");
+    fs::write(&first, ours).unwrap();
+
+    let out = verify(&submission, &vyper);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected = "siblings: 0, 2 already there and not changed (--siblings-out)\n";
+    assert!(stdout.ends_with(expected), "{stdout}");
+    for (file, codehash) in files.iter().zip(&codehashes) {
+        let json = fs::read(bundles.join(file)).unwrap();
+        let sibling: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(sibling["codehash"], json!(codehash));
+        // The bytecode in the submission is that of another contract.
+        assert_eq!(sibling["compiled_runtime_hex"], "");
+        assert_eq!(sibling["sources"], sources);
+    }
+
+    // The promoter accepts them without knowing where they come from.
+    let path = |name: &str| dir.0.join(name).display().to_string();
+    let (segments, index) = (path("segments"), path("index"));
+    let mut args = vec!["dataset", "promote", "--staging", staging.to_str().unwrap()];
+    args.extend([
+        "--segments",
+        &segments,
+        "--index",
+        &index,
+        "--db",
+        db,
+        "--json",
+    ]);
+    args.extend(vyper);
+    let out = run(&args);
+    let summary: PromotionSummary = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary.bundles_accepted, 2, "{summary:?}");
+    assert_eq!(summary.bundles_rejected, 0, "{summary:?}");
+}

@@ -459,17 +459,36 @@ impl TempFile {
     }
 
     pub(crate) fn rename(mut self, to: &Path) -> Result<()> {
-        // Otherwise a power failure can leave the new name with an empty file. Windows only does this
-        // for a file that is open for writing.
-        File::options()
-            .write(true)
-            .open(&self.0)
-            .and_then(|file| file.sync_all())
-            .with_context(|| format!("failed to write {}", self.0.display()))?;
+        self.sync()?;
         fs::rename(&self.0, to).with_context(|| format!("failed to replace {}", to.display()))?;
         // Another process may already use the old name again, so `drop` must not remove it.
         self.0.clear();
         Ok(())
+    }
+
+    /// As [`TempFile::rename`], but leave a file alone that already has the name, also one that another
+    /// process has made a moment ago. Returns whether the name was free.
+    pub(crate) fn rename_new(self, to: &Path) -> Result<bool> {
+        self.sync()?;
+        // Unlike renaming, this fails if the name is taken. `drop` removes the first name.
+        match fs::hard_link(&self.0, to) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            // Some file systems, such as FAT, have no hard links. Then only a file that somebody else
+            // makes between these two lines is replaced.
+            Err(_) if is_missing(to) => self.rename(to).map(|()| true),
+            Err(err) => Err(err).with_context(|| format!("failed to create {}", to.display())),
+        }
+    }
+
+    /// Otherwise a power failure can leave the new name with an empty file.
+    fn sync(&self) -> Result<()> {
+        // Windows only does this for a file that is open for writing.
+        File::options()
+            .write(true)
+            .open(&self.0)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("failed to write {}", self.0.display()))
     }
 }
 
@@ -509,6 +528,12 @@ fn is_temp_name(name: &str) -> bool {
         .and_then(|name| name.strip_suffix(".tmp"))
         .and_then(|numbers| numbers.split_once('-'))
         .is_some_and(|(process, n)| is_number(process) && is_number(n))
+}
+
+/// Whether nothing has this name. An error that says something else is no such answer.
+fn is_missing(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
 pub(crate) fn parent_dir(path: &Path) -> &Path {
