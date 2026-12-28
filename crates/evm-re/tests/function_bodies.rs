@@ -3,10 +3,13 @@
 //! `fixtures/function_bodies/matrix.txt` holds runtimes compiled from the sources next to it. The
 //! expected mutabilities are the declared ones; solc reports none that could be stricter.
 
+mod timing;
+
 use evm_re::analyze_bytecode;
 use evm_re::selector::Mutability::{self, Nonpayable, Pure, View};
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use timing::timed;
 
 /// Generous, because other processes may be using the machine.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -316,12 +319,10 @@ fn malformed_and_hostile_bodies_are_bounded() {
         entries.collect::<String>(),
         nested(20, "")
     ));
-    let start = Instant::now();
-    let labels = labels(&code);
-    let elapsed = start.elapsed();
+    let (labels, spent) = timed(|| labels(&code));
     assert_eq!(labels.len(), 300);
     assert!(labels.values().all(|label| label == "nonpayable"));
-    assert!(elapsed < LIMIT, "{elapsed:?}");
+    assert!(spent < LIMIT, "{spent:?}");
 }
 
 /// A contract that dispatches to `bodies`, followed by `shared` code.
@@ -337,13 +338,6 @@ fn dispatch_to(bodies: &[String], shared: &str) -> Vec<u8> {
     ))
 }
 
-/// CPU time used by this thread, so that other processes on the machine do not count.
-fn cpu_time() -> Option<Duration> {
-    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
-    let nanos = stat.split_whitespace().next()?.parse().ok()?;
-    Some(Duration::from_nanos(nanos))
-}
-
 /// Every function runs into the next one, and all of them share a maze that ends in a check of the
 /// call value, a write, and a jump that cannot be followed. No walk gets through that.
 ///
@@ -356,13 +350,7 @@ fn many_functions_that_reach_the_whole_contract_share_one_budget() {
     let shared = format!("{maze} 34 @fail 57 33 @far 57 6001 5f 55 00 far: 5f35 56");
     let cost = |functions: usize| {
         let code = dispatch_to(&vec!["36".to_string(); functions], &shared);
-        let before = cpu_time();
-        let started = Instant::now();
-        let labels = labels(&code);
-        let spent = match (before, cpu_time()) {
-            (Some(before), Some(after)) => after - before,
-            _ => started.elapsed(),
-        };
+        let (labels, spent) = timed(|| labels(&code));
         assert_eq!(labels.len(), functions);
         for (selector, label) in labels {
             // Running out of budget never leads to a claim that the function does not write.

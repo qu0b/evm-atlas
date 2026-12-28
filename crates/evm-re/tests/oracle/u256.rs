@@ -37,15 +37,21 @@ impl U256 {
 
     /// Big-endian bytes, at most 32.
     pub fn from_be(bytes: &[u8]) -> Self {
+        let mut word = [0; 32];
+        word[32 - bytes.len()..].copy_from_slice(bytes);
         let mut out = Self::ZERO;
-        for (i, &b) in bytes.iter().rev().enumerate() {
-            out.0[i / 8] |= u64::from(b) << (8 * (i % 8));
+        for (limb, bytes) in out.0.iter_mut().rev().zip(word.as_chunks().0) {
+            *limb = u64::from_be_bytes(*bytes);
         }
         out
     }
 
     pub fn to_be(self) -> [u8; 32] {
-        std::array::from_fn(|i| (self.0[(31 - i) / 8] >> (8 * ((31 - i) % 8))) as u8)
+        let mut out = [0; 32];
+        for (bytes, limb) in out.as_chunks_mut().0.iter_mut().zip(self.0.iter().rev()) {
+            *bytes = limb.to_be_bytes();
+        }
+        out
     }
 
     pub fn is_zero(self) -> bool {
@@ -116,7 +122,20 @@ impl U256 {
             return (Self::ZERO, Self::ZERO);
         }
         let (mut quotient, mut rest) = (Self::ZERO, Self::ZERO);
-        for i in (0..256 - self.leading_zeros()).rev() {
+        if divisor.0[1..] == [0; 3] {
+            // Limb by limb, which are digits here.
+            let divisor = u128::from(divisor.0[0]);
+            for (digit, limb) in quotient.0.iter_mut().zip(self.0).rev() {
+                let value = u128::from(rest.0[0]) << 64 | u128::from(limb);
+                (*digit, rest.0[0]) = ((value / divisor) as u64, (value % divisor) as u64);
+            }
+            return (quotient, rest);
+        }
+        // Bit by bit. The rest is smaller than the divisor until it has as many bits.
+        let bits = |v: Self| 256 - v.leading_zeros();
+        let rounds = (bits(self) + 1).saturating_sub(bits(divisor));
+        rest = self.shr(rounds);
+        for i in (0..rounds).rev() {
             let overflow = rest.bit(255);
             rest = rest.add(rest);
             rest.0[0] |= u64::from(self.bit(i));
