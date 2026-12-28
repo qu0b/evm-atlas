@@ -39,8 +39,8 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// Largest code of a deployed contract (EIP-170).
-const MAX_CODE_LEN: usize = 24_576;
+/// Largest code of a deployed contract with EIP-7954, which comes with Amsterdam. Before, it is 24,576 bytes (EIP-170).
+const MAX_CODE_LEN: usize = 65_536;
 
 /// Return addresses that one caller pushes.
 const RETURNS: usize = 39;
@@ -101,7 +101,8 @@ fn prologue(first: u16) -> Vec<u8> {
     code
 }
 
-/// Every block is entered with a full stack and 128 constant words in memory.
+/// Every block is entered with a full stack and 128 constant words in memory. What is known about each has to be kept, so
+/// this takes as much more memory as there are more blocks: 37 MiB with 24,576 bytes of code.
 fn blocks_that_know_much(first: u16) -> Vec<u8> {
     let mut code = prologue(first);
     code.push(0x34); // CALLVALUE
@@ -119,7 +120,7 @@ fn blocks_that_know_much(first: u16) -> Vec<u8> {
 fn what_is_known_about_a_block_is_written_out_when_it_is_needed() {
     for first in [0x80, 0x1080] {
         let peak = peak_mib(&blocks_that_know_much(first));
-        assert!(peak < 64, "{peak} MiB with a heap at {first:#x}");
+        assert!(peak < 128, "{peak} MiB with a heap at {first:#x}");
     }
 }
 
