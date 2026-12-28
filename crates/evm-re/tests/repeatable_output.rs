@@ -8,14 +8,14 @@ mod golden;
 mod hostile;
 
 use evm_re::analyze_bytecode;
-use evm_re::emit::emit_solidity_skeleton;
+use evm_re::emit::emit_solidity_skeleton_with_code;
 use hostile::{one_type_behind_many_slots, shifting_stacks, tables_behind_a_table};
 use std::collections::BTreeMap;
 
 fn output(code: &[u8]) -> String {
     let (names, analysis) = (BTreeMap::new(), analyze_bytecode(code).0);
     let report = serde_json::to_string_pretty(&analysis).expect("a report is valid JSON");
-    report + &emit_solidity_skeleton(&analysis, &names, &names)
+    report + &emit_solidity_skeleton_with_code(code, &analysis, &names, &names)
 }
 
 fn assert_repeatable(name: &str, code: &[u8], runs: usize) {
