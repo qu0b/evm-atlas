@@ -1673,6 +1673,10 @@ fn a_report_is_outdated_unless_this_engine_wrote_it() {
         "json || '}'",
         "x'00ff'",
     ] {
-        assert_eq!(outdated(change), [written.codehash.clone()], "{change}");
+        assert_eq!(
+            outdated(change),
+            std::slice::from_ref(&written.codehash),
+            "{change}"
+        );
     }
 }
