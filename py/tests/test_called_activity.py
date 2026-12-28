@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
+import httpx
 import pytest
 from test_abi_calls import run_driver
 from test_flow_truth import SOLC, A, B, catalog
@@ -129,6 +130,27 @@ def test_what_calls_show_is_stored_for_activity_eval(world, tmp_path):
     assert (report["events"]["attainable"], report["events"]["found"]) == (1, 0)
     (failure,) = report["failures"]
     assert (failure["events"], failure["errors"]) == ([EVENT], [ERROR])
+
+
+class SlowNode(Node):
+    """A loop that needs a value in slot 0 takes longer than anybody waits."""
+
+    def call_batch(self, calls):
+        if any(options["stateOverrides"][A].get("stateDiff") for _, (_, _, options) in calls):
+            raise httpx.ReadTimeout("timed out")
+        return super().call_batch(calls)
+
+
+@pytest.mark.parametrize("steered", [False, True])
+def test_a_call_without_an_answer_ends_only_its_function(world, tmp_path, steered):
+    """What the calls before it have shown is kept, for this function and for all others."""
+    abi = [{"type": "function", "name": "f", "inputs": []}]
+    selector = keccak_hex(b"f()")[:10]
+    db = world(selectors=(selector,), contracts={keccak_hex(CODE): (B, abi)})
+    stats = trace_activity(db, tmp_path, SlowNode(), steered=steered)
+    assert stats["refused"] == {"no answer in time": 1}
+    seen = stored(db)[keccak_hex(CODE)]
+    assert (seen.errors, seen.values, seen.events) == ({ERROR}, {"0x0"}, set())
 
 
 class Shop:

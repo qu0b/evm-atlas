@@ -21,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from .activity_truth import CALLS, Activity, frames, observe_transaction, store_activity
 from .behavior_truth import (
     OUTCOME_TRACER,
@@ -93,16 +95,22 @@ def observe_calls(
     With the `members` of its parameters, the calls are steered.
     """
     watch = Watch(rpc, code)
-    pairs, traces = watch.run(calls)
-    again = [] if isinstance(traces, Refusal) else fill(rpc, calls, code)
-    if isinstance(again, Refusal):
-        pairs += [(call, again) for call in calls]
-    elif again:
-        pairs += watch.run(again)[0]
-    if members is not None:
-        pairs += steer(rpc, calls, members, code, watch.run, is_payable=is_payable)
-        for group in failing_calls(pairs):
-            pairs += watch.run(group)[0]
+    pairs: Pairs = []
+    try:
+        made, traces = watch.run(calls)
+        pairs += made
+        again = [] if isinstance(traces, Refusal) else fill(rpc, calls, code)
+        if isinstance(again, Refusal):
+            pairs += [(call, again) for call in calls]
+        elif again:
+            pairs += watch.run(again)[0]
+        if members is not None:
+            pairs += steer(rpc, calls, members, code, watch.run, is_payable=is_payable)
+            for group in failing_calls(pairs):
+                pairs += watch.run(group)[0]
+    except httpx.ReadTimeout:
+        # A long loop, and the next calls of the function would take the node as long.
+        pairs.append((calls[0], Refusal("no answer in time")))
     computed = {hex(slot) for slot in only_computed(watch.places.values())}
     watch.activity.values -= computed
     watch.activity.stored_values -= computed
