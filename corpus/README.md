@@ -165,7 +165,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     slot number comes from the preimages of the hashes that the code computed, so this works for every
     compiler, Vyper too. Only slots that are constants of the code
     count, and members of a struct at a large constant such as an ERC-7201 base. An element of a fixed-size array can still be counted as a variable of its own, when its
-    slot happens to equal some other constant.
+    slot happens to equal some other constant. `trace-activity` leaves such elements out: of several small slots that one
+    instruction accesses, only the lowest counts, unless another instruction accesses one of the others alone.
   - `writers`: functions that stored, logged, created, or sent value, but are labelled `view` or `pure`.
   - `readers`: functions that accessed storage, but are labelled `pure`.
   - `paid`: functions that accepted value in a CALL but are not labelled `payable`.
@@ -185,8 +186,6 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     that it asks, and with calls that fail. On 62 functions of 25 random dev contracts, 59 instead of 41 accepted a call,
     26 instead of 9 were seen writing, and 20 instead of 8 events were logged. No state on the chain has to lead there, but
     the code can do it, and an analysis claims no more than that. It takes several times as long.
-    An empty text as a key makes `keccak(key . slot)` the start of an array at that slot, so a mapping with `string` keys
-    can be listed under missed `values`.
 - `flow-eval` compares the code that the engine reaches from each function's entry with the jumps that
   traced calls took. Everything else is recovered from reached code only, so look here first when several
   scores drop together. `trace-flow` records the jumps, in seconds for 60 blocks.
@@ -347,6 +346,11 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     in the state in which they did the most, and one kind of question after the other fails: it is refused, then answered
     with nothing at all, and then nobody stands at the address, up to 12 times. `address.call` takes the last two for a
     success. The caller can only refuse ether. `failing` counts these functions, and `wrong` ones are also in the total.
+  - `x = x` stores what is there already, so a body without it does the same in every usual call. But whoever asks through
+    an interface that says `view` makes a `STATICCALL`, in which every write fails, whatever it stores. Functions that are
+    the `same` are asked that way too, in up to 6 of the states in which they accepted a call. The same shows a missing event,
+    creation, or transfer. `static` counts these functions, `wrong` ones are also in the total, and `is_static` in
+    `failures` marks such a call. Calls that send ether are left out, as a `STATICCALL` cannot.
   - `calling` counts the functions that are `same` or `wrong` and were seen calling others in a way that could
     change something.
   - `writing` counts functions whose body can emit an event or change a state. They are steered as well, and

@@ -44,7 +44,9 @@ from .split import keccak_hex, mark_split
 Version = tuple[int, int, int]
 
 OLDEST_SOLC: Version = (0, 4, 22)
-_SOLC_TIMEOUT_SECONDS = 60
+# Only against a compiler that hangs. A busy machine needs minutes for what takes seconds, and whoever takes
+# that for a crash gets other contracts from the same seed, or loses the truth about a real one.
+_SOLC_TIMEOUT_SECONDS = 600
 MAX_CODE_SIZE = 24_576
 CRASHED = "solc crashed or timed out"
 _MEMORY_SAFE = '("memory-safe") '

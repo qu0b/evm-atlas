@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+
 import pytest
 
-from evm_atlas.slot_trace import can_declare, fold_precomputed, is_library, used_variables
+from evm_atlas.slot_trace import (
+    TRACER,
+    can_declare,
+    fold_precomputed,
+    is_library,
+    only_computed,
+    used_variables,
+)
 from evm_atlas.split import keccak_hex
 
 SOLC = b"\x64solc\x43\x00\x08\x1c\x00\x33"
@@ -45,6 +56,43 @@ def test_plain_slots_must_be_constants_of_the_code():
     }
 
 
+def test_an_element_of_an_array_is_no_variable_of_its_own():
+    assert only_computed([{2}, {2, 3, 5}]) == {3, 5}, "`list[i]` with different indexes, or a loop"
+    assert only_computed([{2, 3, 5}, {5}]) == {3}, "something else accesses slot 5 alone"
+    assert only_computed([{2}, {3}, {5}]) == only_computed([]) == only_computed([set()]) == set()
+
+
+def test_a_hashed_word_alone_is_no_array():
+    """A mapping whose key is an empty text hashes only its slot, and assembly packs keys into a word."""
+    code, element = push(5) + SOLC, keccak(word(5)) + 1
+    assert used(code, [element], [word(5)]) == set()
+    assert used(code, [element, 5], [word(5)]) == {("values", 5)}
+    # The length of a list in a mapping is behind a hash, and the mapping is certain without it.
+    entry = word(KEY) + word(5)
+    list_in_mapping = word(keccak(entry))
+    assert used(code, [keccak(list_in_mapping)], [entry, list_in_mapping]) == {("mappings", 5)}
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_the_tracer_lists_the_small_slots_of_each_instruction():
+    steps = [(7, 0x54, "0x2"), (7, 0x54, "0x5"), (9, 0x55, "0x5"), (9, 0x55, "0x12345678")]
+    script = f"""
+      var tracer = {TRACER};
+      tracer.enter();
+      {json.dumps(steps)}.forEach(function(step) {{
+        tracer.step({{
+          op: {{ toNumber: function() {{ return step[1]; }} }},
+          getPC: function() {{ return step[0]; }},
+          stack: {{ peek: function() {{ return BigInt(step[2]); }} }},
+        }}, null);
+      }});
+      console.log(JSON.stringify(tracer.result(null, null)));"""
+    done = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    outer, inner = json.loads(done.stdout)
+    assert outer["at"] == [] and inner["at"] == [[7, ["2", "5"]], [9, ["5"]]]
+    assert (inner["read"], inner["written"]) == (["2", "5"], ["5", "12345678"])
+
+
 def test_passed_slots_belong_to_the_caller():
     code = push(5) + SOLC
     assert used(code, [5], calldata="0x11223344" + word(5).hex()) == set()
@@ -58,7 +106,7 @@ def test_mappings_arrays_and_nesting(offset):
     code = push(5) + SOLC
     mapping, array = word(KEY) + word(5), word(5)
     assert used(code, [keccak(mapping) + offset], [mapping]) == {("mappings", 5)}
-    assert used(code, [keccak(array) + offset], [array]) == {("values", 5)}
+    assert used(code, [5, keccak(array) + offset], [array]) == {("values", 5)}
 
     # mapping(address => mapping(address => S)), mapping(address => uint[]), S[] with a mapping in S
     nested = word(KEY + 1) + word(keccak(mapping))
@@ -68,7 +116,7 @@ def test_mappings_arrays_and_nesting(offset):
         ("mappings", 5)
     }
     mapping_in_list = word(KEY) + word(keccak(array) + 1)
-    assert used(code, [keccak(mapping_in_list)], [array, mapping_in_list]) == {("values", 5)}
+    assert used(code, [5, keccak(mapping_in_list)], [array, mapping_in_list]) == {("values", 5)}
 
 
 def test_mapping_in_a_namespace_and_with_a_string_key():

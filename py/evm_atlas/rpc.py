@@ -159,6 +159,9 @@ class ArchiveRpcClient:
                     delay = self.backoff_base * (2**attempt)
                 self._sleep_delay(delay)
                 continue
+            if resp.status_code == 413:
+                # That is about this request, and the node is fine. A smaller one can work.
+                raise RpcError(method=method, message="the request is too large", code=413)
             if not resp.is_success:
                 # `raise_for_status` would put the URL, and with it an API key, into the message.
                 raise httpx.HTTPStatusError(

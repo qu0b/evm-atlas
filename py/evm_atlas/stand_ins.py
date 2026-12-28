@@ -7,7 +7,7 @@ on looks right. A stand-in accepts every call, and what it answers can be steere
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from typing import Any, NamedTuple
 
 from .abi_calls import call_back
@@ -171,6 +171,12 @@ def other_answers(
     return [(rank, changed) for changed, rank in found.items()]
 
 
+def nobody_at(addresses: Set[str], answers: Iterable[Answer]) -> tuple[Answer, ...]:
+    """Return the answers without code at these addresses, and so without anything else said there."""
+    others = (answer for answer in answers if answer.address not in addresses)
+    return (*others, *(Answer(address, PRESENT, None) for address in sorted(addresses)))
+
+
 def failing(answers: Sequence[Answer], caller: str, account: str) -> list[tuple[Answer, ...]]:
     """Return the answers with one kind of question after the other that fails, see `new_answers`.
 
@@ -186,14 +192,13 @@ def failing(answers: Sequence[Answer], caller: str, account: str) -> list[tuple[
     kinds = dict.fromkeys(map(kind, asked))
     others = [one for one in kinds if not one[1]]
     found = []
-    for new, failed in ({"words": None}, kinds), ({"size": 0}, others):
+    for said, failed in ((None,), kinds), (((), 0), others):
         for one in failed:
-            changed = {answer: answer._replace(**new) for answer in asked if kind(answer) == one}
+            # Nothing is left of what was said before, so states that only differed in that are one now.
+            changed = {a: Answer(a.address, a.selector, *said) for a in asked if kind(a) == one}
             found.append(tuple(changed.get(answer, answer) for answer in answers))
     for one in others:
-        nobody = {answer.address for answer in asked if kind(answer) == one}
-        there = [a for a in answers if a.selector != PRESENT or a.address not in nobody]
-        found.append((*there, *(Answer(address, PRESENT, None) for address in sorted(nobody))))
+        found.append(nobody_at({a.address for a in asked if kind(a) == one}, answers))
     return list(dict.fromkeys(found))
 
 
@@ -235,7 +240,8 @@ def new_answers(
     accept or refuse ether, and the `account` only looks at its own.
     """
     known = {answer[:2] for answer in answers}
-    new = [(address, selector) for address, selector in asked if (address, selector) not in known]
+    silent = {a.address for a in answers if a.selector == PRESENT and a.words is None}
+    new = [(a, selector) for a, selector in asked if (a, selector) not in known and a not in silent]
     if not new:
         return []
 
@@ -257,7 +263,10 @@ def new_answers(
                 )
             )
     for refused in dict.fromkeys(kind(*one) for one in new if one[0] != account):
-        if refused != (PRESENT, True):
+        if refused == (PRESENT, False):
+            who = {a for a, selector in new if selector == PRESENT and a not in (caller, account)}
+            found.append(nobody_at(who, answered(lambda *_: ACCEPT)))
+        elif refused != (PRESENT, True):
             found.append(
                 answered(lambda a, s, refused=refused: None if kind(a, s) == refused else ACCEPT)
             )

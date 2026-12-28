@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
+import httpx
 import pytest
 from test_abi_calls import run_driver
 from test_flow_truth import SOLC, A, B, catalog
@@ -31,7 +32,7 @@ CODE = b"\x5f\x60\x01\x7f" + bytes.fromhex(EVENT[2:]) + b"\x63" + bytes.fromhex(
 CODE += b"\x7f" + bytes.fromhex(ELEMENTS[2:]) + SOLC
 
 
-NOTHING = {"read": [], "written": [], "hashed": [], "tload": False, "tstore": False}
+NOTHING = {"read": [], "written": [], "hashed": [], "at": [], "tload": False, "tstore": False}
 
 
 def outcome(calls):
@@ -131,6 +132,42 @@ def test_what_calls_show_is_stored_for_activity_eval(world, tmp_path):
     assert (failure["events"], failure["errors"]) == ([EVENT], [ERROR])
 
 
+class SlowNode(Node):
+    """A loop that needs a value in slot 0 takes longer than anybody waits."""
+
+    def call_batch(self, calls):
+        if any(options["stateOverrides"][A].get("stateDiff") for _, (_, _, options) in calls):
+            raise httpx.ReadTimeout("timed out")
+        return super().call_batch(calls)
+
+
+@pytest.mark.parametrize("steered", [False, True])
+def test_a_call_without_an_answer_ends_only_its_function(world, tmp_path, steered):
+    """What the calls before it have shown is kept, for this function and for all others."""
+    abi = [{"type": "function", "name": "f", "inputs": []}]
+    selector = keccak_hex(b"f()")[:10]
+    db = world(selectors=(selector,), contracts={keccak_hex(CODE): (B, abi)})
+    stats = trace_activity(db, tmp_path, SlowNode(), steered=steered)
+    assert stats["refused"] == {"no answer in time": 1}
+    seen = stored(db)[keccak_hex(CODE)]
+    assert (seen.errors, seen.values, seen.events) == ({ERROR}, {"0x0"}, set())
+
+
+def test_a_node_that_takes_too_long_for_all_calls_is_no_error(world, tmp_path):
+    """It can run them, so nothing is wrong with the node, and nobody saw what the code does."""
+
+    class NoAnswer(Node):
+        def call_batch(self, calls):
+            self.tried.append(calls)
+            raise httpx.ReadTimeout("timed out")
+
+    db, node = world(selectors=(SEL, OTHER)), NoAnswer()
+    stats = trace_activity(db, tmp_path, node)
+    assert (stats["active"], stats["refused"]) == (0, {"no answer in time": 2})
+    assert len(node.tried) == 2, "each function is asked for once"
+    assert not any(stored(db).values())
+
+
 class Shop:
     """`SEL(uint256)` has an error for each argument but one, and another for an answer without a price.
 
@@ -225,6 +262,59 @@ def test_what_was_seen_counts_although_the_second_round_is_refused(world, tmp_pa
         {ERROR},
         set(),
     )
+
+
+def test_an_index_does_not_make_an_element_a_variable(world, tmp_path):
+    """Slot 0 with one call and slot 1 with the next, read by the same instruction: `list[i]`."""
+
+    class Indexing(Node):
+        also = ()
+
+        def call_batch(self, calls):
+            found = super().call_batch(calls)
+            for trace in found:
+                if isinstance(trace, list):
+                    outer, own = trace
+                    own["written"] = own["written"][:1]  # not what the array at slot 1 holds
+                    slot = "1" if own["written"] else "0"
+                    # Whoever calls has an instruction that accesses slot 1 alone, in its own storage.
+                    trace[:] = [
+                        outer | {"at": [[7, ["1"]]]},
+                        own | {"at": [[9, [slot]], *self.also]},
+                    ]
+            return found
+
+    db = world()
+    trace_activity(db, tmp_path, Indexing())
+    seen = stored(db)[keccak_hex(CODE)]
+    assert (seen.values, seen.stored_values) == ({"0x0"}, set())
+    assert seen.writers == {SEL}, "it still writes"
+
+    class Both(Indexing):
+        also = ([12, ["1"]],)  # `list[1]` or another variable, which the code names
+
+    trace_activity(db, tmp_path, Both())
+    seen = stored(db)[keccak_hex(CODE)]
+    assert (seen.values, seen.stored_values) == ({"0x0", "0x1"}, {"0x1"})
+
+
+def test_calls_that_did_not_finish_are_repeated_with_filled_slots(world, tmp_path):
+    db = world()
+
+    class OutOfGas(Node):
+        def call_batch(self, calls):
+            found = super().call_batch(calls)
+            for trace in found:
+                if isinstance(trace, dict) and "callTracer" in trace:
+                    trace["callTracer"]["error"] = "out of gas"
+            return found
+
+    node = OutOfGas()
+    stats = trace_activity(db, tmp_path, node)
+    assert [filled for _, filled in node.tried] == [False, False, False, True, True]
+    assert stats["refused"] == {"calls did not finish": 1}
+    seen = stored(db)[keccak_hex(CODE)]
+    assert (seen.errors, seen.events) == ({ERROR}, {EVENT}), "what ran before that counts"
 
 
 def test_refused_calls_are_counted(world, tmp_path):

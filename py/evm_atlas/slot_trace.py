@@ -42,11 +42,12 @@ _PROXY_SLOTS = {
 }
 
 # Per call frame, in the order in which `callTracer` lists them: slots read and written, preimages
-# hashed, and whether transient storage was read or written.
+# hashed, and whether transient storage was read or written. `at` has for each instruction the small slots
+# that it accessed.
 TRACER = """{
   all: [], open: [],
   push: function() {
-    var f = {r: {}, w: {}, h: {}, tr: false, tw: false};
+    var f = {r: {}, w: {}, h: {}, at: {}, tr: false, tw: false};
     this.all.push(f); this.open.push(f);
     return f;
   },
@@ -56,8 +57,11 @@ TRACER = """{
     var op = log.op.toNumber();
     if (op != 0x20 && op != 0x54 && op != 0x55 && op != 0x5c && op != 0x5d) return;
     var f = this.all.length ? this.open[this.open.length - 1] : this.push();
-    if (op == 0x54) f.r[log.stack.peek(0).toString(16)] = 1;
-    else if (op == 0x55) f.w[log.stack.peek(0).toString(16)] = 1;
+    if (op == 0x54 || op == 0x55) {
+      var slot = log.stack.peek(0).toString(16), pc = log.getPC();
+      (op == 0x54 ? f.r : f.w)[slot] = 1;
+      if (slot.length < 5) (f.at[pc] = f.at[pc] || {})[slot] = 1;
+    }
     else if (op == 0x5c) f.tr = true;
     else if (op == 0x5d) f.tw = true;
     else {
@@ -71,6 +75,7 @@ TRACER = """{
     if (!this.all.length) this.push();
     return this.all.map(function(f) {
       return {read: Object.keys(f.r), written: Object.keys(f.w), hashed: Object.keys(f.h),
+              at: Object.keys(f.at).map(function(pc) { return [+pc, Object.keys(f.at[pc])]; }),
               tload: f.tr, tstore: f.tw};
     });
   }
@@ -180,15 +185,33 @@ def used_variables(trace: dict[str, Any], code: bytes, calldata: str) -> dict[st
 
     A slot that is also a word of the calldata is dropped: an external library is passed the slots
     of its caller's variables, and only the caller declares those.
+
+    A hashed word is not called an array. Whoever reads an element reads the length as well, and that
+    is at the slot itself. Without it, the word can be the slot of a mapping whose key was an empty
+    text, or a key and a number that assembly packed into one word.
     """
     resolver = SlotResolver(code, (bytes.fromhex(raw[2:]) for raw in trace["hashed"]))
     words = {calldata[at : at + 64] for at in range(10, len(calldata), 64)}
     found: dict[str, set[int]] = {"mappings": set(), "values": set()}
     for slot in {int(s, 16) for s in (*trace["read"], *trace["written"])}:
         variable = resolver.resolve(slot)
-        if variable and f"{variable[1]:064x}" not in words:
-            found[variable[0]].add(variable[1])
+        if variable is None or f"{variable[1]:064x}" in words:
+            continue
+        kind, base = variable
+        if kind == "mappings" or base == slot:
+            found[kind].add(base)
     return found
+
+
+def only_computed(places: Iterable[Iterable[int]]) -> set[int]:
+    """Return the slots that say nothing about variables, given those that each instruction accessed.
+
+    `list[i]` with a fixed-size array at slot 2 reads slot 5 for `i = 3`, and 5 is a constant in most code. The
+    same instruction reads slot 2 for another `i`. So of several slots only the lowest counts, unless another
+    instruction accesses one of the others alone.
+    """
+    accessed = [set(slots) for slots in places if slots]
+    return set().union(*accessed) - {min(slots) for slots in accessed}
 
 
 def _constant_bases(code: bytes) -> set[int]:

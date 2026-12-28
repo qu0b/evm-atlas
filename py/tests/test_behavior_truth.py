@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import subprocess
 
+import httpx
 import pytest
 from test_flow_truth import SOLC, A, B, catalog, frame
 from test_split import write_exe
@@ -370,8 +371,9 @@ class Node:
     `renamed` are the functions of the skeleton that have another selector there.
     """
 
-    def __init__(self, blocks, results, renamed=()):
+    def __init__(self, blocks, results, renamed=(), refusal=None):
         self.renamed = dict(renamed)
+        self.refusal = refusal or RpcError("debug_traceCall", "tracer timeout")
         self.blocks, self.results, self.requests = blocks, results, []
 
     def call(self, method, params):
@@ -390,7 +392,7 @@ class Node:
                 assert overrides[message["to"]]["code"] == "0x" + expected.hex()
                 assert overrides[behavior_truth._ORIGINAL]["code"] in self.results
             if called not in self.results[code]:
-                raise RpcError(method, "tracer timeout")
+                raise self.refusal
             found.append(self.results[code][called])
         return found
 
@@ -401,8 +403,16 @@ class Node:
         pass
 
 
-@pytest.mark.parametrize("split", ["dev", "holdout"])
-def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
+@pytest.mark.parametrize(
+    ("split", "refusal", "reason"),
+    [
+        ("dev", None, "no error code"),
+        ("holdout", None, "no error code"),
+        # One long loop must not cost the verdicts about all other functions.
+        ("dev", httpx.ReadTimeout("timed out"), "no answer in time"),
+    ],
+)
+def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split, refusal, reason):
     monkeypatch.setattr(behavior_truth, "_BYZANTIUM", 0)  # this node runs any code in block 5
     db = tmp_path / "active.db"
     catalog(db, [(A, b"\x01" + SOLC, 5), (B, b"\x02", 5)], split=split)
@@ -425,6 +435,7 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
             },
         },
         {SEL: "0xabcdef01"},
+        refusal,
     )
     logged = {"typeDescriptions": {"typeIdentifier": "t_function_event_nonpayable$__$returns$__$"}}
     event = {"eventCall": {"nodeType": "FunctionCall", "expression": logged}}
@@ -489,7 +500,8 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         "unused_bits": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
         "asked_again": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
         "failing": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
-        "calls": {"replayed": 3, "refused": {"no error code": 1}},
+        "static": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
+        "calls": {"replayed": 3, "refused": {reason: 1}},
         **({"blind": True} if split == "holdout" else {}),
     }
     assert sum(s["contracts"] for s in strata.values()) == 2
@@ -650,6 +662,7 @@ def test_calls_to_unverified_contracts_come_from_the_skeleton(tmp_path, monkeypa
     monkeypatch.setattr(behavior_truth, "replay_steered", lambda *_, **__: [])
     monkeypatch.setattr(behavior_truth, "replay_malformed", lambda *_: {})
     monkeypatch.setattr(behavior_truth, "replay_called_back", lambda *_: [])
+    monkeypatch.setattr(behavior_truth, "replay_static", lambda *_: [])
     monkeypatch.setattr(behavior_truth, "replay_doubled", lambda *_: [])
     report = evaluate_behavior(db, tmp_path, None, block=20_000_000, no_sigs=True)
     assert (report["contracts"], report["failed"], report["same"]) == (3, 1, 2)
