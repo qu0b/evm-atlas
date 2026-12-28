@@ -920,7 +920,9 @@ impl<'a> Bodies<'a> {
         let log = Log::default();
         let call = Call {
             calldata: &calldata,
-            may_have_value: !function.has_nonpayable_guard,
+            // What the declaration refuses never gets to the body. The check of a `payable` function belongs into it.
+            may_have_value: function.mutability == Mutability::Payable
+                || !function.has_nonpayable_guard,
             storage,
             behind: &sizes.answers,
             tries_short,
@@ -4068,6 +4070,44 @@ mod tests {
             body(Mutability::Payable).as_deref(),
             Some("return msg.value;")
         );
+    }
+
+    /// Code in front of a function can take a value that the function itself refuses. Then it is declared `payable`,
+    /// although it has a check of its own.
+    #[test]
+    fn a_payable_function_keeps_its_own_check_of_the_value() {
+        // Refuses a value, then writes 1 to slot 2.
+        let checked = |front: &str| {
+            let target = front.replace(' ', "").len() / 2 + 8;
+            format!("{front} 34 15 60{target:02x} 57 5f 5f fd 5b 6001 6002 55 00")
+        };
+        // Ends any call if slot 5 is set, after a write.
+        let trap = "6005 54 15 600c 57 6007 5f 55 00 5b";
+        let body = |code: &str, mutability| {
+            let code = hex::decode(code.replace(' ', "")).unwrap();
+            let analysis = analyze_bytecode(&code).0;
+            let function = FunctionEntry {
+                has_nonpayable_guard: true,
+                ..entry(mutability)
+            };
+            let mut bodies = Bodies::new(
+                &code,
+                &analysis,
+                &[],
+                std::iter::empty(),
+                Events::new(),
+                &BTreeSet::new(),
+                &NO_SIGNATURES,
+            );
+            Some(bodies.body(&function, Some(&[]), Some(&[]))?.text)
+        };
+        for front in ["", trap] {
+            let nonpayable = body(&checked(front), Mutability::Nonpayable).unwrap();
+            let payable = body(&checked(front), Mutability::Payable).unwrap();
+            assert!(!nonpayable.contains("msg.value"), "{nonpayable}");
+            assert!(payable.contains("require(msg.value == 0); "), "{payable}");
+            assert_eq!(payable.replace("require(msg.value == 0); ", ""), nonpayable);
+        }
     }
 
     #[test]
