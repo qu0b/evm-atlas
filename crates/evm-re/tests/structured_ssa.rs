@@ -69,8 +69,9 @@ fn assemble(parts: &[Part]) -> Vec<u8> {
 }
 
 fn lifted(parts: &[Part]) -> Result<Function, LiftError> {
-    let insns = disassemble(&assemble(parts));
-    lift(&insns, &ControlFlowGraph::build(&insns), SELECTOR)
+    let code = assemble(parts);
+    let insns = disassemble(&code);
+    lift(&code, &insns, &ControlFlowGraph::build(&insns), SELECTOR)
 }
 
 fn number(function: &Function, id: ValueId) -> Option<u8> {
@@ -381,15 +382,14 @@ fn return_addresses_in_memory_last_until_something_may_overwrite_them() {
     );
     let unknown = Err(LiftError::UnknownJump(0));
     for at in [0x21, 0x5f] {
-        assert_eq!(
-            call(store_at(vec![Number(at)])),
-            unknown,
-            "{at:#x} overlaps"
-        );
+        let input = vec![Number(4), Op(CALLDATALOAD), Number(at), Op(MSTORE)];
+        assert_eq!(call(input), unknown, "{at:#x} overlaps");
     }
-    // Then it is a jump to 7, which fails.
-    let replaced = call(store_at(vec![Number(0x40)])).unwrap();
-    assert_eq!(stores(&replaced), []);
+    // Then it is a jump to 7 or, with only some of the bytes, to another place without a `JUMPDEST`. It fails.
+    for at in [0x21, 0x40, 0x5f] {
+        let replaced = call(store_at(vec![Number(at)])).unwrap();
+        assert_eq!(stores(&replaced), [], "{at:#x}");
+    }
     assert_eq!(call(store_at(vec![Number(4), Op(CALLDATALOAD)])), unknown);
     // Without a remainder the sum can exceed 2^256 and lead anywhere.
     let mut unbounded = vec![Number(4), Op(CALLDATALOAD), Number(32), Op(0x02)];
@@ -448,7 +448,7 @@ fn whatever_fails_ends_with_invalid() {
     // The rest of an instruction that is cut off counts as zero, and what follows the code as `STOP`.
     for code in [&[][..], &[0x60], &[0x61, 1], &[JUMPDEST]] {
         let insns = disassemble(code);
-        let function = lift(&insns, &ControlFlowGraph::build(&insns), SELECTOR).unwrap();
+        let function = lift(code, &insns, &ControlFlowGraph::build(&insns), SELECTOR).unwrap();
         assert!(matches!(
             function.blocks[0].exit,
             Exit::Goto(_) | Exit::Halt { op: STOP, .. }
@@ -462,14 +462,15 @@ fn whatever_fails_ends_with_invalid() {
 #[test]
 fn an_instruction_with_several_results_is_refused() {
     let parts = [Number(1), Number(2), Number(3), Op(ADD), Op(SSTORE)];
-    let mut insns = disassemble(&assemble(&parts));
+    let code = assemble(&parts);
+    let mut insns = disassemble(&code);
     let cfg = ControlFlowGraph::build(&insns);
     let add = insns.iter().position(|insn| insn.opcode.byte == ADD);
     let add = add.expect("the instruction that is changed");
     let mut lifted = |outputs, is_terminator| {
         (insns[add].opcode.outputs, insns[add].opcode.is_terminator) = (outputs, is_terminator);
-        let copies = lift(&insns, &cfg, SELECTOR);
-        let calls = lift_with_calls(&insns, &cfg, SELECTOR);
+        let copies = lift(&code, &insns, &cfg, SELECTOR);
+        let calls = lift_with_calls(&code, &insns, &cfg, SELECTOR);
         assert_eq!(copies.as_ref().err(), calls.as_ref().err());
         copies.map(|function| function.blocks[0].clone())
     };
@@ -502,7 +503,7 @@ fn long_and_nested_code() {
         code.extend([0x60, 4, CALLDATALOAD, 0x61, high, low, JUMPI]);
     }
     let insns = disassemble(&code);
-    let function = lift(&insns, &ControlFlowGraph::build(&insns), SELECTOR).unwrap();
+    let function = lift(&code, &insns, &ControlFlowGraph::build(&insns), SELECTOR).unwrap();
     assert_eq!(structure(&function), Err(StructureError::TooDeep));
     // Pushing in a loop until the stack is full.
     let grows = [At("more"), Number(1), To("more"), Op(JUMP)];
@@ -578,9 +579,10 @@ fn a_jump_back_to_the_start_does_not_hide_how_the_call_starts() {
 }
 
 fn with_calls(parts: &[Part]) -> Program {
-    let insns = disassemble(&assemble(parts));
+    let code = assemble(parts);
+    let insns = disassemble(&code);
     let cfg = ControlFlowGraph::build(&insns);
-    lift_with_calls(&insns, &cfg, SELECTOR).expect("lifts")
+    lift_with_calls(&code, &insns, &cfg, SELECTOR).expect("lifts")
 }
 
 /// Arguments and results of each internal function.
@@ -862,8 +864,9 @@ fn a_call_can_return_to_shared_code() {
 /// Memory keeps what is known about it across a call only if the function leaves it alone.
 #[test]
 fn functions_that_write_memory_change_what_is_known() {
-    let stored = |writes_to: Option<u8>| {
-        let write = writes_to.map(|at| vec![Number(8), Number(at), Op(MSTORE)]);
+    let stored = |writes_to: &[u8]| {
+        let writes = writes_to.iter();
+        let writes = writes.flat_map(|&at| [Number(8), Number(at), Op(MSTORE)]);
         let program = with_calls(&program([
             vec![Number(7), Number(0x40), Op(MSTORE)],
             call("outer", "back", &[]),
@@ -872,21 +875,19 @@ fn functions_that_write_memory_change_what_is_known() {
             vec![At("outer")],
             call("inner", "between", &[]),
             vec![Op(JUMP), At("inner")],
-            write.unwrap_or_default(),
+            writes.collect(),
             vec![Op(JUMP)],
         ]));
         assert_eq!(signatures(&program), [(0, Some(0)); 2]);
         stores(&program.functions[0])[0].1
     };
-    assert_eq!(stored(None), Some(7));
-    assert_eq!(stored(Some(0x60)), Some(7));
-    assert_eq!(stored(Some(0x21)), None);
-    assert_eq!(stored(Some(0x40)), None);
-    assert_eq!(
-        stored(Some(0)),
-        None,
-        "nothing in front of a write is lost, but all behind it"
-    );
+    assert_eq!(stored(&[]), Some(7));
+    assert_eq!(stored(&[0x60]), Some(7));
+    assert_eq!(stored(&[0]), Some(7));
+    assert_eq!(stored(&[0x21]), None);
+    assert_eq!(stored(&[0x40]), None);
+    // Only the first and the last byte that was written are known to the caller.
+    assert_eq!(stored(&[0, 0x60]), None);
 }
 
 #[test]
@@ -938,7 +939,7 @@ fn hostile_calls_do_not_take_long() {
     for (code, functions) in [(attempts, 1), (assemble(&circle), 9)] {
         let insns = disassemble(&code);
         let cfg = ControlFlowGraph::build(&insns);
-        let (program, took) = timing::timed(|| lift_with_calls(&insns, &cfg, SELECTOR));
+        let (program, took) = timing::timed(|| lift_with_calls(&code, &insns, &cfg, SELECTOR));
         assert_eq!(program.expect("lifts").functions.len(), functions);
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
@@ -1193,10 +1194,11 @@ fn compiled_conditions_are_the_ones_of_the_source() {
     let mut exact = 0;
     for row in rows.filter(|row| !row.starts_with('#')) {
         let (label, code) = row.rsplit_once(' ').expect("<label> <hex>");
-        let insns = disassemble(&hex::decode(code).expect("hex"));
+        let code = hex::decode(code).expect("hex");
+        let insns = disassemble(&code);
         let cfg = ControlFlowGraph::build(&insns);
         for (name, selector, expected) in functions {
-            let program = lift_with_calls(&insns, &cfg, selector).expect("lifts");
+            let program = lift_with_calls(&code, &insns, &cfg, selector).expect("lifts");
             let bodies = program.functions.iter().map(|f| structure(f).unwrap());
             let bodies: Vec<_> = bodies.collect();
             let found: usize = bodies.iter().map(|body| count(body)).sum();
