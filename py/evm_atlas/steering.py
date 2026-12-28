@@ -412,7 +412,7 @@ def other_arguments(
     ranks: dict[bytes, float] = {data: rank for data, (rank, _) in exact.items()}
     for data, rank in found.items():
         if data is not None and data not in datas:
-            ranks[data] = min(rank + 0.5, ranks.get(data, inf))
+            ranks[data] = min(rank, ranks.get(data, inf))
     return sorted(ranks, key=lambda data: ranks[data])[:MAX_CHANGES]
 
 

@@ -320,6 +320,22 @@ def test_callers_that_only_the_code_knows_are_tried():
     assert len(other_callers(many, OWNER, {})) == MAX_CHANGES
 
 
+def test_what_was_solved_goes_in_front_of_a_guess_of_the_same_rank():
+    word = [shape({"type": "uint256"})]
+
+    def data(value):
+        return bytes(4) + encode(word, [value])
+
+    asked = [(7, "LT", "5", "9", 1, 0)]
+    guessed = other_arguments(asked, word, [data(5)])
+    assert guessed == [data(9), data(10), data(8)]
+    exact = {data(70): (0, set()), data(71): (1, set()), data(8): (1, set())}
+    found = other_arguments(asked, word, [data(5)], exact=exact)
+    assert found == [data(70), data(9), data(71), data(8), data(10)], "eight has the better rank"
+    many = {data(at): (0, set()) for at in range(100, 160)}
+    assert other_arguments(asked, word, [data(5)], exact=many) == list(many)[:MAX_CHANGES]
+
+
 def test_conditions_are_found_in_the_syntax_tree():
     compared = {"nodeType": "BinaryOperation", "operator": ">="}
     assert has_condition({"statements": [{"nodeType": "Return", "expression": compared}]})

@@ -13,7 +13,13 @@ from test_flow_truth import A
 
 from evm_atlas import formulas as module
 from evm_atlas.arguments import LONGEST, Arguments, encode
-from evm_atlas.behavior_truth import Execution, judge, replay_steered
+from evm_atlas.behavior_truth import (
+    Execution,
+    Outcome,
+    judge,
+    replay_steered,
+    replay_unused_bits,
+)
 from evm_atlas.call_truth import shape
 from evm_atlas.formulas import _RESULTS, _operands, parse, solutions, solved, value_of
 from evm_atlas.steering import comparison_tracer
@@ -343,6 +349,12 @@ END = "ADD(ADD(24,C(4)),C(ADD(4,C(4))))"
         (["bytes"], "XOR(S(),C(4))", 0xFF),
         (["bytes"], "SHR(5,S())", 9),
         (["uint256", "bytes"], "AND(C(4),SHL(a0,ffff))", 0x1234 << 160),
+        # Two conditions on parts of one word
+        (["uint256"], "AND(EQ(AND(C(4),ff),7),EQ(AND(C(4),ff00),900))", 1),
+        (["uint256"], "AND(EQ(AND(C(4),ff00),900),EQ(AND(ff,C(4)),7))", 1),
+        # The first change is not enough, as it moves or resizes what the formula reads.
+        (["uint256", "bytes"], "MUL(S(),DIV(C(24),5))", 0xE8C),
+        (["bytes"], "ADD(C(ADD(4,C(4))),OR(3,S()))", 0xC8),
         (["bytes"], "MOD(S(),21)", 5),
         (["bytes"], "DIV(SUB(S(),44),7)", 11),
         (["uint256[]"], "AND(EQ(C(ADD(4,C(4))),3),EQ(SUB(S(),44),c4))", 1),
@@ -463,6 +475,15 @@ def test_a_formula_that_is_not_true_is_no_guide():
     assert not solved([[1, *right[1:]]], members, [data])
 
 
+def test_another_call_helps_if_the_first_one_cannot_be_changed():
+    kinds = ["uint256", "uint256"]
+    datas = [calldata(kinds, *words) for words in ((2, 4), (3, 4), (3, 8))]
+    asked = [item("MUL(C(4),C(24))", "15", data, call=at) for at, data in enumerate(datas)]
+    found = solved(asked, shapes(*kinds), datas)
+    turned = [new for new, (_, places) in found.items() if places]
+    assert turned == [calldata(kinds, 3, 7)], "neither 2 nor 4 divides 21, and one call is enough"
+
+
 def test_each_place_gets_its_own_calldata():
     datas, members = [calldata(["uint256"], word) for word in (5, 6, 7, 8)], shapes("uint256")
     asked = [item("C(4)", "9", data, call=at) for at, data in enumerate(datas)]
@@ -527,3 +548,61 @@ def test_a_body_without_a_condition_on_computed_numbers_is_noticed(size):
     both = [*first, where + len(second) + 2, "JUMPI", *second, where + len(second) + 4, "JUMP"]
     both += ["JUMPDEST", 0, "JUMPDEST"]
     assert verdict(both, both)[0] == "same" and verdict(both, [0])[0] == "wrong"
+
+
+@needs_node
+def test_a_condition_behind_many_others_gets_its_turn():
+    """There is only room for some of the calls that a round finds. The others are not done with."""
+    code = []
+    for number in range(40):
+        code += [1000 + number, 4, "CALLDATALOAD", "EQ", "POP"]
+    calls = [Execution(9, A, OWNER, 0, calldata(["uint256"], word)) for word in (5, 6)]
+    node = Running(code[:-1], [0])
+    pairs = replay_steered(node, calls, shapes("uint256"), b"\x01", b"\x02")
+    assert judge(pair for _, pair in pairs) == "wrong"
+
+
+@needs_node
+def test_unused_bits_that_the_code_computes_with_are_found():
+    address = [(1 << 160) - 1, 4, "CALLDATALOAD", "AND"]
+    # (word >> 160) * 3 + 7 == 0x3691
+    asks = [0x3691, 7, 3, 4, "CALLDATALOAD", 160, "SHR", "MUL", "ADD", "EQ", "ADD"]
+    call = Execution(9, A, OWNER, 0, calldata(["address"], 0x77))
+    outcome = Outcome(True, "0x" + "77".zfill(64), [], {})
+    for original, verdict in ([*address, *asks], "wrong"), (address, "same"):
+        node = Running(original, address)
+        usual = [(call, [outcome, outcome])]
+        found = replay_unused_bits(node, usual, shapes("address"), b"\x01", lambda: b"\x02")
+        assert judge(pair for _, pair in found) == verdict
+
+
+@needs_node
+def test_the_tracer_gives_up_on_long_formulas_and_lists():
+    data = calldata(["uint256"], 5)
+
+    def doubled(times):
+        return [4, "CALLDATALOAD", *["DUP1", "ADD"] * times, 5, "EQ"]
+
+    assert len(formulas(doubled(4), data)) == 1  # 154 characters
+    assert formulas(doubled(5), data) == []
+    # A loop is over after four visits, and code without one can be long.
+    assert len(formulas([4, "CALLDATALOAD", *["DUP1", 7, "EQ", "POP"] * 1500], data)) == 1001
+
+
+def test_solving_ends_however_many_ways_there_are():
+    """Each operation has several solutions, and a formula has room for 60 of them."""
+    text = "C(4)"
+    for _ in range(45):
+        text = f"OR({text},1)"
+    counted = []
+
+    class Counting(module._Solver):
+        def find(self, *asked):
+            counted.append(asked)
+            return super().find(*asked)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(module, "_Solver", Counting)
+        start = calldata(["uint256"], 5)
+        assert list(solutions(parse(text), 8, shapes("uint256"), start)) == []
+    assert module._MAX_STEPS <= len(counted) < 4 * module._MAX_STEPS

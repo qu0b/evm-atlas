@@ -19,11 +19,10 @@ from .arguments import Arguments
 from .call_truth import Shape
 
 _WORD = 1 << 256
-_TRUTHS = ("LT", "GT", "SLT", "SGT", "EQ", "ISZERO")
 _MAX_STEPS = 400  # to solve one formula, as each operation can have several solutions
 _MAX_FOUND = 3  # for one value that a formula should have
 _MAX_TIMES = 3  # that a call is changed to give a formula one value
-_MAX_CALLS = 3  # that were at the same place, each with other arguments
+_MAX_CALLS = 3  # that were at the same place, until one of them can be changed
 
 Formula = Any
 """A number, or the name of an operation followed by its operands."""
@@ -255,26 +254,11 @@ class _Solver:
                     if parts
                     else made.resized(wanted)
                 )
-        elif name in ("AND", "OR") and all(is_truth(part) for part in parts):
-            if (name == "AND") == bool(wanted):  # one after the other
-                for first in self.find(parts[0], wanted, data):
-                    yield from self.find(parts[1], wanted, first)
-            else:
-                for part in parts:
-                    yield from self.find(part, wanted, data)
         else:
             values = [value_of(part, data) for part in parts]
             for at, part in enumerate(parts):
                 for value in _operands(name, values, at, wanted):
                     yield from self.find(part, value, data)
-
-
-def is_truth(formula: Formula) -> bool:
-    """Whether the formula is a condition, so that it is zero or one."""
-    if isinstance(formula, int):
-        return False
-    name, *parts = formula
-    return name in _TRUTHS or (name in ("AND", "OR") and all(is_truth(part) for part in parts))
 
 
 def _with_room(members: Sequence[Shape], data: bytes) -> Iterator[bytes]:
@@ -350,6 +334,8 @@ def solved(
         turns: dict[bytes, None] = {}
         limits: dict[bytes, None] = {}
         for item in items[:_MAX_CALLS]:
+            if turns:
+                break
             data = datas[item[0]]
             for number, (formula, wanted) in enumerate(_targets(item, data)):
                 made = solutions(formula, wanted, members, data)
