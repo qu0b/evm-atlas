@@ -3125,7 +3125,16 @@ impl<'a> Speller<'a> {
             }
             _ => {
                 let ty = if op == 0x10 { "uint256" } else { "int256" };
-                (converted(left, ty)?, self.spell(&b, ty)?)
+                let right = self.spell(&b, ty)?;
+                // solc gives a literal the smallest type that has it. That is unsigned for a positive one, so it has no
+                // common type with a narrow signed value whose own type does not have it.
+                let is_beyond =
+                    known(&b).is_some_and(|word| literal_value(word, &left.1).is_none());
+                let left = match width(&left.1, "int") {
+                    Some(..256) if ty == "int256" && is_beyond => format!("int256({})", left.0),
+                    _ => converted(left, ty)?,
+                };
+                (left, right)
             }
         };
         let operator = match (op, is_turned, holds) {
@@ -3399,7 +3408,7 @@ mod tests {
             value("bool", 1),
             value("address", 20),
         ]);
-        let params = types(&["uint256", "bool", "int256"]);
+        let params = types(&["uint256", "bool", "int256", "int8", "uint8"]);
         let mut speller = speller(&variables, &params);
         let slots: Vec<Bytes> = (0..4).map(|n| speller.sources.load(&number(n))).collect();
         let [count, delta] = [slots[0], slots[1]];
@@ -3407,6 +3416,9 @@ mod tests {
         let n = argument(&mut speller.sources, 0, "uint256").unwrap();
         let is = argument(&mut speller.sources, 1, "bool").unwrap();
         let signed = argument(&mut speller.sources, 2, "int256").unwrap();
+        let narrow = argument(&mut speller.sources, 3, "int8").unwrap();
+        let small = argument(&mut speller.sources, 4, "uint8").unwrap();
+        let below = |n| literal(Word::apply(0x03, Word::ZERO, Word::new(n)).unwrap());
         const LT: u8 = 0x10;
         const GT: u8 = 0x11;
         const SLT: u8 = 0x12;
@@ -3430,6 +3442,45 @@ mod tests {
             (SGT, delta, signed, "arg2 < v1", "arg2 >= v1"),
             (SLT, number(0), signed, "arg2 > 0", "arg2 <= 0"),
             (SLT, signed, number(1), "arg2 < 1", "arg2 >= 1"),
+            // The literal is a `uint16`, which has no common type with an `int8`.
+            (
+                SLT,
+                narrow,
+                number(1000),
+                "int256(arg3) < 1000",
+                "int256(arg3) >= 1000",
+            ),
+            (
+                SGT,
+                narrow,
+                number(1000),
+                "int256(arg3) > 1000",
+                "int256(arg3) <= 1000",
+            ),
+            (
+                SLT,
+                narrow,
+                number(128),
+                "int256(arg3) < 128",
+                "int256(arg3) >= 128",
+            ),
+            (SLT, narrow, number(127), "arg3 < 127", "arg3 >= 127"),
+            (SLT, narrow, below(127), "arg3 < -127", "arg3 >= -127"),
+            (
+                SLT,
+                narrow,
+                below(129),
+                "int256(arg3) < -129",
+                "int256(arg3) >= -129",
+            ),
+            (
+                LT,
+                narrow,
+                number(1000),
+                "uint256(int256(arg3)) < 1000",
+                "uint256(int256(arg3)) >= 1000",
+            ),
+            (LT, small, number(200), "arg4 < 200", "arg4 >= 200"),
             (EQ, n, count, "v0 == arg0", "v0 != arg0"),
             (EQ, number(5), n, "arg0 == 5", "arg0 != 5"),
             (EQ, number(0), owner, "v3 == address(0)", "v3 != address(0)"),
