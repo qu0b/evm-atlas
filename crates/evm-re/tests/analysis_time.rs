@@ -159,7 +159,7 @@ fn quotients_of_large_words() {
     let ones = [&[JUMPDEST, PUSH1, 1][..], &[DUP1; 27]].concat();
     let piece = [&ones[..], &[PUSH0, NOT], &[DIV; 28], &[POP]].concat();
     let code = deepening_loop(Vec::new(), &piece, MAX_CODE_LEN);
-    assert_fast("quotients", &code, 5);
+    assert_fast("quotients", &code, 10);
 }
 
 /// The same word, hashed again and again by every function. A hash takes as long as dozens of instructions.

@@ -3,11 +3,14 @@
 //! `fixtures/event_topics/matrix.txt` holds runtimes compiled from the sources next to it. The
 //! expected events are the ones each contract emits outside its constructor.
 
+mod timing;
+
 use evm_re::analyze_bytecode;
 use evm_re::keccak256_hex;
 use evm_re::selector::EventTopic;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use timing::timed;
 
 const MATRIX: &str = include_str!("fixtures/event_topics/matrix.txt");
 
@@ -311,9 +314,10 @@ fn work_is_bounded_when_everything_is_reachable() {
         .map(|i| format!("b{i}: @b{} @b{} 5f35 57 5f35 56 ", (i * 7) % 1_800, i / 2))
         .collect();
     let logs: String = (0..450).map(|i| format!("5b {} ", log(i as u8))).collect();
-    let started = Instant::now();
-    for source in [format!("5f35 56 {blocks} 00"), format!("5f35 56 {logs} 00")] {
-        events(&asm(&source));
-    }
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let ((), spent) = timed(|| {
+        for source in [format!("5f35 56 {blocks} 00"), format!("5f35 56 {logs} 00")] {
+            events(&asm(&source));
+        }
+    });
+    assert!(spent < Duration::from_secs(5), "{spent:?}");
 }
