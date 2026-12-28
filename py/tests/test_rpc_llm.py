@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import traceback
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -1165,3 +1168,84 @@ def test_chat_complete_non_transient_error_and_secret_redaction():
     assert secret not in err.message
     assert secret not in str(err)
     assert "[REDACTED]" in err.message
+
+
+LIFTED = "```solidity\ncontract C {}\n```"
+
+
+def _openai_answer(content: str | None, reason: str) -> dict[str, Any]:
+    return {"choices": [{"message": {"content": content}, "finish_reason": reason}]}
+
+
+def _anthropic_answer(content: str | None, reason: str) -> dict[str, Any]:
+    reasons = {"stop": "end_turn", "length": "max_tokens", "content_filter": "refusal"}
+    blocks = [{"type": "thinking", "thinking": "a plan"}]
+    blocks += [{"type": "text", "text": content}] if content else []
+    return {"content": blocks, "stop_reason": reasons[reason]}
+
+
+def _gemini_answer(content: str | None, reason: str) -> dict[str, Any]:
+    reasons = {"stop": "STOP", "length": "MAX_TOKENS", "content_filter": "SAFETY"}
+    parts = [{"text": content or ""}]
+    return {"candidates": [{"content": {"parts": parts}, "finishReason": reasons[reason]}]}
+
+
+@pytest.mark.parametrize(
+    ("provider", "answer"),
+    [("openai", _openai_answer), ("anthropic", _anthropic_answer), ("gemini", _gemini_answer)],
+)
+def test_only_whole_answers_are_stored_and_a_failure_costs_no_other(
+    provider: str, answer: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    answers = {
+        "0xa": (200, answer(LIFTED, "stop")),
+        "0xb": (200, answer(LIFTED[:20], "length")),
+        "0xc": (200, answer(None, "length")),
+        "0xd": (200, answer(None, "stop")),
+        "0xe": (400, {"error": {"message": "too long"}}),
+        "0xf": (200, answer(LIFTED, "stop")),
+        "0x1": (200, answer(LIFTED[:20], "content_filter")),
+    }
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        text = request.read().decode()
+        codehash = next(ch for ch in answers if f"codehash={ch}" in text)
+        asked.append(codehash)
+        status, body = answers[codehash]
+        return httpx.Response(status, json=body)
+
+    real = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **_: real(transport=transport))
+    monkeypatch.setattr(llm, "find_rust_cli", lambda: Path("unused"))
+    monkeypatch.setattr(llm, "_build_contract_prompt", lambda _cli, _db, ch: f"codehash={ch}")
+    db = tmp_path / "catalog.db"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("CREATE TABLE bytecodes (codehash TEXT PRIMARY KEY, raw_len INTEGER)")
+        conn.execute(
+            """CREATE TABLE decompilations (codehash TEXT, pass_name TEXT, model TEXT,
+               reasoning_effort TEXT, source_code TEXT NOT NULL, summary_json TEXT,
+               prompt_tokens INTEGER, completion_tokens INTEGER, elapsed_ms INTEGER,
+               created_at TEXT, PRIMARY KEY (codehash, pass_name, model))"""
+        )
+        conn.executemany("INSERT INTO bytecodes VALUES (?, 1)", [(ch,) for ch in answers])
+
+    def lift() -> None:
+        asyncio.run(
+            llm.batch_lift_contracts(
+                db, provider=provider, base_url="http://llm.example", model="m", api_key="k"
+            )
+        )
+
+    with pytest.raises(llm.LlmProviderError, match="5 of 7 contracts failed, the others are"):
+        lift()
+    with closing(sqlite3.connect(db)) as conn:
+        stored = conn.execute("SELECT codehash, source_code FROM decompilations ORDER BY 1")
+        assert stored.fetchall() == [("0xa", LIFTED), ("0xf", LIFTED)]
+    # The next run asks for the rest only.
+    failed = ["0x1", "0xb", "0xc", "0xd", "0xe"]
+    asked.clear()
+    answers.update({ch: (200, answer(LIFTED, "stop")) for ch in failed})
+    lift()
+    assert sorted(asked) == failed

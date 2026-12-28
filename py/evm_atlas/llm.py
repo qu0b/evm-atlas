@@ -24,6 +24,7 @@ import sqlite3
 import subprocess
 import time
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,9 @@ or CALLVALUE guard variant) and propose a concise, general Rust detection rule f
 SUPPORTED_PROVIDERS = ("openai", "anthropic", "gemini")
 _TRANSIENT_LLM_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _MAX_RETRY_AFTER_SECONDS = 60.0
+# What the providers call an answer that is complete; some servers say nothing. Whatever else they name is
+# an early end, such as a limit, a filter, or a refusal, and new API versions add more of these.
+_COMPLETE = frozenset({"stop", "end_turn", "stop_sequence", "STOP"})
 
 
 class LlmProviderError(RuntimeError):
@@ -217,6 +221,11 @@ def _payload_error(
             retriable=False,
         )
     return None
+
+
+def _early_end(reason: Any) -> str | None:
+    """The reason why an answer is not whole, or None if it is."""
+    return None if reason is None or reason in _COMPLETE else str(reason)
 
 
 def resolve_llm_config(
@@ -378,6 +387,7 @@ async def _chat_complete(
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         return {
             "content": "\n".join(text_parts),
+            "ended_early": _early_end(data.get("stop_reason")),
             "reasoning": "\n".join(thinking_parts),
             "prompt_tokens": usage.get("input_tokens"),
             "completion_tokens": usage.get("output_tokens"),
@@ -467,6 +477,7 @@ async def _chat_complete(
         usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
         return {
             "content": "\n".join(part_texts),
+            "ended_early": _early_end(first.get("finishReason")),
             "reasoning": "",
             "prompt_tokens": usage.get("promptTokenCount"),
             "completion_tokens": usage.get("candidatesTokenCount"),
@@ -573,6 +584,7 @@ async def _chat_complete(
     )
     return {
         "content": content_text,
+        "ended_early": _early_end(first.get("finish_reason")),
         "reasoning": reasoning_text,
         "prompt_tokens": usage.get("prompt_tokens"),
         "completion_tokens": usage.get("completion_tokens"),
@@ -625,7 +637,11 @@ async def batch_lift_contracts(
     api_key: str | None = None,
     pass_name: str = "semantic_v1",
 ) -> list[dict[str, Any]]:
-    """Run async concurrent semantic lifting via any configured LLM provider and persist to SQLite."""
+    """Run async concurrent semantic lifting via any configured LLM provider and persist to SQLite.
+
+    Each answer is stored as soon as it is there, so one that fails costs no other. An answer that is
+    empty or ended early is a failure: a stored one counts as done and is never asked for again.
+    """
     require_not_blind(db_path, "llm-lift")
     cfg = resolve_llm_config(provider=provider, base_url=base_url, model=model, api_key=api_key)
     mdl = cfg["model"]
@@ -658,25 +674,10 @@ async def batch_lift_contracts(
         return []
 
     sem = asyncio.Semaphore(max(1, min(concurrency, 32)))
-    async with httpx.AsyncClient(timeout=300.0, **ASYNC_LIMITS) as client:
 
-        async def run_one(ch: str) -> dict[str, Any]:
-            prompt = await asyncio.to_thread(_build_contract_prompt, cli_bin, db_path, ch)
-            async with sem:
-                out = await _chat_complete(
-                    client=client,
-                    cfg=cfg,
-                    system_prompt=LIFT_SYSTEM_PROMPT,
-                    user_prompt=prompt,
-                    reasoning_effort=reasoning_effort,
-                )
-            return {"codehash": ch, **out}
-
-        results = await asyncio.gather(*(run_one(ch) for ch in targets))
-
-    conn = sqlite3.connect(db_path)
-    try:
-        for r in results:
+    def store(r: dict[str, Any]) -> None:
+        summary = {"provider": cfg["provider"], "cached_tokens": r.get("cached_tokens")}
+        with closing(sqlite3.connect(db_path, timeout=60.0)) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO decompilations (
@@ -698,18 +699,45 @@ async def batch_lift_contracts(
                     mdl,
                     reasoning_effort,
                     r["content"],
-                    json.dumps(
-                        {"provider": cfg["provider"], "cached_tokens": r.get("cached_tokens")}
-                    ),
+                    json.dumps(summary),
                     r.get("prompt_tokens"),
                     r.get("completion_tokens"),
                     r.get("elapsed_ms"),
                 ),
             )
-        conn.commit()
-    finally:
-        conn.close()
 
+    async with httpx.AsyncClient(timeout=300.0, **ASYNC_LIMITS) as client:
+
+        async def run_one(ch: str) -> dict[str, Any]:
+            prompt = await asyncio.to_thread(_build_contract_prompt, cli_bin, db_path, ch)
+            async with sem:
+                out = await _chat_complete(
+                    client=client,
+                    cfg=cfg,
+                    system_prompt=LIFT_SYSTEM_PROMPT,
+                    user_prompt=prompt,
+                    reasoning_effort=reasoning_effort,
+                )
+            early = out["ended_early"]
+            if early or not out["content"].strip():
+                what = f"ended early ({early})" if early else "is empty"
+                raise LlmProviderError(cfg["provider"] or "openai", f"the answer {what}")
+            row = {"codehash": ch, **out}
+            store(row)
+            return row
+
+        results = await asyncio.gather(*(run_one(ch) for ch in targets), return_exceptions=True)
+
+    failed = [
+        (ch, r) for ch, r in zip(targets, results, strict=True) if isinstance(r, BaseException)
+    ]
+    if failed:
+        ch, first = failed[0]
+        raise LlmProviderError(
+            cfg["provider"] or "openai",
+            f"{len(failed)} of {len(targets)} contracts failed, the others are stored. "
+            f"{ch}: {first}",
+        ) from first
     return results
 
 
