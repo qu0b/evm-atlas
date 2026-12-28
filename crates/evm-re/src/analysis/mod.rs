@@ -85,6 +85,8 @@ pub enum DiagnosticKind {
     Panic,
     /// The pass did not run because a pass it requires failed or was skipped.
     SkippedDependency,
+    /// A call may run into an opcode that the engine does not know. The report is right for a fork without this opcode.
+    UndefinedOpcode,
 }
 
 #[derive(Debug)]

@@ -52,7 +52,10 @@ pub(crate) fn assert_usable(analysis: &ContractAnalysis, any: bool) {
             kind,
             message,
         } = failure;
-        let has_result = *kind == DiagnosticKind::ExplorationCap;
+        let has_result = matches!(
+            kind,
+            DiagnosticKind::ExplorationCap | DiagnosticKind::UndefinedOpcode
+        );
         let is_optional = !any && !CORE_PASSES.contains(&pass.as_str());
         assert!(has_result || is_optional, "pass `{pass}`: {message}");
     }
@@ -405,7 +408,12 @@ mod tests {
             assert!(is_usable("ssa", kind, false), "{kind:?}");
             assert!(!is_usable("ssa", kind, true), "{kind:?}");
         }
-        assert!(is_usable("symbolic", DiagnosticKind::ExplorationCap, true));
+        for kind in [
+            DiagnosticKind::ExplorationCap,
+            DiagnosticKind::UndefinedOpcode,
+        ] {
+            assert!(is_usable("symbolic", kind, true), "{kind:?}");
+        }
     }
 
     #[test]

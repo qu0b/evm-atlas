@@ -41,7 +41,8 @@ build time:
      debug builds `analyze_bytecode` panics, so that tests notice.
    - With a result that a limit cut short, keep it, push a `Diagnostic` of the kind
      `ExplorationCap`, and return `Ok(())`. Nothing is undone, and the passes that require it run.
-     The other kinds belong to the pipeline.
+   - `UndefinedOpcode` belongs to the pass `undefined_opcodes`, which says it once for the whole
+     report. The other kinds belong to the pipeline.
 4. Test it in `crates/evm-re/tests/`, on code from a compiler and on a counterexample.
 5. Promoting a section into a typed core field on `ContractAnalysis` is a deliberate `stream:re-core`
    task that bumps `ANALYSIS_VERSION`, adds a migration step, and commits a frozen schema sample.
