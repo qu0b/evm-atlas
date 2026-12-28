@@ -18,6 +18,7 @@
 
 use super::immutables::Filled;
 use super::solar;
+use super::vyper;
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
@@ -1020,8 +1021,8 @@ impl Compiler {
     }
 
     /// `None` if this is neither solc nor Solar, which compiles Solidity too. Others return words as
-    /// they are, which says nothing about types. In code of solx, LLVM has dropped or moved the cleanups,
-    /// so a `uint8` can look like a `bool`.
+    /// they are; see [`vyper`] for what shows there. In code of solx, LLVM has dropped or moved the
+    /// cleanups, so a `uint8` can look like a `bool`.
     fn detect(analysis: &ContractAnalysis, program: &Program) -> Option<Self> {
         let metadata = analysis.metadata.as_ref();
         let name = metadata.and_then(|m| m.compiler.as_deref());
@@ -1511,7 +1512,7 @@ fn return_types_within(
         filled: RefCell::new(Filled::of(&insns)),
     };
     let Some(compiler) = Compiler::detect(analysis, &program) else {
-        return types;
+        return vyper::types(code, analysis).map_or(types, |found| found.returns);
     };
     program.is_solar = compiler.is_solar;
     for function in &analysis.dispatch.functions {
