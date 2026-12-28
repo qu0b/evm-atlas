@@ -256,6 +256,18 @@ fn text_from_the_bytecode_stays_in_its_line() {
     assert_eq!(found.compiler_version.as_deref(), Some(version));
 }
 
+/// A skeleton needs the bytecode for this. The analysis only says that the contract accepts more calls.
+#[test]
+fn a_skeleton_declares_what_the_bytecode_shows() {
+    let stops_without_call_data = "0x36156008575f5ffd5b00";
+    let mut args = vec!["analyze", "--format", "ndjson", "--include", "skeleton"];
+    args.push(stops_without_call_data);
+    let records = ndjson(&args, "", 0);
+    let skeleton = contracts(&records)[0].skeleton.as_ref().unwrap();
+    assert!(skeleton.contains("receive() external"), "{skeleton}");
+    assert!(!skeleton.contains("fallback()"), "{skeleton}");
+}
+
 #[test]
 fn unreadable_input_is_fatal() {
     let records = ndjson(
