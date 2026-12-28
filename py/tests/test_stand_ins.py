@@ -23,6 +23,7 @@ from evm_atlas.behavior_truth import (
     replay_asked_again,
     replay_called_back,
     replay_failing,
+    replay_static,
     replay_steered,
     rewrites_shown,
 )
@@ -501,7 +502,8 @@ class Market:
         ask.looks = lambda: asked.append([A, PRESENT])
         ask.has_no_code = lambda who: overrides.get(who) == {"code": "0x"}
         ask.looks_at = lambda who: asked.append([who, PRESENT])
-        for _, ask.value, data in run_driver(start, 1, 1):
+        for _, value, data in run_driver(start, 1, 1):
+            ask.value, ask.is_static = value or 0, value is None
             value, seen = self.codes[overrides[A]["code"]](
                 ask, int(slot, 16), int(data[4:].hex(), 16)
             )
@@ -844,6 +846,33 @@ def test_a_body_that_asks_once_instead_of_twice_is_noticed(original, skeleton):
         assert len({call[5:] for call, _ in found}) <= behavior_truth._MAX_WAVERING
     alone = [(call, [outcome("0x01")] * 2) for call in calls]
     assert replay_asked_again(None, alone, b"\x01", b"\x02") == [], "they ask nobody"
+
+
+def stores_the_same(ask, *_):
+    """`x = x; return 7;`"""
+    return (None if ask.is_static else 7), []
+
+
+def stores_nothing(*_):
+    return 7, []
+
+
+@pytest.mark.parametrize(
+    ("original", "skeleton"),
+    [(stores_the_same, stores_nothing), (stores_nothing, stores_the_same)],
+)
+def test_a_write_that_changes_nothing_is_missed_by_whoever_allows_none(original, skeleton):
+    calls = [Execution(9, A, OWNER, 0, bytes(4) + bytes([n] * 32)) for n in (7, 8)]
+    for other, verdict in ((original, {"same", "idle"}), (skeleton, {"wrong"})):
+        node = Market(original, other)
+        pairs = behavior_truth.replay_together(node, calls, b"\x01", b"\x02")
+        assert judge(pair for _, pair in pairs) == "same", "no usual call shows it"
+        found = replay_static(node, pairs, b"\x01", b"\x02")
+        assert judge(pair for _, pair in found) in verdict
+        assert {call._replace(is_static=False) for call, _ in found} <= {call for call, _ in pairs}
+    accepted, refused = [outcome("0x01")] * 2, [outcome(ok=False)] * 2
+    asked = [(calls[0]._replace(value=5), accepted), (calls[1], refused)]
+    assert replay_static(None, asked, b"\x01", b"\x02") == [], "nothing says how it should end"
 
 
 def test_the_contract_and_precompiles_are_neither_callers_nor_stand_ins():

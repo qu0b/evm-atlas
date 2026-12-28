@@ -489,6 +489,7 @@ def test_bodies_are_judged_by_real_calls(tmp_path, monkeypatch, capsys, split):
         "unused_bits": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
         "asked_again": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
         "failing": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
+        "static": {"same": 0, "wrong": 0, "idle": 0, "not_replayed": 0},
         "calls": {"replayed": 3, "refused": {"no error code": 1}},
         **({"blind": True} if split == "holdout" else {}),
     }
@@ -650,6 +651,7 @@ def test_calls_to_unverified_contracts_come_from_the_skeleton(tmp_path, monkeypa
     monkeypatch.setattr(behavior_truth, "replay_steered", lambda *_, **__: [])
     monkeypatch.setattr(behavior_truth, "replay_malformed", lambda *_: {})
     monkeypatch.setattr(behavior_truth, "replay_called_back", lambda *_: [])
+    monkeypatch.setattr(behavior_truth, "replay_static", lambda *_: [])
     monkeypatch.setattr(behavior_truth, "replay_doubled", lambda *_: [])
     report = evaluate_behavior(db, tmp_path, None, block=20_000_000, no_sigs=True)
     assert (report["contracts"], report["failed"], report["same"]) == (3, 1, 2)

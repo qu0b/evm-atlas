@@ -179,8 +179,11 @@ def test_words_and_addresses():
     assert [is_address(value) for value in [owner, *others]] == [True] + [False] * 6
 
 
-def run_driver(code: bytes, caller: int, origin: int) -> list[tuple[int, int, bytes]] | None:
-    """Execute the few instructions that a driver has, and return `(account, value, data)`."""
+def run_driver(code: bytes, caller: int, origin: int) -> list[tuple[int, int | None, bytes]] | None:
+    """Execute the few instructions that a driver has, and return `(account, value, data)`.
+
+    A `STATICCALL` has no value.
+    """
     places, pc = {}, 0
     for op, immediate in instructions(code):
         places[pc] = op, immediate
@@ -203,8 +206,10 @@ def run_driver(code: bytes, caller: int, origin: int) -> list[tuple[int, int, by
         elif op == 0x39:
             to, at, size = stack.pop(), stack.pop(), stack.pop()
             memory[to : to + size] = code[at : at + size].ljust(size, b"\0")
-        elif op == 0xF1:
-            gas, account, value, at, size, out_at, out_size = (stack.pop() for _ in range(7))
+        elif op in (0xF1, 0xFA):
+            gas, account = stack.pop(), stack.pop()
+            value = stack.pop() if op == 0xF1 else None
+            at, size, out_at, out_size = (stack.pop() for _ in range(4))
             assert gas > 2_000_000 and (out_at, out_size) == (0, 0)
             calls.append((account, value, bytes(memory[at : at + size])))
             stack.append(0)
@@ -222,6 +227,8 @@ def test_a_driver_makes_all_calls_and_does_nothing_if_called_back():
     code = driver(A, calls)
     assert run_driver(code, 1, 1) == [(int(A, 16), value, data) for value, data in calls]
     assert run_driver(code, 1, 2) == []
+    static = run_driver(driver(A, calls, is_static=True), 1, 1)
+    assert static == [(int(A, 16), None, data) for _, data in calls]
     with pytest.raises(ValueError):
         driver(A, [(0, b"")] * (MAX_TOGETHER + 1))
 

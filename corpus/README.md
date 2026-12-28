@@ -347,6 +347,11 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     in the state in which they did the most, and one kind of question after the other fails: it is refused, then answered
     with nothing at all, and then nobody stands at the address, up to 12 times. `address.call` takes the last two for a
     success. The caller can only refuse ether. `failing` counts these functions, and `wrong` ones are also in the total.
+  - `x = x` stores what is there already, so a body without it does the same in every usual call. But whoever asks through
+    an interface that says `view` makes a `STATICCALL`, in which every write fails, whatever it stores. Functions that are
+    the `same` are asked that way too, in up to 6 of the states in which they accepted a call. The same shows a missing event,
+    creation, or transfer. `static` counts these functions, `wrong` ones are also in the total, and `is_static` in
+    `failures` marks such a call. Calls that send ether are left out, as a `STATICCALL` cannot.
   - `calling` counts the functions that are `same` or `wrong` and were seen calling others in a way that could
     change something.
   - `writing` counts functions whose body can emit an event or change a state. They are steered as well, and
