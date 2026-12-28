@@ -213,11 +213,20 @@ fn spell(ty: &StorageType, id: &str, names: &mut Names<'_>, structs: &mut String
 }
 
 /// The name of a variable that may not be the first in its slot.
-fn place_name(base: &str, byte: u8) -> String {
+pub(super) fn place_name(base: &str, byte: u8) -> String {
     match byte {
         0 => base.to_string(),
         _ => format!("{base}_byte_{byte}"),
     }
+}
+
+/// A variable that [`write_storage`] declared.
+#[derive(Debug, Clone)]
+pub(super) struct Variable {
+    pub(super) slot: u64,
+    pub(super) byte: u8,
+    pub(super) name: String,
+    pub(super) ty: StorageType,
 }
 
 /// Declare the recovered slots so that solc places each variable at its recovered slot and byte.
@@ -228,15 +237,16 @@ fn place_name(base: &str, byte: u8) -> String {
 /// no storage.
 ///
 /// `taken` holds the contract-level identifiers already used by recovered declarations. Slots whose
-/// type is not in `types` are declared as whole words.
-pub(crate) fn write_storage(
+/// type is not in `types` are declared as whole words. Returns the variables, without gaps.
+pub(super) fn write_storage(
     out: &mut String,
     analysis: &ContractAnalysis,
     types: &StorageTypes,
     taken: &BTreeSet<String>,
-) {
+) -> Vec<Variable> {
+    let mut declared = Vec::new();
     if analysis.symbolic.storage_slots.is_empty() {
-        return;
+        return declared;
     }
 
     let mut slots: Vec<_> = analysis.symbolic.storage_slots.iter().collect();
@@ -330,12 +340,18 @@ pub(crate) fn write_storage(
             if !is_free {
                 continue;
             }
-            let ty = spell(&ty, &id, &mut names, &mut structs);
+            let spelled = spell(&ty, &id, &mut names, &mut structs);
             let name = names.unique(place_name(&base, byte));
             let _ = writeln!(
                 lines,
-                "    {ty} internal {name}; // slot={safe_slot} access={access}"
+                "    {spelled} internal {name}; // slot={safe_slot} access={access}"
             );
+            declared.push(Variable {
+                slot: index,
+                byte,
+                name,
+                ty,
+            });
         }
     }
     let _ = writeln!(out, "    // --- Recovered Storage Slots ---");
@@ -349,6 +365,7 @@ pub(crate) fn write_storage(
     out.push_str(&structs);
     out.push_str(&lines);
     let _ = writeln!(out);
+    declared
 }
 
 #[cfg(test)]
