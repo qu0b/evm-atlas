@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// What was compiled: the input of `solc --standard-json` or `vyper --standard-json`, a
-    /// build-info file of Foundry (`forge build --build-info`) or Hardhat, or one .sol or .vy file.
+    /// What was compiled: the input of `solc --standard-json` or `vyper --standard-json`, as
+    /// `vyper -f solc_json` writes it, too, a build-info file of Foundry (`forge build --build-info`)
+    /// or Hardhat, or one .sol or .vy file.
     pub input: PathBuf,
     /// The contract, as `Name` or `path/File.sol:Name`. Only needed if there are several.
     #[arg(long)]
@@ -34,7 +35,7 @@ pub struct Args {
     pub codehash: Option<String>,
     #[arg(long, default_value = "data/atlas.db")]
     pub db: PathBuf,
-    /// Compiler version, such as 0.8.28. A build-info file states it.
+    /// Compiler version, such as 0.8.28. A build-info file and `vyper -f solc_json` state it.
     #[arg(long)]
     pub compiler_version: Option<String>,
     /// solc binary, or directory with one per version, as for verify-submission.
@@ -77,7 +78,7 @@ pub struct Args {
 #[derive(Default, Deserialize)]
 struct Input {
     input: Option<Box<Input>>,
-    #[serde(rename = "solcLongVersion")]
+    #[serde(rename = "solcLongVersion", alias = "compiler_version")]
     version: Option<String>,
     /// From Hardhat 3: the name that a file has in the project, and the one in the input.
     #[serde(rename = "userSourceNameMap", default)]
@@ -151,6 +152,149 @@ fn contract_in_input(contract: &str, input: &Input) -> Result<String> {
     Ok(format!("{file}:{name}"))
 }
 
+/// The contract that the input asks for. `vyper -f solc_json` writes every file that a contract needs, but
+/// names only that one in `outputSelection`.
+fn selected_contract(input: &Input) -> Option<String> {
+    let settings = input.settings.as_ref()?;
+    let mut files = settings.get("outputSelection")?.as_object()?.keys();
+    let file = files.next().filter(|_| files.next().is_none())?;
+    let name = file.rsplit('/').next()?.strip_suffix(".vy")?;
+    Some(format!("{file}:{name}"))
+}
+
+/// What `venom` can have in the settings of Vyper 0.5.
+const VENOM: [&str; 12] = [
+    "disableAlgebraicOptimization",
+    "disableAssertElimination",
+    "disableBranchOptimization",
+    "disableCSE",
+    "disableDeadStoreElimination",
+    "disableInlining",
+    "disableLoadElimination",
+    "disableMem2Var",
+    "disableRemoveUnusedVariables",
+    "disableSCCP",
+    "disableSimplifyCFG",
+    "inlineThreshold",
+];
+
+/// `vyper -f solc_json` of 0.5 writes some settings with names that Vyper itself does not read, such as
+/// `disable_cse` in `venom_flags`. Without them, it would compile something else.
+fn rename_settings(settings: &mut Map<String, Value>) -> Result<()> {
+    if let Some(value) = settings.remove("disable_static_exceptions") {
+        settings.insert("disableStaticExceptions".into(), value);
+    }
+    let Some(Value::Object(mut flags)) = settings.remove("venom_flags") else {
+        return Ok(());
+    };
+    // The one that `optimize` sets.
+    flags.remove("level");
+    let mut venom = Map::new();
+    for (flag, value) in flags {
+        let letters = flag.replace('_', "");
+        let name = VENOM
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(&letters));
+        let name = name.with_context(|| format!("unknown setting {flag:?} in venom_flags"))?;
+        venom.insert((*name).into(), value);
+    }
+    settings.insert("venom".into(), venom.into());
+    Ok(())
+}
+
+/// Context, prefix, and target of the remapping `context:prefix=target`.
+fn parts(remapping: &str) -> (&str, &str, &str) {
+    let (import, target) = remapping.split_once('=').unwrap_or((remapping, ""));
+    let (context, prefix) = import.split_once(':').unwrap_or(("", import));
+    (context, prefix, target)
+}
+
+fn is_absolute(path: &str) -> bool {
+    path.starts_with('/') || path.get(1..3) == Some(":/")
+}
+
+/// The directory that `path` is in, with a `/` at the end. That of `a/b/` is `a/`.
+fn directory(path: &str) -> &str {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    &path[..path.rfind('/').map_or(0, |end| end + 1)]
+}
+
+/// Some tools name sources by their whole path on this machine. No submission can have such a name, so cut
+/// the directory that all of them start with, also where the settings or the contract name a file, and
+/// return it. Only the digest that solc writes behind the code covers the names.
+fn cut_common_directory(submission: &mut SubmissionBundle) -> Option<String> {
+    let names = || submission.sources.keys().map(String::as_str);
+    let settings = submission.compiler_settings.iter();
+    let remappings = settings.filter_map(|settings| settings.get("remappings")?.as_array());
+    // A remapping can lead to a directory further up. It keeps the last part of its name.
+    let mapped = remappings.flatten().filter_map(Value::as_str);
+    let mapped = mapped.flat_map(|text| {
+        let (context, _, target) = parts(text);
+        [context, target]
+    });
+    let mapped = mapped.filter(|path| names().any(|name| name.starts_with(path)));
+    let paths = names().chain(mapped).filter(|path| is_absolute(path));
+    let common = paths.map(directory).reduce(|mut common, other| {
+        while !other.starts_with(common) {
+            common = directory(common);
+        }
+        common
+    })?;
+    // Without `/` or `C:/` alone, the names would still tell where things are on this machine, and without
+    // `/home/` they would start with the name of a user.
+    let is_shared = |directory: &str| {
+        let above = ["/home/", "/Users/"]
+            .iter()
+            .any(|users| directory.ends_with(users));
+        above || directory.matches('/').count() < 2
+    };
+    let common = Some(common)
+        .filter(|common| !is_shared(common))?
+        .to_string();
+
+    let cut = |path: &str| path.strip_prefix(&common).unwrap_or(path).to_string();
+    let files = submission.sources.iter();
+    let sources: BTreeMap<_, _> = files
+        .map(|(name, text)| (cut(name), text.clone()))
+        .collect();
+    if sources.len() < submission.sources.len() {
+        return None; // Two files would have the same name.
+    }
+    submission.sources = sources;
+    submission.contract_name = submission.contract_name.as_deref().map(cut);
+    let Some(settings) = &mut submission.compiler_settings else {
+        return Some(common);
+    };
+    if let Some(Value::Array(remappings)) = settings.get_mut("remappings") {
+        for remapping in remappings {
+            let Some(text) = remapping.as_str() else {
+                continue;
+            };
+            let (context, _, target) = parts(text);
+            let import = &text[..text.len() - target.len()];
+            // Without a context, it starts with the prefix, and that is the start of an import.
+            let import = if is_absolute(context) {
+                cut(import)
+            } else {
+                import.into()
+            };
+            *remapping = (import + &cut(target)).into();
+        }
+    }
+    if let Some(Value::Object(libraries)) = settings.get_mut("libraries") {
+        let all = std::mem::take(libraries).into_iter();
+        libraries.extend(all.map(|(library, value)| (cut(&library), value)));
+    }
+    if let Some(Value::Array(paths)) = settings.get_mut("search_paths") {
+        for path in paths {
+            if let Some(text) = path.as_str().filter(|text| is_absolute(text)) {
+                *path = cut(&format!("{}/", text.trim_end_matches('/'))).into();
+            }
+        }
+    }
+    Some(common)
+}
+
 /// Leave out of the settings what names a file or directory of this machine, and return it. Sources have
 /// relative names, so none of them can use such a remapping, library, or search path, and the code stays
 /// the same. Only the digest that solc writes behind the code covers the settings as well.
@@ -168,10 +312,9 @@ fn leave_out_local_paths(submission: &mut SubmissionBundle) -> Vec<String> {
     let is_usable = |path: &str| path.is_empty() || is_source_path(path);
     if let Some(Value::Array(remappings)) = settings.get_mut("remappings") {
         remappings.retain(|remapping| {
-            // `context:prefix=target`. An import starts with the prefix, so that can be any text.
             let text = remapping.as_str().unwrap_or_default();
-            let (import, target) = text.split_once('=').unwrap_or((text, ""));
-            let (context, prefix) = import.split_once(':').unwrap_or(("", import));
+            // An import starts with the prefix, so that can be any text.
+            let (context, prefix, target) = parts(text);
             let mut contents = submission.sources.values();
             let mut is_imported = |prefix| contents.any(|text| text.contains(prefix));
             let stays = is_usable(context)
@@ -222,11 +365,12 @@ fn verify(
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let input = read_input(&args.input)?;
+    let mut input = read_input(&args.input)?;
     let contract_name = match &args.contract {
         Some(contract) => Some(contract_in_input(contract, &input)?),
-        None => None,
+        None => selected_contract(&input),
     };
+    input.settings.as_mut().map_or(Ok(()), rename_settings)?;
     let mut sources = BTreeMap::new();
     for (name, source) in input.sources.into_iter().chain(input.interfaces) {
         let abi = source.abi.map(|abi| abi.to_string());
@@ -277,6 +421,7 @@ pub fn run(args: Args) -> Result<()> {
         solc: args.solc,
         vyper: args.vyper,
     };
+    let cut = cut_common_directory(&mut submission);
     let mut left_out = leave_out_local_paths(&mut submission);
     let (submission, report) = loop {
         let (used, report) = verify(&submission, &target, &compilers)?;
@@ -310,6 +455,11 @@ pub fn run(args: Args) -> Result<()> {
     for file in submission.sources.keys() {
         out += &format!("    {file}\n");
     }
+    if let Some(directory) = &cut {
+        out += &format!(
+            "  cut from all names, because it is a directory of this machine: {directory}\n"
+        );
+    }
     for text in &left_out {
         out += &format!("  left out, because it names a directory of this machine: {text}\n");
     }
@@ -317,4 +467,254 @@ pub fn run(args: Args) -> Result<()> {
         out += &format!("  not checked: {}\n", part.explain());
     }
     print(&printable(&out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The last part of the name, which is another one for each file of a case.
+    fn text_of(file: &str) -> String {
+        format!("// {}", file.rsplit('/').next().unwrap())
+    }
+
+    fn submission(files: &[&str], contract: &str, settings: Value) -> SubmissionBundle {
+        // No text has a path, because a remapping stays if a source seems to import it.
+        let sources = files.iter().map(|file| (*file, text_of(file)));
+        let bundle = json!({
+            "schema_version": 1,
+            "codehash": "0x00",
+            "submitter": "alice",
+            "license": "MIT",
+            "language": "solidity",
+            "compiler": "solc",
+            "compiler_version": "0.8.28",
+            "sources": Value::from_iter(sources),
+            "contract_name": contract,
+            "compiler_settings": settings,
+        });
+        serde_json::from_value(bundle).unwrap()
+    }
+
+    #[test]
+    fn names_lose_the_directory_that_all_absolute_ones_start_with() {
+        // Files, the directory that is cut, and the names without it.
+        let cases: [(&[&str], &str, &[&str]); 6] = [
+            (
+                &["/srv/a/A.sol", "/srv/a/lib/B.sol"],
+                "/srv/a/",
+                &["A.sol", "lib/B.sol"],
+            ),
+            // The start of the text is the same, but not the directory.
+            (
+                &["/srv/a/A.sol", "/srv/ab/B.sol"],
+                "/srv/",
+                &["a/A.sol", "ab/B.sol"],
+            ),
+            (
+                &["/srv/A.sol", "/srv/a/b/B.sol", "/srv/a/C.sol"],
+                "/srv/",
+                &["A.sol", "a/C.sol", "a/b/B.sol"],
+            ),
+            // Hardhat and Truffle name packages without their directory.
+            (
+                &["/srv/a/A.sol", "@oz/B.sol"],
+                "/srv/a/",
+                &["@oz/B.sol", "A.sol"],
+            ),
+            (
+                &["C:/a/A.sol", "C:/a/lib/B.sol"],
+                "C:/a/",
+                &["A.sol", "lib/B.sol"],
+            ),
+            (
+                &["/é/a/A.sol", "/é/b/B.sol"],
+                "/é/",
+                &["a/A.sol", "b/B.sol"],
+            ),
+        ];
+        for (files, directory, expected) in cases {
+            let contract = format!("{}:A", files[0]);
+            let mut bundle = submission(files, &contract, json!({}));
+            assert_eq!(
+                cut_common_directory(&mut bundle).as_deref(),
+                Some(directory),
+                "{files:?}"
+            );
+            assert!(bundle.sources.keys().eq(expected), "{:?}", bundle.sources);
+            for (name, text) in &bundle.sources {
+                assert_eq!(*text, text_of(name), "{files:?}");
+            }
+            let file = files[0].strip_prefix(directory).unwrap();
+            assert_eq!(bundle.contract_name, Some(format!("{file}:A")));
+        }
+    }
+
+    #[test]
+    fn names_stay_if_a_cut_would_not_help() {
+        let cases: [&[&str]; 7] = [
+            &["src/A.sol", "lib/B.sol"],
+            &["../lib/B.sol", "src/A.sol"],
+            // Only the root is common. One of the directories can have the name of a user.
+            &["/srv/a/A.sol", "/opt/lib/B.sol"],
+            &["C:/a/A.sol", "C:/lib/B.sol"],
+            // Different drives do not even have that.
+            &["/srv/a/A.sol", "C:/a/B.sol"],
+            &["C:/a/A.sol", "D:/a/B.sol"],
+            // Two files would have the same name.
+            &["/srv/a/A.sol", "A.sol"],
+        ];
+        for files in cases {
+            let mut bundle = submission(files, "A", json!({"remappings": ["b/=/srv/b/"]}));
+            let before = bundle.clone();
+            assert_eq!(cut_common_directory(&mut bundle), None, "{files:?}");
+            assert_eq!(bundle, before);
+        }
+    }
+
+    #[test]
+    fn names_never_start_with_that_of_a_user() {
+        for users in ["/home/", "/Users/", "C:/Users/", "/mnt/c/Users/"] {
+            let cut = |files: [&str; 2]| {
+                let files = files.map(|file| format!("{users}{file}"));
+                let mut bundle = submission(&[&files[0], &files[1]], "A", json!({}));
+                cut_common_directory(&mut bundle)
+            };
+            assert_eq!(cut(["alice/A.sol", "shared/B.sol"]), None, "{users}");
+            // One directory further down, the user is the same for all of them.
+            let own = Some(format!("{users}alice/"));
+            assert_eq!(cut(["alice/a/A.sol", "alice/b/B.sol"]), own);
+        }
+    }
+
+    #[test]
+    fn settings_name_the_same_files_as_before() {
+        let settings = json!({
+            "remappings": [
+                7,
+                "/srv/a/src/:no target",
+                "@oz/=/srv/a/node_modules/@oz/",
+                "/srv/a/src/:lib/=/srv/a/lib/",
+                "/srv/a/src/:near/=near/",
+                "src/:c/=/srv/a/c/",
+                "far/=/srv/far/",
+                "/srv/a/=here/",
+                "near/=near/",
+            ],
+            "libraries": {"/srv/a/src/L.sol": {"L": "0x11"}, "/srv/far/F.sol": {}, "": {}},
+            "search_paths": ["/srv/a", "/srv/a/lib/", "/srv/far", "lib", "."],
+        });
+        let files = [
+            "/srv/a/src/A.sol",
+            "/srv/a/node_modules/@oz/O.sol",
+            "/srv/a/lib/B.sol",
+        ];
+        let mut bundle = submission(&files, "A", settings);
+        assert_eq!(
+            cut_common_directory(&mut bundle).as_deref(),
+            Some("/srv/a/")
+        );
+        let settings = Value::Object(bundle.compiler_settings.clone().unwrap());
+        assert_eq!(
+            settings,
+            json!({
+                "remappings": [
+                    // solc refuses these two, and so it should.
+                    7,
+                    "src/:no target",
+                    "@oz/=node_modules/@oz/",
+                    "src/:lib/=lib/",
+                    "src/:near/=near/",
+                    "src/:c/=c/",
+                    "far/=/srv/far/",
+                    // This prefix is the start of an import, and no import has changed.
+                    "/srv/a/=here/",
+                    "near/=near/",
+                ],
+                "libraries": {"src/L.sol": {"L": "0x11"}, "/srv/far/F.sol": {}, "": {}},
+                "search_paths": ["", "lib/", "/srv/far/", "lib", "."],
+            })
+        );
+        // What is still absolute names something that no source can use.
+        let left_out = leave_out_local_paths(&mut bundle);
+        let far = [
+            "far/=/srv/far/",
+            "/srv/a/=here/",
+            "/srv/far/F.sol",
+            "/srv/far/",
+        ];
+        assert_eq!(left_out, far);
+        assert!(
+            !serde_json::to_string(&bundle).unwrap().contains("\"/srv"),
+            "{bundle:?}"
+        );
+    }
+
+    /// All absolute files are in `contracts/`, but the import `@oz/contracts/O.sol` needs the name of the
+    /// directory above it.
+    #[test]
+    fn a_remapping_keeps_the_directory_that_it_leads_to() {
+        for (target, directory, file, mapped) in [
+            (
+                "/srv/lib/@oz/",
+                "/srv/lib/",
+                "@oz/contracts/O.sol",
+                "@oz/=@oz/",
+            ),
+            (
+                "/srv/lib/@oz/contracts/",
+                "/srv/lib/@oz/",
+                "contracts/O.sol",
+                "@oz/=contracts/",
+            ),
+            (
+                "/srv/lib/@oz/contracts/O.sol",
+                "/srv/lib/@oz/contracts/",
+                "O.sol",
+                "@oz/=O.sol",
+            ),
+            // No file is there, so it does not count.
+            (
+                "/srv/other/",
+                "/srv/lib/@oz/contracts/",
+                "O.sol",
+                "@oz/=/srv/other/",
+            ),
+            ("/srv/lib/@", "/srv/lib/", "@oz/contracts/O.sol", "@oz/=@"),
+        ] {
+            let settings = json!({"remappings": [format!("@oz/={target}")]});
+            let files = ["/srv/lib/@oz/contracts/O.sol", "src/A.sol"];
+            let mut bundle = submission(&files, "src/A.sol:A", settings);
+            assert_eq!(
+                cut_common_directory(&mut bundle).as_deref(),
+                Some(directory),
+                "{target}"
+            );
+            assert!(
+                bundle.sources.keys().eq([file, "src/A.sol"]),
+                "{:?}",
+                bundle.sources
+            );
+            let settings = bundle.compiler_settings.unwrap();
+            assert_eq!(settings["remappings"], json!([mapped]), "{target}");
+            assert_eq!(bundle.contract_name.as_deref(), Some("src/A.sol:A"));
+        }
+    }
+
+    /// Without its context, the remapping would go, and the import of `x/X.sol` with it.
+    #[test]
+    fn a_context_can_be_above_all_files() {
+        let settings = json!({"remappings": ["/srv/a/:x/=lib/x/", "/srv/b/:y/=lib/y/"]});
+        let files = ["/srv/a/src/A.sol", "/srv/a/src/B.sol", "lib/x/X.sol"];
+        let mut bundle = submission(&files, "A", settings);
+        let directory = cut_common_directory(&mut bundle);
+        assert_eq!(directory.as_deref(), Some("/srv/"));
+        let names = ["a/src/A.sol", "a/src/B.sol", "lib/x/X.sol"];
+        assert!(bundle.sources.keys().eq(names), "{:?}", bundle.sources);
+        let settings = bundle.compiler_settings.unwrap();
+        // No file is in the second one, so it decides nothing. It stays harmless.
+        let remappings = json!(["a/:x/=lib/x/", "b/:y/=lib/y/"]);
+        assert_eq!(settings["remappings"], remappings);
+    }
 }
