@@ -4,6 +4,9 @@
 //! parameters. Hand-assembled programs isolate one rule each, next to a similar program where it does not
 //! apply.
 
+use evm_re::cfa::CfaResult;
+use evm_re::cfg::ControlFlowGraph;
+use evm_re::disasm::disassemble;
 use evm_re::ir::parameter_types;
 use evm_re::selector::{FunctionEntry, Mutability};
 use evm_re::{ContractAnalysis, analyze_bytecode, keccak256_hex};
@@ -16,6 +19,7 @@ const ADD: u8 = 0x01;
 const SUB: u8 = 0x03;
 const MUL: u8 = 0x02;
 const DIV: u8 = 0x04;
+const MOD: u8 = 0x06;
 const EXP: u8 = 0x0a;
 const LT: u8 = 0x10;
 const GT: u8 = 0x11;
@@ -25,12 +29,15 @@ const ISZERO: u8 = 0x15;
 const AND: u8 = 0x16;
 const OR: u8 = 0x17;
 const NOT: u8 = 0x19;
+const BYTE: u8 = 0x1a;
 const SHL: u8 = 0x1b;
 const SHR: u8 = 0x1c;
 const CALLER: u8 = 0x33;
+const CALLVALUE: u8 = 0x34;
 const CALLDATALOAD: u8 = 0x35;
 const CALLDATASIZE: u8 = 0x36;
 const CALLDATACOPY: u8 = 0x37;
+const RETURNDATASIZE: u8 = 0x3d;
 const RETURNDATACOPY: u8 = 0x3e;
 const EXTCODESIZE: u8 = 0x3b;
 const POP: u8 = 0x50;
@@ -50,9 +57,11 @@ const PUSH4: u8 = 0x63;
 const PUSH20: u8 = 0x73;
 const PUSH32: u8 = 0x7f;
 const DUP1: u8 = 0x80;
+const DUP2: u8 = 0x81;
 const SWAP1: u8 = 0x90;
 const LOG1: u8 = 0xa1;
 const CALL: u8 = 0xf1;
+const STATICCALL: u8 = 0xfa;
 const REVERT: u8 = 0xfd;
 const INVALID: u8 = 0xfe;
 
@@ -161,6 +170,18 @@ const SOLC_CASTS: &[(&str, &str)] = &[
     ("setOwner(address)", "address"),
     ("setFee(uint24)", "uint24"),
 ];
+const SOLC_CALLS: &[(&str, &str)] = &[
+    ("multicall((address,bytes)[])", "(address,bytes)[]"),
+    (
+        "steps((address,uint256,bytes)[],uint256)",
+        "(address,uint256,bytes)[] uint256",
+    ),
+    (
+        "batch((uint256,(address,bytes)[]))",
+        "(uint256,(address,bytes)[])",
+    ),
+    ("texts(bytes[][])", "bytes[][]"),
+];
 const SOLC_OLD: &[(&str, &str)] = &[
     ("balanceOf(address)", "address"),
     ("count(uint64)", "uint64"),
@@ -221,6 +242,39 @@ const VYPER_DECIMALS: &[(&str, &str)] = &[
     ("amount(uint256,int128)", "uint256 int128"),
 ];
 
+/// The source converts a value of the full width to a narrower type, which Vyper checks like a parameter of that type.
+const VYPER_CONVERTED: &[(&str, &str)] = &[
+    ("behind(uint256,address)", "uint256 address"),
+    ("stored(uint256,address)", "uint256 address"),
+    ("twice(uint256)", "uint256"),
+    ("passed(uint256)", "uint256"),
+    ("sent(bytes32)", "uint256"),
+    ("plain(uint256)", "uint256"),
+    (
+        "narrow(address,bool,int128,bytes32)",
+        "address bool int128 uint256",
+    ),
+    ("filled(address)", "address"),
+    ("filled(address,bool)", "address bool"),
+    ("noted(address)", "address"),
+    ("noted(address,bytes)", "address bytes"),
+];
+const VYPER_BEHIND: &[(&str, &str)] = &[
+    ("one(uint256[],uint256)", "uint256[] uint256"),
+    (
+        "two(uint256[],address[],bytes)",
+        "uint256[] address[] bytes",
+    ),
+    ("other(address)", "address"),
+];
+const VYPER_AGAIN: &[(&str, &str)] = &[
+    (
+        "again(address,bool,int128,uint256)",
+        "address bool int128 uint256",
+    ),
+    ("locked(address,bool,int128)", "address bool int128"),
+];
+
 /// The types of one function each. The selectors are given, because not every dispatcher is recognized.
 fn types_of(code: &[u8], selectors: &[String]) -> Vec<String> {
     types_with(analyze_bytecode(code).0, code, selectors)
@@ -262,6 +316,24 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("chooseAll(uint8[],address)", _) if mode.starts_with("via-ir") => Some("?[] address"),
         // The inner lists are read through a different offset each, and none is read far enough.
         ("nested(address[][],bool)", _) if mode != "venom" => Some("?[] bool"),
+        // Only the length of the data is read.
+        ("steps((address,uint256,bytes)[],uint256)", _) => Some("(address,uint256,?)[] uint256"),
+        // WRONG: with an `address`, the code would be the same. The experimental pipeline of 0.5 writes a comparison.
+        ("plain(uint256)", "ConvertProbe") if mode != "venom" || minor == 4 => Some("address"),
+        // WRONG: the experimental pipeline of 0.4 moves checks, and can load a value once for all of its uses.
+        ("behind(uint256,address)" | "stored(uint256,address)", "ConvertProbe")
+            if mode.starts_with("venom") && minor == 4 =>
+        {
+            Some("address address")
+        }
+        ("passed(uint256)" | "sent(bytes32)", "ConvertProbe")
+            if mode.starts_with("venom") && minor == 4 =>
+        {
+            Some("address")
+        }
+        ("twice(uint256)", "ConvertProbe") if mode == "venom" && (minor, patch) == (4, 3) => {
+            Some("address")
+        }
         // The code leaves the unused bits in the argument, and only the result is cleaned, or nothing.
         ("balanceOf(address)" | "count(uint64)" | "next(uint8)" | "add(uint256)", "OldProbe")
             if is_uncleaned =>
@@ -309,6 +381,10 @@ fn compiled_functions_have_the_types_of_their_source() {
             "SolarProbe" => SOLAR_VALUES,
             "VyperListProbe" => VYPER_LISTS,
             "DecimalProbe" => VYPER_DECIMALS,
+            "ConvertProbe" => VYPER_CONVERTED,
+            "AgainProbe" => VYPER_AGAIN,
+            "BehindProbe" => VYPER_BEHIND,
+            "CallProbe" => SOLC_CALLS,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -324,7 +400,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 162);
+    assert_eq!(rows, 188);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -502,8 +578,21 @@ fn limited(start: &[u8], is_wide: bool, joined: &[u8]) -> Vec<u8> {
 fn a_limit_is_a_check_only_where_solar_puts_it() {
     let is_short = [PUSH1, 0x24, CALLDATASIZE, LT, OR];
     assert_eq!(types(&limited(&[], false, &is_short)), "uint8");
+    // Together with a check that no ether was sent, before or after that of the size.
+    let is_paid = [PUSH1, 0x24, CALLDATASIZE, LT, CALLVALUE, OR, OR];
+    assert_eq!(types(&limited(&[], false, &is_paid)), "uint8");
+    let is_paid = [CALLVALUE, OR, PUSH1, 0x24, CALLDATASIZE, LT, OR];
+    assert_eq!(types(&limited(&[], false, &is_paid)), "uint8");
     // `require(x <= 255)` in the source.
     assert_eq!(types(&limited(&[], false, &[])), "uint256");
+    // `y >> 112 > 0` is another way to write a limit.
+    let shifted = [PUSH1, 0x24, CALLDATALOAD, PUSH1, 112, SHR, PUSH0, LT, OR];
+    let both = [&shifted[..], &[PUSH1, 0x44, CALLDATASIZE, LT, OR]].concat();
+    assert_eq!(types(&limited(&[], false, &both)), "uint8 uint112");
+    assert_eq!(types(&limited(&[], false, &shifted)), "uint256 ?");
+    // `require(msg.value == 0 && x <= 255)`: the decoder always looks at the size as well.
+    let is_paid = [CALLVALUE, OR];
+    assert_eq!(types(&limited(&[], false, &is_paid)), "uint256");
     // `require(x <= 255 && y <= 1)`: two limits do not make each other a check.
     let other = [PUSH1, 1, PUSH1, 0x24, CALLDATALOAD, GT, OR];
     assert_eq!(types(&limited(&[], false, &other)), "uint256 uint256");
@@ -511,6 +600,38 @@ fn a_limit_is_a_check_only_where_solar_puts_it() {
     assert_eq!(types(&limited(&[], true, &is_short)), "uint256");
     let pointer = [PUSH1, 0x80, PUSH1, 0x40, MSTORE];
     assert_eq!(types(&limited(&pointer, false, &is_short)), "uint256");
+}
+
+#[test]
+fn solar_finds_a_function_in_a_table_of_bytes() {
+    // jump(byte(selector & 1 | index, table)), with the code of the function at 48.
+    let at = |entry: u8, index: u8| {
+        let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR, PUSH1, 1, AND];
+        code.extend([PUSH1, index, OR, PUSH4, entry, entry, entry, entry]);
+        code.extend([SWAP1, BYTE, JUMP]);
+        code.resize(48, INVALID);
+        code.push(JUMPDEST);
+        code.extend(first_parameter());
+        code.extend(address_mask());
+        code.push(AND);
+        code.extend(KEEP);
+        code.push(STOP);
+        code
+    };
+    assert_eq!(types(&at(48, 28)), "address");
+    // Another byte of the word leads nowhere, and so does one behind its end: the call fails before it reads anything.
+    assert_eq!(types(&at(48, 24)), "");
+    assert_eq!(types(&at(48, 32)), "");
+    assert_eq!(types(&at(49, 28)), "");
+}
+
+#[test]
+fn a_dispatcher_that_jumps_to_an_unknown_place_hides_the_function() {
+    let jump = [PUSH0, SLOAD, JUMP];
+    let hidden = [&jump[..], &dispatch(0, &KEEP)].concat();
+    assert_eq!(types(&hidden), "?");
+    // The same jump in the function itself, behind the place where its parameters are read.
+    assert_eq!(types(&dispatch(0, &jump)), "");
 }
 
 #[test]
@@ -630,14 +751,16 @@ fn what_a_call_returns_is_no_element_of_a_list() {
 /// What is not known and stored over a list leaves no element of the list there.
 #[test]
 fn an_unknown_word_over_a_list_is_no_element() {
-    const RETURNDATASIZE: u8 = 0x3d;
     let cleaned = [&FIRST_ELEMENT[..], &address_mask(), &[AND], &KEEP].concat();
     let with = |write: &[u8]| list_type(&[write, &cleaned].concat());
     assert_eq!(with(&[]), "address[]");
     let unread = list_type(&[]);
     assert_ne!(unread, "address[]");
     let store = |to: u8| [GAS, PUSH1, to, MSTORE];
-    let copy = |to: u8| [RETURNDATASIZE, PUSH0, PUSH1, to, RETURNDATACOPY];
+    let copy = |to: u8| {
+        let copy = [RETURNDATASIZE, PUSH0, PUSH1, to, RETURNDATACOPY];
+        [&CALL_WITHOUT_OUTPUT[..], &copy].concat()
+    };
     for to in [LIST, LIST - 31, LIST + 31] {
         assert_eq!(with(&store(to)), unread, "{to}");
     }
@@ -704,7 +827,6 @@ fn an_unknown_word_over_a_list_is_no_element() {
 /// The same in memory that is allocated while the code runs, whose address nobody knows.
 #[test]
 fn a_list_that_something_is_written_over_shows_nothing_more() {
-    const RETURNDATASIZE: u8 = 0x3d;
     const MCOPY: u8 = 0x5e;
     const STATICCALL: u8 = 0xfa;
     // p = allocate(), and then the pointer is moved once more, as solc does before it fills a list.
@@ -742,7 +864,11 @@ fn a_list_that_something_is_written_over_shows_nothing_more() {
         ("MSTORE8", vec![PUSH0, DUP1 + 1, MSTORE8]),
         (
             "RETURNDATACOPY",
-            vec![RETURNDATASIZE, PUSH0, DUP1 + 2, RETURNDATACOPY],
+            [
+                &call(0)[..],
+                &[RETURNDATASIZE, PUSH0, DUP1 + 2, RETURNDATACOPY],
+            ]
+            .concat(),
         ),
         ("MCOPY", vec![PUSH1, 32, PUSH0, DUP1 + 2, MCOPY]),
         ("STATICCALL", call(32)),
@@ -1465,6 +1591,128 @@ fn several_checks_can_decide_one_jump() {
     assert_eq!(vyper(&packed), "? ?");
 }
 
+/// Where the code of [`vyper_function`] fails.
+const FAIL: [u8; 2] = [1, 0];
+/// Whether the experimental pipeline of Vyper has built the code. It compares `36 > calldatasize`, and the other one
+/// `calldatasize < 36`.
+const EXPERIMENTAL: bool = true;
+const LEGACY: bool = false;
+
+/// A function as Vyper writes it: labels have two bytes, and all checks jump to one place that fails.
+fn vyper_function(pipeline: bool, parameters: u8, body: &[&[u8]]) -> String {
+    let [a, b, c, d] = SELECTOR;
+    let size = 4 + 32 * parameters;
+    let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR, PUSH4, a, b, c, d];
+    code.extend([EQ, ISZERO, PUSH2, FAIL[0], FAIL[1], JUMPI]);
+    code.extend(match pipeline {
+        EXPERIMENTAL => [CALLDATASIZE, PUSH1, size, GT],
+        LEGACY => [PUSH1, size, CALLDATASIZE, LT],
+    });
+    code.extend([PUSH2, FAIL[0], FAIL[1], JUMPI]);
+    code.extend(body.concat());
+    code.push(STOP);
+    code.resize(256, INVALID);
+    code.extend([JUMPDEST, PUSH0, PUSH0, REVERT]);
+    types(&code)
+}
+
+/// `if (parameter >> bits) revert`, which leaves the parameter on the stack.
+fn checked(at: u8, bits: u8) -> Vec<u8> {
+    let load = [PUSH1, at, CALLDATALOAD, DUP1, PUSH1, bits, SHR];
+    [&load[..], &[PUSH2, FAIL[0], FAIL[1], JUMPI]].concat()
+}
+
+/// Store the top of the stack in memory at `to`.
+fn keep(to: u8) -> [u8; 3] {
+    [PUSH1, to, MSTORE]
+}
+
+/// Store the values that are kept in memory at 64 and 96.
+const USE_BOTH: [u8; 11] = [
+    PUSH1, 0x40, MLOAD, PUSH0, SSTORE, PUSH1, 0x60, MLOAD, PUSH1, 1, SSTORE,
+];
+
+#[test]
+fn a_conversion_in_the_source_is_not_the_decoders_check() {
+    let (first, second) = (checked(4, 160), checked(36, 8));
+    // The decoder keeps each value that it has checked, and the function loads it from there.
+    let decoder = [&first[..], &keep(0x40), &second, &keep(0x60)].concat();
+    let types = |body: &[&[u8]]| vyper_function(LEGACY, 2, &[&body.concat(), &USE_BOTH]);
+    assert_eq!(types(&[&decoder]), "address uint8");
+    // It goes over the parameters in order, so here the check of the first one is in the source.
+    let source = [&first[..], &keep(0x60)].concat();
+    let other_order = [&second[..], &keep(0x40), &source].concat();
+    assert_eq!(types(&[&other_order]), "uint256 uint8");
+    // A parameter with a default value is decoded first. Then functions with fewer arguments go on at the same place.
+    let label = [JUMPDEST];
+    let default_value = [&second[..], &keep(0x40), &label, &source].concat();
+    assert_eq!(types(&[&default_value]), "address uint8");
+    // What is not kept is only checked for the source.
+    let used = [&checked(4, 64)[..], &KEEP].concat();
+    assert_eq!(vyper_function(LEGACY, 1, &[&used]), "uint256");
+    // The other pipeline keeps nothing, and moves instructions.
+    assert_eq!(vyper_function(EXPERIMENTAL, 1, &[&used]), "uint64");
+    let moved = vyper_function(EXPERIMENTAL, 2, &[&other_order, &USE_BOTH]);
+    assert_eq!(moved, "address uint8");
+    // Its first release compares the size like the other one, but does not push the 64 right before the shift.
+    let load = [PUSH1, 4, CALLDATALOAD, PUSH1, 64, DUP2, SWAP1, SHR];
+    let swapped = [&load[..], &[PUSH2, FAIL[0], FAIL[1], JUMPI], &KEEP].concat();
+    assert_eq!(vyper_function(LEGACY, 1, &[&swapped]), "uint64");
+}
+
+#[test]
+fn only_the_body_of_a_function_uses_the_storage_and_its_parameters() {
+    let (first, second) = (checked(4, 160), checked(36, 8));
+    let with = |parameters: u8, between: &[u8]| {
+        let decoder = [&first[..], &keep(0x40), between, &second, &keep(0x60)].concat();
+        vyper_function(LEGACY, parameters, &[&decoder, &USE_BOTH])
+    };
+    let call = |to: u8| [PUSH0, PUSH0, PUSH0, PUSH0, PUSH1, to, GAS, STATICCALL, POP];
+    // The decoder can write a default value first: from the transaction, or with a call that only copies memory.
+    assert_eq!(with(2, &[CALLER, PUSH1, 0x80, MSTORE]), "address uint8");
+    assert_eq!(with(2, &call(4)), "address uint8");
+    assert_eq!(with(2, &call(5)), "address uint256");
+    assert_eq!(with(2, &[PUSH0, SLOAD, POP]), "address uint256");
+    // The first parameter is used, and the third one.
+    assert_eq!(with(2, &[PUSH1, 0x40, MLOAD, POP]), "address uint256");
+    let remainder = [PUSH1, 10, PUSH1, 68, CALLDATALOAD, MOD, POP];
+    assert_eq!(with(3, &remainder), "address uint256 uint256");
+    // A value that goes to memory before the check, as an argument of a function in the source does.
+    let passed = [
+        PUSH1,
+        4,
+        CALLDATALOAD,
+        PUSH1,
+        0x80,
+        MSTORE,
+        PUSH1,
+        0x80,
+        MLOAD,
+    ];
+    let check = &checked(4, 64)[3..];
+    let found = vyper_function(LEGACY, 1, &[&passed, check, &keep(0xa0)]);
+    assert_eq!(found, "uint256");
+}
+
+#[test]
+fn a_parameter_that_is_loaded_again_is_left_in_the_calldata() {
+    let again = [PUSH1, 4, CALLDATALOAD, PUSH0, SSTORE];
+    let twice = [&checked(4, 160)[..], &keep(0x40), &again].concat();
+    assert_eq!(vyper_function(LEGACY, 1, &[&twice]), "uint256");
+    assert_eq!(vyper_function(EXPERIMENTAL, 1, &[&twice]), "uint256");
+    // Before 0.3.0, the decoder uses the value up, and each use loads it again.
+    let load = [PUSH1, 4, CALLDATALOAD, PUSH1, 160, SHR];
+    let in_place = [&load[..], &[PUSH2, FAIL[0], FAIL[1], JUMPI]].concat();
+    assert_eq!(vyper_function(LEGACY, 1, &[&in_place, &again]), "address");
+    // A copy of several parameters can contain some that were checked and are on the stack.
+    let copy = [PUSH1, 64, PUSH1, 4, PUSH1, 0x40, CALLDATACOPY];
+    let copied = [&checked(4, 160)[..], &KEEP, &copy, &USE_BOTH].concat();
+    assert_eq!(
+        vyper_function(EXPERIMENTAL, 2, &[&copied]),
+        "address uint256"
+    );
+}
+
 #[test]
 fn a_condition_that_is_joined_with_itself_is_looked_at_once() {
     let mut body = vec![PUSH1, 4, CALLDATALOAD, PUSH1, 160, SHR];
@@ -1526,6 +1774,78 @@ fn what_was_not_written_is_zero_until_something_else_is() {
     assert_eq!(program(&read), "uint256");
 }
 
+/// All instructions that can leave return data.
+const CALLS: [u8; 6] = [0xf0, CALL, 0xf2, 0xf4, 0xf5, 0xfa];
+
+/// `staticcall(gas(), caller(), 0, 0, 0, 0)`, which leaves return data and writes nothing.
+const CALL_WITHOUT_OUTPUT: [u8; 8] = [PUSH0, PUSH0, PUSH0, PUSH0, CALLER, GAS, 0xfa, POP];
+
+/// `RETURNDATASIZE` is as short as `PUSH0` and costs the same, so hand-optimized code writes its zeros like that.
+#[test]
+fn the_size_of_the_return_data_is_zero_until_something_is_called() {
+    // storage[0] = address(calldata[4 + returndatasize()])
+    let read = [RETURNDATASIZE, PUSH1, 4, ADD, CALLDATALOAD];
+    let read = [&read[..], &address_mask(), &[AND], &KEEP].concat();
+    let program = |before: &[u8]| types(&solc(&[before, &read].concat()));
+    assert_eq!(program(&[]), "address");
+    // Every one of them takes at most seven operands.
+    let zeros = [PUSH0; 7];
+    for op in CALLS {
+        assert_eq!(program(&[&zeros[..], &[op]].concat()), "", "{op:#x}");
+    }
+    // These read other things and return no data.
+    for op in [CALLER, EXTCODESIZE, SLOAD, MLOAD, LOG1] {
+        assert_eq!(program(&[&zeros[..], &[op]].concat()), "address", "{op:#x}");
+    }
+    // if (calldata[36]) call(..): the way around the call still shows the first parameter. A condition shows no type.
+    let call = [&zeros[..], &[CALL], &[POP; 1]].concat();
+    let end = 21 + 7 + call.len() as u8;
+    let maybe = [
+        &[PUSH1, 36, CALLDATALOAD, ISZERO, PUSH1, end, JUMPI][..],
+        &call,
+    ]
+    .concat();
+    assert_eq!(program(&[&maybe[..], &[JUMPDEST]].concat()), "address ?");
+}
+
+/// Compiled contracts that call nothing have the same types with every `PUSH0` written as `RETURNDATASIZE`.
+#[test]
+fn zeros_that_are_written_in_another_way_change_no_type() {
+    let (mut contracts, mut places, mut parameters) = (0, 0, 0);
+    for row in MATRIX.lines().filter(|line| !line.starts_with('#')) {
+        let (name, runtime) = row.rsplit_once(' ').expect("columns");
+        let code = hex::decode(runtime).expect("hex");
+        let analysis = analyze_bytecode(&code).0;
+        let insns = disassemble(&code[..analysis.exec_len]);
+        if insns.iter().any(|insn| CALLS.contains(&insn.opcode.byte)) {
+            continue;
+        }
+        // Only what can run: a table of addresses that Vyper jumps to can contain this byte as well.
+        let cfg = ControlFlowGraph::build(&insns);
+        let (reached, _) = CfaResult::reachable_from_context_sensitive(&insns, &cfg, 0, 100_000);
+        let blocks = cfg.blocks.values();
+        let mut same = code.clone();
+        for block in blocks.filter(|block| reached.contains(&block.start_pc)) {
+            for insn in &insns[block.insn_start..block.insn_end] {
+                if insn.opcode.byte == PUSH0 {
+                    same[insn.pc] = RETURNDATASIZE;
+                    places += 1;
+                }
+            }
+        }
+        if same == code {
+            continue;
+        }
+        contracts += 1;
+        let expected = parameter_types(&code, &analysis);
+        parameters += expected.values().map(Vec::len).sum::<usize>();
+        let found = parameter_types(&same, &analyze_bytecode(&same).0);
+        assert_eq!(found, expected, "{name}");
+    }
+    println!("{contracts} contracts, {places} zeros, {parameters} parameters");
+    assert!(contracts > 10 && places > 1_000 && parameters > 100);
+}
+
 #[test]
 fn a_word_that_abi_coder_v1_does_not_read_can_have_any_type() {
     // An address, a word that nothing reads, and an offset. Only the comparison of the size tells the two coders apart:
@@ -1545,7 +1865,6 @@ fn a_word_that_abi_coder_v1_does_not_read_can_have_any_type() {
 fn what_was_written_over_is_not_known_any_more() {
     const CODECOPY: u8 = 0x39;
     const EXTCODECOPY: u8 = 0x3c;
-    const RETURNDATASIZE: u8 = 0x3d;
     const MCOPY: u8 = 0x5e;
     const STATICCALL: u8 = 0xfa;
     // mstore(32, 1), `write`, if (mload(32) != 0) stop, and a parameter is read.
@@ -1572,7 +1891,8 @@ fn what_was_written_over_is_not_known_any_more() {
             vec![GAS, PUSH0, PUSH1, to, CALLER, EXTCODECOPY]
         }),
         ("RETURNDATACOPY", &|to| {
-            vec![RETURNDATASIZE, PUSH0, PUSH1, to, RETURNDATACOPY]
+            let copy = [RETURNDATASIZE, PUSH0, PUSH1, to, RETURNDATACOPY];
+            [&CALL_WITHOUT_OUTPUT[..], &copy].concat()
         }),
         ("MCOPY", &|to| vec![GAS, PUSH1, 96, PUSH1, to, MCOPY]),
         ("STATICCALL", &|to| call(to, GAS).to_vec()),
@@ -1583,6 +1903,9 @@ fn what_was_written_over_is_not_known_any_more() {
             assert_eq!(program(&write(to)), expected, "{name} {to}");
         }
     }
+    // There is nothing to copy before the first call.
+    let nothing = [RETURNDATASIZE, PUSH0, PUSH1, 32, RETURNDATACOPY];
+    assert_eq!(program(&nothing), "");
     // A call without a result.
     assert_eq!(program(&call(32, PUSH0)), "");
 }
