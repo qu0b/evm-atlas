@@ -128,6 +128,25 @@ const SOLC_STORED: &[(&str, &str)] = &[
     ("convertAll(uint256[])", "uint256[]"),
     ("convertThree(uint256[3])", "uint256 uint256 uint256"),
 ];
+const SOLC_UNREAD: &[(&str, &str)] = &[
+    (
+        "received(address,address,uint256,uint256,bytes)",
+        "address address uint256 uint256 bytes",
+    ),
+    (
+        "swap(address,(address,uint24,address),uint256,uint256)",
+        "address address ? address uint256 uint256",
+    ),
+    (
+        "mint(address,uint16[3],uint256,uint256,address)",
+        "address uint16 ? uint16 uint256 uint256 address",
+    ),
+    ("lock((address,uint24,address))", "address ? address"),
+    (
+        "numbers(uint256,uint256,address)",
+        "uint256 uint256 address",
+    ),
+];
 const SOLC_NOTES: &[(&str, &str)] = &[
     ("rely(address)", "address"),
     ("hope(address,uint8)", "address uint8"),
@@ -232,6 +251,11 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("passedOn(address[])" | "counted(address[])", _) if minor < 8 => Some("?[]"),
         // Only the difference is cleaned, which can also be a conversion.
         ("since(uint32[])", _) if minor < 8 => Some("?[]"),
+        // The optimizer drops the load of a value that nobody uses, so all of them can be the members of one struct.
+        ("numbers(uint256,uint256,address)", "UnreadProbe") if mode == "via-ir-optimized" => {
+            Some("? ? address")
+        }
+        ("unread(uint256,address)", _) if mode == "via-ir-optimized" => Some("? address"),
         // The decoder has rejected other numbers, so the optimizer removes the check that only an enum has.
         ("choose(uint8,address)", _) if mode == "via-ir-optimized" => Some("? address"),
         // The decoder rejects them while it copies the list, and the run does not see what is loaded from it.
@@ -280,6 +304,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "CastProbe" => SOLC_CASTS,
             "PassedProbe" => SOLC_PASSED,
             "StoredProbe" => SOLC_STORED,
+            "UnreadProbe" => SOLC_UNREAD,
             "OldProbe" => SOLC_OLD,
             "SolarProbe" => SOLAR_VALUES,
             "VyperListProbe" => VYPER_LISTS,
@@ -299,7 +324,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 150);
+    assert_eq!(rows, 162);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -737,6 +762,13 @@ fn a_loop_that_copies_a_list_to_storage_checks_none_of_the_elements() {
     let (first, last) = (first_address(4), last_address(4));
     assert_eq!(with(2, &[&first, &last], &cleaned), "address[] address");
     assert_eq!(with(2, &[&first, &last], &[]), "uint256[] address");
+    // An element that the code rejects was not copied as it is: 3 > x, or revert. This can be an enum.
+    let before =
+        size_check(5, 2).len() + checked_address_at(0, 36).len() + first.len() + last.len();
+    let at = (21 + before + 10) as u8;
+    let rejects = [DUP1, PUSH1, 3, GT, PUSH1, at + 10, JUMPI];
+    let rejects = [&rejects[..], &[PUSH0, DUP1, REVERT, JUMPDEST]].concat();
+    assert_eq!(with(2, &[&first, &last], &rejects), "?[] address");
     // The end of another list is no end of this one, so the source converts what it reads.
     let other = [&last_address(4)[..], &[POP], &last_address(36)].concat();
     let addresses: [&[u8]; 2] = [&first, &other];
@@ -945,6 +977,43 @@ fn checked_address_at(start: u8, at: u8) -> Vec<u8> {
     body
 }
 
+/// `if (condition) stop`, where `condition` leaves its value on the stack.
+fn stop_if(start: u8, condition: &[u8]) -> Vec<u8> {
+    let end = start + 16 + condition.len() as u8 + 5;
+    [condition, &[ISZERO, PUSH1, end, JUMPI, STOP, JUMPDEST]].concat()
+}
+
+#[test]
+fn a_word_that_is_never_read_has_all_bits_unless_it_is_in_a_struct() {
+    // The decoder checks the first and the last parameter, and `room` is what else the code asks for.
+    let some = |count: u8, room: &[u8]| {
+        let mut body = size_check(5, count);
+        if !room.is_empty() {
+            body.extend(stop_if(5 + body.len() as u8, room));
+        }
+        for at in [4, 4 + 32 * (count - 1)] {
+            body.extend(checked_address_at(5 + body.len() as u8, at));
+        }
+        types(&solc(&body))
+    };
+    let with = |room: &[u8]| some(5, room);
+    // calldatasize - first < 64, for a struct with two members.
+    let pair = |first: u8| [PUSH1, 64, PUSH1, first, CALLDATASIZE, SUB, SLT];
+    assert_eq!(with(&pair(36)), "address ? ? uint256 address");
+    assert_eq!(with(&pair(68)), "address uint256 ? ? address");
+    // 100 > calldatasize, for an array of constant size, which only shows where it ends.
+    let array = [CALLDATASIZE, PUSH1, 100, GT];
+    assert_eq!(with(&array), "address ? ? uint256 address");
+    // All of them can be one struct, whose size is only looked at once. solc writes the same code for
+    // `f(P calldata s) { z = s.b; }` with `struct P { address a; uint256 b; uint256 c; }` as for
+    // `f(uint256, uint256 b, uint256) { z = b; }`, so what is read next to the word does not matter.
+    assert_eq!(with(&[]), "address ? ? ? address");
+    assert_eq!(some(3, &[]), "address ? address");
+    assert_eq!(some(3, &pair(36)), "address ? address");
+    assert_eq!(some(3, &pair(4)), "address ? address");
+    assert_eq!(some(4, &pair(4)), "address ? uint256 address");
+}
+
 #[test]
 fn where_the_decoder_checks_only_what_it_rejects_is_an_enum() {
     let program = |fails: &[&[u8]]| {
@@ -978,6 +1047,9 @@ fn what_a_run_did_not_reach_is_not_known() {
     let program = |filler: usize| {
         let size = [PUSH1, 100, CALLDATASIZE, SLT, ISZERO, PUSH1, 30, JUMPI];
         let mut body = [&size[..], &[STOP, JUMPDEST]].concat();
+        // calldatasize - 4 < 64, for a struct that the last parameter is not in.
+        let pair = [PUSH1, 64, PUSH1, 4, CALLDATASIZE, SUB, SLT];
+        body.extend(stop_if(5 + body.len() as u8, &pair));
         body.extend(checked_address(5 + body.len() as u8));
         let end = 5 + 15 + 1 + body.len() + 12 + filler;
         body.extend([PUSH1, 4, CALLDATALOAD, PUSH1, 2, DUP1 + 1, GT]);

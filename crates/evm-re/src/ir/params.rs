@@ -548,6 +548,9 @@ struct Calldata {
     words: Vec<Loaded>,
     /// Size of the parameters that the code asks for.
     size: Option<i64>,
+    /// Where the other room among the parameters begins and ends that the code asks for. ABI coder v2 does so for each
+    /// struct and array of constant size that stays in the calldata, and leaves the members to the code that uses them.
+    rooms: BTreeSet<(i64, i64)>,
     /// It does so with a signed comparison, as solc's ABI coder v2 does since 0.4.19. Coder v1 never does.
     is_size_signed: bool,
     /// Elements of arrays in memory that are stored as they are: by which instruction, and where to.
@@ -951,13 +954,13 @@ impl Calldata {
         match (a, b) {
             (Value::Size(less), Value::Const(word)) => {
                 if let Some(n) = small(&word) {
-                    self.ask_for(less + n);
+                    self.ask_for(less, less + n);
                 }
                 return ZERO;
             }
             (Value::Const(word), Value::Size(less)) => {
                 if let Some(n) = small(&word) {
-                    self.ask_for(less + n + 1);
+                    self.ask_for(less, less + n + 1);
                 }
                 return number(1);
             }
@@ -1088,10 +1091,16 @@ impl Calldata {
         }
     }
 
-    fn ask_for(&mut self, size: i64) {
-        let size = size - SELECTOR_LEN;
-        if size > 0 && size % 32 == 0 {
-            self.size.get_or_insert(size);
+    /// The calldata has to reach from `start` to `end`. An array is only compared with its end, and starts anywhere.
+    fn ask_for(&mut self, start: i64, end: i64) {
+        let (start, end) = (start - SELECTOR_LEN, end - SELECTOR_LEN);
+        if end <= 0 || end % 32 != 0 {
+            return;
+        }
+        if self.size.is_none() {
+            self.size = Some(end);
+        } else if self.rooms.len() < MAX_PARAMETER_WORDS {
+            self.rooms.insert((start, end));
         }
     }
 
@@ -1526,16 +1535,23 @@ impl Calldata {
                 words.push(id as WordId);
             }
         }
-        // The decoder loads and checks every value that is narrower than a word. Only the members of a
-        // struct that stays in the calldata are left to the code that uses them.
+        // The decoder of solc loads and checks every value that is narrower than a word, but no member of a struct or an
+        // array that stays in the calldata. If one struct is all there is, the optimizer drops the second look at its
+        // size, and the code can be the same as for a list of parameters.
+        let is_member = |at: usize| {
+            let at = 32 * at as i64;
+            self.rooms.iter().any(|room| (room.0..room.1).contains(&at))
+        };
+        let is_offset = |w: &Loaded| w.parent.is_none() && w.evidence.is_offset;
+        let is_one_struct = !self.words.iter().any(is_offset)
+            && !(self.rooms.iter()).any(|&(start, end)| start > 0 || Some(end) < self.size);
         let is_unread = |at: usize| words.get(at).is_some_and(Vec::is_empty);
         let has_all_bits = |at: usize| {
-            let is_alone = !is_unread(at + 1) && (at == 0 || !is_unread(at - 1));
             is_unread(at)
                 && !self.is_unfinished
                 && !is_cut_loop
                 && compiler.checks
-                && (is_alone || !compiler.is_solc)
+                && (!compiler.is_solc || !is_member(at) && !is_one_struct)
         };
         (words.iter().enumerate())
             .map(|(at, words)| match has_all_bits(at) {
