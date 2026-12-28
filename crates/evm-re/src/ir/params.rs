@@ -1725,6 +1725,12 @@ impl Machine {
         }
     }
 
+    /// The same, up to an end that is not known. It can go over everything behind.
+    fn overwrite_from(&mut self, start: usize) {
+        self.forget(start, usize::MAX);
+        self.is_written = true;
+    }
+
     /// Remembered as well, since what is not in `memory` can be an element of an array that was copied there.
     fn store_unknown(&mut self, at: usize, len: usize) {
         if self.memory.len() < MAX_MEMORY_WORDS {
@@ -2128,7 +2134,10 @@ impl<'a> Runner<'a> {
                         }
                     }
                 }
-                machine.is_written |= to.is_none() || known(len).is_none();
+                machine.is_written |= to.is_none();
+                if let (Some(to), None) = (to, known(len)) {
+                    machine.overwrite_from(to);
+                }
                 if let (Some(to), Some(len)) = (to, known(len)) {
                     // Vyper copies the selector to the end of a word.
                     let selector = (op == 0x37 && len == 4 && to % 32 == 28)
@@ -2202,20 +2211,28 @@ impl<'a> Runner<'a> {
                 }
                 // What is written here is no longer the word that was stored before.
                 let written = match op {
-                    0x3c => Some((1, 3)),
-                    0x3e | 0x5e => Some((0, 2)),
-                    0xf1 | 0xf2 => Some((5, 6)),
-                    0xf4 | 0xfa => Some((4, 5)),
+                    // EXTCODECOPY
+                    0x3c => Some((operands[1], operands[3])),
+                    // RETURNDATACOPY, MCOPY
+                    0x3e | 0x5e => Some((operands[0], operands[2])),
+                    // MSTORE8
+                    0x53 => Some((operands[0], number(1))),
+                    // CALL, CALLCODE, DELEGATECALL, STATICCALL
+                    0xf1 | 0xf2 => Some((operands[5], operands[6])),
+                    0xf4 | 0xfa => Some((operands[4], operands[5])),
                     _ => None,
                 };
-                if let Some((to, len)) = written
-                    && let (Some(to), Some(len)) = (known(operands[to]), known(operands[len]))
-                {
-                    machine.overwrite(to, len);
+                if let Some((to, len)) = written {
+                    machine.is_written = true;
+                    if known(len) != Some(0) {
+                        machine.overwrite_copied(calldata.place(to));
+                    }
+                    match (known(to), known(len)) {
+                        (Some(to), Some(len)) => machine.overwrite(to, len),
+                        (Some(to), None) => machine.overwrite_from(to),
+                        _ => {}
+                    }
                 }
-                // EXTCODECOPY, RETURNDATACOPY, MSTORE8, MCOPY, and the calls
-                machine.is_written |=
-                    matches!(op, 0x3c | 0x3e | 0x53 | 0x5e | 0xf1 | 0xf2 | 0xf4 | 0xfa);
                 machine.stack.extend((0..outputs).map(|_| Value::Unknown));
                 return Some(None);
             }

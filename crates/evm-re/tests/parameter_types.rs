@@ -1013,10 +1013,10 @@ fn stop_if(start: u8, condition: &[u8]) -> Vec<u8> {
 
 #[test]
 fn a_word_that_is_never_read_has_all_bits_unless_it_is_in_a_struct() {
-    // The decoder checks the first and the last parameter, and `room` is what else the code asks for.
-    let some = |count: u8, room: &[u8]| {
+    // The decoder checks the first and the last parameter, and `rooms` is what else the code asks for.
+    let all = |count: u8, rooms: &[&[u8]]| {
         let mut body = size_check(5, count);
-        if !room.is_empty() {
+        for room in rooms {
             body.extend(stop_if(5 + body.len() as u8, room));
         }
         for at in [4, 4 + 32 * (count - 1)] {
@@ -1024,14 +1024,23 @@ fn a_word_that_is_never_read_has_all_bits_unless_it_is_in_a_struct() {
         }
         types(&solc(&body))
     };
+    let some = |count: u8, room: &[u8]| {
+        let rooms = [room];
+        all(count, if room.is_empty() { &[] } else { &rooms })
+    };
     let with = |room: &[u8]| some(5, room);
     // calldatasize - first < 64, for a struct with two members.
     let pair = |first: u8| [PUSH1, 64, PUSH1, first, CALLDATASIZE, SUB, SLT];
     assert_eq!(with(&pair(36)), "address ? ? uint256 address");
     assert_eq!(with(&pair(68)), "address uint256 ? ? address");
+    // The struct is the last parameter, so that its room ends where the parameters do.
+    assert_eq!(with(&pair(100)), "address uint256 uint256 ? address");
     // 100 > calldatasize, for an array of constant size, which only shows where it ends.
     let array = [CALLDATASIZE, PUSH1, 100, GT];
     assert_eq!(with(&array), "address ? ? uint256 address");
+    // Two structs, with a number between them.
+    let one = [PUSH1, 32, PUSH1, 132, CALLDATASIZE, SUB, SLT];
+    assert_eq!(all(6, &[&pair(36), &one]), "address ? ? uint256 ? address");
     // All of them can be one struct, whose size is only looked at once. solc writes the same code for
     // `f(P calldata s) { z = s.b; }` with `struct P { address a; uint256 b; uint256 c; }` as for
     // `f(uint256, uint256 b, uint256) { z = b; }`, so what is read next to the word does not matter.
@@ -1321,6 +1330,67 @@ fn what_was_not_written_is_zero_until_something_else_is() {
     // mstore(16, 1), mstore(0, 0) leaves the last bytes of the first word.
     let read = [PUSH1, 1, PUSH1, 16, MSTORE, PUSH0, PUSH0, MSTORE];
     assert_eq!(program(&read), "uint256");
+}
+
+#[test]
+fn a_word_that_abi_coder_v1_does_not_read_can_have_any_type() {
+    // An address, a word that nothing reads, and an offset. Only the comparison of the size tells the two coders apart:
+    // v2 would have rejected a value of a narrow type, and v1 clears bits only in what the function uses.
+    let program = |less: u8| {
+        let mut body = stop_if(5, &[PUSH1, 96, PUSH1, 4, CALLDATASIZE, SUB, less]);
+        body.extend(checked_address_at(5 + body.len() as u8, 4));
+        body.extend([PUSH1, 68, CALLDATALOAD, PUSH1, 4, ADD, CALLDATALOAD]);
+        body.extend(KEEP);
+        types(&solc(&body))
+    };
+    assert_eq!(program(SLT).split(' ').nth(1), Some("uint256"));
+    assert_eq!(program(LT).split(' ').nth(1), Some("?"));
+}
+
+#[test]
+fn what_was_written_over_is_not_known_any_more() {
+    const CODECOPY: u8 = 0x39;
+    const EXTCODECOPY: u8 = 0x3c;
+    const RETURNDATASIZE: u8 = 0x3d;
+    const MCOPY: u8 = 0x5e;
+    const STATICCALL: u8 = 0xfa;
+    // mstore(32, 1), `write`, if (mload(32) != 0) stop, and a parameter is read.
+    let program = |write: &[u8]| {
+        let mut body = vec![PUSH1, 1, PUSH1, 32, MSTORE];
+        body.extend(write);
+        body.extend([PUSH1, 32, MLOAD, ISZERO]);
+        let end = 16 + body.len() as u8 + 4;
+        body.extend([PUSH1, end, JUMPI, STOP, JUMPDEST]);
+        body.extend([&first_parameter()[..], &KEEP].concat());
+        vyper(&body)
+    };
+    assert_eq!(program(&[]), "");
+    let call = |to: u8, len: u8| [len, PUSH1, to, PUSH0, PUSH0, CALLER, GAS, STATICCALL, POP];
+    // Each writes from byte `to` on. All but `MSTORE8` write a number of bytes that is not known.
+    type Write<'a> = &'a dyn Fn(u8) -> Vec<u8>;
+    let writes: [(&str, Write); 7] = [
+        ("MSTORE8", &|to| vec![PUSH0, PUSH1, to, MSTORE8]),
+        ("CALLDATACOPY", &|to| {
+            vec![GAS, CALLDATASIZE, PUSH1, to, CALLDATACOPY]
+        }),
+        ("CODECOPY", &|to| vec![GAS, PUSH0, PUSH1, to, CODECOPY]),
+        ("EXTCODECOPY", &|to| {
+            vec![GAS, PUSH0, PUSH1, to, CALLER, EXTCODECOPY]
+        }),
+        ("RETURNDATACOPY", &|to| {
+            vec![RETURNDATASIZE, PUSH0, PUSH1, to, RETURNDATACOPY]
+        }),
+        ("MCOPY", &|to| vec![GAS, PUSH1, 96, PUSH1, to, MCOPY]),
+        ("STATICCALL", &|to| call(to, GAS).to_vec()),
+    ];
+    for (name, write) in writes {
+        for (to, is_over) in [(31, name != "MSTORE8"), (32, true), (63, true), (64, false)] {
+            let expected = if is_over { "uint256" } else { "" };
+            assert_eq!(program(&write(to)), expected, "{name} {to}");
+        }
+    }
+    // A call without a result.
+    assert_eq!(program(&call(32, PUSH0)), "");
 }
 
 /// Compares the length of the list that the first parameter points to with a number, and reads the word at a
