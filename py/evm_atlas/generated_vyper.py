@@ -25,6 +25,7 @@ OLDEST_VYPER: Version = (0, 2, 4)
 _FIRST_IMMUTABLE: Version = (0, 3, 1)
 _FIRST_DYNARRAY: Version = (0, 3, 2)
 _FIRST_UNSAFE: Version = (0, 3, 3)
+_FIRST_XOR_SIGN: Version = (0, 3, 8)
 _FIRST_OPTIMIZE_MODE: Version = (0, 3, 10)
 _FIRST_VENOM: Version = (0, 4, 1)
 # Until then, functions had to be declared before use, internal ones could not read `msg.sender`, and
@@ -47,6 +48,7 @@ _EVM_VERSIONS: dict[str, tuple[Version, Version]] = {
 _TEXT = "String[20]"  # of every parameter and literal; storage strings are at least as long
 _RECORD = {"count": "uint256", "owner": "address", "open": "bool"}
 _KEY_TYPES = ("address", "address", "uint256", "bytes32", "bool", "int128", _TEXT)
+_CALLER = "caller"
 _DECORATORS = {"write": "", "payable": "@payable\n", "view": "@view\n", "pure": "@pure\n"}
 
 
@@ -129,6 +131,7 @@ class Generator:
         ]
         self.constants = [("bytes32", f"CONSTANT{n}") for n in range(rng.randint(0, 2))]
         self.helpers = [f"_helper{n}" for n in range(rng.randint(0, 2))]
+        self.results: list[str] = []  # declarations of variables that `keep` adds
 
     def _types(self) -> list[str]:
         return [self.rng.choice((*self.value_types, _TEXT)) for _ in range(self.rng.randint(0, 4))]
@@ -313,6 +316,18 @@ class Generator:
             return f"{name} {self.rng.choice(('==', '!='))} {self.expression('uint256', 1)}"
         return f"{name} {self.rng.choice(('<', '>'))} {self.rng.getrandbits(64) + 1}"
 
+    def answer(self) -> str:
+        """An address that another contract returns."""
+        call = "staticcall " if self.version >= (0, 4, 0) else ""
+        return f"{call}Callee({self.expression('address', 1)}).owner()"
+
+    def pair(self) -> tuple[str, str]:
+        """Return the type and text of a number for two addresses, whatever their order."""
+        left, right = (self.convert(self.answer(), "address", "uint256") for _ in range(2))
+        if self.version >= _FIRST_XOR_SIGN:
+            return "uint256", f"({left} ^ {right})"
+        return "uint256", f"bitwise_xor({left}, {right})"
+
     # Statements, as lists of lines
 
     def check(self) -> list[str]:
@@ -334,6 +349,51 @@ class Generator:
             return [f"{self.place(variable, whole_array=True)}.append({value})"]
         place = self.place(variable)
         return [f"{place} = {value if value != place else self.literal(kind)}"]
+
+    def keep(self, kind: str, key: str = "") -> str:
+        """Declare a variable for one function only, so that nothing else shows its type. Return its name.
+
+        Its getter tells a wrong `uint256` from a type that is not known, which a declaration does not.
+        """
+        name = f"result{len(self.results)}"
+        kind = f"HashMap[{key}, {kind}]" if key else kind
+        self.results.append(f"{name}: public({kind})")
+        return f"self.{name}"
+
+    def count(self, kind: str) -> list[str]:
+        """Store the counter of a loop. Vyper knows how far it goes, so nothing checks it."""
+        declared = f": {kind}" if self.version >= (0, 4, 0) else ""
+        head = f"for n{declared} in range({self.rng.randint(2, 9)}):"
+        return [head, f"    {self.keep(kind)} = n"]
+
+    def store_twice(self, kind: str) -> list[str]:
+        """Store one word as it is and converted to `kind`. Its check is about the converted one."""
+        source = "bytes32" if kind == "address" else "uint256"
+        word = self.convert(self._free(), "uint256", source)
+        if source == "uint256" and self.rng.random() < 0.3:
+            word = "block.timestamp"
+        lines = [f"word: {source} = {word}"] * (self.rng.random() < 0.5)
+        word = "word" if lines else word
+        # The sum is what is stored then, and the converted word is only on the way.
+        more = " + 1" * ("int" in kind and self.rng.random() < 0.5)
+        stores = [
+            f"{self.keep(source)} = {word}",
+            f"{self.keep(kind)} = convert({word}, {kind}){more}",
+        ]
+        self.rng.shuffle(stores)
+        return lines + stores
+
+    def store_pair(self) -> list[str]:
+        """Use a number for two addresses as a value or as a key."""
+        kind, text = self.pair()
+        if self.rng.random() < 0.5:
+            return [f"{self.keep(kind)} = {text}"]
+        return [f"{self.keep('address', kind)}[{text}] = {self.environment('address')}"]
+
+    def store_by_caller(self) -> list[str]:
+        """Use an argument that has a default as a key."""
+        value = self.expression("uint256", 1)
+        return [f"{self.keep('uint256', 'address')}[{_CALLER}] = {value}"]
 
     def log(self, event: tuple[str, list[str]]) -> list[str]:
         values = [self.expression(kind, 1) for kind in event[1]]
@@ -385,12 +445,18 @@ class Generator:
         level: str,
         statement: Callable[[], list[str]] | None,
         result: Callable[[], tuple[str, str]] | None = None,
+        *,
+        by_caller: bool = False,
     ) -> None:
-        """Add an external function that runs `statement`, or returns the typed `result`."""
+        """Add an external function that runs `statement`, or returns the typed `result`.
+
+        With `by_caller`, its last argument is an address, and whoever leaves it out is meant.
+        """
         rng = self.rng
         may_split = level != "pure" or self.version >= _FIRST_FREE_CALLS
         self.level, self.is_split = level, may_split and rng.random() < 0.25
         self.scope = [(kind, f"argument{n}") for n, kind in enumerate(self._types())]
+        self.scope += [("address", _CALLER)] * by_caller
         self.free = []
         parameters = list(self.scope)
         lines = [line for _ in range(rng.choice((0, 0, 1, 2, 8))) for line in self.local()]
@@ -408,13 +474,19 @@ class Generator:
             lines += self._loop(body) if rng.random() < 0.2 else body
         # A default would decide the check that uses a free parameter, so those come first.
         optional = rng.randint(0, len(parameters)) if rng.random() < 0.4 else 0
+        optional = max(optional, int(by_caller))
         parameters = [("uint256", name) for name in self.free] + parameters
         name = f"function{len(self.functions)}_{rng.getrandbits(32):x}"
         declared = [f"{name}: {kind}" for kind, name in parameters]
         # Vyper gives a function one selector for each number of optional arguments.
         external = [
-            text + (f" = {self.literal(kind)}" if len(declared) - n <= optional else "")
-            for n, (text, (kind, _)) in enumerate(zip(declared, parameters, strict=True))
+            text
+            + (
+                f" = {'msg.sender' if name == _CALLER else self.literal(kind)}"
+                if len(declared) - n <= optional
+                else ""
+            )
+            for n, (text, (kind, name)) in enumerate(zip(declared, parameters, strict=True))
         ]
         decorators = "@external\n" + _DECORATORS[level]
         if level in ("write", "payable") and rng.random() < 0.2:
@@ -438,7 +510,9 @@ class Generator:
     def source(self) -> str:
         """Return Vyper source in which every declared item is used by some function."""
         rng, modern = self.rng, self.version >= (0, 4, 0)
-        declarations = ["interface Callee:\n    def notify(x: uint256): nonpayable"]
+        declarations = [
+            "interface Callee:\n    def notify(x: uint256): nonpayable\n    def owner() -> address: view"
+        ]
         for name, types in self.events:
             candidates = [n for n, kind in enumerate(types) if kind != _TEXT]
             indexed = set(rng.sample(candidates, min(len(candidates), rng.randint(0, 3))))
@@ -470,6 +544,15 @@ class Generator:
         for kind in [k for k in dict.fromkeys(self.value_types) if "int" in k or k == "address"]:
             for _ in range(2):  # few contracts have to show each way to compute a number
                 self.function("pure", None, lambda k=kind: self.computed(k))
+        # Each contract has all of these, with every type that can be narrow.
+        numbers = [k for k in dict.fromkeys(self.value_types) if "int" in k and "256" not in k]
+        for kind in numbers:
+            self.function("write", lambda k=kind: self.count(k))
+        for kind in ("address", *numbers):
+            self.function("write", lambda k=kind: self.store_twice(k))
+        self.function("write", self.store_pair)
+        self.function("write", self.store_by_caller, by_caller=True)
+        declarations += self.results
         helpers = [
             f"@internal\n@pure\ndef {name}(a: uint256, b: uint256) -> uint256:\n"
             f"    c: uint256 = max(a, b)\n    return c % {rng.randint(2, 999)} + b % 1000"
