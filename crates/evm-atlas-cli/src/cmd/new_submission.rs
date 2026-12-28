@@ -79,16 +79,24 @@ struct Input {
     input: Option<Box<Input>>,
     #[serde(rename = "solcLongVersion")]
     version: Option<String>,
+    /// From Hardhat 3: the name that a file has in the project, and the one in the input.
+    #[serde(rename = "userSourceNameMap", default)]
+    names: BTreeMap<String, String>,
     #[serde(default)]
     language: String,
     #[serde(default)]
     sources: BTreeMap<String, Source>,
+    /// Foundry and Vyper before 0.4 keep these apart. In a submission they are files like any other.
+    #[serde(default)]
+    interfaces: BTreeMap<String, Source>,
     settings: Option<Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
 struct Source {
     content: Option<String>,
+    /// What an interface can have instead.
+    abi: Option<Value>,
 }
 
 fn read_input(path: &Path) -> Result<Input> {
@@ -103,6 +111,7 @@ fn read_input(path: &Path) -> Result<Input> {
             let input = match file.input.take() {
                 Some(input) => Input {
                     version: file.version,
+                    names: file.names,
                     ..*input
                 },
                 None => file,
@@ -120,9 +129,26 @@ fn read_input(path: &Path) -> Result<Input> {
     let content = Some(text);
     Ok(Input {
         language: language.into(),
-        sources: BTreeMap::from([(name.into_owned(), Source { content })]),
+        sources: BTreeMap::from([(name.into_owned(), Source { content, abi: None })]),
         ..Input::default()
     })
+}
+
+/// `contract` with the name that its file has in the input. Hardhat 3 shows `contracts/A.sol:A`, but the
+/// compiler gets `project/contracts/A.sol`.
+fn contract_in_input(contract: &str, input: &Input) -> Result<String> {
+    let Some((file, name)) = contract.rsplit_once(':') else {
+        return Ok(contract.into());
+    };
+    let file = input.names.get(file).map_or(file, String::as_str);
+    let files: Vec<&str> = input.sources.keys().map(String::as_str).collect();
+    // Without a file it is `:Name`, as on Sourcify.
+    ensure!(
+        file.is_empty() || files.contains(&file),
+        "the input has no file {file:?}, only {}",
+        files.join(", ")
+    );
+    Ok(format!("{file}:{name}"))
 }
 
 /// Leave out of the settings what names a file or directory of this machine, and return it. Sources have
@@ -201,10 +227,16 @@ fn verify(
 
 pub fn run(args: Args) -> Result<()> {
     let input = read_input(&args.input)?;
+    let contract_name = match &args.contract {
+        Some(contract) => Some(contract_in_input(contract, &input)?),
+        None => None,
+    };
     let mut sources = BTreeMap::new();
-    for (name, source) in input.sources {
+    for (name, source) in input.sources.into_iter().chain(input.interfaces) {
+        let abi = source.abi.map(|abi| abi.to_string());
         let content = source
             .content
+            .or(abi)
             .with_context(|| format!("the input has no content for {name:?}, only a link"))?;
         sources.insert(name, content);
     }
@@ -237,7 +269,7 @@ pub fn run(args: Args) -> Result<()> {
         optimizer_runs: args.optimizer_runs,
         via_ir: args.via_ir,
         sources,
-        contract_name: args.contract,
+        contract_name,
         compiler_settings: input.settings,
         immutable_ranges: Vec::new(),
         compiled_runtime_hex: String::new(),

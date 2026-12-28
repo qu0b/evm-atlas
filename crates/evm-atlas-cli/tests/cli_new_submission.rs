@@ -172,6 +172,36 @@ fn a_build_becomes_a_submission_that_is_promoted() {
     assert_eq!(dir.submit("input.json", &options).unwrap().0, submission);
 }
 
+/// Hardhat 3 gives the files other names in the input than everywhere else.
+#[test]
+fn a_contract_can_have_the_name_that_hardhat_shows() {
+    let file = "project/src/Token.sol";
+    let mut output = solc_output(CODE, &[file]);
+    let contract = output["contracts"][TOKEN.0].take();
+    output["contracts"] = json!({ file: contract });
+    let dir = TempDir::new("hardhat", &output, &json!({}));
+    let build = json!({
+        "_format": "hh3-sol-build-info-1",
+        "solcLongVersion": "0.8.28",
+        "userSourceNameMap": {TOKEN.0: file},
+        "input": input(&[(file, TOKEN.1)]),
+    });
+    dir.write("build-info.json", &build.to_string());
+    let submit = |contract: &str| dir.submit("build-info.json", &["--contract", contract]);
+    for (given, expected) in [
+        ("src/Token.sol:Token", "project/src/Token.sol:Token"),
+        ("project/src/Token.sol:Token", "project/src/Token.sol:Token"),
+        ("Token", "Token"),
+        (":Token", ":Token"),
+    ] {
+        let (submission, _) = submit(given).unwrap();
+        assert_eq!(submission["contract_name"], expected);
+    }
+    let error = submit("Token.sol:Token").unwrap_err();
+    let expected = r#"no file "Token.sol", only project/src/Token.sol"#;
+    assert!(error.contains(expected), "{error}");
+}
+
 /// With `viaIR`, the code can depend on a file that the metadata does not name.
 #[test]
 fn a_file_that_only_changes_the_code_stays() {
@@ -350,6 +380,36 @@ fn a_source_file_becomes_a_submission() {
     assert!(shown.contains("files: 1 of 2"), "{shown}");
     let paths = &submission["compiler_settings"]["search_paths"];
     assert_eq!(paths, &json!([".", "lib"]));
+}
+
+/// Foundry gives interfaces to Vyper in a section of their own.
+#[test]
+fn an_interface_of_vyper_is_in_the_submission() {
+    let output = json!({"compiler": "vyper-0.4.3", "contracts": {"src/Token.vy": {"Token": {
+        "evm": {"deployedBytecode": {"object": format!("0x{CODE}")}},
+    }}}});
+    // The stand-in only knows the contract if it gets the file with the ABI.
+    let dir = TempDir::new("interfaces", &json!({}), &output);
+    let build = json!({
+        "_format": "ethers-rs-sol-build-info-1",
+        "solcLongVersion": "0.4.3",
+        "input": {
+            "language": "Vyper",
+            "sources": {"src/Token.vy": {"content": "import extra\n"}},
+            "interfaces": {
+                "src/extra.sol.json": {"abi": []},
+                "src/IUnused.vyi": {"content": "# nobody imports this\n"},
+            },
+            "settings": {"evmVersion": "cancun", "search_paths": ["", "src"]},
+        },
+    });
+    dir.write("build-info.json", &build.to_string());
+    let options = ["--vyper", "./compiler"];
+    let (submission, _) = dir.submit("build-info.json", &options).unwrap();
+    let sources = json!({"src/Token.vy": "import extra\n", "src/extra.sol.json": "[]"});
+    assert_eq!(submission["sources"], sources);
+    let settings = json!({"evmVersion": "cancun", "search_paths": ["", "src"]});
+    assert_eq!(submission["compiler_settings"], settings);
 }
 
 #[test]
