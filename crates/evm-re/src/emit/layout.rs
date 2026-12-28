@@ -1043,13 +1043,26 @@ mod tests {
 
     type Choices = BTreeMap<Choice, i128>;
 
+    fn params(signature: &str) -> Vec<AbiType> {
+        parse_signature(signature, SigKind::Function)
+            .unwrap()
+            .params
+    }
+
     fn layout(signature: &str) -> Layout {
-        Layout::of(
-            &parse_signature(signature, SigKind::Function)
-                .unwrap()
-                .params,
-        )
-        .unwrap()
+        Layout::of(&params(signature)).unwrap()
+    }
+
+    /// Makes `n` of each size 7. No signature with such a type is accepted if `n` is zero or far too large.
+    fn resize(types: &mut [AbiType], n: u64) {
+        for ty in types {
+            for size in ty.dims.iter_mut().filter(|size| **size == Some(7)) {
+                *size = Some(n);
+            }
+            if let TypeBase::Tuple(members) = &mut ty.base {
+                resize(members, n);
+            }
+        }
     }
 
     /// A call that the ABI allows: the data of each argument lies anywhere, also in the head or in other data.
@@ -1271,17 +1284,11 @@ mod tests {
     /// No call has room for these.
     #[test]
     fn types_that_are_too_large_have_no_layout() {
-        let most = u64::MAX;
-        for ty in [
-            format!("uint8[{most}]"),
-            format!("(uint8[{most}][{most}][9])"),
-            format!("bytes[{most}]"),
-        ] {
-            let signature = format!("f({ty},{ty})");
-            let params = parse_signature(&signature, SigKind::Function)
-                .unwrap()
-                .params;
-            assert!(Layout::of(&params).is_none(), "{signature}");
+        for ty in ["uint8[7]", "(uint8[7][7][9])", "bytes[7]"] {
+            let mut params = params(&format!("f({ty},{ty})"));
+            assert!(Layout::of(&params).is_some(), "{ty}");
+            resize(&mut params, u64::MAX);
+            assert!(Layout::of(&params).is_none(), "{ty}");
         }
     }
 
@@ -1289,13 +1296,15 @@ mod tests {
     #[test]
     fn strange_types_are_no_problem() {
         for signature in [
-            "f(uint256[0][])",
+            "f(uint256[7][])",
             "f(bytes[])",
             "f((bytes,uint8)[2])",
             "f((uint8,bytes))",
             "f()",
         ] {
-            let layout = layout(signature);
+            let mut params = params(signature);
+            resize(&mut params, 0);
+            let layout = Layout::of(&params).unwrap();
             assert!(
                 layout
                     .arguments

@@ -146,6 +146,13 @@ fn signatures() -> impl Iterator<Item = &'static str> {
     PIECES.iter().map(|(signature, _)| *signature)
 }
 
+/// Where the code given to [`body_of`] starts.
+const START: usize = 0x12;
+
+fn hex_len(code: &str) -> usize {
+    code.replace(' ', "").len() / 2
+}
+
 /// The body of `f(uint256,address)` whose code is `code` behind a dispatcher.
 fn body_of(code: &str) -> String {
     let signature = "f(uint256,address)";
@@ -206,6 +213,8 @@ fn what_no_expression_says_has_no_body() {
 
 /// `RETURN` of the word on top of the stack.
 const RETURNED: &str = "5f52 6020 5ff3";
+/// The second argument without the bits that an `address` does not have. Code that uses them has no body.
+const ADDRESS: &str = "6024 35 73ffffffffffffffffffffffffffffffffffffffff 16";
 
 #[test]
 fn a_known_sign_is_a_constant() {
@@ -253,7 +262,7 @@ fn a_hash_shows_each_byte_that_is_hashed() {
     // The first argument at 0 and the second one at 32, hashed from `from` on.
     let hashed = |from: u8, len: u16| {
         body_of(&format!(
-            "6004 35 5f 52 6024 35 6020 52 61{len:04x} 60{from:02x} 20 {RETURNED}"
+            "6004 35 5f 52 {ADDRESS} 6020 52 61{len:04x} 60{from:02x} 20 {RETURNED}"
         ))
     };
     let whole = hashed(0, 96);
@@ -308,12 +317,18 @@ fn a_divisor_that_is_not_zero_needs_no_helper() {
     let anything = by("6004 35 5f 54 01");
     assert!(anything.contains("_div(arg0, "), "{anything}");
     // `if (x == 0) return 1` in front of the same quotient: the answer rules zero out.
-    let start = "6024 35 80 60";
-    let checked = format!("{start}1f 57 6001 5f52 6020 5ff3 5b 6004 35 04 {RETURNED}");
-    let checked = body_of(&checked);
-    assert!(!checked.contains("_div("), "{checked}");
+    let zero = "57 6001 5f52 6020 5ff3";
+    let target = START + hex_len(&format!("{ADDRESS} 80 6000 {zero}"));
+    let checked = body_of(&format!(
+        "{ADDRESS} 80 60{target:02x} {zero} 5b 6004 35 04 {RETURNED}"
+    ));
+    assert!(
+        checked.contains("return arg0 / ") && !checked.contains("_div("),
+        "{checked}"
+    );
     // `a / b == 7 || b == 0`, in both orders: the one that rules zero out is found first.
-    let (quotient, is_zero) = ("6024 35 6004 35 04 6007 14", "6024 35 15");
+    let quotient = &format!("{ADDRESS} 6004 35 04 6007 14");
+    let is_zero = &format!("{ADDRESS} 15");
     for [first, second] in [[quotient, is_zero], [is_zero, quotient]] {
         let either = body_of(&format!("{first} {second} 17 {RETURNED}"));
         assert!(

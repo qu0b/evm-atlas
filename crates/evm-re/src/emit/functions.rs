@@ -153,8 +153,9 @@ pub(crate) fn write_functions(
         let _ = writeln!(
             out,
             "    // A body is only written if it does what the code does for all arguments that are encoded as the ABI says, and
-    // in every state. An empty one was not recovered. Old code also takes arguments with bits that their type does not
-    // have, and does nothing else then. `assembly` returns a word whose type the code does not show."
+    // in every state in which texts are stored as Solidity stores them. An empty one was not recovered. Old code also
+    // takes arguments with bits that their type does not have, and does nothing else then. `assembly` returns a word
+    // whose type the code does not show."
         );
     }
     let (mut loads, mut stores, mut panics) = (false, false, false);

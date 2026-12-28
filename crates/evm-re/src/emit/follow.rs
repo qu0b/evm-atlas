@@ -130,10 +130,13 @@ pub(super) enum Kind {
     Send,
 }
 
-/// A call that has to return some words. In the same state of the storage, the same `STATICCALL` always gives the
-/// same.
+/// A call that has to return some words. No two calls on one way are the same, also if they ask the same in the same
+/// state: a `view` function can tell them apart by the gas that it has, or by whether a slot was read before, which
+/// costs less the second time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Request {
+    /// How many calls were made before it.
+    pub(super) nth: usize,
     pub(super) kind: Kind,
     /// The state in which it is made.
     pub(super) state: State,
@@ -1206,6 +1209,8 @@ struct Path {
     state: State,
     /// Number of writes, events, and calls that may have an effect.
     effects: usize,
+    /// Number of calls.
+    calls: usize,
     /// Requests that a jump depended on, and the answers that lead here.
     answers: Vec<(Bytes, bool)>,
     /// The words on the stack that are results of comparisons, by their place from the bottom. Only if there is a
@@ -1344,6 +1349,7 @@ impl Program<'_> {
                 outcome,
                 state,
                 effects,
+                calls,
                 answers,
                 flags,
                 marks,
@@ -1606,6 +1612,7 @@ impl Program<'_> {
                     let from = room(c, len)?;
                     let to = room(e, size)?;
                     let request = Request {
+                        nth: *calls,
                         kind,
                         state: *state,
                         target: address(b),
@@ -1613,6 +1620,7 @@ impl Program<'_> {
                         data: memory[from..from + len].to_vec(),
                         words: size / 32,
                     };
+                    *calls += 1;
                     *budget = budget.checked_sub(len / 4)?;
                     let asked = sources.call(request);
                     if kind != Kind::Static {

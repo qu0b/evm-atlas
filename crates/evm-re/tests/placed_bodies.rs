@@ -84,7 +84,7 @@ const PLACES: &[(&str, &[&str])] = &[
     ("blockAt(uint256)", &["return uint256(blockhash(arg0));"]),
     ("origin()", &["return tx.origin;"]),
     ("price()", &["return tx.gasprice;"]),
-    ("miner()", &["return block.coinbase;"]),
+    ("miner()", &["return address(block.coinbase);"]),
     ("gasLimit()", &["return block.gaslimit;"]),
 ];
 

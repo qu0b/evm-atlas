@@ -65,7 +65,8 @@ const CALLS: &[(&str, &str)] = &[
     ),
     (
         "twice()",
-        r#"uint256 answer0 = ASK(slot_0, abi.encodeWithSignature("number()")); return answer0 < 9 || answer0 > 90;"#,
+        // The second time, the contract certainly has code.
+        r#"uint256 answer0 = ASK(slot_0, abi.encodeWithSignature("number()")); if (answer0 < 9) { return true; } uint256 answer1 = _ask(slot_0, abi.encodeWithSignature("number()")); return answer1 > 90;"#,
     ),
     (
         "checked(uint256)",
@@ -194,6 +195,54 @@ fn calls_that_are_treated_in_another_way_have_no_body() {
         // The same assembly without the difference.
         assert!(
             body(&skeleton, "same(address)").contains("= _ask(arg0, "),
+            "{build}"
+        );
+    }
+}
+
+/// A `view` function can give another answer the second time, although nothing has changed: reading a slot costs less
+/// then, and it sees how much gas is left.
+#[test]
+fn the_same_question_is_asked_each_time() {
+    let builds = builds("Again");
+    assert_eq!(builds.len(), 8);
+    let signatures = ["buy(uint256)", "steady()", "kept(uint256)", "price()"];
+    for (build, code) in builds {
+        let skeleton = skeleton(&code, &signatures);
+        let ask = r#"(slot_0, abi.encodeWithSignature("price()")); "#;
+        let first = match build.starts_with("0.8.28") {
+            true => format!("uint256 answer0 = _ask{ask}"),
+            false => format!("uint256 answer0 = _askContract{ask}"),
+        };
+        let second = format!("uint256 answer1 = _ask{ask}");
+        let refused = "if (arg0 < answer0) { return; } ";
+        assert_eq!(
+            body(&skeleton, "buy(uint256)"),
+            format!("{first}{refused}{second}slot_1 = answer1;"),
+            "{build}"
+        );
+        assert_eq!(
+            body(&skeleton, "kept(uint256)"),
+            format!("{first}{refused}slot_1 = answer0;"),
+            "{build}"
+        );
+        let steady = body(&skeleton, "steady()");
+        let checks = [("answer0", "answer1"), ("answer1", "answer0")].map(|(a, b)| {
+            format!(r#"{first}{second}require({a} == {b}, "changed"); return slot_1;"#)
+        });
+        assert!(checks.contains(&steady), "{build}: {steady}");
+    }
+}
+
+/// `block.coinbase` is an `address payable`. Without a conversion, solc refuses the number of it, and with that the
+/// whole skeleton.
+#[test]
+fn the_producer_of_the_block_is_converted_before_it_is_a_number() {
+    for (build, code) in builds("Again") {
+        let skeleton = skeleton(&code, &["producer(uint256)"]);
+        assert_eq!(
+            body(&skeleton, "producer(uint256)"),
+            "return uint160(address(block.coinbase)) ^ arg0;",
             "{build}"
         );
     }

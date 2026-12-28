@@ -6,6 +6,10 @@
 //! declared variables, and if everything that decides which way the call goes is such an expression too. So
 //! the body does what the code does in every state of the chain. Everything else keeps an empty body.
 //!
+//! One thing is taken for granted about that state: a text of solc in storage is encoded as solc writes it. Code of
+//! solc before 0.8 also reads a slot in which the length and the way to store the text contradict each other. The
+//! body fails there, as all code since 0.8 does.
+//!
 //! Writes and events are statements in the order of the code. An expression reads a variable where it is
 //! used. If a write may have changed the variable since the code read it, the body keeps the old value in a
 //! variable of its own right before that write.
@@ -1628,10 +1632,6 @@ impl<'a> Speller<'a> {
         is_silent: bool,
         rest: impl FnOnce(&mut Self) -> Option<Ending>,
     ) -> Option<Ending> {
-        // The same call gives the same result again, and does not fail.
-        if self.answers.iter().any(|(known, _)| *known == call) {
-            return self.pending.is_empty().then(|| rest(self))?;
-        }
         let Request {
             kind,
             state,
@@ -1639,6 +1639,7 @@ impl<'a> Speller<'a> {
             value,
             data,
             words,
+            ..
         } = self.sources.called(call).clone();
         let is_static = kind == Kind::Static;
         if kind == Kind::Send {
@@ -2623,7 +2624,8 @@ impl<'a> Speller<'a> {
                     0x32 => ("tx.origin", "address"),
                     0x33 => ("msg.sender", "address"),
                     0x3a => ("tx.gasprice", "uint256"),
-                    0x41 => ("block.coinbase", "address"),
+                    // It is an `address payable`, which does not convert to a number.
+                    0x41 => ("address(block.coinbase)", "address"),
                     0x42 => ("block.timestamp", "uint256"),
                     0x43 => ("block.number", "uint256"),
                     0x45 => ("block.gaslimit", "uint256"),
