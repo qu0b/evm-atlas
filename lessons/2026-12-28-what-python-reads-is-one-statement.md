@@ -10,8 +10,14 @@
   records ended when the channel from the reading thread was closed. A thread that panics closes it as well. The client
   would then have got a normal summary, with fewer items and exit code 0. The end of the input is a message of its own now,
   and a missing one leaves the stream without a summary.
+- Another one, found in review: that statement was not the only one. `export` first prints a record about the catalog, which
+  comes from other statements, and each of them saw the catalog at another moment. If a second process added the first
+  contract with an address in between, the output said that there is no chain, and then had a contract of one. `stats` and
+  `progress show --db` read everything in one transaction, with a comment that says why, and nobody had compared the new
+  command with them.
 - Retry of: no
 - Killed by: -
 - Worth retrying: for every loop over a channel or a stream, list the ways it can end, and what the reader of the output
-  concludes from each.
-- Evidence: `only_the_end_of_the_input_looks_like_one` in `crates/evm-atlas-cli/src/cmd/analyze.rs`.
+  concludes from each. For every new command, list the precautions of those that read the same thing.
+- Evidence: `only_the_end_of_the_input_looks_like_one` in `crates/evm-atlas-cli/src/cmd/analyze.rs`, and
+  `all_records_are_from_one_moment` in `crates/evm-atlas-cli/src/cmd/export.rs`.
