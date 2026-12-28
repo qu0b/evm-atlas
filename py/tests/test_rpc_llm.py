@@ -1173,27 +1173,44 @@ def test_chat_complete_non_transient_error_and_secret_redaction():
 LIFTED = "```solidity\ncontract C {}\n```"
 
 
-def _openai_answer(content: str | None, reason: str) -> dict[str, Any]:
+def _openai_answer(content: str | None, reason: Any) -> dict[str, Any]:
     return {"choices": [{"message": {"content": content}, "finish_reason": reason}]}
 
 
-def _anthropic_answer(content: str | None, reason: str) -> dict[str, Any]:
+def _anthropic_answer(content: str | None, reason: Any) -> dict[str, Any]:
     reasons = {"stop": "end_turn", "length": "max_tokens", "content_filter": "refusal"}
     blocks = [{"type": "thinking", "thinking": "a plan"}]
     blocks += [{"type": "text", "text": content}] if content else []
-    return {"content": blocks, "stop_reason": reasons[reason]}
+    return {"content": blocks, "stop_reason": reasons.get(str(reason), reason)}
 
 
-def _gemini_answer(content: str | None, reason: str) -> dict[str, Any]:
+def _gemini_answer(content: str | None, reason: Any) -> dict[str, Any]:
     reasons = {"stop": "STOP", "length": "MAX_TOKENS", "content_filter": "SAFETY"}
-    parts = [{"text": content or ""}]
-    return {"candidates": [{"content": {"parts": parts}, "finishReason": reasons[reason]}]}
+    parts, reason = [{"text": content or ""}], reasons.get(str(reason), reason)
+    return {"candidates": [{"content": {"parts": parts}, "finishReason": reason}]}
 
 
-@pytest.mark.parametrize(
+each_provider = pytest.mark.parametrize(
     ("provider", "answer"),
     [("openai", _openai_answer), ("anthropic", _anthropic_answer), ("gemini", _gemini_answer)],
 )
+
+
+@each_provider
+def test_a_reason_that_is_no_text_is_an_early_end(provider: str, answer: Any):
+    for reason, early in [
+        ("stop", None),
+        (None, None),
+        (["stop"], "['stop']"),
+        ({"stop": 1}, "{'stop': 1}"),
+        (0, "0"),
+    ]:
+        body = answer(LIFTED, reason)
+        out = _run_chat(lambda _, body=body: httpx.Response(200, json=body), _chat_cfg(provider))
+        assert (out["content"], out["ended_early"]) == (LIFTED, early)
+
+
+@each_provider
 def test_only_whole_answers_are_stored_and_a_failure_costs_no_other(
     provider: str, answer: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

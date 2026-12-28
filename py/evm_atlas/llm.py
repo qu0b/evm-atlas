@@ -225,7 +225,7 @@ def _payload_error(
 
 def _early_end(reason: Any) -> str | None:
     """The reason why an answer is not whole, or None if it is."""
-    return None if reason is None or reason in _COMPLETE else str(reason)
+    return None if reason is None or str(reason) in _COMPLETE else str(reason)
 
 
 def resolve_llm_config(
