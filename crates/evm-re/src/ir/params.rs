@@ -1512,10 +1512,12 @@ impl Calldata {
 
     /// Where the data starts that the word is an offset to, counted as in [`Value::Pointer`].
     fn start(&self, word: WordId) -> i64 {
-        let parent = self.words[usize::from(word)].parent;
-        // Offsets in an array count from its first element, those in a struct from the struct.
-        let in_array = parent.is_some_and(|p| self.words[usize::from(p)].evidence.unit().is_some());
-        if in_array { 32 } else { 0 }
+        let parent = |word: &WordId| self.words[usize::from(*word)].parent;
+        // Offsets in an array count from its first element, those in a struct from the struct, which can be an element.
+        let around = std::iter::successors(parent(&word), parent).take(MAX_DEPTH);
+        let in_arrays =
+            around.filter(|&word| self.words[usize::from(word)].evidence.unit().is_some());
+        32 * in_arrays.count() as i64
     }
 
     /// The offset leads to a struct, in code of Vyper: there is no limit for a length, but another offset. A
@@ -2623,7 +2625,11 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
         compiler.is_vyper() && any(|c| c.is_evaluated_backwards) && !any(|c| c.is_reordered);
     // Vyper since 0.4.0, which does not name itself in the runtime. A parameter shows it that the older versions
     // would not have asked for, or a size that they would not have.
-    compiler.asks_for_heads = functions.iter().any(|(_, calldata)| {
+    // Without an offset, both ask for the same, and a function that reads the calldata on its own says nothing about it.
+    let is_offset = |w: &Loaded| w.parent.is_none() && w.evidence.is_offset;
+    let has_offset = |calldata: &Calldata| calldata.words.iter().any(is_offset);
+    let mut with_offsets = functions.iter().filter(|(_, c)| has_offset(c));
+    compiler.asks_for_heads = with_offsets.any(|(_, calldata)| {
         let size = calldata.size.map(|size| (size / 32) as usize);
         let heads = size.and_then(|size| calldata.heads(size, compiler));
         heads.map_or(calldata.size == Some(calldata.end()), |heads| {

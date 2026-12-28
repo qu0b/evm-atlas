@@ -170,6 +170,18 @@ const SOLC_CASTS: &[(&str, &str)] = &[
     ("setOwner(address)", "address"),
     ("setFee(uint24)", "uint24"),
 ];
+const SOLC_CALLS: &[(&str, &str)] = &[
+    ("multicall((address,bytes)[])", "(address,bytes)[]"),
+    (
+        "steps((address,uint256,bytes)[],uint256)",
+        "(address,uint256,bytes)[] uint256",
+    ),
+    (
+        "batch((uint256,(address,bytes)[]))",
+        "(uint256,(address,bytes)[])",
+    ),
+    ("texts(bytes[][])", "bytes[][]"),
+];
 const SOLC_OLD: &[(&str, &str)] = &[
     ("balanceOf(address)", "address"),
     ("count(uint64)", "uint64"),
@@ -247,6 +259,14 @@ const VYPER_CONVERTED: &[(&str, &str)] = &[
     ("noted(address)", "address"),
     ("noted(address,bytes)", "address bytes"),
 ];
+const VYPER_BEHIND: &[(&str, &str)] = &[
+    ("one(uint256[],uint256)", "uint256[] uint256"),
+    (
+        "two(uint256[],address[],bytes)",
+        "uint256[] address[] bytes",
+    ),
+    ("other(address)", "address"),
+];
 const VYPER_AGAIN: &[(&str, &str)] = &[
     (
         "again(address,bool,int128,uint256)",
@@ -296,6 +316,8 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("chooseAll(uint8[],address)", _) if mode.starts_with("via-ir") => Some("?[] address"),
         // The inner lists are read through a different offset each, and none is read far enough.
         ("nested(address[][],bool)", _) if mode != "venom" => Some("?[] bool"),
+        // Only the length of the data is read.
+        ("steps((address,uint256,bytes)[],uint256)", _) => Some("(address,uint256,?)[] uint256"),
         // WRONG: with an `address`, the code would be the same. The experimental pipeline of 0.5 writes a comparison.
         ("plain(uint256)", "ConvertProbe") if mode != "venom" || minor == 4 => Some("address"),
         // WRONG: the experimental pipeline of 0.4 moves checks, and can load a value once for all of its uses.
@@ -361,6 +383,8 @@ fn compiled_functions_have_the_types_of_their_source() {
             "DecimalProbe" => VYPER_DECIMALS,
             "ConvertProbe" => VYPER_CONVERTED,
             "AgainProbe" => VYPER_AGAIN,
+            "BehindProbe" => VYPER_BEHIND,
+            "CallProbe" => SOLC_CALLS,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -376,7 +400,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 179);
+    assert_eq!(rows, 188);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
