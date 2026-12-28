@@ -1290,14 +1290,13 @@ impl Program<'_> {
             machine.stack.push(value);
             return Step::Next;
         }
-        if let Some(depth) = op.swap_depth() {
-            let depth = usize::from(depth);
-            if machine.stack.len() <= depth {
-                let missing = depth + 1 - machine.stack.len();
+        if let Some((upper, lower)) = insn.swapped_depths() {
+            if machine.stack.len() <= lower {
+                let missing = lower + 1 - machine.stack.len();
                 machine.stack.splice(0..0, vec![Value::FULL; missing]);
             }
             let top = machine.stack.len() - 1;
-            machine.stack.swap(top, top - depth);
+            machine.stack.swap(top - upper, top - lower);
             return Step::Next;
         }
         let inputs: Vec<Value> = (0..op.inputs).map(|_| machine.pop()).collect();
@@ -1406,7 +1405,7 @@ impl Program<'_> {
                 machine.memory.clobber(to, len);
                 Value::FULL
             }
-            _ if op.is_unknown() => return Step::Halt,
+            _ if op.is_unknown() || op.has_invalid_operand() => return Step::Halt,
             _ => Value::FULL,
         };
         machine
@@ -1436,11 +1435,11 @@ impl Program<'_> {
                     } else {
                         *depth - 1
                     };
-                } else if let Some(swapped) = op.swap_depth() {
-                    if *depth == 0 {
-                        *depth = swapped.into();
-                    } else if *depth == usize::from(swapped) {
-                        *depth = 0;
+                } else if let Some((upper, lower)) = other.swapped_depths() {
+                    if *depth == upper {
+                        *depth = lower;
+                    } else if *depth == lower {
+                        *depth = upper;
                     }
                 } else if *depth < usize::from(op.outputs) {
                     *made = Some(other.pc);

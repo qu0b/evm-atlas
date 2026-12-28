@@ -5,6 +5,7 @@ pub mod emit;
 pub mod fetch;
 pub mod import_signatures;
 pub mod ingest_jsonl;
+pub mod new_submission;
 pub mod progress;
 pub mod query_selector;
 pub mod reanalyze;
