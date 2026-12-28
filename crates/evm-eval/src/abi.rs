@@ -91,33 +91,68 @@ pub fn canonical_abi_type(param: &AbiParam) -> String {
     canonical_elementary_type(&param.abi_type)
 }
 
-/// Longest list of words that a static array is written out as.
+/// Most words that a list of types is written out as. Only an artificial ABI has more.
 const MAX_WORDS: usize = 1024;
+
+/// Equal words next to each other: one of them, and how many there are.
+type Run = (String, usize);
 
 /// The words that values of these types are encoded as, each by its type.
 ///
 /// A static struct or array is encoded like its members one after another. Whatever is behind an
-/// offset, such as a list or a text, is one word. Some types have the same encoding, checks, and
-/// cleanup, so no code tells them apart, and each group has one name: `uint256`, `int256`, and
-/// `bytes32`; `address` and `uint160`; `bytes` and `string`; `bytes24` and `function`.
+/// offset, such as a list or a text, is one word, in which `uint8*2` stands for `uint8,uint8`. Some
+/// types have the same encoding, checks, and cleanup, so no code tells them apart, and each group has
+/// one name: `uint256`, `int256`, and `bytes32`; `address` and `uint160`; `bytes` and `string`;
+/// `bytes24` and `function`.
 ///
-/// This is the rule of `encoding` in `py/evm_atlas/skeleton_abi.py`.
+/// This is the rule of `encoding` in `py/evm_atlas/skeleton_abi.py`. Both have to agree about the
+/// types in `crates/evm-eval/tests/encodings.json`.
 pub fn words_of(params: &[AbiParam]) -> Vec<String> {
-    params.iter().flat_map(|param| encoded(param).0).collect()
+    let runs = merged(params.iter().flat_map(|param| encoded(param).0));
+    let count = runs
+        .iter()
+        .fold(0, |sum: usize, run| sum.saturating_add(run.1));
+    if count > MAX_WORDS {
+        return runs.iter().map(written).collect();
+    }
+    runs.into_iter()
+        .flat_map(|(word, count)| std::iter::repeat_n(word, count))
+        .collect()
+}
+
+fn merged(runs: impl IntoIterator<Item = Run>) -> Vec<Run> {
+    let mut merged: Vec<Run> = Vec::new();
+    for (word, count) in runs.into_iter().filter(|(_, count)| *count > 0) {
+        match merged.last_mut() {
+            Some((last, total)) if *last == word => *total = total.saturating_add(count),
+            _ => merged.push((word, count)),
+        }
+    }
+    merged
+}
+
+fn written((word, count): &Run) -> String {
+    match count {
+        1 => word.clone(),
+        _ => format!("{word}*{count}"),
+    }
+}
+
+/// What is behind an offset: `runs` as a single word.
+fn behind_offset(runs: Vec<Run>) -> String {
+    let words: Vec<_> = merged(runs).iter().map(written).collect();
+    format!("({})", words.join(","))
 }
 
 /// The words of one parameter, and whether they are behind an offset.
-fn encoded(param: &AbiParam) -> (Vec<String>, bool) {
+fn encoded(param: &AbiParam) -> (Vec<Run>, bool) {
     let start = param.abi_type.find('[').unwrap_or(param.abi_type.len());
     let (base, dimensions) = param.abi_type.split_at(start);
-    let (mut words, mut is_dynamic) = if base == "tuple" {
-        let is_dynamic = param.components.iter().any(|member| encoded(member).1);
-        let members = words_of(&param.components);
-        if is_dynamic {
-            (vec![format!("({})", members.join(","))], true)
-        } else {
-            (members, false)
-        }
+    let (mut runs, mut is_dynamic) = if base == "tuple" {
+        let members: Vec<_> = param.components.iter().map(encoded).collect();
+        let is_dynamic = members.iter().any(|(_, is_dynamic)| *is_dynamic);
+        let runs = members.into_iter().flat_map(|(runs, _)| runs);
+        (merged(runs), is_dynamic)
     } else {
         let name = match canonical_elementary_type(base).as_str() {
             "int256" | "bytes32" => "uint256".to_string(),
@@ -127,25 +162,35 @@ fn encoded(param: &AbiParam) -> (Vec<String>, bool) {
             other => other.to_string(),
         };
         let is_dynamic = name == "bytes";
-        (vec![name], is_dynamic)
+        (vec![(name, 1)], is_dynamic)
     };
+    if base == "tuple" && is_dynamic {
+        runs = vec![(behind_offset(runs), 1)];
+    }
     for length in dimensions.split_inclusive(']') {
-        let count = length[1..].trim_end_matches(']').parse::<usize>().ok();
-        match count {
-            Some(count) if !is_dynamic && words.len().saturating_mul(count) <= MAX_WORDS => {
-                words = (0..count).flat_map(|_| words.clone()).collect();
+        let length = length.trim_start_matches('[').trim_end_matches(']');
+        let Ok(count) = length.parse::<usize>() else {
+            let element = match runs.as_slice() {
+                [(word, 1)] => word.clone(),
+                _ => behind_offset(runs),
+            };
+            (runs, is_dynamic) = (vec![(format!("{element}[{length}]"), 1)], true);
+            continue;
+        };
+        runs = match runs.as_slice() {
+            [] => runs,
+            [(word, times)] => vec![(word.clone(), times.saturating_mul(count))],
+            _ if runs.len().saturating_mul(count) <= MAX_WORDS => {
+                merged((0..count).flat_map(|_| runs.clone()))
             }
-            _ => {
-                let element = match words.as_slice() {
-                    [word] => word.clone(),
-                    members => format!("({})", members.join(",")),
-                };
-                words = vec![format!("{element}{length}")];
-                is_dynamic |= count.is_none();
-            }
+            _ => vec![(format!("<{}>", behind_offset(runs)), count)],
+        };
+        // Elements that are dynamic are behind offsets, and so is their array, like a struct.
+        if is_dynamic {
+            runs = vec![(behind_offset(runs), 1)];
         }
     }
-    (words, is_dynamic)
+    (runs, is_dynamic)
 }
 
 /// Canonical ABI signature `name(type1,type2,...)` for a function or event item.
@@ -239,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn types_with_one_encoding_have_the_same_words() {
+    fn words_are_named_by_their_encoding() {
         for (types, expected) in [
             ("int256,bytes32,uint,int", "uint256 uint256 uint256 uint256"),
             ("uint160,address,function", "address address bytes24"),
@@ -253,48 +298,76 @@ mod tests {
             ("(bytes32,bool)[]", "(uint256,bool)[]"),
             // What is behind an offset is one word, however long it is.
             ("(uint8,string),bool", "(uint8,bytes) bool"),
-            ("string[2],uint8[][2]", "bytes[2] uint8[][2]"),
+            ("string[2],uint8[][2]", "(bytes*2) (uint8[]*2)"),
             (
                 "uint8[2][],uint8[2][3]",
-                "(uint8,uint8)[] uint8 uint8 uint8 uint8 uint8 uint8",
+                "(uint8*2)[] uint8 uint8 uint8 uint8 uint8 uint8",
             ),
         ] {
             assert_eq!(words(types), expected, "{types}");
         }
     }
 
+    /// The Python tests read the same file.
     #[test]
-    fn types_with_other_encodings_have_other_words() {
-        for (one, other) in [
-            ("uint256", "uint128"),
-            ("uint32", "bytes4"),
-            ("uint24", "int24"),
-            ("address", "bytes20"),
-            ("bool", "uint8"),
-            ("uint256", "uint256,uint256"),
-            ("bytes", "uint8[]"),
-            ("uint256[2]", "uint256[]"),
-            ("(uint256,string)", "uint256,string"),
-            ("uint256[][2]", "uint256[],uint256[]"),
-            ("bool[2][]", "bool[][2]"),
-            ("(uint256)[],bool", "(uint256,bool)[]"),
-        ] {
-            assert_ne!(words(one), words(other), "{one} and {other}");
+    fn only_types_with_one_encoding_have_the_same_words() {
+        let groups: Vec<Vec<Vec<AbiParam>>> =
+            serde_json::from_str(include_str!("../tests/encodings.json")).unwrap();
+        let mut seen = std::collections::BTreeMap::new();
+        for group in &groups {
+            let expected = words_of(&group[0]);
+            for types in group {
+                assert_eq!(words_of(types), expected, "{types:?}");
+            }
+            let other = seen.insert(expected, &group[0]);
+            assert!(other.is_none(), "{other:?} and {:?}", group[0]);
         }
+        assert!(seen.len() >= 40, "{}", seen.len());
     }
 
     #[test]
     fn unusual_types_have_few_words() {
-        assert_eq!(words("uint256[1000000000]"), "uint256[1000000000]");
+        for (types, expected) in [
+            ("uint256[1000000000]", "uint256*1000000000"),
+            ("uint8[1024],bool", "uint8*1024 bool"),
+            (
+                "(address,bool)[1000000000][9]",
+                "<(address,bool)>*9000000000",
+            ),
+            ("uint8[0]", ""),
+            ("uint8[0][1000000000]", ""),
+            ("(uint8[0],bool)[2]", "bool bool"),
+            ("string[0]", "()"),
+        ] {
+            assert_eq!(words(types), expected, "{types}");
+        }
+        let many = words(&format!("string{}", "[1000]".repeat(50)));
         assert_eq!(
-            words("(address,bool)[1000000000][9]"),
-            "(address,bool)[1000000000] ".repeat(9).trim_end()
+            many,
+            format!("{}bytes{}", "(".repeat(50), "*1000)".repeat(50))
         );
-        assert_eq!(words("uint8[0]"), "");
-        for malformed in ["", "[", "]", "a[2", "uint8[x]", "uint8[é]", "uint8]["] {
+
+        for malformed in [
+            "",
+            "[",
+            "]",
+            "a[2",
+            "uint8[x]",
+            "uint8[é]",
+            "uint8][",
+            "uint8[]é]",
+            "uint8[2]é]",
+        ] {
             words_of(&[param(malformed)]);
         }
-        assert!(words_of(&[param("tuple")]).is_empty() && words_of(&[]).is_empty());
+        for empty in [
+            "tuple",
+            "tuple[1000000000]",
+            "tuple[1000000000][1000000000]",
+        ] {
+            assert!(words_of(&[param(empty)]).is_empty(), "{empty}");
+        }
+        assert!(words_of(&[]).is_empty());
     }
 
     #[test]

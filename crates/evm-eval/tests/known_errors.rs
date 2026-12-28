@@ -326,6 +326,19 @@ fn a_wrong_type_is_worse_than_an_unknown_one() {
     // The other words of a result do not make up for it.
     let elsewhere = suite(&[("result 1 of 0x01", "missed bool")]);
     assert_eq!(compare(&wrong, &elsewhere).new, elsewhere);
+
+    // A wrong number of words is wrong about each of them, in this function only.
+    let number = suite(&[("result of 0x01", "predicted (uint8), expected (bool,bool)")]);
+    let found = compare(&number, &elsewhere);
+    assert!(found.passed());
+    assert_eq!(found.fixed, number);
+    for worse in [
+        suite(&[("result 1 of 0x01", "predicted uint8, expected bool")]),
+        suite(&[("result 1 of 0x02", "missed bool")]),
+    ] {
+        assert_eq!(compare(&number, &worse).new, worse);
+    }
+    assert_eq!(compare(&elsewhere, &number).new, number);
 }
 
 #[test]

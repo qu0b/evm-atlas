@@ -309,15 +309,19 @@ impl Comparison {
 /// Whether `problem` with `item` is no worse than what is known.
 ///
 /// Any problem with an item is better than not finding it. Types are the exception: whoever reads a
-/// wrong one believes it, so not knowing a type is better than any other error.
+/// wrong one believes it, so not knowing a type is better than any other error about it, also than a
+/// wrong number of words, which is about all words of a result.
 fn is_known(known: &Errors, item: &str, problem: &str) -> bool {
-    known.get(item).is_some_and(|before| {
-        let worst_is_known = if item.starts_with(RESULT) {
-            problem.starts_with(MISSED)
-        } else {
-            before.starts_with(MISSED)
-        };
-        before == problem || worst_is_known
+    let before = known.get(item);
+    if let Some(word) = item.strip_prefix(RESULT)
+        && problem.starts_with(MISSED)
+    {
+        let result = word.split_once(' ').map(|(_, result)| result);
+        return before.is_some()
+            || result.is_some_and(|result| known.contains_key(&format!("{RESULT}{result}")));
+    }
+    before.is_some_and(|before| {
+        before == problem || !item.starts_with(RESULT) && before.starts_with(MISSED)
     })
 }
 

@@ -19,7 +19,7 @@
     "function 0x659e4dce": "predicted nonpayable, expected view",
     "function 0xfd06d037": "predicted nonpayable, expected pure",
     "result 0 of 0x78413e9f": "missed address",
-    "result 1 of 0x78413e9f": "missed (bytes4,bytes4)[]",
+    "result 1 of 0x78413e9f": "missed (bytes4*2)[]",
     "result 1 of 0x8bdf32dc": "missed uint256"
   },
   "05-solc-0.8.13-85eed8b0": {

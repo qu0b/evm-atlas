@@ -21,3 +21,6 @@ To keep in mind when the emitter declares a new kind of fact:
   a wrong type is worse than none, because whoever reads the source believes it. The gate has both orders.
 - Compare types by their encoding. `bytes32` where the code shows a `uint256` is no error, and counting it as one
   buries the real ones.
+- A rule that exists in Rust and in Python needs one table that both read. "This is the rule of `encoding`" was a
+  comment, and the two differed for `string[2]` and for `byte`. Now `crates/evm-eval/tests/encodings.json` has groups of
+  types with one encoding, and each side has to tell all groups apart.

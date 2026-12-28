@@ -34,6 +34,7 @@ SOURCES = Sources(
         error Bad(Orders.Order[] orders, bytes);
         event Hidden(uint) anonymous;
         string constant URL = "https://example.org/*"; event AfterUrl(uint);
+        event Marked(byte mark, byte[2] marks);
         bytes32 constant TOPIC = keccak256("Spelled(address,uint256)");
         bytes32 constant PLAIN = 0x00ff;
         """,
@@ -70,6 +71,7 @@ def selector(signature):
         ("Placed(Kind,Order,Id[MANY])", "absent"),
         ("AfterUrl(uint256)", "declared"),
         ("AfterUrl(uint)", "absent"),
+        ("Marked(bytes1,bytes1[2])", "declared"),
         ("Spelled(address,uint256)", "text"),
         ("Commented(uint256)", "absent"),
         ("Hidden(uint256)", "absent"),
