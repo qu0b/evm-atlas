@@ -514,6 +514,20 @@ fn a_limit_is_a_check_only_where_solar_puts_it() {
 }
 
 #[test]
+fn an_unread_word_in_code_of_solar_can_be_in_a_struct() {
+    // The code asks for three words. It checks the second one, `y >> 160`, and does not read the last.
+    let check = [PUSH1, 0x24, CALLDATALOAD, PUSH1, 160, SHR, OR];
+    let is_short = [PUSH1, 0x64, CALLDATASIZE, LT, OR];
+    let joined = [&check[..], &is_short].concat();
+    assert_eq!(types(&limited(&[], false, &joined)), "uint8 address ?");
+    // Vyper would have checked the last one as well.
+    assert_eq!(
+        types(&limited(&[], true, &joined)),
+        "uint256 address uint256"
+    );
+}
+
+#[test]
 fn the_first_load_of_a_parameter_is_the_decoders() {
     let cleaned = [&first_parameter()[..], &address_mask(), &[AND], &KEEP].concat();
     let raw = [&first_parameter()[..], &KEEP].concat();

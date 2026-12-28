@@ -1552,7 +1552,8 @@ impl Calldata {
         }
         // The decoder of solc loads and checks every value that is narrower than a word, but no member of a struct or an
         // array that stays in the calldata. If one struct is all there is, the optimizer drops the second look at its
-        // size, and the code can be the same as for a list of parameters.
+        // size, and the code can be the same as for a list of parameters. Solar looks at the size once for all of them, and
+        // checks a member where it is used. Vyper checks every word.
         let is_member = |at: usize| {
             let at = 32 * at as i64;
             self.rooms.iter().any(|room| (room.0..room.1).contains(&at))
@@ -1566,6 +1567,7 @@ impl Calldata {
                 && !self.is_unfinished
                 && !is_cut_loop
                 && compiler.checks
+                && !compiler.is_solar
                 && (!compiler.is_solc || !is_member(at) && !is_one_struct)
         };
         (words.iter().enumerate())
