@@ -12,6 +12,7 @@ from pathlib import Path
 
 WRAPPER = Path(__file__).with_name("solc-from-soljson.cjs")
 ASK = ["--combined-json", "bin-runtime,srcmap-runtime"]
+ASK_CREATION = ["--combined-json", "bin,srcmap"]
 
 # Has the interface of the real builds. Its "runtime code" shows what it was called with.
 SOLJSON = """
@@ -68,8 +69,19 @@ class SolcFromSoljson(unittest.TestCase):
         self.assertEqual(self.runtime([*ASK, "--optimize"], "A"), "1A")
         self.assertEqual(self.runtime([*ASK, "--optimize", "--optimize-runs", "200"], "A"), "1A")
 
+    def test_the_code_with_the_constructor_has_its_own_name(self) -> None:
+        for source in ("A", "too old"):
+            out = json.loads(self.run_solc([*ASK_CREATION, "--optimize"], source).stdout)
+            self.assertEqual(out["contracts"], {"A": {"bin": "6001"}})
+            self.assertEqual(out["sourceList"], ["<stdin>"])
+
     def test_what_cannot_be_done_is_refused(self) -> None:
         for options in (
+            [],
+            ["--optimize"],
+            ["--combined-json"],
+            ["--combined-json", "toString"],
+            ["--combined-json", "bin,srcmap-runtime"],
             [*ASK, "--optimize", "--optimize-runs", "1"],
             [*ASK, "--optimize-runs"],
             [*ASK, "--evm-version", "homestead"],

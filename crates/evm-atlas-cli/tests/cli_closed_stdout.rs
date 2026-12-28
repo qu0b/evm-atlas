@@ -50,7 +50,10 @@ impl Drop for TempDir {
 fn commands<'a>(db: &'a Path, rows: &'a Path) -> Vec<Vec<&'a str>> {
     let [db, rows] = [db, rows].map(|path| path.to_str().unwrap());
     vec![
+        vec!["version"],
+        vec!["version", "--format", "ndjson"],
         vec!["analyze", CODE],
+        vec!["analyze", CODE, "--format", "ndjson"],
         vec!["disasm", CODE],
         vec!["emit", "--no-sigs", "--bytecode", CODE],
         vec!["query-selector", SELECTOR, "--db", db],
