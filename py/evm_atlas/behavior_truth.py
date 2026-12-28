@@ -29,6 +29,8 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, NamedTuple
 
+import httpx
+
 from .abi_calls import (
     MAX_TOGETHER,
     TOTAL_GAS,
@@ -1487,8 +1489,15 @@ def evaluate_behavior(
         static = replay_static(rpc, pairs, code, other)
         return pairs, malformed, called_back, twos, elsewhere, unused, again, fails, static
 
+    def run_or_give_up(job: tuple[str, str, Body, list[Execution]]) -> tuple[Any, ...]:
+        try:
+            return run(job)
+        except httpx.ReadTimeout:
+            # A long loop. All other functions can still be judged.
+            return [(job[3][0], Refusal("no answer in time"))], {}, [], [], [], [], [], [], []
+
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
-        results = list(zip(pending, pool.map(run, pending), strict=True))
+        results = list(zip(pending, pool.map(run_or_give_up, pending), strict=True))
     if results and not any(pair for _, (pairs, *_) in results for _, pair in pairs):
         raise ValueError(
             "the node could not replay any call; it needs debug_traceCall with "
