@@ -13,13 +13,13 @@ pub mod selector;
 
 pub use analysis::ContractAnalysis;
 
+use crate::pipeline::{Cx, Pipeline, assert_usable};
 use analysis::ANALYSIS_VERSION;
 use cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use disasm::{Instruction, disassemble};
 use ir::{SymbolicSummary, analyze_symbolic};
 use metadata::{ContractMetadata, strip_metadata};
 use opcode::decode_opcode;
-use pipeline::{Cx, Pipeline, assert_usable};
 use proxy::{ProxyInfo, detect_proxy};
 use selector::{DispatchAnalysis, analyze_dispatch_and_events};
 use std::borrow::Cow;
