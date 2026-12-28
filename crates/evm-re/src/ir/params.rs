@@ -10,8 +10,9 @@
 //!   with the same word of the calldata later says nothing either.
 //! - solc before 0.4.7 clears them only where they matter, which is not in arithmetic.
 //!
-//! ABI coder v1 copies arrays to memory as they are, and solc does not clean what it loads from there. Then
-//! the element is followed to where it is used. Arithmetic, and a copy of the whole array, say nothing.
+//! Some lists are copied to memory as they are: all of them by ABI coder v1, and without via-IR also those that an
+//! external function passes on to an internal one. solc does not clean what it loads from there. Then the element is
+//! followed to where it is used. Arithmetic, and a copy of the whole list, say nothing.
 //!
 //! An offset is recognized by the calldata that is read behind it, and what lies there by the factor
 //! between the length and the bytes it stands for: 1 for `bytes`, 32 per word of an array element.
@@ -2248,11 +2249,11 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
     // coder v2 rejects a value, since 0.5.8, and a function of it always asks for the size with a sign. The metadata
     // has the version since 0.5.9, and only releases since 0.8.18 can leave the metadata out.
     let has_coder_v2 = (functions.iter()).any(|(_, calldata)| calldata.is_size_signed);
-    let is_recent = has_version || analysis.metadata.is_none();
+    let is_since_0_5_9 = has_version || analysis.metadata.is_none();
     let mut compiler = Compiler {
         is_solc,
         checks: match is_solc {
-            true => has_coder_v2 && (is_recent || checked > cleaned),
+            true => has_coder_v2 && (is_since_0_5_9 || checked > cleaned),
             false => checked > cleaned || compares || is_default,
         },
         // The first release that does so is also the first one that writes metadata.
