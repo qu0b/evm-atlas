@@ -200,7 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_trace_activity.add_argument(
         "--steered",
         action="store_true",
-        help="Lead each function through its conditions too, like behavior-eval; four times the requests",
+        help="Lead each function through its conditions too, like behavior-eval. Takes several times as long",
     )
     p_trace_activity.add_argument("--no-sigs", action="store_true")
     p_trace_activity.add_argument("--jobs", type=int, default=4)
