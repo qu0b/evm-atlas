@@ -553,14 +553,12 @@ mod tests {
 
     #[test]
     fn names_stay_if_a_cut_would_not_help() {
-        let cases: [&[&str]; 9] = [
+        let cases: [&[&str]; 7] = [
             &["src/A.sol", "lib/B.sol"],
             &["../lib/B.sol", "src/A.sol"],
             // Only the root is common. One of the directories can have the name of a user.
             &["/srv/a/A.sol", "/opt/lib/B.sol"],
             &["C:/a/A.sol", "C:/lib/B.sol"],
-            &["/home/alice/A.sol", "/home/shared/B.sol"],
-            &["C:/Users/alice/A.sol", "C:/Users/Public/B.sol"],
             // Different drives do not even have that.
             &["/srv/a/A.sol", "C:/a/B.sol"],
             &["C:/a/A.sol", "D:/a/B.sol"],
@@ -572,6 +570,21 @@ mod tests {
             let before = bundle.clone();
             assert_eq!(cut_common_directory(&mut bundle), None, "{files:?}");
             assert_eq!(bundle, before);
+        }
+    }
+
+    #[test]
+    fn names_never_start_with_that_of_a_user() {
+        for users in ["/home/", "/Users/", "C:/Users/", "/mnt/c/Users/"] {
+            let cut = |files: [&str; 2]| {
+                let files = files.map(|file| format!("{users}{file}"));
+                let mut bundle = submission(&[&files[0], &files[1]], "A", json!({}));
+                cut_common_directory(&mut bundle)
+            };
+            assert_eq!(cut(["alice/A.sol", "shared/B.sol"]), None, "{users}");
+            // One directory further down, the user is the same for all of them.
+            let own = Some(format!("{users}alice/"));
+            assert_eq!(cut(["alice/a/A.sol", "alice/b/B.sol"]), own);
         }
     }
 
