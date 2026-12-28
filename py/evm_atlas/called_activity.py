@@ -93,8 +93,8 @@ def observe_calls(
     With the `members` of its parameters, the calls are steered.
     """
     watch = Watch(rpc, code)
-    pairs, _ = watch.run(calls)
-    again = fill(rpc, calls, code) if all(pair for _, pair in pairs) else []
+    pairs, traces = watch.run(calls)
+    again = [] if isinstance(traces, Refusal) else fill(rpc, calls, code)
     if isinstance(again, Refusal):
         pairs += [(call, again) for call in calls]
     elif again:

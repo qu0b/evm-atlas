@@ -227,6 +227,25 @@ def test_what_was_seen_counts_although_the_second_round_is_refused(world, tmp_pa
     )
 
 
+def test_calls_that_did_not_finish_are_repeated_with_filled_slots(world, tmp_path):
+    db = world()
+
+    class OutOfGas(Node):
+        def call_batch(self, calls):
+            found = super().call_batch(calls)
+            for trace in found:
+                if isinstance(trace, dict) and "callTracer" in trace:
+                    trace["callTracer"]["error"] = "out of gas"
+            return found
+
+    node = OutOfGas()
+    stats = trace_activity(db, tmp_path, node)
+    assert [filled for _, filled in node.tried] == [False, False, False, True, True]
+    assert stats["refused"] == {"calls did not finish": 1}
+    seen = stored(db)[keccak_hex(CODE)]
+    assert (seen.errors, seen.events) == ({ERROR}, {EVENT}), "what ran before that counts"
+
+
 def test_refused_calls_are_counted(world, tmp_path):
     db = world(selectors=(SEL, OTHER))
     stats = trace_activity(db, tmp_path, Node(refuses=[OTHER]))
