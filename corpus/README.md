@@ -17,6 +17,7 @@ Run from `py/`:
 ```bash
 uv run evm-atlas-py eval --fresh --db "$CATALOG"            # P/R/F1, mutability, per stratum
 uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28  # and declared ABI
+uv run evm-atlas-py type-eval --db "$CATALOG"               # needs evm-eval; types of parameters and results
 uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceCall at ETH_RPC_URL
 uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by sample-active, or trace-activity run once
 uv run evm-atlas-py flow-eval --db "$ACTIVE"                # needs evm-eval, and trace-flow run once
@@ -182,6 +183,19 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     this shows few events: read the counts, not only the rates.
     An empty text as a key makes `keccak(key . slot)` the start of an array at that slot, so a mapping with `string` keys
     can be listed under missed `values`.
+- `type-eval` scores the types that the engine infers for parameters and results against the ABIs. The emitter
+  needs them for functions whose signature is in no database, and no report contains them. `compile-rate` sees the
+  results in skeletons, but parameters only where a function has no name, which are few.
+  - `right` and `wrong` count functions. One wrong type makes a list wrong, and so does a wrong number of words.
+    The rest is not known. `precision` is `right` over both, and `recall` is `right` over `declared`. Functions that
+    neither take nor return anything do not count, unless the engine claims something about them.
+  - `words_*` count single words, in functions with the right number of them. Types that no code tells apart are
+    equal, by the same rules as in `known-errors`, so a perfect score is possible for them.
+  - Some types leave no trace. A member of a struct in the calldata that nobody reads is not known, and Vyper before
+    0.3.4 does not show parameters at the end that nobody reads. So do not aim for a `recall` of 1.0.
+  - **On dev, `patterns` counts equal differences of one compiler, those in most contracts first.** Many contracts
+    with one pattern have one cause: `versions` shows since when, and `example` is a function to start with.
+  - Like `flow-eval`, it scores the `evm-re` that `evm-eval` was built with.
 - `flow-eval` compares the code that the engine reaches from each function's entry with the jumps that
   traced calls took. Everything else is recovered from reached code only, so look here first when several
   scores drop together. `trace-flow` records the jumps, in seconds for 60 blocks.

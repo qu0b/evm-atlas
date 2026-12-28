@@ -159,7 +159,7 @@ def original_selector(name: str) -> str | None:
 def _functions(abi: Any) -> Iterator[tuple[str, str, dict[str, Any], bool]]:
     """Yield each function of a skeleton by selector and signature, and whether it has no name."""
     for sig, item in _declared(abi, "function").items():
-        selector = original_selector(item["name"])
+        selector = original_selector(str(item.get("name")))
         yield selector or keccak256_hex(sig)[:10], sig, item, selector is not None
 
 

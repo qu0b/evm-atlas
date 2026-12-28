@@ -2,9 +2,10 @@
 
 use evm_eval::abi::{AbiItem, function_selector, words_of};
 use evm_eval::known_errors::{
-    Comparison, Errors, Fixture, Storage, SuiteErrors, Words, check_suite, compare, evaluate_suite,
+    Comparison, Errors, Fixture, Storage, SuiteErrors, check_suite, compare, evaluate_suite,
     find_errors, find_storage_type_errors, find_type_errors,
 };
+use evm_eval::types::Words;
 use evm_re::ContractAnalysis;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};

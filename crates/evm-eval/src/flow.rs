@@ -5,7 +5,6 @@
 //! not reach from the function's entry is an engine error, whatever the source code declares. The
 //! reverse does not hold: code that no traced call ran is not proof of anything.
 
-use crate::parallel::on_threads;
 use evm_re::analyze_bytecode;
 use evm_re::cfa::{CfaResult, run_rc_cfa};
 use evm_re::cfg::ControlFlowGraph;
@@ -304,15 +303,7 @@ fn score_function(
     }
 }
 
-/// Score one JSON-encoded [`TracedContract`] per line, in order, on `jobs` threads.
+/// Score one JSON-encoded [`TracedContract`] per line on `jobs` threads, ordered by codehash.
 pub fn score_lines(input: &str, jobs: usize) -> Result<Vec<FlowReport>, String> {
-    let lines: Vec<&str> = input.lines().filter(|l| !l.trim().is_empty()).collect();
-    let score = |line: &&str| {
-        let contract: Result<TracedContract, _> = serde_json::from_str(line);
-        score_flow(&contract.map_err(|err| err.to_string())?)
-    };
-    let reports: Result<Vec<_>, String> = on_threads(&lines, jobs, score).into_iter().collect();
-    let mut reports = reports?;
-    reports.sort_by(|a, b| a.codehash.cmp(&b.codehash));
-    Ok(reports)
+    crate::parallel::score_lines(input, jobs, score_flow, |report| &report.codehash)
 }
