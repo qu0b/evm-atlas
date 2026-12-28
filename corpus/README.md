@@ -322,6 +322,12 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     slots change one at a time.
   - `called_back` counts these functions. `wrong` ones are also in the total. They are `unseen` if the call never
     went on after such a change, for example because `transfer` leaves no gas for it.
+  - A stand-in gives the same answer to the same question, so a body that asks once and uses the answer twice looks
+    right. Nobody promises that, not even for a `STATICCALL`: reading a slot costs less gas the second time in a
+    transaction, so whoever is asked can tell. Functions that are the `same` and call others run again in up to 4
+    states, and now everybody says something else when asked the same again: zero, or one in place of a zero.
+    `asked_again` counts these functions, `wrong` ones are also in the total, and `waver` in `failures` marks such a
+    call. Not noticed: a repeated question whose answer is a text, which stays the same.
   - `calling` counts the functions that are `same` or `wrong` and were seen calling others in a way that could
     change something.
   - `writing` counts functions whose body can emit an event or change a state. They are steered as well, and

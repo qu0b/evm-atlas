@@ -20,6 +20,13 @@ _LAST_PRECOMPILE = 0x1FF
 _MAX_SIZE = 1 << 13
 # Unlike any revert that a contract would make up on its own.
 _REFUSAL = bytes.fromhex("5ad0c0de") + bytes(27) + b"\x07"
+_BEHIND = f"61{_MAX_SIZE:04x}"  # all answers in memory
+# Reading a slot costs 2,100 gas, and 100 once it has been read in the same transaction (EIP-2929). Each question
+# has its slot, so nobody has to write anything to know whether it was asked before.
+_IS_ASKED_AGAIN = bytes.fromhex(
+    f"366000{_BEHIND}37" + f"36{_BEHIND}20"  # keccak256(msg.data)
+    "5a9054505a9003" + "6103e811"  # 1000 > the gas that `sload` takes
+)
 
 
 class Answer(NamedTuple):
@@ -59,6 +66,18 @@ def is_contract(address: str) -> bool:
     return int(address, 16) > _LAST_PRECOMPILE
 
 
+def otherwise(data: bytes) -> bytes:
+    """Return another answer, which is valid for the same types.
+
+    A zero is valid for each type, and a one for most. Texts and lists stay as long as they are.
+    """
+    words = [int.from_bytes(data[at : at + 32], "big") for at in range(0, len(data) - 31, 32)]
+    first = 2 if words[:1] == [32] else 0
+    turned = [int(not word) if at >= first else word for at, word in enumerate(words[:_WORDS])]
+    changed = b"".join(word.to_bytes(32, "big") for word in turned)
+    return changed + data[len(changed) :]
+
+
 def _answer(data: bytes | None) -> bytes:
     if data is None:
         return b"\x7f" + _REFUSAL + bytes.fromhex("600052" + "60206000fd")
@@ -70,22 +89,33 @@ def _answer(data: bytes | None) -> bytes:
     return code + b"\x61" + len(data).to_bytes(2, "big") + bytes.fromhex("6000f3")
 
 
-def stand_in(answers: Mapping[str, bytes | None], account: str = "", rewrites: int = 0) -> bytes:
+def stand_in(
+    answers: Mapping[str, bytes | None],
+    account: str = "",
+    rewrites: int = 0,
+    *,
+    wavers: bool = False,
+) -> bytes:
     """Return code that answers by selector, and accepts all calls that are not listed.
 
-    Before it answers, it makes a `call_back` to the account for as many slots as it `rewrites`.
+    Before it answers, it makes a `call_back` to the account for as many slots as it `rewrites`. If it
+    `wavers`, it says something else when it is asked the same again in a transaction.
     """
     if answers.get(PRESENT, b"") is None:
         return b""
     back = call_back(account, rewrites, 0)
     accepts = Answer("", PLAIN, ACCEPT).data
     named = [(selector, data) for selector, data in answers.items() if len(selector) == 10]
-    blocks = [_answer(data) for data in (answers.get(PLAIN, accepts), accepts)]
-    blocks += [_answer(data) for _, data in named]
     size = len(back) + 1 + 5 + 11 + 11 * len(named) + 4
-    starts = []
-    for block in blocks:
+    starts, blocks = [], []
+    for data in (answers.get(PLAIN, accepts), accepts, *(data for _, data in named)):
         starts.append(size)
+        block = _answer(data)
+        if wavers and data:
+            again = size + 1 + len(_IS_ASKED_AGAIN) + 4 + len(block)
+            block = _IS_ASKED_AGAIN + bytes.fromhex(f"61{again:04x}57") + block
+            block += b"\x5b" + _answer(otherwise(data))
+        blocks.append(block)
         size += 1 + len(block)
     code = back + bytes.fromhex(f"6004361061{starts[0]:04x}57")  # `if (msg.data.length < 4)`
     code += bytes.fromhex("60e060020a60003504")  # the selector

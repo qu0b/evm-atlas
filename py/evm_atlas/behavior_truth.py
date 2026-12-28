@@ -78,6 +78,7 @@ _MAX_STATES = 8  # to which calls to a function with conditions are steered
 _MAX_ASKING = 6  # more of them, if the function calls other contracts
 _MAX_CALLED_BACK = 2  # states in which those who are called change the storage
 _MAX_REWRITTEN = 6  # slots
+_MAX_WAVERING = 4  # states in which those who are called answer the same question in two ways
 # Ignores bits that belong to no value, as decoders did before solc 0.8.
 _OLD_CODER = "pragma abicoder v1;\n"
 _MAX_UNUSED = 8  # rounds of calls with bits that belong to no value
@@ -148,7 +149,8 @@ class Execution(NamedTuple):
 
     `stored` slots of it hold other words than on the chain, and what `answers` lists is said by
     stand-ins, not by the contracts that are there. The `rewritten` slots get new words as soon as one
-    of them, or the sender, is called.
+    of them, or the sender, is called. If they `waver`, they say something else when they are asked the
+    same again.
     """
 
     block: int
@@ -159,6 +161,7 @@ class Execution(NamedTuple):
     stored: tuple[tuple[str, str], ...] = ()
     answers: tuple[Answer, ...] = ()
     rewritten: tuple[tuple[str, str], ...] = ()
+    waver: bool = False
 
 
 class Skeleton(NamedTuple):
@@ -450,7 +453,7 @@ def trace_together(
     for code in codes:
         accounts = place(code, first.account, first.rewritten)
         for address, answered in answers.items():
-            answering = stand_in(answered, first.account, rewrites)
+            answering = stand_in(answered, first.account, rewrites, wavers=first.waver)
             accounts[address] = {"code": "0x" + answering.hex()}
             if rewrites:
                 accounts[address]["balance"] = _BALANCE  # to send some of it back
@@ -796,6 +799,42 @@ def replay_called_back(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: C
     return found
 
 
+def _most_telling(states: dict[Any, dict[Execution, str]], most: int) -> Iterator[list[Execution]]:
+    """Yield the calls of a state, next always those that do the most that no others did before.
+
+    `states` has for each what its calls did.
+    """
+    left, shown = dict(states), set[str]()
+    for _ in range(min(most, len(states))):
+        best = max(left, key=lambda state: len({*left[state].values()} - shown))
+        calls = left.pop(best)
+        shown.update(calls.values())
+        yield list(calls)[:MAX_TOGETHER]
+
+
+def _by_state(pairs: Pairs) -> dict[tuple[Any, ...], dict[Execution, str]]:
+    """Return what each call did that the original code accepted, by what the calls find there."""
+    states: dict[tuple[Any, ...], dict[Execution, str]] = {}
+    for call, pair in pairs:
+        if pair and pair[0].succeeded:
+            states.setdefault((call.sender, *call[5:]), {})[call] = repr(pair[0])
+    return states
+
+
+def replay_asked_again(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code) -> Pairs:
+    """Repeat calls that asked others, who now say something else when they are asked the same again.
+
+    Nobody has to give the same answer twice, not even in a `STATICCALL`: whoever is asked can tell by
+    the gas. So a body that asks once and uses the answer twice is wrong, although it looks right as
+    long as the answers stay the same.
+    """
+    asking = {state: calls for state, calls in _by_state(pairs).items() if state[2]}
+    found: Pairs = []
+    for calls in _most_telling(asking, _MAX_WAVERING):
+        found += _compare(rpc, [call._replace(waver=True) for call in calls], code, other)
+    return found
+
+
 def _double(rpc: ArchiveRpcClient, calls: Sequence[Execution], code: Code, other: Code) -> Pairs:
     """Repeat accepted calls with a 2 for each 1 that they read.
 
@@ -852,18 +891,9 @@ def replay_doubled(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code)
 
     That shows a body that reads a number as a `bool`. See `small_numbers`.
     """
-    states: dict[tuple[Any, ...], dict[Execution, str]] = {}
-    for call, pair in pairs:
-        if pair and pair[0].succeeded:
-            states.setdefault((call.sender, *call[5:]), {})[call] = repr(pair[0])
-    shown: set[str] = set()
     found: Pairs = []
-    for _ in range(min(_MAX_DOUBLED, len(states))):
-        # Next the state in which the calls do the most that they did not do in the others.
-        best = max(states, key=lambda state: len({*states[state].values()} - shown))
-        calls = states.pop(best)
-        shown.update(calls.values())
-        found += _double(rpc, list(calls)[:MAX_TOGETHER], code, other)
+    for calls in _most_telling(_by_state(pairs), _MAX_DOUBLED):
+        found += _double(rpc, calls, code, other)
     return found
 
 
@@ -1052,6 +1082,9 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
         # Of those that are the `same`, how many still are with bits that belong to no value of an
         # argument, if the original code takes them.
         "unused_bits": {name: counts[f"unused_bits_{name}"] for name in names[:4]},
+        # Of those that are the `same` and call others, how many still are if whoever is asked the same
+        # again says something else.
+        "asked_again": {name: counts[f"asked_again_{name}"] for name in names[:4]},
         # Of the functions that are the `same` for good calls: what happens to malformed arguments.
         "malformed": {
             kind: {name: counts[f"{kind}_{name}"] for name in _DECODING}
@@ -1073,6 +1106,7 @@ def shown(codehash: str, call: Execution, pair: Sequence[Outcome]) -> dict[str, 
         "stored": dict(call.stored),
         "answers": [list(answer) for answer in call.answers],
         "rewritten": dict(call.rewritten),
+        "waver": call.waver,
         "data": "0x" + call.data.hex()[:_MAX_SHOWN],
         "original": original,
         "skeleton": skeleton,
@@ -1265,12 +1299,13 @@ def evaluate_behavior(
 
     def run(
         job: tuple[str, str, Body, list[Execution]],
-    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs, Pairs]:
+    ) -> tuple[Pairs, dict[str, Pairs], Pairs, Pairs, Pairs, Pairs, Pairs]:
         codehash, selector, body, seen = job
         code = codes[codehash]
         other = Skeleton(skeletons[codehash].runtime, selector, body.selector, code)
         if not made_up:
-            return [(call, replay(rpc, call, code, other)) for call in seen], {}, [], [], [], []
+            pairs = [(call, replay(rpc, call, code, other)) for call in seen]
+            return pairs, {}, [], [], [], [], []
         pairs = replay_together(rpc, seen, code, other)
         is_payable = selector in payable_functions(known[codehash][1])
         if any(call.value and pair and pair[0].succeeded for call, pair in pairs):
@@ -1282,7 +1317,7 @@ def evaluate_behavior(
         # Always: a body that lost its condition looks as if there was nothing to steer.
         pairs += replay_steered(rpc, seen, members, code, other, is_payable=is_payable)
         if judge(pair for _, pair in pairs) != "same":
-            return pairs, {}, [], [], [], []
+            return pairs, {}, [], [], [], [], []
         malformed = replay_malformed(rpc, pairs, members, code, other)
         is_clean = cleans_flags(strata[codehash], releases.get(codehash))
         twos = replay_doubled(rpc, pairs, code, other) if is_clean else []
@@ -1295,7 +1330,8 @@ def evaluate_behavior(
 
         unused = replay_unused_bits(rpc, pairs, members, code, taking_all)
         called_back = replay_called_back(rpc, pairs, code, other)
-        return pairs, malformed, called_back, twos, elsewhere, unused
+        again = replay_asked_again(rpc, pairs, code, other)
+        return pairs, malformed, called_back, twos, elsewhere, unused, again
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         results = list(zip(pending, pool.map(run, pending), strict=True))
@@ -1309,7 +1345,8 @@ def evaluate_behavior(
     misread = []
     for (codehash, selector, *_), (pairs, malformed, called_back, *more) in results:
         judged.setdefault((codehash, selector), []).extend(pairs)
-        for kind, others in zip(("doubled", "moved", "unused_bits"), more, strict=True):
+        kinds = ("doubled", "moved", "unused_bits", "asked_again")
+        for kind, others in zip(kinds, more, strict=True):
             if others:
                 verdict = judge(pair for _, pair in others)
                 if verdict == "wrong":
