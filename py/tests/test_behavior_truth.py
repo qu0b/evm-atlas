@@ -651,6 +651,7 @@ def test_calls_to_unverified_contracts_come_from_the_skeleton(tmp_path, monkeypa
     monkeypatch.setattr(behavior_truth, "replay_steered", lambda *_, **__: [])
     monkeypatch.setattr(behavior_truth, "replay_malformed", lambda *_: {})
     monkeypatch.setattr(behavior_truth, "replay_called_back", lambda *_: [])
+    monkeypatch.setattr(behavior_truth, "replay_static", lambda *_: [])
     monkeypatch.setattr(behavior_truth, "replay_doubled", lambda *_: [])
     report = evaluate_behavior(db, tmp_path, None, block=20_000_000, no_sigs=True)
     assert (report["contracts"], report["failed"], report["same"]) == (3, 1, 2)
