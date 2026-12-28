@@ -906,11 +906,10 @@ def replay_failing(rpc: ArchiveRpcClient, pairs: Pairs, code: Code, other: Code)
     there, and a body that ignores a call that failed looks right. Here all other questions are answered
     as in the state in which the function did the most.
     """
-    asking = {state: calls for state, calls in _by_state(pairs).items() if state[2]}
-    known = {call for call, _ in pairs}
+    states, known = _by_state(pairs), {call for call, _ in pairs}
     groups = (
         [new for call in calls if (new := call._replace(answers=answers)) not in known]
-        for calls in _most_telling(asking, len(asking))
+        for calls in _most_telling(states, len(states))
         for answers in failing(calls[0].answers, calls[0].sender, calls[0].account)
     )
     found: Pairs = []
