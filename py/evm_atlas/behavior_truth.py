@@ -53,7 +53,7 @@ from .eval_loop import (
     normalize_abi_mutability,
     with_implied_payable,
 )
-from .formulas import Spot, solved
+from .formulas import Spot, State, solved
 from .rpc import ArchiveRpcClient, RpcError
 from .skeleton_abi import declared_types, original_selector
 from .slot_trace import is_library
@@ -61,6 +61,7 @@ from .small_numbers import Place, doubled, places_of_ones, tells_apart
 from .split import blind_strata, decompress_code, is_blind, keccak_hex, with_rate_limit_backoff
 from .stand_ins import PRESENT, Answer, is_contract, new_answers, other_answers, stand_in
 from .steering import (
+    MAX_CHANGES,
     can_write,
     comparison_tracer,
     has_condition,
@@ -618,9 +619,15 @@ def replay_steered(
         named.update(f"0x{address}" for _, _, address, *_ in nobody)
         datas = [call.data for call in group]
         formulas = [item for item in found["formulas"] if (item[1], item[2]) not in turned]
-        exact = solved(formulas, members, datas)
-        datas = other_arguments([*nobody, *compared], members, datas, exact=exact)
-        turned.update(*(exact[data][1] for data in datas if data in exact))
+        texts.update(f"0x{slot.zfill(64)}" for slot in found["texts"])
+        words = tuple(
+            sorted((int(s, 16), int(word, 16)) for s, word in storage.items() if s not in texts)
+        )
+        exact = solved(formulas, members, [State(data, words) for data in datas])
+        solved_datas = {state.data: how for state, how in exact.items() if state.storage == words}
+        others = {state: how for state, how in exact.items() if state.storage != words}
+        datas = other_arguments([*nobody, *compared], members, datas, exact=solved_datas)
+        turned.update(*(solved_datas[data][1] for data in datas if data in solved_datas))
         changes = [
             (at, [first._replace(data=data) for data in datas[at : at + MAX_TOGETHER]])
             for at in range(0, len(datas), MAX_TOGETHER)
@@ -641,7 +648,6 @@ def replay_steered(
             for sender in other_callers(compared, first.sender, storage)
             if is_contract(sender) and sender != first.account
         ]
-        texts.update(f"0x{slot.zfill(64)}" for slot in found["texts"])
         empty = _filled(storage, texts)
         is_idle = any(pair and pair[0].succeeded and pair[0].is_idle for _, pair in made)
         asks_nobody = any(int(address, 16) == 0 for address, _ in found["asked"])
@@ -649,6 +655,15 @@ def replay_steered(
             # What it returns is in a slot that nobody has set, or whom it calls.
             filled = tuple(sorted({**empty, **stored}.items()))
             changes.append((int(not asks_nobody), [call._replace(stored=filled) for call in group]))
+        for state in sorted(others, key=lambda state: others[state][0])[:MAX_CHANGES]:
+            rank, places = others[state]
+            turned |= places
+            new = {f"0x{slot:064x}": f"0x{word:064x}" for slot, word in {*state.storage} - {*words}}
+            is_given = any(call.data == state.data for call in group)
+            who = group if is_given else [first._replace(data=state.data)]
+            for around in (empty, {}):
+                changed = tuple(sorted({**around, **stored, **new}.items()))
+                changes.append((rank, [call._replace(stored=changed) for call in who]))
         for rank, slot, word in other_storage(compared, storage, texts):
             # A condition is easy to miss if what is returned then is empty.
             for around in (empty, {}):
@@ -734,7 +749,8 @@ def replay_unused_bits(
             known.update((item[0], item[4]) for item in compared)
             datas = [call.data for call in group]
             formulas = [item for item in traces[1]["formulas"] if (item[1], item[2]) not in turned]
-            exact = solved(formulas, wide, datas)
+            made = solved(formulas, wide, [State(data) for data in datas])
+            exact = {state.data: how for state, how in made.items() if not state.storage}
             datas = [call.data for call in accepted or group]
             datas = other_arguments(compared, wide, datas, in_parts=True, exact=exact)
             turned.update(*(exact[data][1] for data in datas if data in exact))

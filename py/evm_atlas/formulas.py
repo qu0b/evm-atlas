@@ -1,10 +1,11 @@
-"""Say how code computes what it compares from its calldata, and find calldata that gives other results.
+"""Say how code computes what it compares, and find calldata and storage that give other results.
 
 A condition like `calldatasize() - end == 28` compares a number that is nowhere in the arguments. So the
-tracer follows each word on the stack back to the calldata and writes down a formula, such as
-`SUB(S(),ADD(24,C(4)))` with `S` for the size of the calldata and `C` for the word at a place in it. All
-numbers are hexadecimal. Then no call has to be guessed: a formula is solved for the word or the size that
-the caller chooses, and its value for the new calldata is known before anybody runs the code.
+tracer follows each word on the stack back to where it was read and writes down a formula, such as
+`SUB(S(),ADD(24,C(4)))` with `S` for the size of the calldata and `C` for the word at a place in it, or
+`ADD(L(7),15180)` for a slot of storage and one day. All numbers are hexadecimal. Then no call has to be
+guessed: a formula is solved for the word or the size that somebody chooses, and its value is known before
+anybody runs the code.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from itertools import islice
-from typing import Any
+from typing import Any, NamedTuple
 
 from .arguments import Arguments
 from .call_truth import Shape
@@ -30,10 +31,11 @@ Spot = tuple[int, int]
 """Where code compares: the program counter, and how often the call was there."""
 
 FOLLOW = """
-  // By depth: `stack` has a formula for each word, or null if the calldata has no part in it.
+  // By depth: `stack` has a formula for each word, or null if it is just a number.
   frames: {}, base: 0, input: '', call: -1, formulas: [],
   kinds: {
-    CALLDATALOAD: 4, CALLDATASIZE: 5, MLOAD: 6, MSTORE: 7, CALLDATACOPY: 8, JUMPI: 9, ISZERO: 3, NOT: 3
+    CALLDATALOAD: 4, CALLDATASIZE: 5, MLOAD: 6, MSTORE: 7, CALLDATACOPY: 8, JUMPI: 9, SLOAD: 10,
+    ISZERO: 3, NOT: 3
   },
   kindOf: function(name) {
     var many = /^(DUP|SWAP)([0-9]+)$/.exec(name);
@@ -103,9 +105,10 @@ FOLLOW = """
     if (kind == 4) frame.made = 'C(' + side(0) + ')';
     if (kind == 5) frame.made = 'S()';
     if (kind == 6) frame.made = this.loaded(frame.writes, place(0));
-    if (frame.made && frame.made.length > 300) frame.made = null;
+    if (kind == 10) frame.made = 'L(' + word(0) + ')';
+    if (frame.made && frame.made.length > 500) frame.made = null;
   },"""
-"""The part of a tracer that lists the `formulas` of what is compared, if the calldata has a part in it.
+"""The part of a tracer that lists the `formulas` of what is compared, if calldata or storage has a part in it.
 
 Each is `[call, pc, visit, opcode, left, right, value of left, value of right]`. A branch is listed as
 `JUMPI` with its condition, which shows what has to be true at once. A value in memory can have been
@@ -152,16 +155,25 @@ _RESULTS: dict[str, Callable[..., int]] = {
 }
 
 
-def value_of(formula: Formula, data: bytes) -> int:
-    """Return what the code computes from this calldata."""
+class State(NamedTuple):
+    """The calldata of a call, and the words of storage that it finds, as `(slot, word)`."""
+
+    data: bytes
+    storage: tuple[tuple[int, int], ...] = ()
+
+
+def value_of(formula: Formula, state: State) -> int:
+    """Return what the code computes there."""
     if isinstance(formula, int):
         return formula
     name, *parts = formula
     if name == "S":
-        return len(data)
-    values = [value_of(part, data) for part in parts]
+        return len(state.data)
+    values = [value_of(part, state) for part in parts]
     if name == "C":
-        return int.from_bytes(data[values[0] : values[0] + 32].ljust(32, b"\0"), "big")
+        return int.from_bytes(state.data[values[0] : values[0] + 32].ljust(32, b"\0"), "big")
+    if name == "L":
+        return dict(state.storage).get(values[0], 0)
     return int(_RESULTS[name](*values)) % _WORD
 
 
@@ -187,7 +199,8 @@ def _operands(name: str, values: Sequence[int], at: int, wanted: int) -> Iterato
         for new in (other + less, other + 2 * less) if wanted else (other, other - less):
             yield new % _WORD if name.startswith("S") else new
     elif name == "EQ":
-        yield from (other,) if wanted else (other + 1, other - 1)
+        # Zero and one are valid for each type, and no other number is for a `bool` in storage.
+        yield from (other,) if wanted else (int(not other), other + 1)
     elif name == "ISZERO":
         yield int(not wanted)
     elif name == "NOT":
@@ -221,69 +234,68 @@ def _operands(name: str, values: Sequence[int], at: int, wanted: int) -> Iterato
         yield wanted << other | value & (1 << other) - 1
 
 
-def _growing(tried: dict[bytes, int]) -> Iterator[tuple[bytes, int]]:
+def _growing(tried: dict[State, int]) -> Iterator[tuple[State, int]]:
     """Yield what has been changed less than `_MAX_TIMES`, also what is added in the meantime."""
     done = 0
     while done < len(tried):
-        data, times = next(islice(tried.items(), done, None))
+        state, times = next(islice(tried.items(), done, None))
         done += 1
         if times < _MAX_TIMES:
-            yield data, times
+            yield state, times
 
 
 class _Solver:
-    """Looks for calldata with the same kinds of arguments."""
+    """Looks for storage, and for calldata with the same kinds of arguments."""
 
     def __init__(self, members: Sequence[Shape]) -> None:
         self.members, self.left = members, _MAX_STEPS
 
-    def find(self, formula: Formula, wanted: int, data: bytes) -> Iterator[bytes]:
-        """Yield calldata that may give the formula this value. Words that it needs can have moved."""
+    def find(self, formula: Formula, wanted: int, state: State) -> Iterator[State]:
+        """Yield states that may give the formula this value. Words that it needs can have moved."""
         self.left -= 1
         if isinstance(formula, int) or self.left < 0 or not 0 <= wanted < _WORD:
             return
-        if value_of(formula, data) == wanted:
-            yield data
+        if value_of(formula, state) == wanted:
+            yield state
             return
         name, *parts = formula
         if name in "SC":
             with suppress(ValueError):
-                made = Arguments(self.members, data)
-                yield from (
-                    made.with_word(value_of(parts[0], data), wanted)
-                    if parts
-                    else made.resized(wanted)
-                )
+                made = Arguments(self.members, state.data)
+                at = value_of(parts[0], state) if parts else None
+                datas = made.resized(wanted) if at is None else made.with_word(at, wanted)
+                yield from (state._replace(data=data) for data in datas)
+        elif name == "L":
+            storage = {**dict(state.storage), value_of(parts[0], state): wanted}
+            yield state._replace(storage=tuple(sorted(storage.items())))
         else:
-            values = [value_of(part, data) for part in parts]
+            values = [value_of(part, state) for part in parts]
             for at, part in enumerate(parts):
                 for value in _operands(name, values, at, wanted):
-                    yield from self.find(part, value, data)
+                    yield from self.find(part, value, state)
 
 
-def _with_room(members: Sequence[Shape], data: bytes) -> Iterator[bytes]:
+def _with_room(members: Sequence[Shape], state: State) -> Iterator[State]:
     """Yield the calldata with each text or list behind all others, and with all of them empty."""
     with suppress(ValueError):
-        given = Arguments(members, data)
-        for path, (start, _) in given.stands.items():
-            if made := given.moved({path: len(data) - start}):
-                yield made
-        if made := given.emptied():
-            yield made
+        given = Arguments(members, state.data)
+        size = len(state.data)
+        moved = [given.moved({path: size - start}) for path, (start, _) in given.stands.items()]
+        yield from (state._replace(data=data) for data in (*moved, given.emptied()) if data)
 
 
 def solutions(
-    formula: Formula, wanted: int, members: Sequence[Shape], data: bytes
-) -> Iterator[bytes]:
-    """Yield valid calldata for which the formula has the `wanted` value, made from this one.
+    formula: Formula, wanted: int, members: Sequence[Shape], state: State
+) -> Iterator[State]:
+    """Yield valid states for which the formula has the `wanted` value, made from this one.
 
     A change can move what the formula reads: the call has to be longer once a text stands further
     behind. So what misses the value is changed again. If that does not help, a text goes behind all
     others, where nothing limits what follows it, or all of them become empty.
     """
-    solver, tried = _Solver(members), {data: 0}
+    solver, tried = _Solver(members), {state: 0}
     left = _MAX_FOUND
-    for more in ((), _with_room(members, data)):
+    for more in ((), _with_room(members, state)):
         tried.update((made, 0) for made in more if made not in tried)
         for start, times in _growing(tried):
             for made in solver.find(formula, wanted, start):
@@ -300,47 +312,47 @@ def solutions(
             return
 
 
-def _targets(item: Sequence[Any], data: bytes) -> Iterator[tuple[Formula, int]]:
+def _targets(item: Sequence[Any], state: State) -> Iterator[tuple[Formula, int]]:
     """Yield `(formula, value)` that turn a comparison or branch, then those at its limits."""
     name, left, right, *values = item[3:]
     sides = [parse(left), parse(right)]
     values = [int(value, 16) for value in values]
-    if any(value_of(side, data) != value for side, value in zip(sides, values, strict=True)):
-        return  # it was overwritten, or is not from this calldata
+    if any(value_of(side, state) != value for side, value in zip(sides, values, strict=True)):
+        return  # it was overwritten, or is not from this call
     if name in ("JUMPI", "ISZERO"):
         yield sides[0], int(not values[0])
         return
     whole = (name, *sides)
-    yield whole, 1 - value_of(whole, data)
+    yield whole, 1 - value_of(whole, state)
     if name != "EQ":
         for side, other in (sides, values[::-1]), (sides[::-1], values):
             yield from ((side[0], other[0] + by) for by in (0, 1, -1))
 
 
 def solved(
-    formulas: Iterable[Sequence[Any]], members: Sequence[Shape], datas: Sequence[bytes]
-) -> dict[bytes, tuple[int, set[Spot]]]:
-    """Return calldata that turns comparisons, with its rank and the places that it turns.
+    formulas: Iterable[Sequence[Any]], members: Sequence[Shape], states: Sequence[State]
+) -> dict[State, tuple[int, set[Spot]]]:
+    """Return states that turn comparisons, with their rank and the places that they turn.
 
     The rank counts the better ones for the same place. Those that only reach the limits of a comparison
     turn nothing.
     """
-    found: dict[bytes, tuple[int, set[Spot]]] = {}
+    found: dict[State, tuple[int, set[Spot]]] = {}
     at_spot: dict[Spot, list[Sequence[Any]]] = {}
     for item in formulas:
-        if item[0] < len(datas):
+        if item[0] < len(states):
             at_spot.setdefault((item[1], item[2]), []).append(item)
     for spot, items in at_spot.items():
-        turns: dict[bytes, None] = {}
-        limits: dict[bytes, None] = {}
+        turns: dict[State, None] = {}
+        limits: dict[State, None] = {}
         for item in items[:_MAX_CALLS]:
             if turns:
                 break
-            data = datas[item[0]]
-            for number, (formula, wanted) in enumerate(_targets(item, data)):
-                made = solutions(formula, wanted, members, data)
+            state = states[item[0]]
+            for number, (formula, wanted) in enumerate(_targets(item, state)):
+                made = solutions(formula, wanted, members, state)
                 (limits if number else turns).update(
-                    (new, None) for new in made if new not in datas
+                    (new, None) for new in made if new not in states
                 )
         ranked = [*enumerate(turns), *enumerate(limits, _MAX_FOUND)]
         for rank, new in ranked:

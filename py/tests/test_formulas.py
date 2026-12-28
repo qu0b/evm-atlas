@@ -21,7 +21,7 @@ from evm_atlas.behavior_truth import (
     replay_unused_bits,
 )
 from evm_atlas.call_truth import shape
-from evm_atlas.formulas import _RESULTS, _operands, parse, solutions, solved, value_of
+from evm_atlas.formulas import _RESULTS, State, _operands, parse
 from evm_atlas.steering import comparison_tracer
 
 HERE, OTHER = "0x" + "ab" * 20, "0x" + "cd" * 20
@@ -48,14 +48,29 @@ TWO = (
 )
 
 
+def value_of(formula, data, **storage):
+    return module.value_of(formula, State(data, **storage))
+
+
+def solutions(formula, wanted, members, data):
+    """Those that change nothing but the calldata."""
+    return [state.data for state in module.solutions(formula, wanted, members, State(data))]
+
+
+def solved(items, members, datas):
+    found = module.solved(items, members, [State(data) for data in datas])
+    return {state.data: how for state, how in found.items()}
+
+
 class Machine:
     """Runs a list of instructions like a node, and notes the steps that it shows to a tracer.
 
     The place of an instruction in the list is its program counter. A number is pushed.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, storage=None) -> None:
         self.steps: list[list[object]] = []
+        self.storage = storage or {}
 
     def run(self, code, data, *, account=HERE, depth=1, called=None):
         stack: list[int] = []
@@ -93,6 +108,8 @@ class Machine:
                 memory[to : to + 32] = word.to_bytes(32, "big")
             elif name == "MLOAD":
                 stack.append(loaded(memory, stack.pop()))
+            elif name == "SLOAD":
+                stack.append(self.storage.get(stack.pop(), 0))
             elif name == "BYTE":  # one that no formula has
                 at, word = stack.pop(), stack.pop()
                 stack.append(word.to_bytes(32, "big")[at] if at < 32 else 0)
@@ -291,7 +308,7 @@ def test_random_code_compares_what_its_formulas_say():
 def test_a_formula_is_read_however_deep_it_is():
     assert parse("5") == 5 and parse("S()") == ("S",)
     assert parse("SUB(S(),ADD(24,C(4)))") == ("SUB", ("S",), ("ADD", 0x24, ("C", 4)))
-    deep = parse("NOT(" * 74 + "S()" + ")" * 74)  # the tracer gives up at 300 characters
+    deep = parse("NOT(" * 98 + "S()" + ")" * 98)  # the tracer gives up at 500 characters
     assert value_of(deep, bytes(9)) == 9
 
 
@@ -500,18 +517,20 @@ def test_each_place_gets_its_own_calldata():
 class Running:
     """A node that runs the `Machine`: `0x01` is the original code, and `0x02` a skeleton."""
 
-    def __init__(self, original, skeleton):
-        self.codes, self.datas = {"0x01": original, "0x02": skeleton}, []
+    def __init__(self, original, skeleton, slots=()):
+        self.codes, self.datas, self.slots = {"0x01": original, "0x02": skeleton}, [], slots
 
     def call_batch(self, requests):
         return [self.run(*params) for _, params in requests]
 
     def run(self, message, _, options):
         overrides = options["stateOverrides"]
+        changes = {int(slot, 16): int(new, 16) for slot, new in overrides[A]["stateDiff"].items()}
         if options["tracer"] == "prestateTracer":
-            return {A: {"storage": {}}}
+            words = {slot: changes.get(slot, 0) for slot in self.slots}
+            return {A: {"storage": {f"0x{at:064x}": f"0x{new:064x}" for at, new in words.items()}}}
         made = run_driver(bytes.fromhex(overrides[message["to"]]["code"][2:]), 1, 1)
-        machine, code = Machine(), overrides[A]["code"]
+        machine, code = Machine(changes), overrides[A]["code"]
         results = [machine.run(self.codes[code], data)[-1] for *_, data in made]
         if options["tracer"].startswith("{"):
             assert code == "0x01", "the skeleton must not choose its own tests"
@@ -583,8 +602,8 @@ def test_the_tracer_gives_up_on_long_formulas_and_lists():
     def doubled(times):
         return [4, "CALLDATALOAD", *["DUP1", "ADD"] * times, 5, "EQ"]
 
-    assert len(formulas(doubled(4), data)) == 1  # 154 characters
-    assert formulas(doubled(5), data) == []
+    assert len(formulas(doubled(5), data)) == 1  # 314 characters
+    assert formulas(doubled(6), data) == []
     # A loop is over after four visits, and code without one can be long.
     assert len(formulas([4, "CALLDATALOAD", *["DUP1", 7, "EQ", "POP"] * 1500], data)) == 1001
 
@@ -606,3 +625,58 @@ def test_solving_ends_however_many_ways_there_are():
         start = calldata(["uint256"], 5)
         assert list(solutions(parse(text), 8, shapes("uint256"), start)) == []
     assert module._MAX_STEPS <= len(counted) < 4 * module._MAX_STEPS
+
+
+@needs_node
+def test_words_from_storage_are_followed_as_well():
+    storage = {7: 0x1122 << 160 | 0x77, WORD - 9: 5}
+    machine = Machine(storage)
+    code = [7, "SLOAD", 160, "SHR", 255, "AND", 0x22, "EQ", "POP"]
+    code += [WORD - 9, "SLOAD", 86400, "ADD", 1_700_000_000, "LT", "POP", 1, "SLOAD", "JUMPDEST"]
+    machine.run([*code, len(code) + 2, "JUMPI", "JUMPDEST"], b"")
+    found = machine.traced()
+    assert [item[3:6] for item in found] == [
+        ["EQ", "22", "AND(ff,SHR(a0,L(7)))"],
+        ["LT", "6553f100", f"ADD(15180,L({WORD - 9:x}))"],
+        ["JUMPI", "L(1)", "0"],
+    ]
+    state = State(b"", tuple(storage.items()))
+    for _, _, _, _, left, right, *values in found:
+        sides = [module.value_of(parse(side), state) for side in (left, right)]
+        assert sides == [int(value, 16) for value in values]
+
+
+def test_a_slot_gets_what_the_code_asks_for():
+    """Whatever else is packed into it stays there."""
+    state = State(b"", ((7, 0x1122 << 160 | 0x77), (8, 5)))
+
+    def found(text, wanted):
+        made = list(module.solutions(parse(text), wanted, [], state))
+        assert all(module.value_of(parse(text), new) == wanted for new in made)
+        assert all(new.data == b"" for new in made)
+        return [dict(new.storage) for new in made]
+
+    assert found("ADD(L(8),15180)", 1_700_000_000) == [{7: 0x1122 << 160 | 0x77, 8: 1_699_913_600}]
+    assert found("AND(SHR(a0,L(7)),ff)", 1)[0] == {7: 0x1101 << 160 | 0x77, 8: 5}
+    assert found("L(9)", 3) == [{7: 0x1122 << 160 | 0x77, 8: 5, 9: 3}], "one that was empty"
+    both = found("EQ(L(8),AND(L(7),ff))", 1)
+    assert {8: 5, 7: 0x1122 << 160 | 5} in both and {8: 0x77, 7: 0x1122 << 160 | 0x77} in both
+    assert found("EQ(L(8),5)", 0)[0][8] == 0, "valid for each type, unlike four or six"
+
+
+@needs_node
+@pytest.mark.parametrize("wait", [86400, 7])
+def test_a_body_that_forgets_to_wait_is_noticed(wait):
+    """`require(NOW >= last + wait)`, where the sum is nowhere in storage."""
+    now = 1_700_000_000
+    calls = [Execution(9, A, OWNER, 0, bytes(4), ((f"0x{7:064x}", f"0x{now - 5:064x}"),))]
+    waits = [wait, 7, "SLOAD", "ADD", now, "LT", "ISZERO"]
+
+    def verdict(skeleton):
+        node = Running(waits, skeleton, slots=(7,))
+        pairs = replay_steered(node, calls, [], b"\x01", b"\x02")
+        return judge(pair for _, pair in pairs)
+
+    assert verdict(waits) == "same"
+    assert verdict([0]) == "wrong", "never"
+    assert verdict([wait + 1, *waits[1:]]) == "wrong", "one second too late"
