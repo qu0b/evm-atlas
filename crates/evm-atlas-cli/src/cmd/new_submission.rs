@@ -128,9 +128,9 @@ fn read_input(path: &Path) -> Result<Input> {
 /// Leave out of the settings what names a file or directory of this machine, and return it. Sources have
 /// relative names, so none of them can use such a remapping, library, or search path, and the code stays
 /// the same. Only the digest that solc writes behind the code covers the settings as well.
-fn leave_out_local_paths(input: &mut Input) -> Vec<String> {
+fn leave_out_local_paths(submission: &mut SubmissionBundle) -> Vec<String> {
     let mut left_out = Vec::new();
-    let Some(settings) = &mut input.settings else {
+    let Some(settings) = &mut submission.compiler_settings else {
         return left_out;
     };
     let mut check = |text: &str, stays: bool| {
@@ -140,14 +140,14 @@ fn leave_out_local_paths(input: &mut Input) -> Vec<String> {
         stays
     };
     let is_usable = |path: &str| path.is_empty() || is_source_path(path);
-    let contents = input.sources.values().flat_map(|source| &source.content);
     if let Some(Value::Array(remappings)) = settings.get_mut("remappings") {
         remappings.retain(|remapping| {
             // `context:prefix=target`. An import starts with the prefix, so that can be any text.
             let text = remapping.as_str().unwrap_or_default();
             let (import, target) = text.split_once('=').unwrap_or((text, ""));
             let (context, prefix) = import.split_once(':').unwrap_or(("", import));
-            let is_imported = |prefix| contents.clone().any(|text| text.contains(prefix));
+            let mut contents = submission.sources.values();
+            let mut is_imported = |prefix| contents.any(|text| text.contains(prefix));
             let stays = is_usable(context)
                 && is_usable(target)
                 && (is_usable(prefix) || is_imported(prefix));
@@ -200,8 +200,7 @@ fn verify(
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let mut input = read_input(&args.input)?;
-    let left_out = leave_out_local_paths(&mut input);
+    let input = read_input(&args.input)?;
     let mut sources = BTreeMap::new();
     for (name, source) in input.sources {
         let content = source
@@ -226,7 +225,7 @@ pub fn run(args: Args) -> Result<()> {
         format!("{db} has no bytecode for {key}; add it with `evm-atlas fetch`")
     })?;
 
-    let submission = SubmissionBundle {
+    let mut submission = SubmissionBundle {
         schema_version: 1,
         codehash: evm_re::keccak256_hex(&target),
         submitter: args.submitter,
@@ -250,13 +249,23 @@ pub fn run(args: Args) -> Result<()> {
         solc: args.solc,
         vyper: args.vyper,
     };
-    let (submission, report) = verify(submission, &target, &compilers)?;
-    ensure!(
-        report.accepted,
-        "it would be rejected: {}",
-        report.reason.trim()
-    );
-    let submission = submission.without(&report.unused_files);
+    let mut left_out = leave_out_local_paths(&mut submission);
+    let (submission, report) = loop {
+        let (verified, report) = verify(submission, &target, &compilers)?;
+        ensure!(
+            report.accepted,
+            "it would be rejected: {}",
+            report.reason.trim()
+        );
+        submission = verified.without(&report.unused_files);
+        // A path can have been there only for a file that is gone now. The digest behind the code can
+        // cover it, so the result without it is another one.
+        let more = leave_out_local_paths(&mut submission);
+        if more.is_empty() {
+            break (submission, report);
+        }
+        left_out.extend(more);
+    };
     // `promote` also has limits for the size of the file.
     let json = read_bundle_json(&submission.published()?[..])?;
     write_atomic(&args.out, &json)?;

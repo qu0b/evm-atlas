@@ -265,6 +265,34 @@ fn no_directory_of_the_machine_is_published() {
     assert_eq!(settings["libraries"], json!({"src/B.sol:L": ADDRESS}));
 }
 
+/// Only a file that is not published imports the directory, so its remapping goes with it.
+#[test]
+fn no_directory_stays_for_a_file_that_is_left_out() {
+    let test = (
+        "test/Token.t.sol",
+        "import \"/srv/acme/A.sol\"; contract Test {}",
+    );
+    let mut input = input(&[TOKEN, test]);
+    input["settings"]["remappings"] = json!(["math/=lib/math/", "/srv/acme/=lib/"]);
+    // Until 0.4.13, the metadata names all files, and the verifier has to try which ones are needed.
+    for version in ["0.8.28", "0.4.13"] {
+        let mut output = solc_output(CODE, &[TOKEN.0]);
+        let mut metadata = json!({"compiler": {"version": version}, "sources": {TOKEN.0: {}}});
+        if version == "0.4.13" {
+            metadata["sources"][test.0] = json!({});
+        }
+        output["contracts"][TOKEN.0]["Token"]["metadata"] = metadata.to_string().into();
+        let dir = TempDir::new(&format!("dropped-{version}"), &output, &output);
+        let build = json!({"solcLongVersion": version, "input": input});
+        dir.write("build.json", &build.to_string());
+        let (submission, shown) = dir.submit("build.json", &[]).unwrap();
+        assert_eq!(names(&submission), [TOKEN.0], "{version}");
+        let remappings = &submission["compiler_settings"]["remappings"];
+        assert_eq!(remappings, &json!(["math/=lib/math/"]), "{version}");
+        assert!(shown.contains("this machine: /srv/acme/=lib/\n"), "{shown}");
+    }
+}
+
 #[test]
 fn a_source_file_becomes_a_submission() {
     let output = |file: &str| {
