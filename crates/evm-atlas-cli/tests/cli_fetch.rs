@@ -822,6 +822,34 @@ fn an_implementation_that_failed_counts_for_everyone_who_needs_it() {
     assert_eq!(address_count(&dir.db()), 2);
 }
 
+/// Two clones of a proxy whose implementation fails: neither of them is complete, nor is the proxy.
+#[test]
+fn an_implementation_that_failed_counts_through_a_proxy_in_between() {
+    let [first, second, proxy] = ["f0131", "f0132", "f0133"].map(pad_address);
+    let implementation = pad_address("f0134");
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&first, &clone_bytecode(&proxy))
+            .with_code(&second, &clone_bytecode(&proxy))
+            .with_code(&proxy, &slot_bytecode(EIP1967_IMPL_SLOT))
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, &word(&implementation[2..]))
+            .with_broken(&implementation),
+    );
+    let dir = TempDir::new("failed-behind-a-proxy");
+    for list in [[&first, &second, &proxy], [&proxy, &first, &second]] {
+        let args = [&["--follow-proxy"][..], &list.map(String::as_str)].concat();
+        let output = run_fetch(mock.url(), &dir.db(), &args);
+        assert!(!output.status.success());
+        let stderr = stderr(&output);
+        assert!(stderr.contains("3 of 3 addresses failed"), "{stderr}");
+        for addr in list {
+            let named = format!("error: {addr}: implementation {implementation}: ");
+            assert!(stderr.contains(&named), "{stderr}");
+        }
+    }
+    assert_eq!(address_count(&dir.db()), 3);
+}
+
 #[test]
 fn fetch_follow_proxy_respects_max_depth() {
     let addrs: Vec<String> = (0..7).map(|i| pad_address(&format!("d00{i}"))).collect();
@@ -1904,6 +1932,43 @@ fn one_failure_does_not_end_the_list() {
         err.contains(&format!("was not tried, from {} on", args[7])),
         "got: {err}"
     );
+}
+
+/// Clones of one contract often lie next to each other in a list, and the node answers for each of them.
+#[test]
+fn clones_of_an_implementation_that_fails_do_not_end_the_list() {
+    let implementation = pad_address("f0200");
+    let clones: Vec<String> = (1..=7).map(|n| pad_address(&format!("f021{n}"))).collect();
+    let broken: Vec<String> = (1..=4).map(|n| pad_address(&format!("f022{n}"))).collect();
+    let [other, last] = ["f0231", "f0232"].map(pad_address);
+    let mut state = MockState::new().with_broken(&implementation);
+    for clone in &clones {
+        state = state.with_code(clone, &clone_bytecode(&implementation));
+    }
+    for addr in &broken {
+        state = state.with_broken(addr);
+    }
+    let state = state.with_code(&other, STANDARD_CODE);
+    let mock = MockRpc::start(state.with_code(&last, STANDARD_CODE));
+    let fetch = |list: Vec<&String>| {
+        let dir = TempDir::new(&format!("failed-clones-{}", list.len()));
+        let args: Vec<&str> = std::iter::once("--follow-proxy")
+            .chain(list.into_iter().map(String::as_str))
+            .collect();
+        let output = run_fetch(mock.url(), &dir.db(), &args);
+        assert!(!output.status.success());
+        (stderr(&output), address_count(&dir.db()))
+    };
+
+    let (err, stored) = fetch(clones.iter().chain([&other]).collect());
+    assert!(err.contains("7 of 8 addresses failed"), "{err}");
+    assert_eq!(stored, 8);
+
+    // The first of five failures in a row can be an implementation, too.
+    let gone = clones[..1].iter().chain(&broken).chain([&last]);
+    let (err, stored) = fetch(gone.collect());
+    assert!(err.contains(&format!("from {last} on")), "{err}");
+    assert_eq!(stored, 1);
 }
 
 #[test]

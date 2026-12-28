@@ -18,7 +18,7 @@ const ZEPPELINOS_ADMIN_SLOT: &str =
     "0x10d6a54a4754c8869d6886b5f5d7fbfa5b4522237ea5c60d11bc4e7a1ff9390b";
 const IMPLEMENTATION_SELECTOR: &str = "0x5c60da1b";
 const MAX_PROXY_FOLLOW_DEPTH: usize = 4;
-/// After this many failures in a row, the rest of the list would most likely fail as well.
+/// After this many failures without an answer in between, the node is most likely gone.
 const MAX_FAILURES_IN_A_ROW: usize = 5;
 /// Caller of the traced call. Nobody has the key, and no proxy should treat it as its admin.
 const TRACE_CALLER: &str = "0x65766d2d61746c61732070726f78792070726f62";
@@ -424,27 +424,31 @@ impl Fetcher<'_> {
         Ok(proxy_impl)
     }
 
+    /// Fetch what `addr` forwards to, after it was fetched itself. It only stays visited if nothing behind it
+    /// failed, so that the next one in the list that needs it tries again.
     fn follow_proxy(
         &mut self,
+        addr: &str,
         impl_addr: Option<String>,
         visited: &mut HashSet<String>,
         depth: usize,
     ) -> Result<()> {
+        // Before it is followed, because proxies can form a circle.
+        visited.insert(addr.to_string());
         if !self.follow_proxy || depth >= MAX_PROXY_FOLLOW_DEPTH {
             return Ok(());
         }
-        let Some(impl_addr) = impl_addr else {
+        let Some(impl_addr) = impl_addr.filter(|next| !visited.contains(next)) else {
             return Ok(());
         };
-        if visited.contains(&impl_addr) {
-            return Ok(());
-        }
-        let next = self
+        let followed = self
             .fetch_one(&impl_addr)
-            .with_context(|| format!("implementation {impl_addr}"))?;
-        // Only now: if it failed, it is tried again for the next one in the list that needs it.
-        visited.insert(impl_addr);
-        self.follow_proxy(next, visited, depth + 1)
+            .with_context(|| format!("implementation {impl_addr}"))
+            .and_then(|next| self.follow_proxy(&impl_addr, next, visited, depth + 1));
+        if followed.is_err() {
+            visited.remove(addr);
+        }
+        followed
     }
 }
 
@@ -477,19 +481,17 @@ pub fn run(args: Args) -> Result<()> {
         // Again for each address: a long list takes hours, and nodes forget the state of old blocks.
         fetcher.set_block(&args.block);
         let fetched = fetcher.fetch_one(addr).and_then(|impl_addr| {
-            visited.insert(addr.clone());
-            fetcher.follow_proxy(impl_addr, &mut visited, 0)
+            // The node answers. An implementation that fails for each of its clones says nothing else.
+            in_a_row = 0;
+            fetcher.follow_proxy(addr, impl_addr, &mut visited, 0)
         });
-        match fetched {
-            Ok(()) => in_a_row = 0,
-            Err(err) => {
-                print_err(format_args!(
-                    "error: {addr}: {}",
-                    printable(&format!("{err:#}"))
-                ));
-                failed += 1;
-                in_a_row += 1;
-            }
+        if let Err(err) = fetched {
+            print_err(format_args!(
+                "error: {addr}: {}",
+                printable(&format!("{err:#}"))
+            ));
+            failed += 1;
+            in_a_row += 1;
         }
     }
     if failed > 0 {
