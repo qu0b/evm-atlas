@@ -8,6 +8,5 @@
 - Found on the way: the reason said "except for the source digest" even if the digest was the same.
 - Retry of: no
 - Killed by: nothing. What is left: of two submissions with the same tier, the first one stays, as the design document says. If T1 is the best that a contract can get, a decompiled source keeps out the original one, although the digest would prove it. Of 915 dev contracts with a digest that reached T1 in a sample, 142 have immutables or libraries. Whether the original should replace it is a decision for the owner, and the records now have what such a rule needs.
-- With the code that created a contract (`--creation-bytecode`), Vyper since 0.4.1 can confirm its text, too: a digest of all files that the contract uses follows the constructor. A second compilation of the same source with other line ends tells whether it is one, because the end of the code can also be a constant.
 - Worth retrying: yes. Ask of each proof which parts of the submission could change without breaking it.
 - Evidence: `only_the_digest_confirms_names_and_comments`, `a_record_says_what_nobody_checked`, and `cli_verify_report.rs`. All fail without the change.
