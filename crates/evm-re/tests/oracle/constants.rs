@@ -24,8 +24,10 @@ impl Constants {
     /// Execute one instruction of `machine` as well. Returns what the machine does.
     pub fn step(&mut self, machine: &mut Machine<'_>) -> Option<super::Halt> {
         let op = machine.opcode();
-        let operands = [machine.peek(0), machine.peek(1)].map(Option::unwrap_or_default);
-        let parts = [self.peek(0), self.peek(1)].map(Option::unwrap_or_default);
+        let operand = |depth| machine.peek(depth).unwrap_or_default();
+        let operands = [operand(0), operand(1)];
+        let part = |depth| self.peek(depth).unwrap_or_default();
+        let parts = [part(0), part(1)];
         let halt = machine.step();
         if halt.is_some() {
             return halt;

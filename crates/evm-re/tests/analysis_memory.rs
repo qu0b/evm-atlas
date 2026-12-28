@@ -4,7 +4,7 @@
 mod hostile;
 
 use evm_re::analyze_bytecode;
-use evm_re::emit::emit_solidity_skeleton;
+use evm_re::emit::emit_solidity_skeleton_with_code;
 use hostile::{
     MAX_CODE_LEN, dispatcher_behind_itself, one_type_behind_many_slots, push2, shifting_stacks,
     tables_behind_a_table,
@@ -91,7 +91,7 @@ fn assert_bounded(code: &[u8]) -> usize {
     let peak = peak_bytes(|| {
         let names = BTreeMap::new();
         let analysis = analyze_bytecode(code).0;
-        let skeleton = emit_solidity_skeleton(&analysis, &names, &names);
+        let skeleton = emit_solidity_skeleton_with_code(code, &analysis, &names, &names);
         let report = serde_json::to_string(&analysis).expect("a report is valid JSON");
         output = report.len() + skeleton.len();
     });
