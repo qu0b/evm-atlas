@@ -558,9 +558,14 @@ fn gets_to(
                         _ => None,
                     };
                     match (value, root) {
-                        (Value::Any | Value::Deployed(None | Some(0)), Some(root)) => {
+                        (
+                            Value::Any | Value::Computed(_) | Value::Deployed(None | Some(0)),
+                            Some(root),
+                        ) => {
                             match (root ^ (left.negated % 2 == 1), left.negated) {
                                 (false, _) => Value::Known(0),
+                                // Where it comes from says more.
+                                (true, 0) if matches!(value, Value::Computed(_)) => value,
                                 (true, 0) => Value::NonZero,
                                 (true, _) => known(1, true),
                             }

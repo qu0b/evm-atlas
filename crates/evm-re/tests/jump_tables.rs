@@ -390,3 +390,33 @@ fn an_address_that_a_table_gives_only_in_part_is_not_known() {
         }
     }
 }
+
+/// If a branch shows that the entry is zero, no jump goes to the other entries behind it.
+#[test]
+fn an_entry_that_a_branch_found_to_be_zero_is_zero() {
+    const ENTRY: usize = 0x30;
+    for (test, is_entered) in [("80", false), ("8015", true)] {
+        // CODECOPY(31, 0x40 + (CALLDATALOAD(0) & 1), 1); MLOAD(0) & 255; DUP1, and ISZERO in one of them; PUSH1 0x20;
+        // JUMPI; JUMP
+        let code = format!("60015f356001166040 01601f39 5f5160ff16 {test} 602057 56");
+        let mut code = hex(&code);
+        code.resize(0x42, 0x00);
+        code[0x20] = 0x5b;
+        code[ENTRY] = 0x5b;
+        code[0x40] = ENTRY as u8;
+        let entered = (0..2).any(|index| {
+            let mut input = [0; 32];
+            input[31] = index;
+            let call = Call {
+                code: &code,
+                input: &input,
+                value: Word::default(),
+                caller: Word::MAX,
+                pool: &[Word::MAX],
+            };
+            run(&call, &mut Rng::new(1), 100).contains(&ENTRY)
+        });
+        assert_eq!(entered, is_entered, "{test}: the test is wrong");
+        assert_eq!(runnable(&code).contains(&ENTRY), is_entered, "{test}");
+    }
+}
