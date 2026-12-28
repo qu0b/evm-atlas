@@ -788,6 +788,40 @@ fn fetch_follow_proxy_is_cycle_safe() {
     assert_eq!(b_row.proxy_impl_addr, Some(proxy_a.clone()));
 }
 
+/// The rest of the list goes on after a failure, and an address that failed may be in it again.
+#[test]
+fn an_implementation_that_failed_counts_for_everyone_who_needs_it() {
+    let [first, second] = ["f0121", "f0122"].map(pad_address);
+    let implementation = pad_address("f0123");
+    let proxy_code = slot_bytecode(EIP1967_IMPL_SLOT);
+    let word = word(&implementation[2..]);
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&first, &proxy_code)
+            .with_storage(&first, EIP1967_IMPL_SLOT, &word)
+            .with_code(&second, &proxy_code)
+            .with_storage(&second, EIP1967_IMPL_SLOT, &word)
+            .with_broken(&implementation),
+    );
+    let dir = TempDir::new("failed-implementation");
+    let lists = [
+        [&first, &second, &implementation],
+        [&implementation, &first, &second],
+    ];
+    for list in lists {
+        let args = [&["--follow-proxy"][..], &list.map(String::as_str)].concat();
+        let output = run_fetch(mock.url(), &dir.db(), &args);
+        assert!(!output.status.success());
+        let stderr = stderr(&output);
+        assert!(stderr.contains("3 of 3 addresses failed"), "{stderr}");
+        for addr in list {
+            assert!(stderr.contains(&format!("error: {addr}: ")), "{stderr}");
+        }
+    }
+    // The proxies are fine and stay, and only what is there is fetched once.
+    assert_eq!(address_count(&dir.db()), 2);
+}
+
 #[test]
 fn fetch_follow_proxy_respects_max_depth() {
     let addrs: Vec<String> = (0..7).map(|i| pad_address(&format!("d00{i}"))).collect();

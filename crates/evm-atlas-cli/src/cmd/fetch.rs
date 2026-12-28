@@ -436,12 +436,14 @@ impl Fetcher<'_> {
         let Some(impl_addr) = impl_addr else {
             return Ok(());
         };
-        if !visited.insert(impl_addr.clone()) {
+        if visited.contains(&impl_addr) {
             return Ok(());
         }
         let next = self
             .fetch_one(&impl_addr)
             .with_context(|| format!("implementation {impl_addr}"))?;
+        // Only now: if it failed, it is tried again for the next one in the list that needs it.
+        visited.insert(impl_addr);
         self.follow_proxy(next, visited, depth + 1)
     }
 }
@@ -464,7 +466,7 @@ pub fn run(args: Args) -> Result<()> {
     let mut visited = HashSet::new();
     let (mut failed, mut in_a_row) = (0, 0);
     for addr in &addresses {
-        if !visited.insert(addr.clone()) {
+        if visited.contains(addr) {
             continue;
         }
         if in_a_row == MAX_FAILURES_IN_A_ROW {
@@ -474,9 +476,10 @@ pub fn run(args: Args) -> Result<()> {
         }
         // Again for each address: a long list takes hours, and nodes forget the state of old blocks.
         fetcher.set_block(&args.block);
-        let fetched = fetcher
-            .fetch_one(addr)
-            .and_then(|impl_addr| fetcher.follow_proxy(impl_addr, &mut visited, 0));
+        let fetched = fetcher.fetch_one(addr).and_then(|impl_addr| {
+            visited.insert(addr.clone());
+            fetcher.follow_proxy(impl_addr, &mut visited, 0)
+        });
         match fetched {
             Ok(()) => in_a_row = 0,
             Err(err) => {
