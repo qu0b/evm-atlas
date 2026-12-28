@@ -752,8 +752,10 @@ def replay_unused_bits(
             datas = [call.data for call in group]
             formulas = [item for item in traces[1]["formulas"] if (item[1], item[2]) not in turned]
             turning = solved(formulas, wide, [State(data) for data in datas], MAX_CHANGES)
+            # Storage stays as it is here.
+            turning = {state: spots for state, spots in turning.items() if not state.storage}
             turned.update(*turning.values())
-            exact = [state.data for state in turning if not state.storage]
+            exact = [state.data for state in turning]
             datas = [call.data for call in accepted or group]
             guessed = other_arguments(compared, wide, datas, in_parts=True)
             datas = [*exact, *(data for data in guessed if data not in exact)]
