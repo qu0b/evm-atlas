@@ -5,10 +5,11 @@
 //! changes rolled back and a [`Diagnostic`] recorded, and every pass that requires it is skipped.
 
 use crate::analysis::{
-    ANALYSIS_VERSION, ContractAnalysis, Diagnostic, DiagnosticKind, EngineStamp,
+    ANALYSIS_VERSION, ContractAnalysis, Diagnostic, DiagnosticKind, EngineStamp, Section,
 };
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -22,6 +23,21 @@ pub struct Cx<'a> {
     /// if the code does, but not take for code.
     pub runnable: &'a ControlFlowGraph,
     pub analysis: &'a mut ContractAnalysis,
+}
+
+impl Cx<'_> {
+    /// Store `data` as the section of `pass`.
+    pub fn write_section(
+        &mut self,
+        pass: &dyn Pass,
+        data: &impl Serialize,
+    ) -> Result<(), PassError> {
+        let data = serde_json::to_value(data).map_err(|e| PassError(e.to_string()))?;
+        let version = pass.version();
+        let section = Section { version, data };
+        self.analysis.sections.insert(pass.id().into(), section);
+        Ok(())
+    }
 }
 
 /// A pass failure that is reported as a diagnostic instead of aborting the analysis.
@@ -53,6 +69,7 @@ pub enum PipelineError {
 /// A validated set of passes in execution order.
 pub struct Pipeline {
     passes: Vec<&'static dyn Pass>,
+    stamp: EngineStamp,
 }
 
 impl Pipeline {
@@ -94,7 +111,11 @@ impl Pipeline {
             done.insert(next.id());
             order.push(next);
         }
-        Ok(Self { passes: order })
+        let stamp = stamp_of(&order, env!("EVM_RE_SOURCE_DIGEST"));
+        Ok(Self {
+            passes: order,
+            stamp,
+        })
     }
 
     /// Pass ids in execution order.
@@ -107,22 +128,8 @@ impl Pipeline {
     /// The source of the crate is part of it. Most changes to a report come from code that several
     /// passes share, where nobody thinks of raising the version of a pass. A stored report with an
     /// unchanged fingerprint is therefore up to date; one with another fingerprint may still be.
-    pub fn stamp(&self) -> EngineStamp {
-        self.stamp_for(env!("EVM_RE_SOURCE_DIGEST"))
-    }
-
-    fn stamp_for(&self, source: &str) -> EngineStamp {
-        let mut desc = format!("analysis={ANALYSIS_VERSION};source={source}");
-        let mut versions: Vec<_> = self.passes.iter().map(|p| (p.id(), p.version())).collect();
-        versions.sort();
-        for (id, version) in versions {
-            desc.push_str(&format!(";{id}@{version}"));
-        }
-        let digest = crate::keccak256_hex(desc.as_bytes());
-        EngineStamp {
-            crate_version: env!("CARGO_PKG_VERSION").to_string(),
-            fingerprint: digest[2..18].to_string(),
-        }
+    pub fn stamp(&self) -> &EngineStamp {
+        &self.stamp
     }
 
     /// Run every pass over `cx`, then stamp the analysis.
@@ -154,7 +161,21 @@ impl Pipeline {
                 message,
             });
         }
-        cx.analysis.engine = Some(self.stamp());
+        cx.analysis.engine = Some(self.stamp.clone());
+    }
+}
+
+fn stamp_of(passes: &[&dyn Pass], source: &str) -> EngineStamp {
+    let mut desc = format!("analysis={ANALYSIS_VERSION};source={source}");
+    let mut versions: Vec<_> = passes.iter().map(|p| (p.id(), p.version())).collect();
+    versions.sort();
+    for (id, version) in versions {
+        desc.push_str(&format!(";{id}@{version}"));
+    }
+    let digest = crate::keccak256_hex(desc.as_bytes());
+    EngineStamp {
+        crate_version: env!("CARGO_PKG_VERSION").to_string(),
+        fingerprint: digest[2..18].to_string(),
     }
 }
 
@@ -234,6 +255,25 @@ mod tests {
         }
         fn run(&self, _: &mut Cx<'_>) -> Result<(), PassError> {
             Ok(())
+        }
+    }
+
+    /// Writes how many functions `dispatch` has found, and ends with the given result.
+    struct Counts(&'static str, Result<(), &'static str>);
+    impl Pass for Counts {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+        fn version(&self) -> u32 {
+            7
+        }
+        fn requires(&self) -> &'static [&'static str] {
+            &["dispatch"]
+        }
+        fn run(&self, cx: &mut Cx<'_>) -> Result<(), PassError> {
+            let functions = cx.analysis.dispatch.functions.len();
+            cx.write_section(self, &BTreeMap::from([("functions", functions)]))?;
+            self.1.map_err(|message| PassError(message.into()))
         }
     }
 
@@ -326,8 +366,29 @@ mod tests {
     }
 
     #[test]
+    fn a_section_has_the_id_and_version_of_its_pass() {
+        let mut passes = crate::passes::all();
+        passes.extend([
+            &Counts("kept", Ok(())) as &dyn Pass,
+            &Counts("dropped", Err("no luck")),
+        ]);
+        let got = analyze_with(&Pipeline::new(passes).unwrap());
+
+        let sections = serde_json::to_value(&got.sections).unwrap();
+        let kept = serde_json::json!({"kept": {"version": 7, "data": {"functions": 1}}});
+        assert_eq!(sections, kept);
+        assert_eq!(got.diagnostics.len(), 1);
+        assert_eq!(got.diagnostics[0].pass, "dropped");
+        assert!(!got.is_complete());
+
+        let json = serde_json::to_string(&got).unwrap();
+        let read = ContractAnalysis::from_json(&json).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), json);
+    }
+
+    #[test]
     fn fingerprint_is_16_lowercase_hex_and_tracks_the_pass_set() {
-        let standard = Pipeline::standard().stamp();
+        let standard = Pipeline::standard().stamp;
         assert_eq!(standard.fingerprint.len(), 16);
         assert!(
             standard
@@ -336,11 +397,11 @@ mod tests {
                 .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
         );
         assert_eq!(standard.crate_version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(standard, Pipeline::standard().stamp());
+        assert_eq!(standard, Pipeline::standard().stamp);
 
         let mut passes = crate::passes::all();
         passes.push(&Fails);
-        let extended = Pipeline::new(passes).unwrap().stamp();
+        let extended = Pipeline::new(passes).unwrap().stamp;
         assert_ne!(extended.fingerprint, standard.fingerprint);
     }
 
@@ -350,8 +411,8 @@ mod tests {
         assert!(digest.len() == 16 && u64::from_str_radix(digest, 16).is_ok());
 
         let pipeline = Pipeline::standard();
-        assert_eq!(pipeline.stamp(), pipeline.stamp_for(digest));
-        let other = pipeline.stamp_for("0123456789abcdef");
+        assert_eq!(*pipeline.stamp(), stamp_of(&pipeline.passes, digest));
+        let other = stamp_of(&pipeline.passes, "0123456789abcdef");
         assert_ne!(pipeline.stamp().fingerprint, other.fingerprint);
     }
 }

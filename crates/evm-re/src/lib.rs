@@ -110,7 +110,11 @@ fn runs_past(bytecode: &[u8], end: usize) -> bool {
 pub fn analyze_bytecode(
     raw_bytecode: &[u8],
 ) -> (ContractAnalysis, Vec<Instruction>, ControlFlowGraph) {
-    analyze_with_pipeline(raw_bytecode, &STANDARD_PIPELINE)
+    let result = analyze_with_pipeline(raw_bytecode, &STANDARD_PIPELINE);
+    // The pipeline catches a panic, and a test that looks for one calls this function.
+    let analysis = &result.0;
+    debug_assert!(analysis.is_complete(), "{:?}", analysis.diagnostics);
+    result
 }
 
 fn analyze_with_pipeline(
