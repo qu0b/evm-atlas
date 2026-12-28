@@ -90,6 +90,15 @@ class IndexSourcify(unittest.TestCase):
         )
         self.assertIn("3 different bytecodes", said)
 
+    def test_a_contract_without_a_known_block_counts(self):
+        # Some that a local catalog exports have none.
+        files = [self.export("a.parquet", [(None, codehash(1)), (None, codehash(2))])]
+        rows = [(None, 9, 1), (None, 7, 1), (None, 1, 2), (5, 3, 2)]
+        out = self.dir / "z.ndjson"
+        self.run_script(out, [self.segment("x.ndjson", rows)], files)
+        rows = [json.loads(line) for line in out.read_text().splitlines()]
+        self.assertEqual([row["address"] for row in rows], [address(7), address(3)])
+
     def test_the_listing_has_several_pages(self):
         def page(names, marker):
             keys = "".join(f"<Key>v2/code/{name}</Key>" for name in names)
