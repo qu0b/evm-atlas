@@ -197,6 +197,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--rpc", default=None, help="Needs debug_traceCall with overrides"
     )
     p_trace_activity.add_argument("--solc", default="solc", help="For the types in skeletons")
+    p_trace_activity.add_argument(
+        "--steered",
+        action="store_true",
+        help="Lead each function through its conditions too, like behavior-eval. Takes several times as long",
+    )
     p_trace_activity.add_argument("--no-sigs", action="store_true")
     p_trace_activity.add_argument("--jobs", type=int, default=4)
 
@@ -781,6 +786,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 jobs=args.jobs,
                 contracts=args.contracts,
                 block=args.block,
+                steered=args.steered,
                 progress=lambda line: print(line, file=sys.stderr, flush=True),
             )
         print(json.dumps(stats, indent=2))
