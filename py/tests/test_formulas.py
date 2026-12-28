@@ -464,6 +464,16 @@ def test_a_comparison_is_turned_and_led_to_its_limits():
         assert [(new[4:], seen) for new, seen in found.items()] == [(bytes(32), (0, {(7, 1)}))]
 
 
+def test_what_nothing_turns_has_no_limits():
+    """Most checks of a decoder are like that. Calls at their limits would fill each round again."""
+    data, members = calldata(["uint256"], 5), shapes("uint256")
+    assert solved([item("C(4)", "0", data, "LT")], members, [data]) == {}, "never below zero"
+    assert solved([item("S()", "4", data, "LT")], members, [data]) == {}, (
+        "too short for the argument"
+    )
+    assert len(solved([item("C(4)", "1", data, "LT")], members, [data])) == 3, "zero, one, and two"
+
+
 def test_a_formula_that_is_not_true_is_no_guide():
     """Nobody follows all ways to write into memory."""
     data, members = calldata(["uint256"], 5), shapes("uint256")
@@ -477,7 +487,7 @@ def test_a_formula_that_is_not_true_is_no_guide():
 
 def test_another_call_helps_if_the_first_one_cannot_be_changed():
     kinds = ["uint256", "uint256"]
-    datas = [calldata(kinds, *words) for words in ((2, 4), (3, 4), (3, 8))]
+    datas = [calldata(kinds, *words) for words in ((2, 4), (3, 4), (7, 9))]
     asked = [item("MUL(C(4),C(24))", "15", data, call=at) for at, data in enumerate(datas)]
     found = solved(asked, shapes(*kinds), datas)
     turned = [new for new, (_, places) in found.items() if places]

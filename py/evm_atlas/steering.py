@@ -413,7 +413,9 @@ def other_arguments(
     for data, rank in found.items():
         if data is not None and data not in datas:
             ranks[data] = min(rank, ranks.get(data, inf))
-    return sorted(ranks, key=lambda data: ranks[data])[:MAX_CHANGES]
+    # What is known to turn a comparison comes first.
+    turning = {data for data, (_, turned) in exact.items() if turned}
+    return sorted(ranks, key=lambda data: (ranks[data], data not in turning))[:MAX_CHANGES]
 
 
 def other_amounts(comparisons: Iterable[Sequence[Any]], sent: int, most: int) -> list[int]:

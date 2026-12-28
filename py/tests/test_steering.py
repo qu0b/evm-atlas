@@ -329,9 +329,15 @@ def test_what_was_solved_goes_in_front_of_a_guess_of_the_same_rank():
     asked = [(7, "LT", "5", "9", 1, 0)]
     guessed = other_arguments(asked, word, [data(5)])
     assert guessed == [data(9), data(10), data(8)]
-    exact = {data(70): (0, set()), data(71): (1, set()), data(8): (1, set())}
+    exact = {
+        data(9): (4, set()),
+        data(71): (1, set()),
+        data(8): (1, set()),
+        data(70): (0, {(7, 1)}),
+    }
     found = other_arguments(asked, word, [data(5)], exact=exact)
-    assert found == [data(70), data(9), data(71), data(8), data(10)], "eight has the better rank"
+    # Only 70 is known to turn something. Eight and nine have the rank that is better.
+    assert found == [data(70), data(9), data(71), data(8), data(10)]
     many = {data(at): (0, set()) for at in range(100, 160)}
     assert other_arguments(asked, word, [data(5)], exact=many) == list(many)[:MAX_CHANGES]
 

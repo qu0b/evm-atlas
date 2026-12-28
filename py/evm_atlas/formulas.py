@@ -323,7 +323,8 @@ def solved(
     """Return calldata that turns comparisons, with its rank and the places that it turns.
 
     The rank counts the better ones for the same place. Those that only reach the limits of a comparison
-    turn nothing.
+    turn nothing. They are left out if nothing turns it, like most checks of a decoder: then its limits
+    make no difference either, and there would be new ones in each round.
     """
     found: dict[bytes, tuple[int, set[Spot]]] = {}
     at_spot: dict[Spot, list[Sequence[Any]]] = {}
@@ -338,6 +339,8 @@ def solved(
                 break
             data = datas[item[0]]
             for number, (formula, wanted) in enumerate(_targets(item, data)):
+                if number and not turns:
+                    break
                 made = solutions(formula, wanted, members, data)
                 (limits if number else turns).update(
                     (new, None) for new in made if new not in datas
