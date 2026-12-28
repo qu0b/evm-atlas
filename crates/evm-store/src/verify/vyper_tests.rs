@@ -49,7 +49,7 @@ fn bundle(fixture: &Value) -> SubmissionBundle {
 }
 
 fn read(bundle: &SubmissionBundle, output: &Value) -> Result<CompiledRuntime> {
-    read_vyper_output(bundle, output.to_string().as_bytes())
+    read_vyper_output(bundle, output.to_string().as_bytes(), Part::Runtime)
 }
 
 fn compiled(fixture: &Value) -> CompiledRuntime {
@@ -513,7 +513,7 @@ fn malformed_output_is_an_error_and_never_a_panic() {
         r#"{"compiler": "vyper-0.4.3"}"#,
     ] {
         assert!(
-            read_vyper_output(&b, output.as_bytes()).is_err(),
+            read_vyper_output(&b, output.as_bytes(), Part::Runtime).is_err(),
             "{output}"
         );
     }
@@ -857,7 +857,7 @@ mod with_fake_compiler {
                 let (b, vyper, first) = (&b, &vyper, &first);
                 scope.spawn(move || {
                     let started = Instant::now();
-                    let result = compile_within(limits, b, vyper, |_| {
+                    let result = compile_within(limits, b, vyper, Part::Runtime, |_| {
                         std::thread::sleep(used);
                         false
                     });
@@ -876,7 +876,7 @@ mod with_fake_compiler {
             ..limits
         };
         let started = Instant::now();
-        let err = compile_within(limits, &b, &vyper, |_| true).unwrap_err();
+        let err = compile_within(limits, &b, &vyper, Part::Runtime, |_| true).unwrap_err();
         assert!(started.elapsed() > Duration::from_secs(2));
         assert!(format!("{err:#}").contains("did not finish"), "{err:#}");
     }

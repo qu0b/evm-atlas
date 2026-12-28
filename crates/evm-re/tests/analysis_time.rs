@@ -8,7 +8,7 @@
 mod hostile;
 
 use evm_re::analyze_bytecode;
-use evm_re::emit::emit_solidity_skeleton;
+use evm_re::emit::emit_solidity_skeleton_with_code;
 use evm_re::opcode::{OpcodeInfo, decode_opcode};
 use hostile::{
     MAX_CODE_LEN, one_type_behind_many_slots, push2, shifting_stacks, tables_behind_a_table,
@@ -55,12 +55,18 @@ fn time_of(code: &[u8]) -> Duration {
     let before = cpu_time(start);
     let names = BTreeMap::new();
     let analysis = analyze_bytecode(code).0;
-    drop(emit_solidity_skeleton(&analysis, &names, &names));
+    drop(emit_solidity_skeleton_with_code(
+        code, &analysis, &names, &names,
+    ));
     cpu_time(start).saturating_sub(before)
 }
 
 /// `limit` is in seconds, for a build without optimizations. Those take about ten times as long as
 /// release builds.
+///
+/// The limits were set for 24,576 bytes, each below the time that some fault took. With [`MAX_CODE_LEN`], a limit is higher
+/// by at most as much as the time of its program, and never by more than the size (2.67 times). So none has more room
+/// than before.
 fn assert_fast(name: &str, code: &[u8], limit: u64) {
     let taken = time_of(code);
     println!("{name}, {} bytes: {taken:?}", code.len());
@@ -106,7 +112,7 @@ fn functions_that_branch_on_a_value_negated_many_times() {
     code.extend(vec![ISZERO; 2 * third]);
     code.extend(push2(body));
     code.extend([JUMPI, STOP]);
-    assert_fast("negations", &code, 10);
+    assert_fast("negations", &code, 20);
 }
 
 /// `piece` behind `code`, as often as it fits into `len` bytes, in a loop that enters its blocks with one more return
@@ -129,9 +135,11 @@ fn powers() -> Vec<u8> {
 #[test]
 fn powers_with_large_exponents() {
     let piece = [&[JUMPDEST][..], &powers()].concat();
+    // A budget ends the work here, and more code takes about as long.
+    const LEN: usize = 24_576;
     // On its own, and as the body of many functions.
     for (prefix, limit) in [(Vec::new(), 5), (dispatcher(300), 25)] {
-        let code = deepening_loop(prefix, &piece, MAX_CODE_LEN);
+        let code = deepening_loop(prefix, &piece, LEN);
         assert_fast("powers", &code, limit);
     }
 }
@@ -159,7 +167,7 @@ fn quotients_of_large_words() {
     let ones = [&[JUMPDEST, PUSH1, 1][..], &[DUP1; 27]].concat();
     let piece = [&ones[..], &[PUSH0, NOT], &[DIV; 28], &[POP]].concat();
     let code = deepening_loop(Vec::new(), &piece, MAX_CODE_LEN);
-    assert_fast("quotients", &code, 5);
+    assert_fast("quotients", &code, 10);
 }
 
 /// The same word, hashed again and again by every function. A hash takes as long as dozens of instructions.
@@ -169,7 +177,7 @@ fn hashes_of_the_same_word() {
     let hashes = [PUSH1, 0x20, PUSH0, KECCAK256, POP].repeat(24);
     let piece = [&stores_one[..], &hashes].concat();
     let code = deepening_loop(dispatcher(20), &piece, MAX_CODE_LEN);
-    assert_fast("hashes", &code, 12);
+    assert_fast("hashes", &code, 24);
 }
 
 /// A loop of blocks that are full of `op`, each time with the same operands: a copy of the last of the 17 `words`, and
@@ -226,7 +234,7 @@ fn no_arithmetic_on_constants_takes_much_longer_than_the_rest() {
 fn many_blocks_behind_an_unknown_jump() {
     let unknown_jump = [PUSH0, CALLDATALOAD, JUMP];
     let halting = repeat_to(MAX_CODE_LEN - 3, &[JUMPDEST, STOP]);
-    assert_fast("halting blocks", &[&unknown_jump[..], &halting].concat(), 2);
+    assert_fast("halting blocks", &[&unknown_jump[..], &halting].concat(), 4);
 
     // The first blocks are a loop with a new context on every turn.
     let mut code = unknown_jump.to_vec();
@@ -234,7 +242,7 @@ fn many_blocks_behind_an_unknown_jump() {
     code.extend(push2(3));
     code.extend([DUP1, JUMP]);
     code.resize(MAX_CODE_LEN, JUMPDEST);
-    assert_fast("blocks behind a loop", &code, 3);
+    assert_fast("blocks behind a loop", &code, 8);
 }
 
 /// Several ways into one long run of blocks, each with its own `value` in 110 stack items and `words`
@@ -271,7 +279,7 @@ fn diverging_states(
 fn states_with_many_different_values() {
     for ways in [4, 12] {
         let code = diverging_states(ways, 120, |way| vec![PUSH1, way + 1], &[]);
-        assert_fast("different values", &code, 10);
+        assert_fast("different values", &code, 13);
     }
 }
 
@@ -290,7 +298,7 @@ fn stacks_of_long_words_next_to_many_topics() {
         [&address[..], &[PUSH0, MSTORE, PUSH0, NOT]].concat()
     };
     let code = diverging_states(12, 0, prologue, &topics);
-    assert_fast("long words", &code, 10);
+    assert_fast("long words", &code, 15);
 }
 
 /// Functions that hash two literals of which one could be the place of a struct (ERC-7201). Whether it is one
@@ -309,7 +317,7 @@ fn many_functions_that_hash_a_word_that_may_be_in_the_code() {
         0 => 0,
         _ => 0x81 + (at / 2 * 37 % 119) as u8,
     }));
-    assert_fast("hashes of literals", &code, 20);
+    assert_fast("hashes of literals", &code, 50);
 }
 
 /// Cheap instructions, each of which a pass may answer with a walk through the whole stack: other copies

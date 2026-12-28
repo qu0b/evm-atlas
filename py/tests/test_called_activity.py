@@ -45,7 +45,7 @@ class Node:
             filled = dict(overrides[A].get("stateDiff", {}))
             if tracer.startswith("{") and tracer != TRACER:  # which slots hold a text
                 assert not filled
-                found.append({"texts": []})
+                found.append({"texts": [], "formulas": []})
                 continue
             self.tried.append((tracer[:14], bool(filled)))
             call = {"type": "CALL", "from": STRANGER, "to": A, "input": SEL}

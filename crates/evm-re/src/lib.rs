@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod cfa;
 pub mod cfg;
 pub mod disasm;
@@ -5,37 +6,43 @@ pub mod emit;
 pub mod ir;
 pub mod metadata;
 pub mod opcode;
+mod passes;
+pub mod pipeline;
 pub mod proxy;
 pub mod selector;
 
-use cfa::ResolvedLogTopic;
+pub use analysis::ContractAnalysis;
+
+use crate::pipeline::{Cx, Pipeline, assert_usable};
+use analysis::ANALYSIS_VERSION;
 use cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use disasm::{Instruction, disassemble};
-use ir::{SymbolicSummary, symbolic_and_topics};
+use ir::{SymbolicSummary, analyze_symbolic};
 use metadata::{ContractMetadata, strip_metadata};
-use opcode::decode_opcode;
+use opcode::decode_first;
 use proxy::{ProxyInfo, detect_proxy};
-use selector::{DispatchAnalysis, EventTopic, analyze_dispatch_and_events, data_start_pc};
-use serde::{Deserialize, Serialize};
+use selector::{DispatchAnalysis, analyze_dispatch_and_events};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
 use tiny_keccak::{Hasher, Keccak};
 
-/// Complete Stage 1+2 static & symbolic reverse-engineering report for a single runtime bytecode.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ContractAnalysis {
-    pub codehash: String,
-    pub raw_len: usize,
-    pub exec_len: usize,
-    pub instruction_count: usize,
-    pub block_count: usize,
-    pub valid_jumpdest_count: usize,
-    pub dynamic_jump_block_count: usize,
-    pub metadata: Option<ContractMetadata>,
-    pub proxy: ProxyInfo,
-    pub dispatch: DispatchAnalysis,
-    pub symbolic: SymbolicSummary,
-}
+static STANDARD_PIPELINE: LazyLock<Pipeline> = LazyLock::new(Pipeline::standard);
+
+/// What a report says before any pass has run, and still says if one of them fails: that nothing was found.
+/// It is made from no code instead of a list of all fields, so new fields need no change here.
+static NOTHING_FOUND: LazyLock<(ProxyInfo, DispatchAnalysis, SymbolicSummary)> =
+    LazyLock::new(|| {
+        let cfg = ControlFlowGraph::build(&[]);
+        let mut dispatch = analyze_dispatch_and_events(&[], &cfg);
+        // An account without code accepts every call.
+        dispatch.has_fallback_or_receive = false;
+        (
+            detect_proxy(&[], &[]),
+            dispatch,
+            analyze_symbolic(&[], &cfg),
+        )
+    });
 
 /// Compute `0x` + lowercase hex keccak256 hash of `bytes`.
 pub fn keccak256_hex(bytes: &[u8]) -> String {
@@ -79,17 +86,16 @@ fn runs_past(bytecode: &[u8], end: usize) -> bool {
     // none of it gets past `end`.
     let (mut pc, mut runs) = (0, true);
     loop {
-        let Some(&byte) = bytecode.get(pc) else {
+        let Some(op) = bytecode.get(pc..).and_then(decode_first) else {
             return false;
         };
-        let op = decode_opcode(byte);
         let next = pc + 1 + usize::from(op.immediate_len);
-        runs |= byte == 0x5b;
+        runs |= op.byte == 0x5b;
         if runs && next > end {
             break; // Something might, so follow the paths from PC 0.
         }
         // A `JUMPI` (0x57) runs on, and a later fork may define an undefined opcode.
-        runs &= !op.is_terminator || op.is_unknown() || byte == 0x57;
+        runs &= !op.is_terminator || op.is_unknown() || op.byte == 0x57;
         pc = next;
     }
 
@@ -100,54 +106,31 @@ fn runs_past(bytecode: &[u8], end: usize) -> bool {
 }
 
 /// Run the full `evm-re` analysis pipeline on raw runtime bytecode.
+///
+/// Panics if the pass for a field of the report fails, because callers take "nothing found" for an answer. A pass that
+/// writes a section only leaves it out, except in debug builds: tests that look for a panic call this function.
 pub fn analyze_bytecode(
     raw_bytecode: &[u8],
+) -> (ContractAnalysis, Vec<Instruction>, ControlFlowGraph) {
+    let result = analyze_with_pipeline(raw_bytecode, &STANDARD_PIPELINE);
+    assert_usable(&result.0, cfg!(debug_assertions));
+    result
+}
+
+fn analyze_with_pipeline(
+    raw_bytecode: &[u8],
+    pipeline: &Pipeline,
 ) -> (ContractAnalysis, Vec<Instruction>, ControlFlowGraph) {
     let codehash = keccak256_hex(raw_bytecode);
     let (exec_slice, metadata) = split_executable(raw_bytecode);
     let insns = disassemble(exec_slice);
     let cfg = ControlFlowGraph::build(&insns);
     let runnable = runnable_blocks(&insns, &cfg, raw_bytecode);
-    let running = running_insns(&insns, &runnable);
-    let proxy = detect_proxy(raw_bytecode, &running);
-    // These two may read the data that the code loads, so they get all instructions.
-    let mut dispatch = analyze_dispatch_and_events(&insns, &runnable);
-    // It also finds each `LOG` with a constant next to it, whether or not a block of the CFG holds it.
-    let events = &mut dispatch.events;
-    let found = events.len();
-    events.retain(|event| runnable.block_containing_pc(event.pc).is_some());
-    if events.len() < found {
-        // It keeps one `LOG` per topic. Another one with the same topic may run, so search without the rest.
-        let mut known: BTreeSet<String> = events.iter().map(|e| e.topic0.clone()).collect();
-        let again = analyze_dispatch_and_events(&running, &ControlFlowGraph::build(&[])).events;
-        events.extend((again.into_iter()).filter(|event| known.insert(event.topic0.clone())));
-    }
-    let (symbolic, topics) = symbolic_and_topics(&insns, &runnable);
-    // The exploration for `dispatch` has a lower limit, which large contracts reach.
-    // Respect the same appended-data/creation-code boundary as `selector::events`.
-    if !topics.is_empty() {
-        let entry_pcs: Vec<usize> = dispatch.functions.iter().map(|f| f.entry_pc).collect();
-        let data_start = data_start_pc(&insns, &runnable, &entry_pcs);
-        for (_, topic) in topics {
-            let ResolvedLogTopic {
-                topic0,
-                log_arity,
-                pc,
-            } = topic;
-            if pc < data_start
-                && runnable.block_containing_pc(pc).is_some()
-                && dispatch.events.iter().all(|known| known.topic0 != topic0)
-            {
-                dispatch.events.push(EventTopic {
-                    topic0,
-                    log_arity,
-                    pc,
-                });
-            }
-        }
-    }
 
-    let analysis = ContractAnalysis {
+    let (proxy, dispatch, symbolic) = NOTHING_FOUND.clone();
+    let mut analysis = ContractAnalysis {
+        analysis_version: ANALYSIS_VERSION,
+        engine: None,
         codehash,
         raw_len: raw_bytecode.len(),
         exec_len: exec_slice.len(),
@@ -159,7 +142,16 @@ pub fn analyze_bytecode(
         proxy,
         dispatch,
         symbolic,
+        sections: BTreeMap::new(),
+        diagnostics: Vec::new(),
     };
+    pipeline.run(&mut Cx {
+        raw_bytecode,
+        insns: &insns,
+        cfg: &cfg,
+        runnable: &runnable,
+        analysis: &mut analysis,
+    });
 
     (analysis, insns, cfg)
 }
@@ -328,7 +320,7 @@ fn table_copies(block: &[Instruction]) -> Vec<(usize, usize, usize)> {
 /// its depth on the stack before the block.
 type Source = Result<usize, usize>;
 
-/// Calls `visit` for each instruction of `block` that is no `DUP` or `SWAP`, with its position and those
+/// Calls `visit` for each instruction of `block` that does not just copy or swap values, with its position and those
 /// of the instructions that computed its operands, the top of the stack last. Returns the same for the
 /// stack at the end, and how many values from before the block it used.
 fn trace_operands(
@@ -348,9 +340,9 @@ fn trace_operands(
         let first = stack.len() - inputs;
         if op.is_dup() {
             stack.push(stack[first]);
-        } else if op.is_swap() {
+        } else if let Some((upper, _)) = insn.swapped_depths() {
             let top = stack.len() - 1;
-            stack.swap(first, top);
+            stack.swap(first, top - upper);
         } else {
             visit(at, &stack[first..]);
             stack.truncate(first);
@@ -1005,11 +997,8 @@ fn constants(
 
 /// The low 64 bits of a constant.
 fn low_word(insn: &Instruction) -> Option<usize> {
-    let bytes = match &insn.immediate[..] {
-        [] if insn.opcode.byte != 0x5f => return None,
-        bytes => &bytes[bytes.len().saturating_sub(8)..],
-    };
-    Some((bytes.iter()).fold(0, |low, &byte| low << 8 | usize::from(byte)))
+    let word = insn.imm_as_word32()?;
+    Some((word[24..].iter()).fold(0, |low, &byte| low << 8 | usize::from(byte)))
 }
 
 /// A constant, or its depth on the stack before the block. `None` if the block computes it from more.
