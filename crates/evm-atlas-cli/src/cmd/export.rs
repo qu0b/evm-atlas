@@ -4,6 +4,7 @@ use crate::util::print_err;
 use anyhow::Result;
 use evm_store::AtlasStore;
 use evm_store::contracts::{CatalogEntry, CatalogInfo, Columns, DecompilationEntry};
+use std::io::Write;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 
@@ -41,14 +42,21 @@ pub fn run(args: Args) -> Result<ExitCode> {
         print_err(format_args!("error: export only has --format ndjson"));
         return Ok(ExitCode::Usage);
     }
-    let mut stream = Stream::start(std::io::stdout().lock(), "export")?;
+    export(&args, std::io::stdout().lock())
+}
+
+fn export(args: &Args, out: impl Write) -> Result<ExitCode> {
+    let mut stream = Stream::start(out, "export")?;
     let columns = Columns {
         bytecode: args.include.contains(&Include::Bytecode),
         abi: args.include.contains(&Include::Abi),
         sources: args.include.contains(&Include::Sources),
         decompilations: args.include.contains(&Include::Decompilations),
     };
-    let opened = AtlasStore::open_existing(&args.db).and_then(|store| Ok((store.info()?, store)));
+    // Without `frozen`, what the first record says could be outdated for the contracts behind it.
+    let opened = AtlasStore::open_existing(&args.db)
+        .and_then(AtlasStore::frozen)
+        .and_then(|store| Ok((store.info()?, store)));
     let (info, store) = match opened {
         Ok(opened) => opened,
         Err(err) => return fail(stream, ExitCode::Fatal, ErrorCode::Io, format!("{err:#}")),
@@ -139,6 +147,7 @@ mod tests {
     use super::*;
     use evm_store::contracts::{AddressEntry, VerifiedEntry};
     use serde_json::{Value, json};
+    use std::path::Path;
 
     #[test]
     fn only_the_holdout_is_blind() {
@@ -152,6 +161,59 @@ mod tests {
             [None, Some("dev"), Some("holdout")].map(blind),
             [false, false, true]
         );
+    }
+
+    /// Another process adds a contract as soon as the record about the catalog is out.
+    struct Meanwhile<'a> {
+        db: &'a Path,
+        seen: Vec<u8>,
+    }
+
+    impl Write for Meanwhile<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.seen.extend(bytes);
+            if bytes == b"\n" && self.seen.iter().filter(|byte| **byte == b'\n').count() == 2 {
+                let address = Some("0x1111111111111111111111111111111111111111");
+                let mut store = AtlasStore::open(self.db).unwrap();
+                store
+                    .upsert_bytecode(&[0], address, Some(1), "test", None)
+                    .unwrap();
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn all_records_are_from_one_moment() {
+        let name = format!("evm-atlas-one-moment-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = Args {
+            db: dir.join("atlas.db"),
+            format: Format::Ndjson,
+            verified: false,
+            blind: false,
+            include: Vec::new(),
+        };
+        AtlasStore::open(&args.db).unwrap();
+        let [mut before, mut after] = [Vec::new(), Vec::new()];
+        let mut during = Meanwhile {
+            db: &args.db,
+            seen: Vec::new(),
+        };
+        export(&args, &mut before).unwrap();
+        export(&args, &mut during).unwrap();
+        export(&args, &mut after).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let [before, during, after] =
+            [before, during.seen, after].map(|out| String::from_utf8(out).unwrap());
+        // It says that no address has a chain, so there must be no contract with an address behind it.
+        assert_eq!(during, before);
+        assert!(after.contains(r#""type":"stored""#), "{after}");
     }
 
     fn entry(abi_json: &str) -> CatalogEntry {

@@ -192,6 +192,13 @@ ORDER BY b.codehash
 "#;
 
 impl AtlasStore {
+    /// Everything that is read from here on is from one moment, that of the first reading, even if another
+    /// process changes the catalog.
+    pub fn frozen(self) -> Result<Self> {
+        self.conn.execute_batch("BEGIN")?;
+        Ok(self)
+    }
+
     pub fn info(&self) -> Result<CatalogInfo> {
         let has_meta = self
             .conn
