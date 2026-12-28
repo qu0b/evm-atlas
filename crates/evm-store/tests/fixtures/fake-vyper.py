@@ -5,7 +5,8 @@ If the content is a list, prints one element of it, chosen by the size of the en
 how the order of functions varies in Vyper 0.3.4 to 0.3.7. The element "hang" never finishes.
 "imports" are files that it needs, and it fails without one of them.
 
-"<digest>" in the content becomes the SHA-256 of the content, as Vyper 0.4.1 and later do with the source.
+"<digest>" in the content becomes the SHA-256 of the content, as Vyper 0.4.1 and later do with the source,
+followed by the content of the files that "digest_covers" names.
 """
 
 import hashlib
@@ -38,5 +39,6 @@ given = {**request["sources"], **request.get("interfaces", {})}
 missing = [name for name in output.get("imports", []) if name not in given]
 if missing:
     sys.exit(f"cannot import {missing}")
-digest = hashlib.sha256(content.encode()).hexdigest()
+covered = [content, *(given[name]["content"] for name in output.get("digest_covers", []))]
+digest = hashlib.sha256("".join(covered).encode()).hexdigest()
 print(json.dumps(output).replace("<digest>", digest))

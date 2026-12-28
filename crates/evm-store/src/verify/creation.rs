@@ -9,7 +9,7 @@
 
 use super::compiler::CompiledRuntime;
 use super::solc::compile_creation_with_solc;
-use super::vyper::compile_creation_with_vyper;
+use super::vyper::{compile_creation_with_vyper, digest_covers_all_files};
 use super::{
     Compilers, NotChecked, SubmissionBundle, VerificationReport, VerificationTier,
     compile_and_compare, compiler_mask, is_vyper, read_open_values, read_other_digests,
@@ -173,16 +173,21 @@ pub fn verify_submission_with_creation(
     let mut creation = compare(creation_code, &compiled, &returned);
     // Vyper has no digest of the source in the runtime code, and since 0.4.1 one behind the constructor.
     // Those of solc are of other contracts.
-    let has_same_digest = is_vyper(submission)
-        && !compiled.embedded_digests.is_empty()
-        && creation.source_digests.is_empty();
+    let has_same_digest = creation.matches
+        && is_vyper(submission)
+        && creation.source_digests.is_empty()
+        && digest_covers_all_files(submission, compiler, &compiled)?;
     let mut report = if creation.matches {
-        let (confirms, not_checked) = report.not_checked.iter().partition(|part| match part {
-            NotChecked::Constructor => true,
-            NotChecked::NamesAndComments => has_same_digest,
-            _ => false,
-        });
+        let (confirms, mut not_checked): (_, Vec<_>) =
+            report.not_checked.iter().partition(|part| match part {
+                NotChecked::Constructor => true,
+                NotChecked::NamesAndComments => has_same_digest,
+                _ => false,
+            });
         creation.confirms = confirms;
+        if has_same_digest {
+            not_checked.push(NotChecked::FileNames);
+        }
         VerificationReport {
             reason: format!(
                 "{}; the constructor matches the creation code",
