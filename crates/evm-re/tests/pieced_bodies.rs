@@ -316,14 +316,15 @@ fn a_divisor_that_is_not_zero_needs_no_helper() {
     assert!(constant.contains("arg0 / 7"), "{constant}");
     let anything = by("6004 35 5f 54 01");
     assert!(anything.contains("_div(arg0, "), "{anything}");
-    // `if (x == 0) return 1` in front of the same quotient: the answer rules zero out.
+    // `if (x == 0) return 1` in front of the same quotient: the answer rules zero out. The constant does not say which
+    // type the result has.
     let zero = "57 6001 5f52 6020 5ff3";
     let target = START + hex_len(&format!("{ADDRESS} 80 6000 {zero}"));
     let checked = body_of(&format!(
         "{ADDRESS} 80 60{target:02x} {zero} 5b 6004 35 04 {RETURNED}"
     ));
     assert!(
-        checked.contains("return arg0 / ") && !checked.contains("_div("),
+        checked.contains("arg0 / uint160(arg1);") && !checked.contains("_div("),
         "{checked}"
     );
     // `a / b == 7 || b == 0`, in both orders: the one that rules zero out is found first.
