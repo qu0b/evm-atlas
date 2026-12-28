@@ -7,15 +7,21 @@
 //! - Versions 0.3.4 to 0.3.7 do not always compile the same input to the same code.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, Limits, check_errors, is_release, release, resolve_compiler,
-    run_and_read, run_standard_json, validate_source_path, wanted_contract,
+    COMPILER_LIMITS, CompiledRuntime, HostFault, Limits, Part, check_errors, is_release, release,
+    resolve_compiler, run_and_read, run_standard_json, validate_source_path, wanted_contract,
+    with_other_white_space,
 };
-use super::{ImmutableRange, MAX_JSON_VALUES, SubmissionBundle, charge_json_values, used_settings};
+use super::solc::with_digests;
+use super::{
+    ImmutableRange, MAX_FILES_TRIED, MAX_JSON_VALUES, SubmissionBundle, TIME_FOR_FILES,
+    charge_json_values, used_settings,
+};
 use anyhow::{Context, Result, bail};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
@@ -121,6 +127,10 @@ fn read_abi(file: &str, content: &str, left: &mut usize) -> Result<Value> {
 
 /// Build a deterministic Standard JSON Input payload for `vyper --standard-json`.
 pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value> {
+    standard_json(submission, Part::Runtime)
+}
+
+pub(super) fn standard_json(submission: &SubmissionBundle, part: Part) -> Result<Value> {
     let target = target_file(submission)?;
     let mut sources = Map::new();
     let mut interfaces = Map::new();
@@ -150,10 +160,11 @@ pub fn build_vyper_standard_json(submission: &SubmissionBundle) -> Result<Value>
         }
     }
     let mut settings = vyper_settings(submission)?;
-    settings.insert(
-        "outputSelection".into(),
-        json!({ target: ["evm.deployedBytecode.object", immutables] }),
-    );
+    let mut outputs = vec![format!("evm.{}.object", part.key())];
+    if part == Part::Runtime {
+        outputs.push(immutables.to_string());
+    }
+    settings.insert("outputSelection".into(), json!({ target: outputs }));
     let mut input = json!({
         "language": "Vyper",
         "sources": sources,
@@ -192,7 +203,89 @@ pub fn compile_submission_with_vyper(
     vyper: &Path,
     is_target: impl Fn(&CompiledRuntime) -> bool,
 ) -> Result<CompiledRuntime> {
-    compile_within(COMPILER_LIMITS, submission, vyper, is_target)
+    compile_within(COMPILER_LIMITS, submission, vyper, Part::Runtime, is_target)
+}
+
+/// The digest of the source in the list that Vyper puts at the end of the creation code since 0.4.1. It
+/// is the first of five entries. The length behind the list includes its own two bytes, unlike the one
+/// of the metadata in runtime code.
+pub(super) fn integrity_digest(code: &[u8]) -> Option<Range<usize>> {
+    let (_, len) = code.split_last_chunk()?;
+    let list = code.len().checked_sub(u16::from_be_bytes(*len).into())?;
+    let digest = list + 3..list + 3 + 32;
+    (code.get(list..digest.start)? == [0x85, 0x58, 0x20] && digest.end <= code.len())
+        .then_some(digest)
+}
+
+/// The same for the creation code. Its digest of the source is in the result only if a second compilation
+/// confirms it, because the end of the code can also be a constant.
+pub(super) fn compile_creation_with_vyper(
+    submission: &SubmissionBundle,
+    vyper: &Path,
+    matches: impl Fn(&CompiledRuntime) -> bool,
+) -> Result<CompiledRuntime> {
+    let started = Instant::now();
+    let compiled = compile_within(COMPILER_LIMITS, submission, vyper, Part::Creation, &matches)?;
+    let Some(digest) = integrity_digest(&compiled.runtime) else {
+        return Ok(compiled);
+    };
+    let with_digest = CompiledRuntime {
+        embedded_digests: vec![digest.clone()],
+        ..compiled.clone()
+    };
+    if !matches(&with_digest) {
+        return Ok(compiled);
+    }
+    let limits = Limits {
+        time: COMPILER_LIMITS.time.saturating_sub(started.elapsed()),
+        ..COMPILER_LIMITS
+    };
+    let changed = with_other_white_space(submission);
+    let changed = compile_within(limits, &changed, vyper, Part::Creation, |_| true)?;
+    Ok(with_digests(compiled, &changed, vec![digest]))
+}
+
+/// Whether the digest in the creation code changes with each file alone. Vyper leaves some out: until
+/// 0.4.3 an interface that only another interface imports, although nothing compiles without it.
+///
+/// `compiled` comes from [`compile_creation_with_vyper`], so its digest changes if all files do.
+pub(super) fn digest_covers_all_files(
+    submission: &SubmissionBundle,
+    vyper: &Path,
+    compiled: &CompiledRuntime,
+) -> Result<bool> {
+    let digests = &compiled.embedded_digests;
+    if digests.is_empty() || submission.sources.len() > MAX_FILES_TRIED {
+        return Ok(false);
+    }
+    if submission.sources.len() == 1 {
+        return Ok(true);
+    }
+    // `with_digests` finds them again, or leaves the code as it is.
+    let without = CompiledRuntime {
+        embedded_digests: Vec::new(),
+        ..compiled.clone()
+    };
+    let started = Instant::now();
+    for file in submission.sources.keys() {
+        if started.elapsed() >= TIME_FOR_FILES {
+            return Ok(false);
+        }
+        let mut changed = submission.clone();
+        if let Some(content) = changed.sources.get_mut(file) {
+            content.push('\n');
+        }
+        let changed = compile_within(COMPILER_LIMITS, &changed, vyper, Part::Creation, |_| true);
+        let changed = match changed {
+            Err(err) if !err.is::<HostFault>() => return Ok(false),
+            changed => changed?,
+        };
+        let found = with_digests(without.clone(), &changed, digests.clone());
+        if found.embedded_digests.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The limits of time are for the submission, not for each of the attempts. Attempts after the first
@@ -201,10 +294,11 @@ fn compile_within(
     limits: Limits,
     submission: &SubmissionBundle,
     vyper: &Path,
+    part: Part,
     is_target: impl Fn(&CompiledRuntime) -> bool,
 ) -> Result<CompiledRuntime> {
     let started = Instant::now();
-    let input = ascii_json(&build_vyper_standard_json(submission)?);
+    let input = ascii_json(&standard_json(submission, part)?);
     let vyper = resolve_compiler(vyper, "vyper", &submission.compiler_version)?;
     let time_for_all = limits.time.min(limits.cpu);
     let compile = |attempt: usize| {
@@ -236,7 +330,7 @@ fn compile_within(
             &vyper,
             &submission.compiler_version,
             run,
-            |output| read_vyper_output(submission, output),
+            |output| read_vyper_output(submission, output, part),
         )
     };
     let first = compile(0)?;
@@ -396,7 +490,11 @@ impl<'de, const ROOT: bool> Visitor<'de> for IrVisitor<ROOT> {
     }
 }
 
-fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<CompiledRuntime> {
+pub(super) fn read_vyper_output(
+    submission: &SubmissionBundle,
+    output: &[u8],
+    part: Part,
+) -> Result<CompiledRuntime> {
     let output: Output =
         serde_json::from_slice(output).context("failed to parse vyper standard-json stdout")?;
     check_errors("vyper", &output.errors)?;
@@ -421,18 +519,23 @@ fn read_vyper_output(submission: &SubmissionBundle, output: &[u8]) -> Result<Com
     if file != target_file(submission)? {
         bail!("vyper compiled {file:?}, which is not the submitted contract");
     }
-    let object = artifact.evm["deployedBytecode"]["object"]
+    let key = part.key();
+    let object = artifact.evm[key]["object"]
         .as_str()
-        .context("vyper output has no deployedBytecode.object")?;
+        .with_context(|| format!("vyper output has no {key}.object"))?;
     let mut runtime = super::decode_hex_bytecode(object)
-        .context("failed to decode vyper deployedBytecode.object")?;
+        .with_context(|| format!("failed to decode vyper {key}.object"))?;
     if runtime.is_empty() {
-        bail!("vyper produced an empty deployedBytecode.object");
+        bail!("vyper produced an empty {key}.object");
     }
 
     // Without the size, the target is longer than the result, which is no match.
     let by_layout = artifact.layout.code_layout.as_ref().map(CodeLayout::end);
-    let immutables_len = by_layout.or(artifact.ir.immutables_len).unwrap_or(0);
+    let immutables_len = match part {
+        Part::Runtime => by_layout.or(artifact.ir.immutables_len).unwrap_or(0),
+        // The constructor appends them to what it returns.
+        Part::Creation => 0,
+    };
     if immutables_len > MAX_IMMUTABLES_LEN {
         bail!("vyper reports {immutables_len} bytes of immutables");
     }

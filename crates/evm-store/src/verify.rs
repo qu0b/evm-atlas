@@ -19,8 +19,9 @@
 //!
 //! No tier says anything about the constructor. The target is the code that it returned, and one
 //! `codehash` can be the result of many: two tokens that share it can have given everything to two
-//! different owners. And a tier is about the code: names and comments change nothing in it, so only a
-//! digest of the source in the code can confirm them, if there is one.
+//! different owners. Whoever has the code that created a contract can check it with
+//! [`verify_submission_with_creation`]. And a tier is about the code: names and comments change nothing
+//! in it, so only a digest of the source in the code can confirm them, if there is one.
 //! [`VerificationReport::not_checked`] says so in each report.
 
 pub use crate::sha256::{sha256_bytes, sha256_hex};
@@ -33,6 +34,7 @@ use std::time::{Duration, Instant};
 use tiny_keccak::{Hasher, Keccak};
 
 mod compiler;
+mod creation;
 mod json_values;
 mod solc;
 mod solc_before_json;
@@ -40,6 +42,7 @@ mod vyper;
 
 pub use compiler::CompiledRuntime;
 pub(crate) use compiler::{HostFault, shorten};
+pub use creation::{CreationReport, verify_submission_with_creation};
 pub(crate) use json_values::{MAX_JSON_VALUES, charge_json_values};
 pub use solc::{build_solc_standard_json, compile_submission_with_solc};
 pub use vyper::{build_vyper_standard_json, compile_submission_with_vyper};
@@ -122,8 +125,8 @@ pub const MAX_IMMUTABLE_MASK_PCT: usize = 25;
 /// have 20 KB.
 const MAX_UNUSED_NAMES_LEN: usize = 64 << 10;
 
-/// Most files that are left out one at a time to see whether the contract needs them. Each one takes a
-/// compilation. Vyper contracts of the dev set have up to 22.
+/// Most files that are left out, or changed, one at a time to see whether the contract needs them, or
+/// whether a digest covers them. Each one takes a compilation. Vyper contracts of the dev set have up to 22.
 const MAX_FILES_TRIED: usize = 32;
 
 /// When to stop that, for submissions that take long to compile.
@@ -289,7 +292,7 @@ impl SubmissionBundle {
 }
 
 /// A part of a submission that its tier says nothing about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotChecked {
     /// No compiler ran, so nothing connects the sources with the bytecode.
@@ -299,12 +302,15 @@ pub enum NotChecked {
     /// What the functions do. Only their selectors were compared.
     Functions,
     /// What has no effect on the code: names, comments, and imported files that nothing uses. They are
-    /// those of the original if the digest that its compiler wrote into the code is the same. Vyper and
-    /// solc up to 0.4.6 write none, and solc can be told not to.
+    /// those of the original if the digest that its compiler wrote into the code is the same and covers
+    /// every file. Vyper and solc up to 0.4.6 write none, and solc can be told not to.
     NamesAndComments,
     /// Whether all files belong to the contract. The compiler says that it does not use some, but the
     /// code is another one without them. Or there are too many to try each one.
     Files,
+    /// What the files are called, if a digest confirms what is in them and nothing else. Vyper names a
+    /// contract after its file, so that name can be a false one. Part of [`Self::NamesAndComments`].
+    FileNames,
 }
 
 impl NotChecked {
@@ -321,6 +327,10 @@ impl NotChecked {
             }
             Self::Files => {
                 "whether all files belong to the contract, because the code is another one without some"
+            }
+            Self::FileNames => {
+                "the names of the files, one of which is that of the contract, because the digest only \
+                 covers what is in them"
             }
         }
     }
@@ -377,6 +387,22 @@ pub struct VerificationReport {
     /// What the tier says nothing about. Empty if the submission is rejected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_checked: Vec<NotChecked>,
+    /// About the constructor, if the code that created the contract was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation: Option<CreationReport>,
+}
+
+impl VerificationReport {
+    /// What nobody checked for all contracts with this `codehash`, which is what a record is about.
+    /// Creation code only says something about the contract that it created.
+    pub fn not_checked_for_codehash(&self) -> Vec<NotChecked> {
+        let confirmed = self.creation.iter().flat_map(|creation| &creation.confirms);
+        let mut parts: Vec<_> = confirmed.chain(&self.not_checked).copied().collect();
+        // Without the creation code, the names and comments are not checked, and these are among them.
+        parts.retain(|part| *part != NotChecked::FileNames);
+        parts.sort();
+        parts
+    }
 }
 
 impl VerificationReport {
@@ -706,6 +732,7 @@ fn compare_runtime(
         source_digests: BTreeMap::new(),
         unused_files: Vec::new(),
         not_checked: Vec::new(),
+        creation: None,
     };
     let not_checked = |tier, same_digest| NotChecked::by(tier, recompiled.is_some(), same_digest);
     let digest_at_end = recompiled.and_then(solc::digest_at_end);

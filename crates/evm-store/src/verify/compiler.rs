@@ -54,8 +54,27 @@ const VERSION_TIME: Duration = Duration::from_secs(60);
 /// How much of a compiler's messages is kept. They quote the sources, so they can be of any size.
 const MAX_MESSAGE_BYTES: usize = 4096;
 
+/// The code of a contract that is compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Part {
+    /// What is at its address.
+    Runtime,
+    /// What created it: the constructor, and the runtime code that it returns.
+    Creation,
+}
+
+impl Part {
+    /// Its name in the `evm` output of solc and Vyper.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Runtime => "deployedBytecode",
+            Self::Creation => "bytecode",
+        }
+    }
+}
+
 /// Runtime bytecode as the compiler emits it: positions whose value is only known at deployment
-/// are zero.
+/// are zero. Or creation code, where only libraries are open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledRuntime {
     pub runtime: Vec<u8>,
@@ -74,6 +93,16 @@ pub struct CompiledRuntime {
     pub maybe_unused: Vec<String>,
     /// Whether the compiler says which files the contract uses.
     pub names_used_files: bool,
+}
+
+/// The same submission with white space at the end of each file. This changes the digests of the
+/// source, and nothing else in the code.
+pub(super) fn with_other_white_space(submission: &SubmissionBundle) -> SubmissionBundle {
+    let mut changed = submission.clone();
+    for content in changed.sources.values_mut() {
+        content.push('\n');
+    }
+    changed
 }
 
 /// Longest name of a source file or a library, in bytes. They are kept once for each contract or

@@ -29,20 +29,30 @@ function fail(message) {
 // The JavaScript builds have no parameter for the number of runs. They always use this one.
 const RUNS = '200';
 
+// The two outputs that the verifier asks for, and how solc and soljson call the code in them.
+const OUTPUTS = {
+  'bin-runtime,srcmap-runtime': { name: 'bin-runtime', key: 'runtimeBytecode', code: 'runtime code' },
+  'bin,srcmap': { name: 'bin', key: 'bytecode', code: 'creation code' },
+};
+
 function readOptions(options) {
   let optimize = 0;
+  let output;
   for (let i = 0; i < options.length; i++) {
     if (options[i] === '--optimize') {
       optimize = 1;
-    } else if (options[i] === '--combined-json' && options[i + 1] === 'bin-runtime,srcmap-runtime') {
-      i++;
+    } else if (options[i] === '--combined-json' && Object.hasOwn(OUTPUTS, options[i + 1])) {
+      output = OUTPUTS[options[++i]];
     } else if (options[i] === '--optimize-runs' && options[i + 1] === RUNS) {
       i++;
     } else {
       fail(`not supported by this wrapper: ${options.slice(i).join(' ')}`);
     }
   }
-  return optimize;
+  if (!output) {
+    fail('not supported by this wrapper: no --combined-json');
+  }
+  return { optimize, ...output };
 }
 
 // Next to the path that was called, which can be a link to this file.
@@ -65,7 +75,7 @@ if (options.join(' ') === '--standard-json') {
   fs.writeFileSync(1, compile(fs.readFileSync(0, 'utf8'), 0, 0));
   process.exit(0);
 }
-const optimize = readOptions(options);
+const { optimize, name, key, code } = readOptions(options);
 const source = fs.readFileSync(0, 'utf8');
 const compile = compiler.cwrap('compileJSON', 'string', ['string', 'number']);
 const output = JSON.parse(compile(source, optimize));
@@ -73,11 +83,11 @@ if (!output.contracts) {
   fail((output.errors || [output.error || 'no output']).join('\n'));
 }
 const contracts = {};
-for (const [name, contract] of Object.entries(output.contracts)) {
-  if (typeof contract.runtimeBytecode !== 'string') {
-    fail(`soljson ${version} does not return the runtime code`);
+for (const [contract, artifact] of Object.entries(output.contracts)) {
+  if (typeof artifact[key] !== 'string') {
+    fail(`soljson ${version} does not return the ${code}`);
   }
-  contracts[name] = { 'bin-runtime': contract.runtimeBytecode };
+  contracts[contract] = { [name]: artifact[key] };
 }
 fs.writeFileSync(1, JSON.stringify({ contracts, sourceList: ['<stdin>'], version }));
 process.exit(0);
