@@ -613,7 +613,7 @@ impl Marks {
     /// Like [`Self::loaded`], or `None` if it cannot be told what is there.
     fn find(&self, layout: &Layout, start: &Sum, len: usize) -> Option<Option<Mark>> {
         let size = len as i128;
-        let mut covered = vec![false; len];
+        let mut covered = Ranges::default();
         for region in self.memory.iter().rev() {
             let from = region.start.minus(start)?;
             let to = from.plus(&region.len, 1)?;
@@ -622,16 +622,16 @@ impl Marks {
                 let is_selector = region.mark == Some(Mark::Start) && size - from <= SELECTOR;
                 let from = usize::try_from(from.clamp(0, size)).ok()?;
                 let to = usize::try_from(to.clamp(0, size)).ok()?;
-                if from >= to || covered[from..to].iter().all(|&is_covered| is_covered) {
+                if from >= to || covered.has(from, to) {
                     continue;
                 }
                 if region.mark.is_some() && !is_selector {
                     let is_all = region.start == *start && region.len.as_number() == Some(size);
-                    let is_first = !covered.contains(&true);
+                    let is_first = covered.0.is_empty();
                     return (is_all && is_first).then(|| region.mark.clone());
                 }
-                covered[from..to].fill(true);
-                if !covered.contains(&false) {
+                covered.add(from, to);
+                if covered.has(0, len) {
                     return Some(None);
                 }
                 continue;
@@ -639,7 +639,7 @@ impl Marks {
             // The bytes that it can reach in some call, which may all have been written again since.
             let reached = [layout.least(&from)?, layout.most(&to)?].map(|at| at.clamp(0, size));
             let [first, last] = reached.map(|at| at as usize);
-            if first >= last || covered[first..last].iter().all(|&is_covered| is_covered) {
+            if first >= last || covered.has(first, last) {
                 continue;
             }
             // All of it is there for every call.
@@ -647,6 +647,28 @@ impl Marks {
             return (is_inside && region.mark.is_none()).then_some(None);
         }
         Some(None)
+    }
+}
+
+/// Bytes, as the start and end of ranges that do not touch each other. The code chooses how many bytes there are.
+#[derive(Default)]
+struct Ranges(BTreeMap<usize, usize>);
+
+impl Ranges {
+    /// Whether all bytes from `start` to `end` are in here.
+    fn has(&self, start: usize, end: usize) -> bool {
+        let before = self.0.range(..=start).next_back();
+        before.is_some_and(|(_, &to)| to >= end)
+    }
+
+    fn add(&mut self, mut start: usize, mut end: usize) {
+        while let Some((&from, &to)) = self.0.range(..=end).next_back()
+            && to >= start
+        {
+            self.0.remove(&from);
+            (start, end) = (start.min(from), end.max(to));
+        }
+        self.0.insert(start, end);
     }
 }
 
@@ -881,6 +903,30 @@ mod tests {
 
     /// Whatever a mark says about the result of an instruction holds for random calls, and a result without a mark is
     /// the same for all of them.
+    #[test]
+    fn ranges_are_the_bytes_that_were_added() {
+        let mut dice = Dice(7);
+        for _ in 0..200 {
+            let (mut ranges, mut bytes) = (Ranges::default(), [false; 40]);
+            for _ in 0..12 {
+                let mut two = || {
+                    let (a, b) = (dice.below(41), dice.below(41));
+                    (a.min(b), a.max(b))
+                };
+                let ((start, end), (from, to)) = (two(), two());
+                if start < end {
+                    ranges.add(start, end);
+                    bytes[start..end].fill(true);
+                }
+                if from < to {
+                    let is_there = bytes[from..to].iter().all(|&byte| byte);
+                    assert_eq!(ranges.has(from, to), is_there, "{from} {to} {bytes:?}");
+                }
+                assert_eq!(ranges.0.is_empty(), !bytes.contains(&true));
+            }
+        }
+    }
+
     #[test]
     fn marks_say_what_a_word_is_for_every_call() {
         let mut dice = Dice(7);
