@@ -70,8 +70,13 @@ pub struct Contract {
     pub instruction_count: u64,
     pub block_count: u64,
     pub functions: Vec<Function>,
-    pub events: Vec<Event>,
+    /// Whether a call that matches none of `functions` can do something other than revert. That can be a
+    /// function whose selector is not known, not only a `fallback` or `receive`.
     pub has_fallback_or_receive: bool,
+    pub events: Vec<Event>,
+    /// `LOG` instructions that are in no entry of `events`, because their first topic is not a constant or
+    /// they have none. Behind a jump that could not be followed, there may be more.
+    pub unlisted_logs: u64,
     pub proxy: Proxy,
     /// Compiler metadata found in the bytecode tail, if any.
     pub metadata: Option<Metadata>,
@@ -122,6 +127,12 @@ pub struct Proxy {
     pub kind: String,
     /// Implementation address embedded in the bytecode, if any.
     pub static_target: Option<String>,
+    /// Every place whose code a call that matches none of `functions` can run on the storage of this
+    /// contract: an address, `slot 0x..`, `answer of ..` for a beacon, or a description. There can be one
+    /// even if `kind` is `none`.
+    pub targets: Vec<String>,
+    /// Whether `targets` may lack one.
+    pub targets_incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

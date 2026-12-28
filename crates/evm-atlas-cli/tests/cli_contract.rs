@@ -256,6 +256,48 @@ fn text_from_the_bytecode_stays_in_its_line() {
     assert_eq!(found.compiler_version.as_deref(), Some(version));
 }
 
+/// A client must not take a list for the whole one if the engine knows better.
+#[test]
+fn a_record_says_which_lists_are_not_complete() {
+    let codes = [
+        // `LOG0` has no topic.
+        "0x5f5fa000",
+        // An EIP-1167 clone.
+        "0x363d3d373d3d3d363d7322222222222222222222222222222222222222225af43d82803e903d91602b57fd5bf3",
+        // if calldatasize() > 4 { forward to 0x33.. } else { forward to sload(1) }
+        "0x60043611602257365f5f375f5f365f6001545af43d5f5f3e601e573d5ffd5b3d5ff35b365f5f375f5f36\
+         5f7333333333333333333333333333333333333333335af43d5f5f3e604c573d5ffd5b3d5ff3",
+        // Jumps to where the caller says, with a `DELEGATECALL` in the code.
+        "0x5f35565b5f5f5f5f6001545af400",
+    ];
+    let args = ["analyze", "--format", "ndjson", "--input", "-"];
+    let records = ndjson(&args, codes.join("\n"), 0);
+    let contracts = contracts(&records);
+    let logs: Vec<_> = contracts.iter().map(|c| c.unlisted_logs).collect();
+    assert_eq!(logs, [1, 0, 0, 0]);
+    assert!(contracts[0].events.is_empty());
+
+    let address = |digit: &str| format!("0x{}", digit.repeat(40));
+    let slot = format!("slot 0x{:064x}", 1);
+    let proxies = contracts.iter().map(|c| {
+        let proxy = &c.proxy;
+        (
+            proxy.kind.as_str(),
+            proxy.targets.clone(),
+            proxy.targets_incomplete,
+        )
+    });
+    assert_eq!(
+        proxies.collect::<Vec<_>>(),
+        [
+            ("none", vec![], false),
+            ("eip1167_minimal_proxy", vec![address("2")], false),
+            ("custom_delegatecall_proxy", vec![address("3"), slot], false),
+            ("none", vec![], true),
+        ]
+    );
+}
+
 /// A skeleton needs the bytecode for this. The analysis only says that the contract accepts more calls.
 #[test]
 fn a_skeleton_declares_what_the_bytecode_shows() {

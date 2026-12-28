@@ -115,6 +115,7 @@
           }
         },
         "has_fallback_or_receive": {
+          "description": "Whether a call that matches none of `functions` can do something other than revert. That can be a\nfunction whose selector is not known, not only a `fallback` or `receive`.",
           "type": "boolean"
         },
         "index": {
@@ -153,6 +154,12 @@
             "string",
             "null"
           ]
+        },
+        "unlisted_logs": {
+          "description": "`LOG` instructions that are in no entry of `events`, because their first topic is not a constant or\nthey have none. Behind a jump that could not be followed, there may be more.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         }
       },
       "required": [
@@ -163,8 +170,9 @@
         "instruction_count",
         "block_count",
         "functions",
-        "events",
         "has_fallback_or_receive",
+        "events",
+        "unlisted_logs",
         "proxy"
       ]
     },
@@ -341,10 +349,23 @@
             "string",
             "null"
           ]
+        },
+        "targets": {
+          "description": "Every place whose code a call that matches none of `functions` can run on the storage of this\ncontract: an address, `slot 0x..`, `answer of ..` for a beacon, or a description. There can be one\neven if `kind` is `none`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "targets_incomplete": {
+          "description": "Whether `targets` may lack one.",
+          "type": "boolean"
         }
       },
       "required": [
-        "kind"
+        "kind",
+        "targets",
+        "targets_incomplete"
       ]
     },
     "Summary": {

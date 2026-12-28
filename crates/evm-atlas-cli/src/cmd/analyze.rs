@@ -198,6 +198,7 @@ fn contract_record(index: u64, analysis: &ContractAnalysis) -> v1::Contract {
                 pc: e.pc as u64,
             })
             .collect(),
+        unlisted_logs: analysis.symbolic.unlisted_logs as u64,
         has_fallback_or_receive: dispatch.has_fallback_or_receive,
         proxy: v1::Proxy {
             kind: serde_json::to_value(&analysis.proxy.kind)
@@ -205,6 +206,8 @@ fn contract_record(index: u64, analysis: &ContractAnalysis) -> v1::Contract {
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_default(),
             static_target: analysis.proxy.static_target.clone(),
+            targets: analysis.proxy.targets.clone(),
+            targets_incomplete: analysis.proxy.targets_incomplete,
         },
         metadata: analysis.metadata.as_ref().map(|m| v1::Metadata {
             compiler: m.compiler.clone(),
