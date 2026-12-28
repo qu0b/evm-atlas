@@ -35,8 +35,9 @@ build time:
 2. Look for code in `Cx::runnable`. `Cx::cfg` also has blocks of data and of contracts to deploy,
    which no call runs.
 3. Never panic on malformed/truncated bytecode; return `PassError` or push a `Diagnostic`. The
-   pipeline undoes the changes of a pass that fails and skips the passes that require it. So a test
-   must check `is_complete()`; `analyze_bytecode` does that itself in debug builds.
+   pipeline undoes the changes of a pass that fails, records why, and skips the passes that require
+   it. In a release build only the section is missing then. In debug builds `analyze_bytecode`
+   panics, so that tests notice.
 4. Test it in `crates/evm-re/tests/`, on code from a compiler and on a counterexample.
 5. Promoting a section into a typed core field on `ContractAnalysis` is a deliberate `stream:re-core`
    task that bumps `ANALYSIS_VERSION`, adds a migration step, and commits a frozen schema sample.

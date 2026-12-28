@@ -19,7 +19,7 @@ use disasm::{Instruction, disassemble};
 use ir::{SymbolicSummary, analyze_symbolic};
 use metadata::{ContractMetadata, strip_metadata};
 use opcode::decode_opcode;
-use pipeline::{Cx, Pipeline};
+use pipeline::{Cx, Pipeline, assert_usable};
 use proxy::{ProxyInfo, detect_proxy};
 use selector::{DispatchAnalysis, analyze_dispatch_and_events};
 use std::borrow::Cow;
@@ -107,13 +107,14 @@ fn runs_past(bytecode: &[u8], end: usize) -> bool {
 }
 
 /// Run the full `evm-re` analysis pipeline on raw runtime bytecode.
+///
+/// Panics if the pass for a field of the report fails, because callers take "nothing found" for an answer. A pass that
+/// writes a section only leaves it out, except in debug builds: tests that look for a panic call this function.
 pub fn analyze_bytecode(
     raw_bytecode: &[u8],
 ) -> (ContractAnalysis, Vec<Instruction>, ControlFlowGraph) {
     let result = analyze_with_pipeline(raw_bytecode, &STANDARD_PIPELINE);
-    // The pipeline catches a panic, and a test that looks for one calls this function.
-    let analysis = &result.0;
-    debug_assert!(analysis.is_complete(), "{:?}", analysis.diagnostics);
+    assert_usable(&result.0, cfg!(debug_assertions));
     result
 }
 

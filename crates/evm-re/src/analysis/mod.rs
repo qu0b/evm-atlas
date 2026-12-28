@@ -110,12 +110,6 @@ impl fmt::Display for SchemaError {
 impl std::error::Error for SchemaError {}
 
 impl ContractAnalysis {
-    /// Whether every pass has completed. If not, the fields of a pass that failed say that nothing was found, which
-    /// is no answer: do not store such a report over a better one. [`Self::diagnostics`] names the passes.
-    pub fn is_complete(&self) -> bool {
-        (self.diagnostics.iter()).all(|d| d.kind == DiagnosticKind::ExplorationCap)
-    }
-
     /// Parse an analysis of any version up to [`ANALYSIS_VERSION`], migrating it forward.
     pub fn from_json(json: &str) -> Result<Self, SchemaError> {
         let invalid = |e: serde_json::Error| SchemaError::Invalid(e.to_string());
@@ -200,25 +194,6 @@ mod tests {
         let json = serde_json::to_string(&a).unwrap();
         let back = ContractAnalysis::from_json(&json).unwrap();
         assert_eq!(serde_json::to_string(&back).unwrap(), json);
-    }
-
-    #[test]
-    fn only_a_pass_that_failed_makes_a_report_incomplete() {
-        let mut a = ContractAnalysis::from_json(V1).unwrap();
-        assert!(a.is_complete());
-        for (kind, complete) in [
-            (DiagnosticKind::Error, false),
-            (DiagnosticKind::ExplorationCap, true),
-            (DiagnosticKind::Panic, false),
-            (DiagnosticKind::SkippedDependency, false),
-        ] {
-            a.diagnostics = vec![Diagnostic {
-                pass: "proxy".into(),
-                kind,
-                message: String::new(),
-            }];
-            assert_eq!(a.is_complete(), complete, "{kind:?}");
-        }
     }
 
     #[test]

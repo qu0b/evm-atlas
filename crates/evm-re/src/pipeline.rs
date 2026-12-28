@@ -40,6 +40,24 @@ impl Cx<'_> {
     }
 }
 
+/// The passes that fill the fields of [`ContractAnalysis`] itself. The others write sections.
+pub(crate) const CORE_PASSES: [&str; 3] = ["dispatch", "proxy", "symbolic"];
+
+/// Panics if a pass has failed that `analysis` cannot do without. A section that is missing shows it, but the fields of
+/// the report have no value for "unknown". With `any`, panics if any pass has failed.
+pub(crate) fn assert_usable(analysis: &ContractAnalysis, any: bool) {
+    for failure in &analysis.diagnostics {
+        let Diagnostic {
+            pass,
+            kind,
+            message,
+        } = failure;
+        let has_result = *kind == DiagnosticKind::ExplorationCap;
+        let is_optional = !any && !CORE_PASSES.contains(&pass.as_str());
+        assert!(has_result || is_optional, "pass `{pass}`: {message}");
+    }
+}
+
 /// A pass failure that is reported as a diagnostic instead of aborting the analysis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PassError(pub String);
@@ -288,7 +306,7 @@ mod tests {
         assert_eq!(ids, crate::passes::NAMES);
         let unique: BTreeSet<_> = ids.iter().collect();
         assert_eq!(unique.len(), ids.len());
-        assert_eq!(ids, ["dispatch", "proxy", "symbolic"]);
+        assert!(CORE_PASSES.iter().all(|id| ids.contains(id)));
     }
 
     #[test]
@@ -366,6 +384,31 @@ mod tests {
     }
 
     #[test]
+    fn only_a_section_can_be_left_out() {
+        let is_usable = |pass: &str, kind, any| {
+            let mut analysis = analyze_with(&Pipeline::standard());
+            analysis.diagnostics.push(Diagnostic {
+                pass: pass.into(),
+                kind,
+                message: "no luck".into(),
+            });
+            catch_unwind(|| assert_usable(&analysis, any)).is_ok()
+        };
+        for kind in [
+            DiagnosticKind::Error,
+            DiagnosticKind::Panic,
+            DiagnosticKind::SkippedDependency,
+        ] {
+            for core in CORE_PASSES {
+                assert!(!is_usable(core, kind, false), "{core} {kind:?}");
+            }
+            assert!(is_usable("ssa", kind, false), "{kind:?}");
+            assert!(!is_usable("ssa", kind, true), "{kind:?}");
+        }
+        assert!(is_usable("symbolic", DiagnosticKind::ExplorationCap, true));
+    }
+
+    #[test]
     fn a_section_has_the_id_and_version_of_its_pass() {
         let mut passes = crate::passes::all();
         passes.extend([
@@ -379,7 +422,6 @@ mod tests {
         assert_eq!(sections, kept);
         assert_eq!(got.diagnostics.len(), 1);
         assert_eq!(got.diagnostics[0].pass, "dropped");
-        assert!(!got.is_complete());
 
         let json = serde_json::to_string(&got).unwrap();
         let read = ContractAnalysis::from_json(&json).unwrap();
