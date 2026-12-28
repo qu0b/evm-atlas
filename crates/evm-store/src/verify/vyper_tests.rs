@@ -681,7 +681,7 @@ mod with_fake_compiler {
             let compiled = compile(&b).unwrap();
             let all = (compiled.clone(), verify_recompiled(&target, &compiled));
             let none = Duration::ZERO;
-            let result = leave_out_unused_files(&b, &target, all.clone(), compile, none);
+            let result = leave_out_unused_files(&b, &target, all.clone(), true, compile, none);
             let (_, report) = result.unwrap();
             assert!(is_bytecode_match(&report));
             // The text has the word `Vault`, so only this one cannot be imported.
@@ -690,7 +690,7 @@ mod with_fake_compiler {
 
             // That the machine cannot compile it does not mean that the contract needs a file.
             let killed = |_: &SubmissionBundle| Err(anyhow::anyhow!("killed").context(HostFault));
-            let result = leave_out_unused_files(&b, &target, all, killed, Duration::MAX);
+            let result = leave_out_unused_files(&b, &target, all, true, killed, Duration::MAX);
             assert!(result.unwrap_err().is::<HostFault>());
         }
     }

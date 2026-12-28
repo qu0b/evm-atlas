@@ -990,7 +990,8 @@ mod with_fake_compiler {
     use super::*;
     use crate::verify::compiler::Limits;
     use crate::verify::{
-        Compilers, MAX_UNUSED_NAMES_LEN, keccak256_hex, verify_submission_with_compiler,
+        Compilers, MAX_UNUSED_NAMES_LEN, keccak256_hex, verify_project,
+        verify_submission_with_compiler,
     };
     use std::path::PathBuf;
     use std::time::Duration;
@@ -1171,6 +1172,59 @@ mod with_fake_compiler {
         assert!(reason.contains("32 embedded metadata digest bytes"));
         let (other_owner, _) = tier(&runtime(&fixture["other_owner"]));
         assert_eq!(other_owner, Some(VerificationTier::CandidateCompiled));
+    }
+
+    /// Until 0.4.13, a file that the contract does not use can be in its digest. It is better to publish the
+    /// others without a proof of the text than nothing.
+    #[test]
+    fn a_digest_does_not_need_a_file_that_nobody_may_publish() {
+        let fixture = fixtures().last().unwrap();
+        let exact = compiled(&fixture, "Vault").runtime;
+        let digest = hex::encode(&exact[digest_at_end(&compiled(&fixture, "Vault")).unwrap()]);
+        let output = fixture["output"].to_string().replace("0.8.28", "0.4.13");
+        let licensed = |output: &str, license: Option<&str>| {
+            let mut output: Value = serde_json::from_str(output).unwrap();
+            if let Some(license) = license {
+                output["license"] = json!(format!("SPDX-License-Identifier: {license}"));
+            }
+            output.to_string()
+        };
+        // The stand-in prints the content of the first file, so without that one the digest is another.
+        let first = "src/A.sol";
+        let without_first = output.replace(&digest, &"ab".repeat(32));
+        let project = |license_of_first: Option<&str>, license: Option<&str>| {
+            let mut b = bundle(&fixture, "Vault");
+            b.compiler_version = "0.4.13".into();
+            b.codehash = keccak256_hex(&exact);
+            b.sources = BTreeMap::from([
+                (first.into(), licensed(&output, license_of_first)),
+                (FILE.into(), licensed(&without_first, license)),
+            ]);
+            b
+        };
+        let verify = |b: &SubmissionBundle| {
+            let (used, report) = verify_project(b, &exact, &with_solc())?;
+            anyhow::Ok((Vec::from_iter(used.sources.into_keys()), report.tier))
+        };
+        let (exact_match, same_code) = (
+            Some(VerificationTier::BytecodeExact),
+            Some(VerificationTier::BytecodeExecMatch),
+        );
+        let all = vec![first.to_string(), FILE.to_string()];
+        assert_eq!(verify(&project(None, None)).unwrap(), (all, exact_match));
+        let gpl = project(Some("GPL-3.0"), None);
+        assert_eq!(verify(&gpl).unwrap(), (vec![FILE.to_string()], same_code));
+        // The contract needs this one, whatever the digest covers.
+        let error = verify(&project(Some("GPL-3.0"), Some("GPL-2.0")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("GPL-2.0") && !error.contains("GPL-3.0"),
+            "{error}"
+        );
+        // A bundle is published as it is handed in.
+        let refused = verify_submission_with_compiler(&gpl, &exact, &with_solc());
+        assert!(refused.unwrap_err().to_string().contains("GPL-3.0"));
     }
 
     /// The stand-in prints the content of the first file, by name.

@@ -1016,9 +1016,18 @@ pub fn verify_project(
     target_runtime: &[u8],
     compilers: &Compilers,
 ) -> Result<(SubmissionBundle, VerificationReport)> {
-    let recompile = |files: &_| recompile_any_license(files, target_runtime, compilers);
-    let (compiled, report) = compare_used_files(submission, target_runtime, recompile)?;
-    let used = submission.without(&report.unused_files);
+    let search = |keep_digest| {
+        let recompile = |files: &_| recompile_any_license(files, target_runtime, compilers);
+        compare_used_files(submission, target_runtime, keep_digest, recompile)
+    };
+    let (mut compiled, mut report) = search(true)?;
+    let mut used = submission.without(&report.unused_files);
+    // Until solc 0.4.13, the digest also covers files that the contract does not use. If one of them cannot
+    // be published, the code is still proven without it.
+    if report.accepted && report.proves().1 && validate_source_licenses(&used).is_err() {
+        (compiled, report) = search(false)?;
+        used = submission.without(&report.unused_files);
+    }
     if report.accepted {
         validate_source_licenses(&used)?;
     } else {
@@ -1034,16 +1043,19 @@ fn compile_and_compare(
     compilers: &Compilers,
 ) -> Result<(CompiledRuntime, VerificationReport)> {
     let recompile = |files: &_| recompile(files, target_runtime, compilers);
-    compare_used_files(submission, target_runtime, recompile)
+    compare_used_files(submission, target_runtime, true, recompile)
 }
 
 /// Compile the sources, compare the code with the target, and find files that have nothing to do with
 /// it. The digest in the metadata only covers what the contract uses, so an exact match says nothing
 /// about the others, and whoever reads the published bundle could take one for the source. If there are
 /// some, the result is that of the submission without them, because that one is published.
+///
+/// With `keep_digest`, a file stays if the text would lose its proof without it.
 fn compare_used_files(
     submission: &SubmissionBundle,
     target_runtime: &[u8],
+    keep_digest: bool,
     recompile: impl Fn(&SubmissionBundle) -> Result<CompiledRuntime>,
 ) -> Result<(CompiledRuntime, VerificationReport)> {
     let compiled = recompile(submission)?;
@@ -1053,7 +1065,15 @@ fn compare_used_files(
         return Ok((compiled, report));
     }
     let all = (compiled, report);
-    leave_out_unused_files(submission, target_runtime, all, recompile, TIME_FOR_FILES)
+    let time = TIME_FOR_FILES;
+    leave_out_unused_files(
+        submission,
+        target_runtime,
+        all,
+        keep_digest,
+        recompile,
+        time,
+    )
 }
 
 /// Those of `files` that no import can lead to from the others. An import has the name of its file, at
@@ -1102,6 +1122,7 @@ fn leave_out_unused_files(
     submission: &SubmissionBundle,
     target_runtime: &[u8],
     all: (CompiledRuntime, VerificationReport),
+    keep_digest: bool,
     recompile: impl Fn(&SubmissionBundle) -> Result<CompiledRuntime>,
     time: Duration,
 ) -> Result<(CompiledRuntime, VerificationReport)> {
@@ -1120,7 +1141,12 @@ fn leave_out_unused_files(
     // As good as the best result so far. It can be better: until solc 0.4.13, the digest covers all
     // files. So the text can also lose its proof without one that nothing uses.
     let is_as_good = |smaller: &(_, VerificationReport), best: &(_, VerificationReport)| {
-        smaller.1.proves() >= best.1.proves()
+        let at_least = if keep_digest {
+            best.1.proves()
+        } else {
+            (Some(VerificationTier::BytecodeExecMatch), false)
+        };
+        smaller.1.proves() >= at_least
     };
 
     // A compiler that does not name the files it used needs a compilation for each one that could be. So
