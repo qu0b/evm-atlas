@@ -126,10 +126,11 @@ fn deepening_loop(mut code: Vec<u8>, piece: &[u8], len: usize) -> Vec<u8> {
     code
 }
 
-/// The largest word, raised to its own power again and again. An exponent has up to 256 bits, so one
-/// instruction can take hundreds of multiplications.
+/// 2^256 - 3, raised to its own power again and again. An exponent has up to 256 bits, so one instruction can take hundreds of
+/// multiplications. The base is odd and not 2^256 - 1, because there are short cuts for the others.
 fn powers() -> Vec<u8> {
-    [&[PUSH0, NOT][..], &[DUP1, EXP].repeat(28), &[POP]].concat()
+    let base = [PUSH1, 2, NOT];
+    [&base[..], &[DUP1, EXP].repeat(28), &[POP]].concat()
 }
 
 #[test]
@@ -137,8 +138,9 @@ fn powers_with_large_exponents() {
     let piece = [&[JUMPDEST][..], &powers()].concat();
     // A budget ends the work here, and more code takes about as long.
     const LEN: usize = 24_576;
-    // On its own, and as the body of many functions.
-    for (prefix, limit) in [(Vec::new(), 5), (dispatcher(300), 25)] {
+    // On its own, and as the body of many functions. These took 2.7 and 3.2 s, and more than 25 s each without the guard
+    // in `cfa/word.rs`. A slow runner of GitHub takes up to twice as long.
+    for (prefix, limit) in [(Vec::new(), 5), (dispatcher(50), 25)] {
         let code = deepening_loop(prefix, &piece, LEN);
         assert_fast("powers", &code, limit);
     }
