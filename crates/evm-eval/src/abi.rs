@@ -73,6 +73,35 @@ fn canonical_elementary_type(abi_type: &str) -> String {
     format!("{canonical_base}{suffix}")
 }
 
+/// The parts of a list that are separated by commas outside of parentheses.
+pub(crate) fn members(list: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0_i32;
+    list.split(move |c| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        c == ',' && depth == 0
+    })
+}
+
+impl AbiParam {
+    /// Read a type as signatures have it: `(uint8,bytes)[]` is a list of structs.
+    pub fn from_name(name: &str) -> Self {
+        let parts = name
+            .strip_prefix('(')
+            .and_then(|rest| rest.rsplit_once(')'));
+        let (abi_type, components) = match parts {
+            Some((list, suffix)) => (
+                format!("tuple{suffix}"),
+                members(list).map(Self::from_name).collect(),
+            ),
+            None => (name.to_string(), Vec::new()),
+        };
+        Self {
+            abi_type,
+            components,
+        }
+    }
+}
+
 /// Canonicalize an ABI parameter type, recursively expanding `tuple` and
 /// `tuple[]`/`tuple[N]`/multidimensional component arrays into `(inner)` with the original array
 /// suffix preserved, and expanding legacy elementary type aliases.
@@ -161,7 +190,8 @@ fn encoded(param: &AbiParam) -> (Vec<Run>, bool) {
             "function" => "bytes24".to_string(),
             other => other.to_string(),
         };
-        let is_dynamic = name == "bytes";
+        // What an engine does not know about a struct can be what puts it behind an offset.
+        let is_dynamic = name == "bytes" || name == "?";
         (vec![(name, 1)], is_dynamic)
     };
     if base == "tuple" && is_dynamic {

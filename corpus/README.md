@@ -581,10 +581,10 @@ cargo run --release -p evm-eval -- known-errors --record
 
 - A fixed error passes without `--record`, so branches that fix different errors do not conflict.
 - An item that was `missed` may get any other error without failing: finding it is an improvement.
-- Items named `result` are words of return types, compared up to types that no code tells apart, such as `uint256`
-  and `bytes32`; `(uint8*2)[]` is a list of pairs. For them it is the other way around: a wrong type or a wrong number
-  of words may become `missed`, and a `missed` one must not become wrong, because whoever reads the emitted source
-  believes the type.
+- Items named `parameter` and `result` are words of what a function takes and returns, compared up to types that no
+  code tells apart, such as `uint256` and `bytes32`; `(uint8*2)[]` is a list of pairs. For them it is the other way
+  around: a wrong type or a wrong number of words may become `missed`, and a `missed` one must not become wrong,
+  because whoever reads the emitted source believes the type.
 - Items named `type of` are the values in storage, by the same rules and by their place: `type of value 0x5.16` is
   byte 16 of slot 5, and `type of mapping 0x2/value+1.20` is byte 20 of the second word behind a key. `/key` and
   `/element` (of a list) work alike. They are read from the text of the skeleton, which says `uint256` where it does
