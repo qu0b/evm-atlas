@@ -85,24 +85,7 @@ fn run(cli: Cli) -> ExitCode {
             &message,
         );
     }
-    let result = match cli.cmd {
-        Command::Version(args) => cmd::version::run(args),
-        Command::Analyze(args) => cmd::analyze::run(args),
-        Command::Disasm(args) => cmd::disasm::run(args).map(|()| ExitCode::Ok),
-        Command::Schema(args) => cmd::schema::run(args).map(|()| ExitCode::Ok),
-        Command::Emit(args) => cmd::emit::run(args).map(|()| ExitCode::Ok),
-        Command::Fetch(args) => cmd::fetch::run(args).map(|()| ExitCode::Ok),
-        Command::IngestJsonl(args) => cmd::ingest_jsonl::run(args).map(|()| ExitCode::Ok),
-        Command::ImportSignatures(args) => cmd::import_signatures::run(args).map(|()| ExitCode::Ok),
-        Command::Reanalyze(args) => cmd::reanalyze::run(args).map(|()| ExitCode::Ok),
-        Command::Stats(args) => cmd::stats::run(args).map(|()| ExitCode::Ok),
-        Command::Export(args) => cmd::export::run(args),
-        Command::QuerySelector(args) => cmd::query_selector::run(args).map(|()| ExitCode::Ok),
-        Command::VerifySubmission(args) => cmd::verify_submission::run(args).map(|()| ExitCode::Ok),
-        Command::Progress(args) => cmd::progress::run(args).map(|()| ExitCode::Ok),
-        Command::Dataset(args) => cmd::dataset::run(args).map(|()| ExitCode::Ok),
-    };
-    result.unwrap_or_else(|err| {
+    run_command(cli.cmd).unwrap_or_else(|err| {
         // Errors quote files from others, for example a source line in a compiler message.
         util::print_err(format_args!(
             "Error: {}",
@@ -110,6 +93,28 @@ fn run(cli: Cli) -> ExitCode {
         ));
         ExitCode::Fatal
     })
+}
+
+/// A command that prints records has an exit code of its own, the others only fail or not.
+fn run_command(command: Command) -> anyhow::Result<ExitCode> {
+    match command {
+        Command::Version(args) => return cmd::version::run(args),
+        Command::Schema(args) => cmd::schema::run(args),
+        Command::Disasm(args) => cmd::disasm::run(args),
+        Command::Analyze(args) => return cmd::analyze::run(args),
+        Command::Emit(args) => cmd::emit::run(args),
+        Command::Fetch(args) => cmd::fetch::run(args),
+        Command::IngestJsonl(args) => cmd::ingest_jsonl::run(args),
+        Command::ImportSignatures(args) => cmd::import_signatures::run(args),
+        Command::Reanalyze(args) => cmd::reanalyze::run(args),
+        Command::Stats(args) => cmd::stats::run(args),
+        Command::Export(args) => return cmd::export::run(args),
+        Command::QuerySelector(args) => cmd::query_selector::run(args),
+        Command::VerifySubmission(args) => cmd::verify_submission::run(args),
+        Command::Progress(args) => cmd::progress::run(args),
+        Command::Dataset(args) => cmd::dataset::run(args),
+    }?;
+    Ok(ExitCode::Ok)
 }
 
 /// Ends a run before its command starts. In NDJSON mode the client still gets a complete
