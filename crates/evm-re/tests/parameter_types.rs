@@ -679,13 +679,26 @@ fn an_unknown_word_over_a_list_is_no_element() {
         &[PUSH0, PUSH0, MSTORE8],
     ];
     assert_eq!(with(&below.concat()), "address[]");
-    // More words than are kept track of, and the last one is the element.
-    let mut many = Vec::new();
-    for n in (0..200u16).rev() {
-        let [high, low] = (u16::from(LIST) + 32 * n).to_be_bytes();
-        many.extend([GAS, PUSH2, high, low, MSTORE]);
+    // More words than are kept track of, and the last one is the element. It makes no difference if they are known.
+    for value in [GAS, PUSH0] {
+        let mut many = Vec::new();
+        for n in (0..200u16).rev() {
+            let [high, low] = (u16::from(LIST) + 32 * n).to_be_bytes();
+            many.extend([value, PUSH2, high, low, MSTORE]);
+        }
+        assert_eq!(with(&many), unread, "{value:#x}");
     }
-    assert_eq!(with(&many), unread);
+    // A copy that is longer than what is kept track of, over an element behind that.
+    let far = [
+        &[PUSH2, 0x10, LIST, MLOAD][..],
+        &address_mask(),
+        &[AND],
+        &KEEP,
+    ]
+    .concat();
+    assert_eq!(list_type(&far), "address[]");
+    let copy = from_calldata(0, PUSH0, 0x2000);
+    assert_eq!(list_type(&[&copy, &far[..]].concat()), unread);
 }
 
 /// The same in memory that is allocated while the code runs, whose address nobody knows.
@@ -1650,6 +1663,26 @@ fn a_loop_that_was_left_early_hides_parameters() {
     // The size of the calldata shows how many there are, but not what they are.
     let types = [["address"; 12].join(" "), ["?"; 8].join(" ")].join(" ");
     assert_eq!(program(20, true), types);
+    // The same with labels of two bytes. With shorter ones it can be code from Solar, whose unread words are always open.
+    let [a, b, c, d] = SELECTOR;
+    let [high, low] = (4 + 32 * 20_u16).to_be_bytes();
+    let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR, PUSH4, a, b, c, d, EQ];
+    code.extend(label(code.len() + 5, true));
+    code.extend([JUMPI, STOP, JUMPDEST]);
+    let reject = |code: &mut Vec<u8>, condition: &[u8]| {
+        code.extend(condition);
+        code.push(ISZERO);
+        code.extend(label(code.len() + 7, true));
+        code.extend([JUMPI, PUSH0, PUSH0, REVERT, JUMPDEST]);
+    };
+    reject(&mut code, &[PUSH2, high, low, CALLDATASIZE, LT]);
+    code.extend([PUSH1, 4]);
+    let start = code.len();
+    reject(&mut code, &[JUMPDEST, DUP1, CALLDATALOAD, PUSH1, 160, SHR]);
+    code.extend([PUSH1, 32, ADD, DUP1, PUSH2, high, low, EQ, ISZERO]);
+    code.extend(label(start, true));
+    code.extend([JUMPI, STOP]);
+    assert_eq!(self::types(&code), types);
 }
 
 #[test]
