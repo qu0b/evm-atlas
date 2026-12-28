@@ -227,6 +227,40 @@ def test_what_was_seen_counts_although_the_second_round_is_refused(world, tmp_pa
     )
 
 
+def test_an_index_does_not_make_an_element_a_variable(world, tmp_path):
+    """Slot 0 with one call and slot 1 with the next, read by the same instruction: `list[i]`."""
+
+    class Indexing(Node):
+        also = ()
+
+        def call_batch(self, calls):
+            found = super().call_batch(calls)
+            for trace in found:
+                if isinstance(trace, list):
+                    outer, own = trace
+                    own["written"] = own["written"][:1]  # not what the array at slot 1 holds
+                    slot = "1" if own["written"] else "0"
+                    # Whoever calls has an instruction that accesses slot 1 alone, in its own storage.
+                    trace[:] = [
+                        outer | {"at": [[7, ["1"]]]},
+                        own | {"at": [[9, [slot]], *self.also]},
+                    ]
+            return found
+
+    db = world()
+    trace_activity(db, tmp_path, Indexing())
+    seen = stored(db)[keccak_hex(CODE)]
+    assert (seen.values, seen.stored_values) == ({"0x0"}, set())
+    assert seen.writers == {SEL}, "it still writes"
+
+    class Both(Indexing):
+        also = ([12, ["1"]],)  # `list[1]` or another variable, which the code names
+
+    trace_activity(db, tmp_path, Both())
+    seen = stored(db)[keccak_hex(CODE)]
+    assert (seen.values, seen.stored_values) == ({"0x0", "0x1"}, {"0x1"})
+
+
 def test_calls_that_did_not_finish_are_repeated_with_filled_slots(world, tmp_path):
     db = world()
 
