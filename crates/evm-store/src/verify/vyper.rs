@@ -102,7 +102,7 @@ fn target_file(submission: &SubmissionBundle) -> Result<&str> {
             submission.contract_name
         ),
         many => bail!(
-            "several .vy sources ({}); specify `contract_name` in submission bundle",
+            "several .vy sources ({}); specify `contract_name` in submission bundle (`new-submission --contract`)",
             many.join(", ")
         ),
     }

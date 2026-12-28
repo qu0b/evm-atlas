@@ -553,7 +553,7 @@ mod with_fake_compiler {
     use super::*;
     use crate::verify::{
         Compilers, HostFault, MAX_FILES_TRIED, NotChecked, keccak256_hex, leave_out_unused_files,
-        recompile, verify_submission_with_compiler,
+        never_named, recompile, verify_project, verify_submission_with_compiler,
     };
     use std::path::PathBuf;
     use std::time::Duration;
@@ -681,17 +681,108 @@ mod with_fake_compiler {
             let compiled = compile(&b).unwrap();
             let all = (compiled.clone(), verify_recompiled(&target, &compiled));
             let none = Duration::ZERO;
-            let result = leave_out_unused_files(&b, &target, all.clone(), compile, none);
+            let result = leave_out_unused_files(&b, &target, all.clone(), true, compile, none);
             let (_, report) = result.unwrap();
             assert!(is_bytecode_match(&report));
-            assert_eq!(report.unused_files, [""; 0]);
+            // The text has the word `Vault`, so only this one cannot be imported.
+            assert_eq!(report.unused_files, ["interfaces/B2.vy"]);
             assert_eq!(report.not_checked.last(), Some(&NotChecked::Files));
 
             // That the machine cannot compile it does not mean that the contract needs a file.
             let killed = |_: &SubmissionBundle| Err(anyhow::anyhow!("killed").context(HostFault));
-            let result = leave_out_unused_files(&b, &target, all, killed, Duration::MAX);
+            let result = leave_out_unused_files(&b, &target, all, true, killed, Duration::MAX);
             assert!(result.unwrap_err().is::<HostFault>());
         }
+    }
+
+    /// Only what is published needs a license that allows it.
+    #[test]
+    fn a_project_can_have_files_with_another_license() {
+        let fixture = fixtures().last().unwrap();
+        let mut output = fixture["output"].clone();
+        output["imports"] = json!(["lib.vy"]);
+        let (mut b, target) = printing(&fixture, &output);
+        let gpl = "# SPDX-License-Identifier: GPL-3.0\n";
+        b.sources.insert("Other.vy".into(), gpl.into());
+        b.sources.insert("lib.vy".into(), String::new());
+        let (used, report) = verify_project(&b, &target, &with_vyper()).unwrap();
+        assert!(is_bytecode_match(&report));
+        assert_eq!(Vec::from_iter(used.sources.keys()), ["lib.vy", FILE]);
+        // A bundle is published as it is handed in, so nothing changes for one.
+        let refused = |result: anyhow::Result<VerificationReport>, file: &str| {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.starts_with(&format!("source {file:?} says")),
+                "{error}"
+            );
+        };
+        refused(
+            verify_submission_with_compiler(&b, &target, &with_vyper()),
+            "Other.vy",
+        );
+
+        // The contract imports this one. The other one is still none of its files.
+        b.sources.insert("lib.vy".into(), gpl.into());
+        let project = |b: &SubmissionBundle, target: &[u8]| {
+            verify_project(b, target, &with_vyper()).map(|(_, report)| report)
+        };
+        refused(project(&b, &target), "lib.vy");
+
+        // If the code is another one, that is what to say, and not which license some file has. Only that
+        // of the contract is certain to be in the way.
+        let other = [0];
+        b.codehash = keccak256_hex(&other);
+        let report = project(&b, &other).unwrap();
+        assert!(report.reason.contains("bytecode mismatch"), "{report:?}");
+        output["comment"] = json!("SPDX-License-Identifier: GPL-3.0");
+        b.sources.insert(FILE.into(), output.to_string());
+        refused(project(&b, &other), FILE);
+    }
+
+    #[test]
+    fn an_import_has_the_name_of_its_file() {
+        let (mut b, _) = printing(&fixtures().last().unwrap(), &json!({}));
+        let texts = [
+            (FILE, "from interfaces import A\nimport lib.b_1 as B, x.C\n"),
+            ("interfaces/A.vyi", "# see D.vy"),
+            ("lib/b_1.vy", "import \"./my-token.t.sol\";"),
+            // Every word has to be there, and in a file that is needed itself.
+            ("my-token.t.sol", "E é"),
+            ("my-token.y.sol", "F"),
+            ("D.vy", ""),
+            ("a.vyi", ""),
+            ("b.vy", ""),
+            ("é.vy", ""),
+            ("deep/er/E.json", "[]"),
+            ("F.vy", "G"),
+            ("G.vy", "F"),
+            ("-.vy", ""),
+            ("", ""),
+        ];
+        let sources = texts.map(|(file, text)| (file.to_string(), text.to_string()));
+        b.sources = BTreeMap::from(sources);
+        let others = b.sources.keys().filter(|file| *file != FILE).cloned();
+        let others = Vec::from_iter(others);
+        let never = [
+            "",
+            "-.vy",
+            "F.vy",
+            "G.vy",
+            "a.vyi",
+            "b.vy",
+            "my-token.y.sol",
+        ];
+        assert_eq!(never_named(&b, &others), never);
+        assert_eq!(never_named(&b, &[]), [""; 0]);
+
+        // A bundle has room for this many files, and each of them could lead to the next one.
+        let chain = (0..200_000).map(|i| (format!("f{i}.vy"), format!("f{}", i + 1)));
+        b.sources = chain
+            .chain([(FILE.to_string(), "f0".to_string())])
+            .collect();
+        b.sources.insert("unused.vy".into(), String::new());
+        let others = Vec::from_iter(b.sources.keys().filter(|file| *file != FILE).cloned());
+        assert_eq!(never_named(&b, &others), ["unused.vy"]);
     }
 
     #[test]
@@ -699,9 +790,17 @@ mod with_fake_compiler {
         let fixture = fixtures().last().unwrap();
         let mut output = fixture["output"].clone();
         output["imports"] = json!(["lib.vy"]);
-        for (files, is_known) in [(MAX_FILES_TRIED, true), (MAX_FILES_TRIED + 1, false)] {
+        for (files, named, is_known) in [
+            (MAX_FILES_TRIED, true, true),
+            (MAX_FILES_TRIED + 1, true, false),
+            // No import can lead to these, so they are left out all at once.
+            (MAX_FILES_TRIED + 1, false, true),
+            (1000, false, true),
+        ] {
+            let unused = Vec::from_iter((1..files).map(|i| format!("z/unused_{i:03}.vy")));
+            // A comment that has their names, or none.
+            output["comment"] = if named { json!(unused) } else { json!("") };
             let (mut b, target) = printing(&fixture, &output);
-            let unused = Vec::from_iter((1..files).map(|i| format!("z/{i:02}.vy")));
             let names = unused.iter().cloned().chain(["lib.vy".to_string()]);
             b.sources.extend(names.map(|name| (name, String::new())));
             let report = verify_submission_with_compiler(&b, &target, &with_vyper()).unwrap();

@@ -69,7 +69,7 @@ fn only_arguments_are_listed() {
     ] {
         assert_eq!(
             read(at),
-            Vec::from_iter(is_listed.then_some(at.into())),
+            Vec::from_iter(is_listed.then_some(u64::from(at))),
             "{at}"
         );
     }
