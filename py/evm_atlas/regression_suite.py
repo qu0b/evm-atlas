@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import shutil
 from itertools import product
+from math import prod
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,8 @@ from .split import keccak_hex
 from .storage_truth import KINDS, Slots, declared_variables
 
 _ITEM_KEYS = ("type", "name", "stateMutability", "payable", "constant", "anonymous")
+# Each slot is a line of its own, and Vyper has room for an array of a billion elements.
+_MAX_SLOTS = 4096
 
 
 def _compact_parameters(parameters: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -47,7 +50,7 @@ def _places(slots: Slots) -> list[str]:
 def storage_facts(layout: Any) -> dict[str, Any] | None:
     """Flatten a layout into the slots of each variable and whether some function writes it.
 
-    None if there is no layout, as for solc before 0.5.13.
+    None if there is no layout, as for solc before 0.5.13, or if it has too many slots to list them.
     """
     if declared_variables(layout) is None:
         return None
@@ -58,6 +61,8 @@ def storage_facts(layout: Any) -> dict[str, Any] | None:
             key = variable.kind, variable.slots
             # Variables packed into one slot are written together.
             merged[key] = entry.get("written") or merged.get(key, entry.get("written"))
+    if sum(prod(count for count, _ in slots.arrays) for _, slots in merged) > _MAX_SLOTS:
+        return None
     for (kind, slots), written in sorted(merged.items(), key=lambda i: (i[0][0], i[0][1].start)):
         known = {} if written is None else {"written": written}
         facts[kind].append({"slots": _places(slots)} | known)

@@ -129,6 +129,22 @@ def test_only_uses_what_the_version_supports(version):
     assert any("experimentalCodegen" in s for s in drawn) == (version >= (0, 4, 1))
 
 
+@pytest.mark.parametrize("version", VERSIONS)
+def test_some_values_are_not_compared_after_they_were_computed(version):
+    """The type of such a value cannot be read off a check, so the corpus needs all kinds of them."""
+    text = "\n\n".join(source(seed, version) for seed in range(40))
+    returned = "\n".join(re.findall(r"^    return (.*)$", text, re.M))
+    assert re.search(r"(?:^|[ (])-[a-z(]", returned, re.M)
+    assert re.search(r"(?:^|[ (])convert\((?:free\d+|block\.timestamp), int128\)", returned, re.M)
+    assert "convert(keccak256(convert(" in returned and "% 2**" in returned
+    assert ("unsafe_" in text) == (version >= (0, 3, 3))
+    # What the code knows may never fit, and then the function always fails.
+    narrowed = re.findall(r"convert\((\w+)[\w.]*, u?int(?!256)\d+\)", text)
+    assert {re.sub(r"\d+", "", name) for name in narrowed} <= {"free", "block", "self"}
+    for _, name, parameters, body in functions(text):
+        assert set(re.findall(r"free\d+", body)) <= set(re.findall(r"free\d+", parameters)), name
+
+
 def test_default_functions_accept_everything():
     text = "\n\n".join(source(seed) for seed in range(40))
     defaults = re.findall(r"@external\n(@payable\n)?def __default__\(\):\n    (\w+)", text)

@@ -66,6 +66,14 @@ def test_facts_that_are_not_known_are_left_out():
     assert fixture(contract(name="vyper"))["truth"] == {}
 
 
+def test_a_layout_with_too_many_slots_is_not_judged():
+    """Vyper has room for an array of a billion elements, and a fixture has a line for each slot."""
+    entries = layout((0, "word", None), (1, "pairs", None))
+    for count, is_judged in ((2000, True), (10**9, False)):
+        types = {**TYPES, "pairs": {**TYPES["pairs"], "numberOfBytes": str(64 * count)}}
+        assert (storage_facts({**entries, "types": types}) is not None) == is_judged
+
+
 def test_fixture_separates_code_from_data():
     # CALL, then a separator and data that contains SELFDESTRUCT.
     code = bytes.fromhex("f100feff")

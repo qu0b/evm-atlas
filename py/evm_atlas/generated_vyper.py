@@ -24,13 +24,16 @@ Version = tuple[int, int, int]
 OLDEST_VYPER: Version = (0, 2, 4)
 _FIRST_IMMUTABLE: Version = (0, 3, 1)
 _FIRST_DYNARRAY: Version = (0, 3, 2)
+_FIRST_UNSAFE: Version = (0, 3, 3)
 _FIRST_OPTIMIZE_MODE: Version = (0, 3, 10)
 _FIRST_VENOM: Version = (0, 4, 1)
 # Until then, functions had to be declared before use, internal ones could not read `msg.sender`, and
 # `pure` ones could not call others.
 _FIRST_FREE_CALLS: Version = (0, 3, 4)
 _NEWEST: Version = (9, 9, 9)
-_TIMEOUT_SECONDS = 60
+# A program that takes longer is replaced by another one, so that a seed gives other contracts. A busy
+# machine needs minutes for what takes seconds.
+_TIMEOUT_SECONDS = 600
 # Forks with the first and last Vyper that can target them. For Cancun, 0.3.8 and 0.3.9 emit the
 # draft opcodes 0xb3 and 0xb4 for transient storage, which no chain executes.
 _EVM_VERSIONS: dict[str, tuple[Version, Version]] = {
@@ -111,6 +114,7 @@ class Generator:
         self.scope: list[tuple[str, str]] = []
         # Parameters with one use each, so that the check using them can go either way.
         self.free: list[str] = []
+        self.takes_parameters = True
         self.level = "write"
         self.is_split = False
         self.functions: list[str] = []
@@ -233,8 +237,51 @@ class Generator:
         text = self._pick(choices, wanted)
         return self.literal(wanted) if text is None else text
 
+    def unchecked(self, wanted: str) -> str | None:
+        """Return a value of type `wanted` that nothing compares after it was computed.
+
+        Vyper checks `x` before it computes `-x`, a conversion checks a word and hands on the same
+        word, and `unsafe_add` wraps. Whoever takes the type of a value from its check must not take
+        these for `uint256`.
+
+        They come from numbers that the code cannot know. Another one may never pass the check, and
+        then the function does nothing that its declaration says.
+        """
+        if wanted != "address" and "int" not in wanted:
+            return None
+        rng, stored = self.rng, []
+        if self.level != "pure":
+            stored = [self._loaded(variable) for variable in self.plain]
+        numbers = [text for kind, text in stored if kind == "uint256"]
+        numbers += ["block.timestamp"] * (self.level != "pure")
+        is_free = self.takes_parameters and (not numbers or rng.random() < 0.5)
+        number = self._free() if is_free else rng.choice(numbers)
+        if wanted == "uint256":
+            return f"({number} % 2**{rng.choice((8, 64, 128, 160))})"
+        if wanted == "address":
+            return f"convert(keccak256(convert({number}, bytes32)), address)"
+        narrowed = f"convert({number}, {wanted})"
+        same = [text for kind, text in stored if kind == wanted] + [narrowed]
+        left, right = rng.choice(same), rng.choice(same)
+        choices = [narrowed]
+        if wanted.startswith("int"):
+            choices += [f"-{left}", f"-({left} + {right})"]
+        if self.version >= _FIRST_UNSAFE:
+            choices.append(f"unsafe_{rng.choice(('add', 'sub', 'mul'))}({left}, {right})")
+        return rng.choice(choices)
+
+    def _free(self) -> str:
+        """Add a parameter with one use, so that whatever depends on it can go either way."""
+        self.free.append(f"free{len(self.free)}")
+        return self.free[-1]
+
     def expression(self, wanted: str, depth: int = 0) -> str:
-        rng, roll = self.rng, self.rng.random()
+        rng = self.rng
+        if rng.random() < 0.2:
+            text = self.unchecked(wanted)
+            if text is not None:
+                return text
+        roll = rng.random()
         if roll < 0.5:
             known = self._pick(self.scope, wanted)
             if known is not None:
@@ -261,8 +308,7 @@ class Generator:
 
     def condition(self) -> str:
         """Return a condition that can be true and can be false, whatever happened before."""
-        name = f"free{len(self.free)}"
-        self.free.append(name)
+        name = self._free()
         if self.rng.random() < 0.5:
             return f"{name} {self.rng.choice(('==', '!='))} {self.expression('uint256', 1)}"
         return f"{name} {self.rng.choice(('<', '>'))} {self.rng.getrandbits(64) + 1}"
@@ -319,10 +365,16 @@ class Generator:
         if roll < 0.1:
             return "Record", self.record()
         kind = self.rng.choice((*self.value_types, _TEXT))
+        if roll > 0.7:
+            return self.computed(kind)
         if roll < 0.3 and kind != _TEXT:
             values = [self.expression(kind, 1) for _ in range(self.rng.randint(2, 4))]
             return f"{kind}[{len(values)}]", f"[{', '.join(values)}]"
         return kind, self.expression(kind, 1)
+
+    def computed(self, kind: str) -> tuple[str, str]:
+        """Return the type and text of a value whose type a check may not show."""
+        return kind, self.unchecked(kind) or self.expression(kind, 1)
 
     def _loop(self, body: list[str]) -> list[str]:
         kind = ": uint256" if self.version >= (0, 4, 0) else ""
@@ -415,6 +467,9 @@ class Generator:
             self.function("write", self.interact)
         for _ in range(rng.randint(0, 2)):
             self.function("pure", None, self.extra)
+        for kind in [k for k in dict.fromkeys(self.value_types) if "int" in k or k == "address"]:
+            for _ in range(2):  # few contracts have to show each way to compute a number
+                self.function("pure", None, lambda k=kind: self.computed(k))
         helpers = [
             f"@internal\n@pure\ndef {name}(a: uint256, b: uint256) -> uint256:\n"
             f"    c: uint256 = max(a, b)\n    return c % {rng.randint(2, 999)} + b % 1000"
@@ -430,6 +485,7 @@ class Generator:
             self.functions.append("\n".join([decorator, "def __init__():", *values]))
         if rng.random() < 0.4:
             self.level, self.is_split, self.scope = rng.choice(("write", "payable")), False, []
+            self.takes_parameters = False
             body = self.log(rng.choice(self.events)) if rng.random() < 0.5 else ["pass"]
             self.functions.append(
                 f"@external\n{_DECORATORS[self.level]}def __default__():\n    {body[0]}"

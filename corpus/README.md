@@ -555,7 +555,7 @@ and most of them use a few common settings. With Solar alone, 404 of 409 contrac
 
 ### Known errors
 
-`corpus/generated/` holds 28 of these contracts, with their sources, for CI: `cargo test` compares what the
+`corpus/generated/` holds 34 of these contracts, with their sources, for CI: `cargo test` compares what the
 engine reports about them with `known-errors.json`, which lists every error that it still makes. Any other
 error fails, whatever else improves. See the list, or shorten it after an improvement, from the root:
 
@@ -585,6 +585,10 @@ uv run evm-atlas-py generate-suite --seed 20261225 --solc /path/to/solc-0.4.26 .
 - For a new compiler, `--add` keeps the contracts that are there. The eight of Solar are the first draw of seed
   20261226, with 0.3.1 and 0.3.0 in turns. Look at the bytecode, not at an engine's report, to decide how many are
   needed: these have both ways to write a zero, both kinds of jump tables, and contracts that deploy others.
+- The last six are from seed 20261228, one for each release of Vyper that was there already. The generator had learned
+  values that nothing compares after they were computed: `-x`, `convert(block.timestamp, int128)`, and
+  `unsafe_add(x, y)`. An engine that reads types off checks takes them for `uint256`. It was changed twice after the
+  first draw: a function that always fails tests nothing, and the sources had too few of these values.
 
 Totals weight strata by quota, not by mainnet frequency; compare strata, or the same catalog across
 engine versions.
