@@ -247,6 +247,54 @@ fn a_write_behind_any_number_of_call_stacks_is_never_reported_as_view() {
     }
 }
 
+/// Stores one of `n` addresses in each of four words of memory. They tell contexts apart, so there are up to `n^4` of them,
+/// although no call waits.
+fn choices(n: usize) -> String {
+    let word = |word: usize| {
+        // if (calldataload(choice)) mstore(32 * word, address of `d`)
+        let tests: String = (0..n)
+            .map(|choice| format!("60{choice:02x} 35 @set{word}x{choice} 57 "))
+            .collect();
+        let stores: String = (0..n)
+            .map(|choice| {
+                let at = 32 * word;
+                format!("set{word}x{choice}: @d{choice} 60{at:02x} 52 @next{word} 56 ")
+            })
+            .collect();
+        format!("{tests} @next{word} 56 {stores} next{word}: ")
+    };
+    (0..4).map(word).collect()
+}
+
+/// The walk of a function can run out of states before it gets to a jump, or before it has seen every address that the jump
+/// gets. What it knows about such a jump is not all of it.
+#[test]
+fn a_walk_that_was_cut_off_knows_no_computed_jump() {
+    for n in [1, 2, 4, 8, 12, 20] {
+        let ends: String = (0..n).map(|choice| format!("d{choice}: 00 ")).collect();
+        // Every choice takes this way, and most of the budget goes there.
+        let choices = choices(n) + &"5b ".repeat(60);
+        for (name, body) in [
+            // jump(calldataload(4)), and no literal leads to the write.
+            ("never reached", format!("{choices} 6004 35 56 {ends}")),
+            // The same `JUMP` goes to `first` before that.
+            (
+                "reached with another address",
+                format!("@first @leaf 56 first: {choices} 6004 35 @leaf 56 leaf: 56 {ends}"),
+            ),
+        ] {
+            assert_eq!(
+                analyze_body(&format!("{body} 5b 6001 5f 55 00")),
+                (Nonpayable, true),
+                "{name}, {n} choices"
+            );
+        }
+        // The same states without such a jump. The write behind them is dead code.
+        let body = format!("{choices} 00 {ends} {WRITER}");
+        assert_eq!(analyze_body(&body), (Pure, false), "{n} choices");
+    }
+}
+
 /// Pushes a number that is also the address of a write, and drops it. Only following every path shows
 /// that nothing jumps there.
 const LOOKALIKE: &str = "@writer 36 50 50";

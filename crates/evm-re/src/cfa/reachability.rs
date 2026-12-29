@@ -56,9 +56,10 @@ impl CfaResult {
     /// static memory frame, shared ABI/math helpers return ONLY to `entry_pc`'s caller sites
     /// (zero cross-function bleeding into other selectors' `SSTORE` bodies!).
     ///
-    /// The flag tells that an explored jump has an unknown target. When `max_states` cuts the
-    /// exploration short, the remaining blocks are added without regard to contexts, but never more
-    /// than `max_states` blocks in total.
+    /// The flag tells that nobody knows where a jump leads. When `max_states` cuts the exploration
+    /// short, the remaining blocks are added without regard to contexts, but never more than
+    /// `max_states` blocks in total. A computed jump may then lead elsewhere in a context that was
+    /// not explored, so each of them counts as unknown.
     pub fn reachable_from_context_sensitive(
         insns: &[Instruction],
         cfg: &ControlFlowGraph,
@@ -106,10 +107,13 @@ impl<'a> Functions<'a> {
             }
         }
         let mut blocks = explored.blocks;
+        let mut unresolved_jump = explored.unresolved_jump;
         if !explored.waiting.is_empty() {
             close_over_written_targets(insns, cfg, &mut blocks, explored.waiting, max_states);
+            let is_computed = |pc| cfg.blocks.get(pc).is_some_and(|blk| blk.has_dynamic_jump);
+            unresolved_jump |= blocks.iter().any(is_computed);
         }
-        (blocks, explored.unresolved_jump)
+        (blocks, unresolved_jump)
     }
 }
 

@@ -1003,9 +1003,11 @@ fn an_exhausted_budget_keeps_every_block() {
         let (blocks, unresolved) = reach_within(&code, 2_048);
         assert_eq!(blocks.len(), 12, "10 calls, the end, and the helper");
         assert!(!unresolved && !blocks.contains(&0x300));
-        // Exploring takes 21 states; with fewer, contexts are ignored for the rest.
-        for budget in 12..=21 {
-            assert_eq!(reach_within(&code, budget), (blocks.clone(), false));
+        assert_eq!(reach_within(&code, 21), (blocks.clone(), false));
+        // Exploring takes 21 states; with fewer, contexts are ignored for the rest. The helper may return to a place then
+        // that nobody has seen.
+        for budget in 12..21 {
+            assert_eq!(reach_within(&code, budget), (blocks.clone(), true));
         }
         for budget in 0..12 {
             assert_eq!(reach_within(&code, budget).0.len(), budget, "bound");

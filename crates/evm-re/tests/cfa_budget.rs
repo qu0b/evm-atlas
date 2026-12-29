@@ -386,6 +386,34 @@ fn more_visits_do_not_help_against_long_loops_or_without_budget() {
     assert!(is_unresolved(&return_behind_loop(6, true), 12));
 }
 
+/// A walk that was cut off has not seen every address that a computed jump gets.
+#[test]
+fn jumps_are_only_known_if_the_walk_was_not_cut_off() {
+    // `leaf` returns to `on`, then some states, then `leaf` returns to `end`.
+    let program = |calls: bool| {
+        let mut code = Code::default();
+        if calls {
+            code.push_label("on").push_label("leaf").ops(&[JUMP]);
+        }
+        code.label("on");
+        branches(&mut code, 3);
+        if calls {
+            code.push_label("end").push_label("leaf").ops(&[JUMP]);
+            code.label("leaf").ops(&[JUMP]);
+        }
+        code.label("end").ops(&[STOP]);
+        code.finish()
+    };
+    let (with_calls, without) = (program(true), program(false));
+    assert!(!is_unresolved(&with_calls, 2_048));
+    // Every address in the code is a literal, so what is left can only lead to one of them.
+    assert!(!is_unresolved(&without, 2_048));
+    for max_states in 2..12 {
+        assert!(is_unresolved(&with_calls, max_states), "{max_states}");
+        assert!(!is_unresolved(&without, max_states), "{max_states}");
+    }
+}
+
 #[test]
 fn elements_of_an_array_are_not_variables() {
     // A loop over slots 0x10 to 0x14, in code that only an unknown jump leads to.
