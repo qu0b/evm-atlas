@@ -115,6 +115,8 @@ pub(crate) fn ends(insn: &Instruction) -> bool {
 
 pub(crate) struct Code {
     pub(crate) insns: Vec<Instruction>,
+    /// For each instruction, the position behind the next one that never runs on to the one behind it.
+    end: Vec<usize>,
     /// Positions of the instructions that a jump can go to, by offset.
     places: HashMap<usize, usize>,
     /// How many bytes the pushes in front of jumps have. Compilers write all places with as many, so a
@@ -134,8 +136,18 @@ impl Code {
             .windows(2)
             .filter(|two| two[0].opcode.is_push() && matches!(two[1].opcode.byte, 0x56 | 0x57));
         let widths = jumps.map(|two| two[0].immediate.len()).collect();
+        // From the back, so that a run of blocks is read once and not again for each of them.
+        let mut end = vec![insns.len(); insns.len()];
+        for at in (0..insns.len()).rev() {
+            if ends(&insns[at]) {
+                end[at] = at + 1;
+            } else if let Some(&behind) = end.get(at + 1) {
+                end[at] = behind;
+            }
+        }
         Self {
             insns,
+            end,
             places,
             widths,
             open: open.collect(),
@@ -150,12 +162,6 @@ impl Code {
         self.widths
             .contains(&insn.immediate.len())
             .then_some(*place)
-    }
-
-    /// The position behind the next instruction that never runs on to the one behind it.
-    fn end(&self, at: usize) -> usize {
-        let rest = &self.insns[at..];
-        at + rest.iter().position(ends).map_or(rest.len(), |end| end + 1)
     }
 
     pub(crate) fn at_offset(&self, pc: usize) -> Option<usize> {
@@ -240,7 +246,7 @@ impl Comparer {
 
     fn compare(&mut self, start: Pair) -> Piece {
         let mut piece = Piece::default();
-        let ends = (self.target.end(start.0), self.compiled.end(start.1));
+        let ends = (self.target.end[start.0], self.compiled.end[start.1]);
         let mut at = start;
         while at.0 < ends.0 && at.1 < ends.1 && self.is_same(at.0, at.1) {
             self.steps += 1;
@@ -411,7 +417,6 @@ impl Comparer {
         for at in differences {
             if let Some(gap) = self.gaps.get_mut(at) {
                 gap.functions.extend(function);
-                gap.functions.sort_unstable();
             }
         }
     }
@@ -568,17 +573,18 @@ fn compare_functions(
     result.more_differences = found.len().saturating_sub(MAX_DIFFERENCES);
     let shown = found.into_iter().take(MAX_DIFFERENCES);
     let shown = shown.filter_map(|at| comparer.gaps.remove(&at));
-    let shown = shown.map(|gap| Difference {
-        functions: gap
-            .functions
-            .iter()
-            .map(|&f| selectors[f].clone())
-            .collect(),
-        target_offset: comparer.target.offset(gap.target.start),
-        compiled_offset: comparer.compiled.offset(gap.compiled.start),
-        before: comparer.target.show(gap.before),
-        target: comparer.target.show(gap.target),
-        compiled: comparer.compiled.show(gap.compiled),
+    let shown = shown.map(|mut gap| {
+        // Those with another name came last.
+        gap.functions.sort_unstable();
+        let functions = gap.functions.iter();
+        Difference {
+            functions: functions.map(|&f| selectors[f].clone()).collect(),
+            target_offset: comparer.target.offset(gap.target.start),
+            compiled_offset: comparer.compiled.offset(gap.compiled.start),
+            before: comparer.target.show(gap.before),
+            target: comparer.target.show(gap.target),
+            compiled: comparer.compiled.show(gap.compiled),
+        }
     });
     result.differences = shown.collect();
     result
