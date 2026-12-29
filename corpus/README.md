@@ -430,6 +430,10 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     whose key is in the sources, such as `config["owner"]`, which solc hashes in advance. A member of a struct is
     up to 255 slots behind. Without a layout, only slots that must be hashes are judged. An element behind two such
     keys, `allowance[address(0)][address(0)]`, is not recognized and counts as `absent`.
+  - **Read the source of an `absent` slot before you call it wrong.** On 2026-12-29 the merge of all open engine branches had
+    32 of them among 58,500 slots of dev, and all 32 were right: 12 are written through a pointer without a value, which solc before
+    0.5 accepts (`Message m; m.time = 1;` writes slot 0), 11 lie more than 255 slots into a struct, 5 are hashed twice with
+    the value of an immutable, and 4 are elements behind several constant keys.
   - Measured on generated contracts, whose layouts list all: every one of 559 right slots was found, and 452 of
     502 wrong ones were `absent`. The other 50 were near a real hash, so **a wrong member of a struct passes** here. `eval` notices it after
     `refine-layouts`.

@@ -222,7 +222,7 @@ class SourcifyExport:
                 WHERE d.chain_id = 1
             ), verified AS (
                 SELECT d.address, d.name, d.version, v.compilation_id AS id, v.runtime_match,
-                       coalesce(v.runtime_metadata_match, false) AS exact
+                       v.runtime_metadata_match
                 FROM read_parquet($verified) v JOIN deployed d ON d.id = v.deployment_id
             )
             SELECT lower(hex(v.address)), c.id, c.compiler, c.version, c.language, c.name,
@@ -230,8 +230,8 @@ class SourcifyExport:
             FROM read_parquet($compiled) c JOIN verified v USING (id)
             QUALIFY row_number() OVER (
                 PARTITION BY v.address
-                ORDER BY coalesce(c.name = v.name AND c.version = v.version, false) DESC,
-                         v.runtime_match DESC, v.exact DESC, c.id
+                ORDER BY (c.name = v.name AND c.version = v.version) DESC, v.runtime_match DESC,
+                         v.runtime_metadata_match DESC, c.id
             ) = 1
             """,
             {

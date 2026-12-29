@@ -260,7 +260,7 @@ def parquet(tmp_path):
         "verified_contracts",
         "0_4",
         """SELECT * FROM (VALUES
-            ('d1', 'partial', true, false), ('d1', 'exact', true, true), ('d2', 'other chain', true, true),
+            ('d1', 'partial', true, false), ('d1', 'exact', true, true), ('d2', 'L2', true, true),
             ('d4', 'creation only', false, false), ('d1', 'an earlier id', false, true)
         ) t(deployment_id, compilation_id, runtime_match, runtime_metadata_match)""",
     )
@@ -277,7 +277,7 @@ def parquet(tmp_path):
                   'a.sol:' || name AS fully_qualified_name, settings AS compiler_settings
            FROM (VALUES
             ('partial', '0.8.1', 'Main', '{"viaIR": true}'), ('exact', '0.8.2', 'Main', '{}'),
-            ('known', '0.8.3', 'Main', NULL), ('other chain', '0.8.4', 'Main', '{}'),
+            ('known', '0.8.3', 'Main', NULL), ('L2', '0.8.4', 'Main', '{}'),
             ('creation only', '0.8.5', 'Main', '{}'), ('b', '0.8.6', 'Bee', '{"evmVersion": "paris"}'),
             ('an earlier id', '0.8.7', 'Main', '{}')
         ) t(id, version, name, settings)""",
@@ -320,6 +320,7 @@ def test_export_prefers_the_compilation_that_the_catalog_has(parquet):
     )
     assert chosen("Main", "0.8.1").settings == {"viaIR": True}
     assert chosen("Main", "0.8.7").id == "an earlier id"
+    assert chosen("Main", "0.8.4").id == "exact"  # that one is at the same address of another chain
     # Neither another name with that version nor an unknown version says which one it is.
     assert chosen("Other", "0.8.1").id == chosen("Main", None).id == "exact"
 
