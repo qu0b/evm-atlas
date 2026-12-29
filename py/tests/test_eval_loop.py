@@ -967,6 +967,36 @@ def test_store_reports_the_compiler_per_stratum(tmp_path):
     assert counts(strata["solar 0.8"]) == [(0, 1, 2), (0, 0, 2)]
 
 
+@pytest.mark.parametrize(
+    ("match_type", "is_judged"),
+    [
+        ("exact_match", True),
+        ("full_match", True),
+        ("match", False),
+        ("partial_match", False),
+        # Compiled by us, or from a catalog without this column.
+        (None, True),
+    ],
+)
+@pytest.mark.parametrize("named", ["0.8.24", "0.8.20"])
+def test_a_version_is_only_judged_if_the_metadata_match(tmp_path, match_type, is_judged, named):
+    db = tmp_path / "c.db"
+    metadata = {"metadata": {"compiler": "solc", "compiler_version": named}}
+    row = ("0x01", "Proxy", "solc", "0.8.20+commit.a1b79de6", [], metadata)
+    _create_eval_db_with_compiler(db, [row])
+    conn = sqlite3.connect(db)
+    if match_type:
+        conn.execute("ALTER TABLE verified_ground_truth ADD COLUMN match_type TEXT")
+        conn.execute("UPDATE verified_ground_truth SET match_type = ?", (match_type,))
+    conn.commit()
+    conn.close()
+    report = evaluate_store(db)
+    version = tuple(report["version"][n] for n in ("tp", "pred", "gt"))
+    assert version == ((int(named == "0.8.20"), 1, 1) if is_judged else (0, 0, 0))
+    # The same code comes from the same compiler, whatever its version.
+    assert tuple(report["compiler"][n] for n in ("tp", "pred", "gt")) == (1, 1, 1)
+
+
 def test_custom_errors_scored_without_builtins():
     abi = [_error("Paused"), _error("NotOwner", "address"), {"type": "error", "name": ""}]
     analysis = {
@@ -1189,6 +1219,20 @@ def test_compilers_are_not_mixed_up(compiler, version, stratum):
     # Solar has a pipeline of its own, whatever the setting for solc says.
     via_ir = f"{stratum} via-ir" if stratum.startswith("solidity") else stratum
     assert compiler_stratum(version, compiler, True) == via_ir
+
+
+@pytest.mark.parametrize(
+    ("version", "stratum"),
+    [
+        # Tried: 0.4.26 makes the same code with and without `viaIR`, 0.5.17 to 0.7.4 refuse the setting.
+        ("0.4.26+commit.4563c3fc", "solidity 0.4"),
+        ("0.4.11+commit.68ef5810", "solidity 0.4"),
+        ("0.7.6+commit.7338295f", "solidity 0.7 via-ir"),
+        ("0.9.0+commit.0a1b2c3d", "solidity 0.9 via-ir"),
+    ],
+)
+def test_a_setting_that_the_compiler_ignores_makes_no_stratum(version, stratum):
+    assert compiler_stratum(version, "solc", True) == stratum
 
 
 @pytest.mark.parametrize(

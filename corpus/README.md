@@ -81,8 +81,9 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
 - `compiler` and `version` compare the compiler that the analysis names with the one that built the contract. Rules
   that hold for one compiler only run if it is named, so a gain on compiled contracts, which have metadata, may not
   reach deployed ones, which often have none. The version of Solar is its own, not the one of solc it is compatible
-  with. A "wrong" version can be right: if Sourcify says `match` and not `exact_match`, it compiled the same code
-  with another version than the authors, whose version is in the metadata. All five on dev are like that.
+  with. A version is only judged if Sourcify says `exact_match`. With a `match`, it got the same code, maybe with
+  another version than the authors, whose version is in the metadata. All 21 versions that once counted as wrong
+  were of that kind (8 on dev and 13 on blind), and none of the 3,909 that an exact match proves.
 - Before solc 0.4.0, every function accepted ether, and so did a call that matches no function. The ABIs of
   that time do not say so and do not list a declared fallback. So `payable` is the expected label for these
   functions, and their fallbacks are not judged. Tried on the chain for 75 contracts: 580 of 582 functions that
@@ -464,7 +465,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     emitter changes: an endless loop there does not show in `analyze`.
 - Scores that need skeletons give up on `emit` after 30 seconds. `compile-rate` counts it as `EmitTimeout`,
   `behavior-eval` and `call-eval` as `failed`. Look at such a contract with `cost-eval --command emit`.
-- Strata are compiler family, minor version, and pipeline (`solidity 0.8` vs `solidity 0.8 via-ir`).
+- Strata are compiler family, minor version, and pipeline (`solidity 0.8` vs `solidity 0.8 via-ir`). Some settings
+  ask solc 0.4 for the IR pipeline. It has none and ignores that, so these contracts count as ordinary ones.
 
 On a holdout these commands omit per-contract output and pool strata smaller than five contracts,
 and `llm-lift` / `llm-diagnose` refuse to run. This prevents accidental leaks. It is not access

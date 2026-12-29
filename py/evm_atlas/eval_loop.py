@@ -52,6 +52,8 @@ _LEGACY_TYPE_ALIASES = {
     "fixed": "fixed128x18",
 }
 _CALLVALUE = b"\x34"
+# Sourcify's new and old name for the same code with other metadata.
+_PARTIAL_MATCHES = ("match", "partial_match")
 # `Error(string)` and `Panic(uint256)` are built in and never listed in an ABI.
 _BUILTIN_ERRORS = {"0x08c379a0", "0x4e487b71"}
 _COMPILER_FAMILY_TOKENS = (
@@ -314,12 +316,17 @@ def true_compiler(compiler_version: Any, compiler: Any = None) -> tuple[str | No
     return family, match[0] if match and match[3] else None
 
 
-def score_compiler(analysis: Any, compiler_version: Any, compiler: Any = None) -> dict[str, int]:
+def score_compiler(
+    analysis: Any, compiler_version: Any, compiler: Any = None, *, is_exact: bool = True
+) -> dict[str, int]:
     """Compare the compiler that the analysis names with the one that built the contract.
 
-    A version only counts as right together with its family.
+    A version only counts as right together with its family. It is not judged if the match is not exact:
+    then the verifier got the same code, maybe with another version than the authors.
     """
     family, version = true_compiler(compiler_version, compiler)
+    if not is_exact:
+        version = None
     metadata = analysis.get("metadata") if isinstance(analysis, dict) else None
     named = metadata if family and isinstance(metadata, dict) else {}
     pred, pred_version = named.get("compiler"), named.get("compiler_version")
@@ -338,9 +345,13 @@ def score_compiler(analysis: Any, compiler_version: Any, compiler: Any = None) -
 
 
 def compiler_stratum(compiler_version: Any, compiler: Any = None, via_ir: Any = False) -> str:
-    """Compiler group refined by codegen pipeline, which changes idioms more than versions do."""
+    """Compiler group refined by codegen pipeline, which changes idioms more than versions do.
+
+    solc 0.4 ignores a setting that it does not know. Later releases without this pipeline refuse it.
+    """
     group = _compiler_group(compiler_version, compiler)
-    return f"{group} via-ir" if via_ir and group.startswith("solidity") else group
+    has_setting = group.startswith("solidity") and group != "solidity 0.4"
+    return f"{group} via-ir" if via_ir and has_setting else group
 
 
 # `sources_json` is absent from minimal catalogs and may be malformed.
@@ -446,12 +457,13 @@ def evaluate_contract(
     code: bytes | None = None,
     storage_layout: Any = None,
     own_instructions: Any = None,
+    is_exact: bool = True,
 ) -> tuple[ContractEvalResult, dict[str, dict[str, int]]]:
     """Score one contract offline without touching SQLite.
 
     Runtime bytecode is only needed for the attainable counts, for the selectors of libraries, and
     for scoring operations, which also takes the number of `own_instructions`. Scoring storage takes
-    the compiler's `storageLayout`.
+    the compiler's `storageLayout`. `is_exact` says whether the verifier also got the same metadata.
 
     Returns the per-contract result and a mutability confusion matrix mapping
     `expected_mutability -> {predicted_mutability: count}` over matched selectors.
@@ -590,7 +602,7 @@ def evaluate_contract(
         gt_fallback=int(gt_fallback),
         pred_fallback=int(pred_fallback),
         tp_fallback=int(gt_fallback and pred_fallback),
-        **score_compiler(analysis, compiler_version, compiler),
+        **score_compiler(analysis, compiler_version, compiler, is_exact=is_exact),
         mut_checked=len(tp_s & labels.keys()),
         mut_exact=len(tp_s & labels.keys()) - len(wrong_mutability),
         unlabelled_functions=len(gt_fn_map) - len(labels),
@@ -746,6 +758,7 @@ def score_store(db_path: Path) -> tuple[bool, list[ScoredContract]]:
             for row in conn.execute("PRAGMA table_info(verified_ground_truth)")
         }
         compiler_expr = "gt.compiler" if "compiler" in gt_columns else "NULL AS compiler"
+        match_expr = "gt.match_type" if "match_type" in gt_columns else "NULL"
         has_sources = "sources_json" in gt_columns
         via_ir_expr = VIA_IR_SQL if has_sources else "NULL"
         layout_expr = STORAGE_LAYOUT_SQL if has_sources else "NULL"
@@ -755,7 +768,7 @@ def score_store(db_path: Path) -> tuple[bool, list[ScoredContract]]:
         rows = conn.execute(
             f"""
             SELECT gt.codehash, gt.contract_name, {compiler_expr}, {via_ir_expr} AS via_ir,
-                   gt.compiler_version, gt.abi_json, b.analysis_json,
+                   gt.compiler_version, {match_expr} AS match_type, gt.abi_json, b.analysis_json,
                    {code_expr} AS bytecode_zstd, {layout_expr} AS storage_layout,
                    {own_expr} AS own_instructions
             FROM verified_ground_truth gt
@@ -788,6 +801,7 @@ def score_store(db_path: Path) -> tuple[bool, list[ScoredContract]]:
             code=decompress_code(row["bytecode_zstd"]) if row["bytecode_zstd"] else None,
             storage_layout=_load_json(row["storage_layout"], None),
             own_instructions=row["own_instructions"],
+            is_exact=row["match_type"] not in _PARTIAL_MATCHES,
         )
         group = _compiler_group(compiler_version, compiler)
         scored.append(ScoredContract(published[stratum], group, result, contract_confusion))
