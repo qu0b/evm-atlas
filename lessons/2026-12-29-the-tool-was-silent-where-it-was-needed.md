@@ -24,6 +24,10 @@
   which use it, do. So the nearest line around a difference is shown now if it has none itself. In 15 real contracts,
   one custom error got another name: of 18 differences, 5 were at the line that throws it and 13 had none. Now all 18
   are there.
+- It also asked for something that it could know. `new-submission` wanted the release of the compiler for each source
+  file, though 23,874 of 40,702 random mainnet codes (59 %) name their release of solc behind the code. That one is used
+  now if nobody gives another. Before 0.5.9, solc does not write it there, and Vyper does only from 0.3.4 to 0.3.9: of
+  594 verified contracts of Vyper in the dev catalog, 79 name it.
 - Trap: "the fewest different instructions first" is not "the most alike first". Two short functions with little in
   common have fewer than two long ones with much, take each other's partner, and both pairs are wrong.
 - Trap: without a minimum, two functions that have nothing to do with each other are compared as soon as the source

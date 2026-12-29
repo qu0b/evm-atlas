@@ -1,6 +1,6 @@
 //! Turns what a build tool has into a submission that `dataset promote` accepts.
 
-use crate::util::{print, printable};
+use crate::util::{print, print_err, printable};
 use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
 use evm_store::dataset::{read_bundle_json, write_atomic};
@@ -38,7 +38,8 @@ pub struct Args {
     /// Compiler version, such as 0.8.28. A build-info file states it.
     #[arg(long)]
     pub compiler_version: Option<String>,
-    /// solc binary, or directory with one per version, as for verify-submission.
+    /// solc binary, or directory with one per version, as for verify-submission. If nothing else states the
+    /// version, the contract does: solc writes it behind the code since 0.5.9, Vyper from 0.3.4 to 0.3.9.
     #[arg(long, required_unless_present = "vyper")]
     pub solc: Option<PathBuf>,
     /// Same as --solc for Vyper.
@@ -135,6 +136,14 @@ fn read_input(path: &Path) -> Result<Input> {
         sources: BTreeMap::from([(name.into_owned(), Source { content, abi: None })]),
         ..Input::default()
     })
+}
+
+/// The release that a contract names, if a compiler for `language` made it.
+fn named_release(runtime: &[u8], language: &str) -> Option<String> {
+    let metadata = evm_re::split_executable(runtime).1?;
+    let compiler = if language == "vyper" { "vyper" } else { "solc" };
+    let is_right = metadata.compiler.as_deref() == Some(compiler);
+    metadata.compiler_version.filter(|_| is_right)
 }
 
 /// `contract` with the name that its file has in the input. Hardhat 3 shows `contracts/A.sol:A`, but the
@@ -434,11 +443,6 @@ pub fn run(args: Args) -> Result<()> {
             .with_context(|| format!("the input has no content for {name:?}, only a link"))?;
         sources.insert(name, content);
     }
-    let compiler_version = args
-        .compiler_version
-        .or(input.version)
-        .context("give the version of the compiler with --compiler-version")?;
-
     let store = AtlasStore::open_existing(&args.db)?;
     let key = args.address.or(args.codehash.clone()).unwrap_or_default();
     let target = if args.codehash.is_some() {
@@ -450,13 +454,26 @@ pub fn run(args: Args) -> Result<()> {
         let db = args.db.display();
         format!("{db} has no bytecode for {key}; add it with `evm-atlas fetch`")
     })?;
+    let language = input.language.to_lowercase();
+    let compiler_version = match args.compiler_version.or(input.version) {
+        Some(version) => version,
+        None => {
+            let version = named_release(&target, &language).context(
+                "give the version of the compiler with --compiler-version, because the contract names none",
+            )?;
+            print_err(printable(&format!(
+                "note: compiling with {version}, the release that the contract names"
+            )));
+            version
+        }
+    };
 
     let mut submission = SubmissionBundle {
         schema_version: 1,
         codehash: evm_re::keccak256_hex(&target),
         submitter: args.submitter,
         license: args.license,
-        language: input.language.to_lowercase(),
+        language,
         compiler: String::new(),
         compiler_version,
         evm_version: args.evm_version,

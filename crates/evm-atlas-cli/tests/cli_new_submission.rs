@@ -796,6 +796,90 @@ fn a_source_file_becomes_a_submission() {
     assert_eq!(paths, &json!([".", "lib"]));
 }
 
+/// Most contracts say which release made them, and it is the first one to try.
+#[test]
+fn the_contract_names_the_release_to_compile_with() {
+    // `{"solc": 0.8.28}` behind the last instruction of the code.
+    let code = format!("{CODE}00a164736f6c634300081c000a");
+    let dir = TempDir::new("named", &solc_output(&code, &[TOKEN.0]), &json!({}));
+    let ingest = |address: &str, code: &str| {
+        let row = json!({"address": address, "bytecode": format!("0x{code}"), "block_number": 1});
+        dir.write("named.jsonl", &row.to_string());
+        let done = dir.run(&["ingest-jsonl", "named.jsonl", "--db", "atlas.db"]);
+        assert!(done.status.success(), "{done:?}");
+    };
+    let named = "0x2222222222222222222222222222222222222222";
+    ingest(named, &code);
+    dir.write("input.json", &input(&[TOKEN]).to_string());
+    dir.write("Token.vy", "x: uint256\n");
+    let submit_with = |solc: &str, file: &str, address: &str, more: &[&str]| {
+        let out = dir.0.join("named.json");
+        let _ = fs::remove_file(&out);
+        let args = [
+            &["new-submission", file, "--db", "atlas.db", "--address"][..],
+            &[address, "--solc", solc, "--vyper", "./compiler"],
+            &["--submitter", "alice", "--license", "MIT"],
+            &["--out", "named.json", "--json"],
+            more,
+        ];
+        let done = dir.run(&args.concat());
+        let written = fs::read(&out).map(|json| serde_json::from_slice::<Value>(&json).unwrap());
+        // Nothing but the report is in the output for scripts.
+        if written.is_ok() {
+            serde_json::from_slice::<Value>(&done.stdout).unwrap();
+        }
+        (written.ok(), String::from_utf8(done.stderr).unwrap())
+    };
+    let submit =
+        |file: &str, address: &str, more: &[&str]| submit_with("./compiler", file, address, more);
+
+    let (submission, notes) = submit("input.json", named, &[]);
+    assert_eq!(submission.unwrap()["compiler_version"], "0.8.28");
+    let note = "compiling with 0.8.28, the release that the contract names";
+    assert!(notes.contains(note), "{notes}");
+
+    // Whoever says it knows better, and so does the file of a build.
+    let given = ["--compiler-version", "0.8.27"];
+    let (submission, notes) = submit("input.json", named, &given);
+    assert_eq!(submission, None);
+    assert!(notes.contains("0.8.27") && !notes.contains(note), "{notes}");
+    let build = json!({"solcLongVersion": "0.8.27", "input": input(&[TOKEN])});
+    dir.write("build-info.json", &build.to_string());
+    let (submission, notes) = submit("build-info.json", named, &[]);
+    assert_eq!(submission, None);
+    assert!(notes.contains("0.8.27") && !notes.contains(note), "{notes}");
+
+    // A release of solc says nothing about one of Vyper, and some contracts name none.
+    let error =
+        "give the version of the compiler with --compiler-version, because the contract names none";
+    let (submission, notes) = submit("Token.vy", named, &[]);
+    assert_eq!(submission, None);
+    assert!(notes.contains(error), "{notes}");
+    let (submission, notes) = submit("input.json", ADDRESS, &[]);
+    assert_eq!(submission, None);
+    assert!(notes.contains(error), "{notes}");
+
+    // Anybody can write anything behind the code, and with a directory of compilers the release becomes a part
+    // of a path. This one names `0.8.28/../x`, with an escape sequence behind it.
+    let release = "0.8.28/../x\u{1b}[2J";
+    let cbor = [
+        &b"\xa1\x64solc"[..],
+        &[0x60 + release.len() as u8],
+        release.as_bytes(),
+    ]
+    .concat();
+    let len = [0, cbor.len() as u8];
+    let hostile = "0x3333333333333333333333333333333333333333";
+    let code = [&hex::decode(CODE).unwrap()[..], &[0], &cbor, &len].concat();
+    ingest(hostile, &hex::encode(code));
+    let (submission, notes) = submit_with(".", "input.json", hostile, &[]);
+    assert_eq!(submission, None);
+    let shown = "compiling with 0.8.28/../x\u{fffd}[2J, the release that the contract names";
+    assert!(notes.contains(shown), "{notes:?}");
+    assert!(notes.contains("invalid compiler_version"), "{notes:?}");
+    assert!(!notes.contains('\u{1b}'), "{notes:?}");
+}
+
 /// Foundry gives interfaces to Vyper in a section of their own.
 #[test]
 fn an_interface_of_vyper_is_in_the_submission() {
