@@ -617,17 +617,20 @@ struct Line {
 }
 
 impl Line {
-    /// The line through `values` at `lengths`, if there is one.
+    /// The line through `values` at `lengths`, if there is one. All constants from [`HUGE`] on count as that number, so
+    /// what grows has to stay below it for every length: beyond, it could still be smaller than the constant.
     fn new(lengths: [usize; 3], values: [Word; 3]) -> Option<Self> {
         let is_constant = values[0] == values[1] && values[1] == values[2];
         let value = |word: Word| match word.as_u128().filter(|&value| value < HUGE) {
             Some(value) => Some(value as i128),
             None => is_constant.then_some(HUGE as i128),
         };
-        Self::through(
+        let line = Self::through(
             lengths,
             [value(values[0])?, value(values[1])?, value(values[2])?],
-        )
+        )?;
+        let is_below = |length| line.at(length).is_some_and(|value| value < HUGE as i128);
+        (is_constant || is_below(0) && is_below(MAX_LENGTH)).then_some(line)
     }
 
     fn through(lengths: [usize; 3], [a, b, c]: [i128; 3]) -> Option<Self> {
@@ -744,6 +747,29 @@ mod tests {
         // This does not grow evenly.
         assert_eq!(between(|length| length * length, 65), None);
         assert_eq!(between(|length| length % 100, 65), None);
+    }
+
+    /// All constants from 2^100 on count as the same, so a number that gets there is not compared with one.
+    #[test]
+    fn a_number_that_reaches_the_largest_ones_is_not_followed() {
+        let far = |start: u128, to: u128| {
+            let number = move |length: usize| Word::new(start + length as u128);
+            turns(move |length| Decision::Between(0x14, number(length), Word::new(to)))
+        };
+        assert_eq!(far(0, HUGE + 0x100), Some(vec![]));
+        assert_eq!(far(HUGE - (1 << 26), HUGE + 0x100), Some(vec![]));
+        for start in [HUGE - (1 << 25), HUGE - 0x800] {
+            assert_eq!(far(start, HUGE + 0x100), None);
+            // This constant is known, but a third number may be involved.
+            assert_eq!(far(start, 7), None);
+        }
+        // The same if it shrinks, and is too large only for shorter lengths.
+        let shrinking = |start: u128| {
+            let number = move |length: usize| Word::new(start - length as u128);
+            turns(move |length| Decision::Between(0x14, number(length), Word::new(HUGE + 7)))
+        };
+        assert_eq!(shrinking(HUGE - 1), Some(vec![]));
+        assert_eq!(shrinking(HUGE + LENGTHS[0] as u128 - 1), None);
     }
 
     /// Whether a loop does the same in each round, if it decides this in round `n` of 3, 5, and 7.
