@@ -358,6 +358,15 @@ const SOLC_SHARED: &[(&str, &str)] = &[
     ("partAt(uint64,uint64)", "uint64 uint64"),
     ("hashOfPart(uint64)", "uint64"),
 ];
+const SOLC_PACKED: &[(&str, &str)] = &[
+    ("setRest(uint96)", "uint96"),
+    ("setHalves(uint128,uint128)", "uint128 uint128"),
+    ("setOwnerAndRest(address,uint96)", "address uint96"),
+    ("setRestAndOwner(address,uint96)", "address uint96"),
+    ("setMiddle(uint64,address,bool)", "uint64 address bool"),
+    ("restartWith(uint128,uint32)", "uint128 uint32"),
+    ("clearAndSet(uint128)", "uint128"),
+];
 const SOLC_SUMS: &[(&str, &str)] = &[
     ("sum(uint256[])", "uint256[]"),
     ("sumOfParts(uint64[])", "uint64[]"),
@@ -539,6 +548,21 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
             "SharedProbe",
         ) if is_uncleaned => Some("?"),
         ("setWords(bytes4,bytes20)", "SharedProbe") if is_uncleaned => Some("? ?"),
+        ("setRest(uint96)", _) if is_uncleaned => Some("?"),
+        ("setHalves(uint128,uint128)" | "restartWith(uint128,uint32)", _) if is_uncleaned => {
+            Some("? ?")
+        }
+        ("setOwnerAndRest(address,uint96)" | "setRestAndOwner(address,uint96)", _)
+            if is_uncleaned =>
+        {
+            Some("address ?")
+        }
+        ("setMiddle(uint64,address,bool)", _) if is_uncleaned => Some("? address ?"),
+        // WRONG: if two variables with 160 bits are cleared at once and only one is set, an address has the same code.
+        ("clearAndSet(uint128)", _) if (minor, patch) < (4, 4) && mode == "optimized" => {
+            Some("address")
+        }
+        ("clearAndSet(uint128)", _) if is_uncleaned => Some("?"),
         // Only the sum is cleaned, which can also be a conversion, or its upper bits are shifted out.
         (
             "addToPart(uint64)"
@@ -606,6 +630,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "UnreadProbe" => SOLC_UNREAD,
             "OldProbe" => SOLC_OLD,
             "SharedProbe" => SOLC_SHARED,
+            "PackedProbe" => SOLC_PACKED,
             "SumProbe" => SOLC_SUMS,
             "LimitProbe" => SOLC_LIMITS,
             "SolarProbe" => SOLAR_VALUES,
@@ -634,7 +659,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 255);
+    assert_eq!(rows, 265);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -1168,6 +1193,46 @@ fn old_solc_shows_an_address_by_the_bits_that_it_clears_in_a_slot() {
     for bits in [152, 168, 128, 64, 8] {
         assert_eq!(types(&stored(&hole(bits, 0))), "?", "{bits}");
     }
+    // A variable that fills the slot up to its end is shorter.
+    for at in [104, 128, 160, 248] {
+        let rest = stored(&hole(256 - usize::from(at), at.into()));
+        assert_eq!(types(&[moved(at), rest].concat()), "?", "{at}");
+    }
+    // Another value goes to the slot behind the first one.
+    let then = |mask: &[u8], at: u8| {
+        let clear = if mask.is_empty() { &[][..] } else { &[AND] };
+        let first = [&[PUSH1, 0, SLOAD][..], &hole(160, 0), &[AND, OR]].concat();
+        let second = [&[PUSH1, 36, CALLDATALOAD][..], &moved(at), &[OR]].concat();
+        types(&[&first[..], mask, clear, &second, &[PUSH1, 0, SSTORE]].concat())
+    };
+    assert_eq!(then(&hole(64, 160), 160), "address ?");
+    assert_eq!(then(&hole(96, 160), 160), "address ?");
+    // The first one had not all of the cleared bits, so the two are smaller.
+    assert_eq!(then(&[], 128), "? ?");
+    assert_eq!(then(&hole(32, 128), 128), "? ?");
+    // Of an address behind a flag, the code keeps all bits when it clears those on either side of it.
+    let behind_a_flag = |mask: &[u8]| {
+        let first = [&[PUSH1, 0, SLOAD][..], &hole(160, 8), &[AND, OR]].concat();
+        types(&[&moved(8)[..], &first, mask, &[AND, PUSH1, 0, SSTORE]].concat())
+    };
+    assert_eq!(behind_a_flag(&hole(8, 0)), "address");
+    assert_eq!(behind_a_flag(&hole(88, 168)), "address");
+    assert_eq!(behind_a_flag(&hole(8, 160)), "?");
+    // It is the other one that is an address, whatever was stored before.
+    let before = [
+        &[PUSH1, 0, SLOAD][..],
+        &hole(8, 224),
+        &[AND, PUSH1, 36, CALLDATALOAD],
+    ]
+    .concat();
+    let owner_behind = [
+        &moved(224)[..],
+        &[OR],
+        &hole(160, 0),
+        &[AND, OR, PUSH1, 0, SSTORE],
+    ]
+    .concat();
+    assert_eq!(types(&[before, owner_behind].concat()), "address ?");
     let mut gap = hole(160, 0);
     gap[20] = 1;
     assert_eq!(types(&stored(&gap)), "?");

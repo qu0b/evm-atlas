@@ -178,6 +178,8 @@ enum Value {
     Sum(WordId, WordId),
     /// An unknown word in which the code has cleared the bits of an address, from this one on.
     Cleared(u16),
+    /// The same with a word of the calldata in these bits.
+    Filled(WordId, u16),
     /// The place in the calldata that the word is an offset to, plus a distance. The distance counts from
     /// where the word that holds the offset to the *surrounding* data points, or from the first parameter.
     /// `repeated` if an unknown number of elements lies in between.
@@ -941,24 +943,29 @@ impl Calldata {
 
     /// How solc before 0.4.7 stores an address next to other variables: `old & ~(2^160 - 1) | x`, and since 0.4.4
     /// `old & ~(2^160 - 1) | x * 2^96 / 2^96`. A number is not told by its width. The optimizer clears several variables at
-    /// once, so a `uint64` can go to 128 bits, and a number with a sign is cleaned in the second way as well.
+    /// once, so a `uint64` can go to 128 bits, and a number with a sign is cleaned in the second way as well. Several of
+    /// them can also have 160 bits together, so the code has to be done with these before they show an address.
     fn old_storage(&mut self, op: u8, a: Value, b: Value) -> Option<Value> {
+        use Value::{Cleared, Filled, Unknown};
         let address = Cleanup::Uint(ADDRESS_BITS);
         match (op, a, b) {
-            (0x16, Value::Const(mask), Value::Unknown)
-            | (0x16, Value::Unknown, Value::Const(mask)) => {
-                cleared_address(&mask).map(Value::Cleared)
+            (0x16, Value::Const(mask), slot @ (Unknown | Filled(..)))
+            | (0x16, slot @ (Unknown | Filled(..)), Value::Const(mask)) => {
+                self.keep(slot, &mask);
+                Some(cleared_address(&mask).map_or(Unknown, Cleared))
             }
-            (0x17, Value::Cleared(at), value) | (0x17, value, Value::Cleared(at)) => {
-                let word = match value {
-                    Value::Raw(word) if at == 0 => word,
-                    Value::Low(word, by) if by == at => word,
+            (0x17, slot @ (Unknown | Cleared(_) | Filled(..)), value)
+            | (0x17, value, slot @ (Unknown | Cleared(_) | Filled(..))) => {
+                let (word, at) = match (slot, value) {
+                    (Cleared(0), Value::Raw(word)) => (word, 0),
+                    (Cleared(at), Value::Low(word, by)) if by == at => (word, at),
+                    // Another variable of the slot. This is no condition, in which several checks are joined.
+                    (_, Value::Low(..)) => return Some(Unknown),
                     _ => return None,
                 };
                 // A newer compiler would have cleaned it before.
                 self.use_operand(op, Value::Raw(word));
-                self.record(word, |uses| uses.clean(address));
-                Some(Value::Unknown)
+                Some(Filled(word, at))
             }
             (0x04, Value::Low(word, by), Value::Const(factor))
                 if by == 256 - ADDRESS_BITS && log2(&factor) == Some(by) =>
@@ -967,6 +974,18 @@ impl Calldata {
                 Some(Value::Cleaned(word, address))
             }
             _ => None,
+        }
+    }
+
+    /// The code goes on with the next variable of the slot, for which it keeps the bits of `mask`, or it stores all of them.
+    /// If it clears some bits of an address again, that was none, but several variables.
+    fn keep(&mut self, slot: Value, mask: &Word) {
+        if let Value::Filled(word, at) = slot {
+            let end = 32 - usize::from(at / 8);
+            let bytes = &mask[end - usize::from(ADDRESS_BITS / 8)..end];
+            if bytes.iter().all(|&byte| byte == 0xff) {
+                self.record(word, |uses| uses.clean(Cleanup::Uint(ADDRESS_BITS)));
+            }
         }
     }
 
@@ -1145,7 +1164,7 @@ impl Calldata {
                 let more = match b {
                     Value::Index(_, more) => more,
                     Value::Linear(word, _, more) if self.array_of(word).is_none() => more,
-                    Value::Unknown | Value::Sum(..) | Value::Cleared(_) => 0,
+                    Value::Unknown | Value::Sum(..) | Value::Cleared(_) | Value::Filled(..) => 0,
                     _ => return Value::Unknown,
                 };
                 return Value::Memory(Place {
@@ -1191,6 +1210,7 @@ impl Calldata {
                 Value::Unknown
                 | Value::Sum(..)
                 | Value::Cleared(_)
+                | Value::Filled(..)
                 | Value::End(_)
                 | Value::IsZero(_)
                 | Value::Member(..)
@@ -1991,14 +2011,14 @@ fn is_loose(op: u8) -> bool {
     is_modular(op) || matches!(op, 0x14 | 0x1a | 0x52 | 0xa0..=0xa4)
 }
 
-/// The first bit of an address, if the mask clears just the bits of one.
+/// The first bit of an address, if the mask clears just the bits of one. What fills a slot up to its end can be shorter.
 fn cleared_address(mask: &Word) -> Option<u16> {
     let cleared = fold_unary(0x19, mask)?;
     let first = cleared.iter().rev().position(|&byte| byte != 0)?;
     let len = usize::from(ADDRESS_BITS / 8);
     let is_address = |at: usize| (first..first + len).contains(&at);
     let mut bytes = cleared.iter().rev().enumerate();
-    (bytes.all(|(at, &byte)| byte == if is_address(at) { 0xff } else { 0 }))
+    (first + len <= 32 && bytes.all(|(at, &byte)| byte == if is_address(at) { 0xff } else { 0 }))
         .then_some(8 * first as u16)
 }
 
@@ -2797,7 +2817,10 @@ impl<'a> Runner<'a> {
                 operands.reverse();
                 // `SSTORE` stores a whole slot. A log and a call read the memory.
                 match op {
-                    0x55 => calldata.use_sum(operands[1]),
+                    0x55 => {
+                        calldata.keep(operands[1], &[0xff; 32]);
+                        calldata.use_sum(operands[1]);
+                    }
                     0xa0..=0xa4 => {
                         calldata.use_sums(machine, known(operands[0]), known(operands[1]));
                         (operands[2..].iter()).for_each(|&topic| calldata.use_sum(topic));
