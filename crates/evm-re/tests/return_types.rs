@@ -707,6 +707,31 @@ fn built_by_solc(code: Vec<u8>) -> Vec<u8> {
 /// size, and returns: the older pipeline of solc.
 const ENCODER: &str = "6040 51 90 81 52 6020 01 6040 51 80 91 03 90 f3";
 
+/// Inline assembly can end a call itself. It cleans nothing, so an `address` that it returns looks like a number.
+#[test]
+fn what_inline_assembly_returns_has_no_type_in_old_releases() {
+    for row in parse(include_str!("fixtures/return_types/raw_results.txt")) {
+        let found = found(&row.runtime);
+        for function in &row.functions {
+            let expected = match function.name.as_str() {
+                "rawAddress" | "rawNumber" | "rawAtPointer" | "rawOne" | "rawMinusOne" => "?",
+                "rawPair" => "?,?",
+                // The encoder on one path, inline assembly on the other one, and what no narrower type can hold.
+                "either" | "rawHash" | "rawMasked" => &function.returns,
+                name => {
+                    assert!(name.starts_with("encoded"), "{name}");
+                    &function.returns
+                }
+            };
+            let types = found.get(&function.selector).map(String::as_str);
+            assert_eq!(types, Some(expected), "{} {}", row.compiler, function.name);
+        }
+        for len in (0..row.runtime.len()).step_by(97) {
+            self::found(&row.runtime[..len]);
+        }
+    }
+}
+
 /// The older pipeline optimizes one block at a time. A word that was made in another block than the encoder would have
 /// been cleaned by it if its type were narrower.
 #[test]
@@ -1063,14 +1088,10 @@ fn what_the_encoder_does_to_a_value_counts() {
 /// Those versions wrote no number into the metadata, but Solar or something unknown may be behind it too.
 #[test]
 fn only_metadata_of_old_solc_shows_that_a_word_is_whole() {
-    let types = |keys: &str| {
+    let types = |keys: &str, body: &str| {
         let len = keys.len() as u16 / 2;
         let metadata = format!("fe{keys}{len:04x}");
-        let code = [
-            contract(&encode("6001")),
-            hex::decode(metadata).expect("hex"),
-        ]
-        .concat();
+        let code = [contract(body), hex::decode(metadata).expect("hex")].concat();
         assert_eq!(
             analyze_bytecode(&code).0.metadata.map(|m| m.tail_len),
             Some(keys.len() / 2 + 2),
@@ -1088,7 +1109,17 @@ fn only_metadata_of_old_solc_shows_that_a_word_is_whole() {
         format!("a2{bzzr0}{experimental}"),
         format!("a2{bzzr1}64736f6c6343000511"),
     ] {
-        assert_eq!(types(&old).as_deref(), Some("uint256"), "{old}");
+        for whole in ["6001", "5f54"].map(|value| format!("{value} {ENCODER}")) {
+            assert_eq!(types(&old, &whole).as_deref(), Some("uint256"), "{old}");
+        }
+        // The encoder measures what it wrote. Whatever returns 32 bytes without that is inline assembly.
+        for by_hand in [
+            encode("6001"),
+            encode("5f54"),
+            "5f54 5f 52 6020 5f f3".into(),
+        ] {
+            assert_eq!(types(&old, &by_hand).as_deref(), Some("?"), "{old}");
+        }
     }
     for other in [
         format!("a2{ipfs}65736f6c617243000301"),
@@ -1098,7 +1129,8 @@ fn only_metadata_of_old_solc_shows_that_a_word_is_whole() {
         format!("a2{bzzr0}647a6b736301"),
         format!("a2{ipfs}64736f6c634300081c"),
     ] {
-        assert_eq!(types(&other).as_deref(), Some("?"), "{other}");
+        let types = types(&other, &format!("6001 {ENCODER}"));
+        assert_eq!(types.as_deref(), Some("?"), "{other}");
     }
 }
 

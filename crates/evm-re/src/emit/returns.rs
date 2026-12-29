@@ -26,7 +26,7 @@ use super::vyper;
 use crate::ContractAnalysis;
 use crate::cfa::hash::Seeded;
 use crate::cfg::ControlFlowGraph;
-use crate::disasm::{Instruction, disassemble};
+use crate::disasm::{Instruction, disassemble, instruction_at_pc};
 use crate::selector::word::Word;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -88,6 +88,8 @@ struct Evidence {
     full: bool,
     /// Some path gives a value that fits a narrower type, so a cleanup would have been redundant.
     narrow: bool,
+    /// Inline assembly returned the value on every path. It cleans nothing, whatever the type is.
+    raw: bool,
     /// The bits that constants and narrow values without a cleanup may use.
     uncleaned: Word,
     /// A number that was rounded to whole words is a part of this sum. The size of a text is one. That of
@@ -106,6 +108,7 @@ impl Evidence {
         mixed: false,
         full: false,
         narrow: false,
+        raw: false,
         uncleaned: Word::ZERO,
         rounded: false,
         shifted: 0,
@@ -147,6 +150,7 @@ impl Evidence {
             mixed: self.mixed || other.mixed || clash,
             full: self.full || other.full,
             narrow: self.narrow || other.narrow,
+            raw: self.raw && other.raw,
             uncleaned: Word::apply(0x17, self.uncleaned, other.uncleaned).unwrap_or(Word::ZERO),
             rounded: self.rounded || other.rounded,
             shifted: if self.shifted == other.shifted {
@@ -159,7 +163,7 @@ impl Evidence {
 
     /// `None` if the evidence does not decide the type.
     fn type_name(self, compiler: Compiler) -> Option<String> {
-        let encoder_cleans = compiler.encoder_cleans;
+        let encoder_cleans = compiler.encoder_cleans && !self.raw;
         let is_cleaned = self.cleanup.is_some() && !self.early;
         let is_uncleaned_element = self.copied && !compiler.cleans_elements;
         if self.mixed || (!is_cleaned && (self.checked || is_uncleaned_element)) {
@@ -851,14 +855,14 @@ impl Machine {
     }
 
     /// Read the result that `RETURN(from, len)` hands to the caller.
-    fn returned(&self, from: Value, len: Value, is_measured: bool) -> Returned {
+    fn returned(&self, from: Value, len: Value, writer: Writer) -> Returned {
         let mut returned = self.encoded(from, len);
         if let Returned::Words(words) | Returned::Ambiguous(words) | Returned::NoText(words) =
             &mut returned
             && let Some((region, start, _)) = from.address()
         {
             for (i, word) in words.iter_mut().enumerate() {
-                self.settle(word, (region, start + 32 * i), is_measured);
+                self.settle(word, (region, start + 32 * i), writer);
             }
         }
         returned
@@ -870,9 +874,14 @@ impl Machine {
     /// result. In the via-IR pipeline the pointer is a variable, so the results are stored behind the last time
     /// that it was read.
     ///
-    /// `is_measured` as in [`Program::measures`]. Inline assembly can read the pointer as often as it likes, and
-    /// that it does not clean a word says nothing about the type.
-    fn settle(&self, word: &mut Evidence, at: (Region, usize), is_measured: bool) {
+    /// Inline assembly can read the pointer as often as it likes, and that it does not clean a word says nothing
+    /// about the type.
+    fn settle(&self, word: &mut Evidence, at: (Region, usize), writer: Writer) {
+        if writer == Writer::Assembly {
+            // A constant can still be too large for any other type.
+            word.full &= word.cleanup.is_some() || needs_a_word(word.uncleaned);
+            word.raw = true;
+        }
         let is_uncleaned = word.cleanup.is_none() || word.early;
         if word.mixed || word.checked || word.copied || !is_uncleaned {
             return;
@@ -880,7 +889,7 @@ impl Machine {
         if self.has_stored {
             // An address and a number that was made from one have the same code.
             word.early &= word.cleanup != Some(Cleanup::Uint(160));
-        } else if is_measured && self.memory.handed.contains(&at) {
+        } else if writer == Writer::Encoder && self.memory.handed.contains(&at) {
             // Only the source can have cleaned it. The encoder would have, too, if the type were narrower.
             *word = Evidence::FULL;
         }
@@ -1067,6 +1076,16 @@ fn with_texts(
     }
 }
 
+/// What stored the result that a `RETURN` hands to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Writer {
+    /// The encoder of solc's older pipeline.
+    Encoder,
+    /// Inline assembly, because the encoder of this compiler ends in another way.
+    Assembly,
+    Unknown,
+}
+
 /// What the compiler that built the code is known to do.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Compiler {
@@ -1092,6 +1111,7 @@ impl Compiler {
             cfg: &cfg,
             is_solar: false,
             is_solc: false,
+            encoder_cleans: false,
             filled: RefCell::default(),
         };
         Self::detect(analysis, &program)
@@ -1236,6 +1256,8 @@ struct Program<'a> {
     is_solar: bool,
     /// The metadata names solc.
     is_solc: bool,
+    /// As in [`Compiler`]. All of these releases only have the older pipeline.
+    encoder_cleans: bool,
     filled: RefCell<Filled>,
 }
 
@@ -1400,8 +1422,14 @@ impl Program<'_> {
                 };
             }
             (0xf3, &[from, len]) => {
-                let is_measured = self.is_solc && self.measures(insn, machine.read_at);
-                return Step::Return(machine.returned(from, len, is_measured));
+                let writer = if self.is_solc && self.measures(insn, machine.read_at) {
+                    Writer::Encoder
+                } else if self.encoder_cleans {
+                    Writer::Assembly
+                } else {
+                    Writer::Unknown
+                };
+                return Step::Return(machine.returned(from, len, writer));
             }
             (0xfd, _) => return Step::Halt,
             (0x56, &[target]) => return Step::Jump(target, Value::number(1)),
@@ -1556,16 +1584,24 @@ impl Program<'_> {
 
     /// Whether this `RETURN(start, size)` gets both as the older pipeline of solc does it, in
     /// `CompilerUtils::toSizeAfterFreeMemoryPointer`: `start` is the free memory pointer that the block read last, at
-    /// `read_at`, and the size is a difference from there, the end of what the encoder wrote.
+    /// `read_at`, and the size is a difference from there, the end of what the encoder wrote. Up to 0.8.1, the
+    /// optimizer turns `(p + 0x20) - start` into `(p - start) + 0x20`.
     fn measures(&self, insn: &Instruction, read_at: Option<usize>) -> bool {
-        let (Some(start), Maker::Here(size)) = (read_at.map(Maker::Here), self.maker(insn, 1))
-        else {
+        let Some(start) = read_at.map(Maker::Here) else {
             return false;
         };
-        let size = self.insns.partition_point(|other| other.pc < size);
+        let operand = |insn: &Instruction, depth| match self.maker(insn, depth) {
+            Maker::Here(pc) => instruction_at_pc(self.insns, pc),
+            Maker::Before | Maker::Unknown => None,
+        };
         let is_difference =
             |size: &Instruction| size.opcode.byte == 0x03 && self.maker(size, 1) == start;
-        self.maker(insn, 0) == start && self.insns.get(size).is_some_and(is_difference)
+        let is_size = |size: &Instruction| {
+            let is_sum = size.opcode.byte == 0x01;
+            is_difference(size)
+                || (is_sum && (0..2).any(|depth| operand(size, depth).is_some_and(is_difference)))
+        };
+        self.maker(insn, 0) == start && operand(insn, 1).is_some_and(is_size)
     }
 
     /// One word that `CODECOPY` reads. solc keeps constants that are used often behind the code.
@@ -1637,12 +1673,13 @@ fn return_types_within(
         cfg: &cfg,
         is_solar: false,
         is_solc: compiler_name(analysis) == Some("solc"),
+        encoder_cleans: false,
         filled: RefCell::new(Filled::of(&insns)),
     };
     let Some(compiler) = Compiler::detect(analysis, &program) else {
         return vyper::types(code, analysis).map_or(types, |found| found.returns);
     };
-    program.is_solar = compiler.is_solar;
+    (program.is_solar, program.encoder_cleans) = (compiler.is_solar, compiler.encoder_cleans);
     for function in &analysis.dispatch.functions {
         let digits = function.selector.trim_start_matches("0x");
         let Ok(selector) = u32::from_str_radix(digits, 16) else {
