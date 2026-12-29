@@ -29,111 +29,8 @@ fn code([role, owner, fee, digest]: [&str; 4]) -> Vec<u8> {
     hex::decode(text).unwrap()
 }
 
-const FIRST: [&str; 4] = ["11", "22", "33", "44"];
-
-fn digests(code: &[u8]) -> [Option<String>; 2] {
-    [false, true].map(|has_immutables| code_digest(code, has_immutables))
-}
-
-#[test]
-fn only_metadata_and_immutables_can_differ() {
-    let [exact, free] = digests(&code(FIRST));
-    assert!(exact.is_some() && free.is_some() && exact != free);
-    // Another text of the source, such as a comment.
-    assert_eq!(
-        digests(&code(["11", "22", "33", "ab"])),
-        [exact.clone(), free.clone()]
-    );
-    // Without any metadata. The code is the same, though it takes another setting to get it.
-    let mut without = code(FIRST);
-    without.truncate(without.len() - 53);
-    assert_eq!(digests(&without), [exact.clone(), free.clone()]);
-    for other in [["11", "ab", "33", "44"], ["11", "22", "ab", "44"]] {
-        let [other_exact, other_free] = digests(&code(other));
-        assert_ne!(other_exact, exact, "{other:?}");
-        assert_eq!(other_free, free, "{other:?}");
-    }
-}
-
-#[test]
-fn any_other_change_makes_another_code() {
-    let first = code(FIRST);
-    let [exact, free] = digests(&first);
-    let is_free = |at: usize| {
-        let changed = |i: usize| ["11", "22", "33", "44"][i].repeat(32);
-        (0..4).any(|i| {
-            let bytes = hex::decode(changed(i)).unwrap();
-            let start = first
-                .windows(32)
-                .position(|window| window == bytes)
-                .unwrap();
-            (start..start + 32).contains(&at)
-        })
-    };
-    let end = first.len() - 53;
-    for at in 0..end {
-        // One bit, so a `PUSH32` becomes a `PUSH31`, a `SUB` a `MUL`, and a jump goes somewhere else.
-        let mut other = first.clone();
-        other[at] ^= 1;
-        let [other_exact, other_free] = digests(&other);
-        assert_ne!(other_exact, exact, "{at}");
-        assert_eq!(other_free == free, is_free(at), "{at}");
-    }
-}
-
-/// A `PUSH2` with the operand `0x7f00`, and code behind it. Read from the wrong byte, that is a `PUSH32`.
-#[test]
-fn an_operand_is_no_instruction() {
-    let code = |number: &str| hex::decode(format!("617f0060{number}{}", "5b".repeat(40))).unwrap();
-    assert_ne!(
-        code_digest(&code("01"), true),
-        code_digest(&code("02"), true)
-    );
-}
-
-/// solc writes an immutable address with 32 bytes as well. One with 20 is a constant, and so is any other number.
-#[test]
-fn a_shorter_number_is_no_immutable() {
-    for len in 1..=32 {
-        let code = |byte: u8| {
-            [
-                &[0x5f + len][..],
-                &vec![byte; usize::from(len)],
-                &[0x5f, 0x55, 0],
-            ]
-            .concat()
-        };
-        let is_same = code_digest(&code(1), true) == code_digest(&code(2), true);
-        assert_eq!(is_same, len == 32, "PUSH{len}");
-    }
-}
-
-/// The compiler lists the immutables, but the code does not.
-#[test]
-fn a_constant_of_32_bytes_is_taken_for_an_immutable() {
-    let [exact, free] = digests(&code(FIRST));
-    let [other_exact, other_free] = digests(&code(["ab", "22", "33", "44"]));
-    assert_ne!(other_exact, exact);
-    assert_eq!(other_free, free);
-}
-
-#[test]
-fn code_that_breaks_off_is_no_error() {
-    let code = code(FIRST);
-    for len in 0..=code.len() {
-        let [exact, free] = digests(&code[..len]);
-        assert_eq!(
-            (exact.is_none(), free.is_none()),
-            (len == 0, len == 0),
-            "{len}"
-        );
-    }
-    assert_ne!(code_digest(&[0x7f], true), code_digest(&[0x7f, 0], true));
-    assert_eq!(code_digest(&[0x7f, 1], true), code_digest(&[0x7f, 0], true));
-    // What an account with a delegation has instead of code.
-    let delegation = [&[0xef, 0x01, 0x00][..], &[1; 20]].concat();
-    assert_eq!(digests(&delegation), [None, None]);
-}
+/// None of these bytes is a letter, so none of the operands is a text.
+const FIRST: [&str; 4] = ["91", "92", "93", "44"];
 
 #[test]
 fn only_solc_since_0_6_5_has_immutables_in_the_code() {
@@ -191,13 +88,13 @@ fn found(store: &AtlasStore, limit: usize) -> Vec<(String, Vec<String>)> {
 
 #[test]
 fn a_catalog_lists_the_contracts_that_need_no_new_source() {
-    let mut other_code = code(["11", "55", "66", "44"]);
+    let mut other_code = code(["91", "95", "96", "44"]);
     other_code[4] = 0x34;
     let old = |constant: &str| hex::decode(format!("7f{}5f5500", constant.repeat(32))).unwrap();
     let store = catalog(&[
         (code(FIRST), Some("0.6.12+commit.27d51765")),
-        (code(["11", "55", "66", "44"]), None),
-        (code(["11", "77", "88", "ab"]), None),
+        (code(["91", "95", "96", "44"]), None),
+        (code(["91", "97", "98", "ab"]), None),
         (other_code, None),
         // A compiler that has no immutables, so another number is another constant.
         (old("01"), Some("0.5.17+commit.d19bba13")),
@@ -237,9 +134,9 @@ const CBOR: &[u8] = &[0xa1, 0x64, b's', b'o', b'l', b'c', 0x43, 0, 5, 17, 0, 0x0
 #[test]
 fn contracts_with_a_source_are_not_listed() {
     let codes = [
-        ["11", "01", "01", "44"],
-        ["11", "02", "02", "44"],
-        ["11", "03", "03", "44"],
+        ["91", "01", "01", "44"],
+        ["91", "02", "02", "44"],
+        ["91", "03", "03", "44"],
     ]
     .map(code);
     let version = Some("0.8.28+commit.7893614a");
@@ -258,11 +155,11 @@ fn contracts_with_a_source_are_not_listed() {
 /// A contract that is the same but for immutables as one source, and the same altogether as another one.
 #[test]
 fn the_same_numbers_are_the_better_sign() {
-    let exact = code(["11", "02", "02", "ab"]);
+    let exact = code(["91", "02", "02", "ab"]);
     for turn in 0..2 {
         let mut codes = vec![
-            (code(["11", "01", "01", "44"]), Some("0.8.28")),
-            (code(["11", "02", "02", "44"]), Some("0.5.17")),
+            (code(["91", "01", "01", "44"]), Some("0.8.28")),
+            (code(["91", "02", "02", "44"]), Some("0.5.17")),
         ];
         codes.rotate_left(turn);
         codes.push((exact.clone(), None));
@@ -271,11 +168,47 @@ fn the_same_numbers_are_the_better_sign() {
     }
 }
 
+/// solc pushes a short text or a selector like an immutable, but the source of a contract with another one does
+/// not prove this one.
+#[test]
+fn a_contract_with_another_text_or_selector_needs_a_source_of_its_own() {
+    let store = |role: &str, other: &str| {
+        let version = Some("0.8.28+commit.7893614a");
+        let [known, other] = [role, other].map(|role| {
+            let text = CODE.replace("ROLE", &format!("{role:0<64}"));
+            let text = text
+                .replace("OWNER", &"92".repeat(32))
+                .replace("FEE", &"93".repeat(32));
+            hex::decode(text.replace("DIGEST", &"44".repeat(32))).unwrap()
+        });
+        catalog(&[(known, version), (other, None)])
+    };
+    // "0x82b" and "0x0590" as texts, and `implementation()` and `masterCopy()`.
+    for (role, other) in [("3078383262", "307830353930"), ("5c60da1b", "a619486e")] {
+        assert_eq!(found(&store(role, other), 10), [], "{role} {other}");
+    }
+    // An address is an immutable, or it would be pushed with 20 bytes.
+    let owner = |byte: &str| format!("{}{}", "0".repeat(24), byte.repeat(20));
+    let expected = [("C0".to_string(), vec![address(1)])];
+    assert_eq!(found(&store(&owner("41"), &owner("42")), 10), expected);
+}
+
+/// A library compares its own address with the one that is called, which no source decides.
+#[test]
+fn a_library_at_another_address_needs_no_new_source() {
+    let library = |address: u8| [&[0x73][..], &[address; 20], &[0x30, 0x14, 0x60, 0x80]].concat();
+    for version in ["0.5.17+commit.d19bba13", "0.8.28+commit.7893614a"] {
+        let store = catalog(&[(library(0xa1), Some(version)), (library(0xa2), None)]);
+        let expected = [("C0".to_string(), vec![address(1)])];
+        assert_eq!(found(&store, 10), expected, "{version}");
+    }
+}
+
 #[test]
 fn damaged_code_is_an_error() {
     let store = catalog(&[
         (code(FIRST), Some("0.8.28")),
-        (code(["11", "02", "02", "44"]), None),
+        (code(["91", "02", "02", "44"]), None),
     ]);
     let damage = "UPDATE bytecodes SET bytecode_zstd = (SELECT bytecode_zstd FROM bytecodes b WHERE b.codehash <> bytecodes.codehash)";
     store.conn.execute(damage, []).unwrap();

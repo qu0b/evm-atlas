@@ -287,6 +287,7 @@ fn functions_that_nobody_has_are_named() {
 fn a_contract_with_the_same_code_is_named() {
     const ONES: &str = "7f01010101010101010101010101010101010101010101010101010101010101015f5500";
     const TWOS: &str = "7f02020202020202020202020202020202020202020202020202020202020202025f5500";
+    const CALL: &str = "7f5c60da1b000000000000000000000000000000000000000000000000000000005f5500";
     let code = |store| contract(&[("11111111", "f")], &[("f", vec![Hex(store)])]);
     let mut search = SimilarSearch::new(&code(ONES));
     for (codehash, store, has_immutables, expected) in [
@@ -294,6 +295,8 @@ fn a_contract_with_the_same_code_is_named() {
         ("0x3", TWOS, true, true),
         ("0x2", ONES, false, true),
         ("0x5", ONES, true, true),
+        // The selector of `implementation()`, which is a constant for each compiler.
+        ("0x1", CALL, true, false),
     ] {
         let other = KnownCode {
             has_immutables,

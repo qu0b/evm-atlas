@@ -21,6 +21,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+mod unresolved;
+pub use unresolved::{
+    Clones, UnindexedContract, Unresolved, UnresolvedContract, render_unresolved,
+    unresolved_in_segments,
+};
+
 /// External canonical pointer for a runtime bytecode blob (avoids duplicating Xatu/Sourcify data).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -367,6 +373,13 @@ struct Sighting {
     evidence: Evidence,
 }
 
+impl Sighting {
+    fn block_number(&self) -> Option<u64> {
+        let [high, low] = self.block.map(u64::from);
+        (self.evidence == Evidence::IndexedInBlock).then_some(high << 32 | low)
+    }
+}
+
 /// How many rows are collected before the superseded ones are dropped for the first time. Small in
 /// tests, so that they cover it.
 const FIRST_COMPACTION: usize = if cfg!(test) { 64 } else { 1 << 20 };
@@ -595,6 +608,17 @@ pub fn rollup_segments(
     submission_inputs: &[PathBuf],
     chain_id: u64,
 ) -> Result<(ProgressReport, SegmentManifest)> {
+    let (rollup, manifest) =
+        read_segments(indexed_inputs, sourcify_inputs, submission_inputs, chain_id)?;
+    Ok((rollup.finish(chain_id), manifest))
+}
+
+fn read_segments(
+    indexed_inputs: &[PathBuf],
+    sourcify_inputs: &[PathBuf],
+    submission_inputs: &[PathBuf],
+    chain_id: u64,
+) -> Result<(Rollup, SegmentManifest)> {
     let mut rollup = Rollup::new();
     let mut segments = Vec::new();
     // Submissions come last: they only count for codehashes that are known by then.
@@ -646,7 +670,7 @@ pub fn rollup_segments(
         schema_version: 1,
         segments,
     };
-    Ok((rollup.finish(chain_id), manifest))
+    Ok((rollup, manifest))
 }
 
 impl AtlasStore {
