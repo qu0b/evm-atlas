@@ -23,7 +23,8 @@ fn lift_bounded(code: &[u8], name: &str) -> [Result<usize, LiftError>; 2] {
     runs.map(|run| {
         let ((functions, mib), took) = timing::timed(|| peak::peak_mib(run));
         assert!(mib < 192, "{name} held {mib} MiB");
-        assert!(took.as_secs() < 5, "{name} took {took:?}");
+        // Without a limit on what is made, the memory is what fails. This took 4 s on a busy machine, and CI has slower ones.
+        assert!(took.as_secs() < 10, "{name} took {took:?}");
         let blocks = functions.iter().flatten().flat_map(|f| &f.blocks);
         let effects = blocks.map(|block| block.effects.len()).sum();
         functions.map(|_| effects)
