@@ -43,7 +43,8 @@
 use super::ParsedSig;
 use super::follow::{
     Byte, Bytes, Call, Carried, Decision, End, Event, Kind, Log, MAX_FORKS, Place, Program,
-    Repeated, Request, Run, Source, Sources, State, ZERO, keccak, known, literal, some_behind,
+    Repeated, Request, Run, Source, Sources, State, USUAL_FORKS, ZERO, keccak, known, literal,
+    some_behind,
 };
 use super::layout::Layout;
 use super::lengths::{
@@ -70,6 +71,9 @@ const MAX_CALL_WORK: usize = 20_000;
 /// So many of those per contract may go into the first call of each function. It shows whether the function can be
 /// followed to its end. Code made to be slow never gets further, while most work for other contracts comes after that.
 const MAX_FIRST_WORK: usize = 200_000;
+/// And so many per contract for functions with more than [`USUAL_FORKS`] jumps. Otherwise a few of them would take
+/// what all others need.
+const MAX_WIDE_WORK: usize = 500_000;
 /// Texts longer than this are not repeated in the skeleton.
 const MAX_TEXT: usize = 1024;
 /// From this length on, a text of solc is not in its slot but behind the hash of it.
@@ -174,6 +178,11 @@ pub(super) struct Bodies<'a> {
     budget: usize,
     /// What is left of [`MAX_FIRST_WORK`].
     first_budget: usize,
+    /// What is left of [`MAX_WIDE_WORK`].
+    wide_budget: usize,
+    /// The jumps that a function may have now, and whether it has more.
+    forks: usize,
+    lacks_forks: bool,
 }
 
 /// Something whose size others choose: a part of the arguments, the bytes in front of its data, the data behind all
@@ -507,6 +516,9 @@ impl<'a> Bodies<'a> {
             signatures,
             budget: MAX_CONTRACT_WORK,
             first_budget: MAX_FIRST_WORK,
+            wide_budget: MAX_WIDE_WORK,
+            forks: USUAL_FORKS,
+            lacks_forks: false,
         }
     }
 
@@ -672,7 +684,17 @@ impl<'a> Bodies<'a> {
         let logger = std::mem::take(&mut self.logger);
         let functions = (&divide, &ask, &logger);
         let declared = (&errors, &events);
-        let body = self.body_with(declared, &names, functions, function, params, returns);
+        self.lacks_forks = false;
+        let mut body = self.body_with(declared, &names, functions, function, params, returns);
+        if body.is_none() && self.lacks_forks {
+            let usual = (self.budget, self.first_budget);
+            (self.budget, self.first_budget) = (self.wide_budget, self.wide_budget);
+            self.forks = MAX_FORKS;
+            body = self.body_with(declared, &names, functions, function, params, returns);
+            self.forks = USUAL_FORKS;
+            self.wide_budget = self.budget;
+            (self.budget, self.first_budget) = usual;
+        }
         self.divide = divide;
         self.errors = errors;
         self.events = events;
@@ -757,7 +779,7 @@ impl<'a> Bodies<'a> {
         let later = self.budget.saturating_sub(self.first_budget);
         self.budget -= later;
         let (end, decided) = self
-            .run(function, &usual, &[], (MAX_FORKS, false), &mut speller)
+            .run(function, &usual, &[], (self.forks, false), &mut speller)
             .unzip();
         self.first_budget = self.budget;
         self.budget += later;
@@ -847,7 +869,7 @@ impl<'a> Bodies<'a> {
             let found = (end.as_ref()?, &decided.as_ref()?[..]);
             self.is_same_for_all_sizes(function, &parts, &usual, found, &mut speller)?;
             if let Some(sizes) = &other_bits {
-                let (end, _) = self.run(function, sizes, &[], (MAX_FORKS, false), &mut speller)?;
+                let (end, _) = self.run(function, sizes, &[], (self.forks, false), &mut speller)?;
                 if end != *found.0 {
                     return None;
                 }
@@ -900,7 +922,7 @@ impl<'a> Bodies<'a> {
     ) -> Option<()> {
         let answers = speller.sources.answers();
         if answers.iter().any(|&words| words > 0) {
-            let (found, _) = self.run(function, usual, &[], (MAX_FORKS, true), speller)?;
+            let (found, _) = self.run(function, usual, &[], (self.forks, true), speller)?;
             if found != *end {
                 return None;
             }
@@ -910,7 +932,7 @@ impl<'a> Bodies<'a> {
         if places > 1 {
             let mut reversed = usual.clone();
             reversed.places.are_reversed = true;
-            let (found, log) = self.run(function, &reversed, &[], (MAX_FORKS, false), speller)?;
+            let (found, log) = self.run(function, &reversed, &[], (self.forks, false), speller)?;
             if found != *end || swaps_numbers(decided, &log) {
                 return None;
             }
@@ -927,7 +949,7 @@ impl<'a> Bodies<'a> {
                 let mut run = |gap: usize| {
                     let mut sizes = usual.with(size, gap);
                     sizes.tail += SIZES[0][2] - gap;
-                    let (_, log) = self.run(function, &sizes, &[], (MAX_FORKS, false), speller)?;
+                    let (_, log) = self.run(function, &sizes, &[], (self.forks, false), speller)?;
                     Some(log)
                 };
                 let [a, b, c] = SIZES[0].map(&mut run);
@@ -938,7 +960,7 @@ impl<'a> Bodies<'a> {
             // What a call decides with this size, if it goes the same way to the same end.
             let mut run = |length: usize| -> Option<Option<Decided>> {
                 let sizes = usual.with(size, length);
-                let (found, log) = self.run(function, &sizes, &[], (MAX_FORKS, false), speller)?;
+                let (found, log) = self.run(function, &sizes, &[], (self.forks, false), speller)?;
                 if let Size::Answer(call) = size
                     && (answers[call], length) == (0, 0)
                 {
@@ -1093,6 +1115,7 @@ impl<'a> Bodies<'a> {
         let limit = self.budget.min(MAX_CALL_WORK);
         let mut left = limit;
         let found = program.follow(call, sources, &mut left, forks);
+        self.lacks_forks |= sources.lacks_forks;
         self.budget -= limit - left;
         found
     }

@@ -53,6 +53,8 @@ const MAX_COMPARED: usize = 16;
 /// Jumps of one call that may depend on something unknown, on all of its ways and on one. A way is followed inside of
 /// the one that it has split off from, which takes stack.
 pub(super) const MAX_FORKS: usize = 64;
+/// So many are enough for nearly all functions. Those that need more are followed again, see `Bodies::body`.
+pub(super) const USUAL_FORKS: usize = 16;
 const MAX_NESTED: usize = 16;
 /// Places in the code where loops begin, and words that one of them changes.
 const MAX_LOOPS: usize = 4;
@@ -292,6 +294,8 @@ pub(super) struct Sources {
     found: Option<Head>,
     /// What a round of the loop with this number has changed although it was thought to stay the same.
     missed: Option<(u32, Changed)>,
+    /// Whether a walk ended because it had no forks left.
+    pub(super) lacks_forks: bool,
     /// What the ABI says about the call, if it is to be found out what depends on more than that.
     pub(super) layout: Option<Layout>,
     /// The values of the call as the ABI wants them, if it is to be found out what depends on the bits that their
@@ -1893,10 +1897,12 @@ impl Program<'_> {
         let logged = call.log.map_or(0, |log| log.borrow().len());
         loop {
             sources.found = None;
-            let end = self.go_on(Path::default(), call, sources, budget, &mut { forks });
+            let mut left = forks;
+            let end = self.go_on(Path::default(), call, sources, budget, &mut left);
             if end.is_some() {
                 return end;
             }
+            sources.lacks_forks |= left == 0;
             let head = sources.found.take()?;
             if !call.may_repeat()
                 || sources.heads.len() == MAX_LOOPS
