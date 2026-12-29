@@ -17,6 +17,7 @@ from .behavior_truth import evaluate_behavior
 from .call_truth import evaluate_calls, trace_calls
 from .called_activity import trace_activity
 from .code_truth import OPERATIONS
+from .compare import compare_engines, format_comparison
 from .compile_rate import measure_compile_rate
 from .cost import COMMANDS, DEFAULT_TIMEOUT_SECONDS, measure_costs
 from .created import DEFAULT_BLOCKS as CREATED_BLOCKS
@@ -98,6 +99,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_eval.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
     p_eval.add_argument("--json", action="store_true")
+
+    p_compare = sub.add_parser(
+        "compare",
+        help="Let two engine builds analyze the same contracts; exit 1 if anything got worse",
+    )
+    p_compare.add_argument(
+        "--before", type=Path, required=True, help="The other `evm-atlas` binary"
+    )
+    p_compare.add_argument("--after", type=Path, help="Default: the binary of this checkout")
+    p_compare.add_argument("--db", type=Path, nargs="+", action="extend", required=True)
+    p_compare.add_argument("--json", action="store_true")
 
     p_sample = sub.add_parser(
         "sample-catalog",
@@ -869,6 +881,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         )
         print(json.dumps(report, indent=2))
         return 0
+
+    if args.cmd == "compare":
+        report = compare_engines(args.before, args.after or find_rust_cli(), args.db)
+        print(json.dumps(report, indent=2) if args.json else format_comparison(report))
+        return 1 if report["findings"] else 0
 
     if args.cmd == "check-split":
         result = check_split(args.db, args.against, args.golden)

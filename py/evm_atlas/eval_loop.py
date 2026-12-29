@@ -25,7 +25,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from Crypto.Hash import keccak
 
@@ -152,6 +152,7 @@ class ContractEvalResult:
     gt_events: int = 0
     pred_events: int = 0
     tp_events: int = 0
+    missed_events: list[str] = field(default_factory=list)
     extra_events: list[str] = field(default_factory=list)
     gt_errors: int = 0
     pred_errors: int = 0
@@ -176,6 +177,8 @@ class ContractEvalResult:
     tp_version: int = 0
     mut_checked: int = 0
     mut_exact: int = 0
+    # Found functions whose label is not the declared one.
+    wrong_mutability: list[str] = field(default_factory=list)
     # None if the compiler's storage layout is unknown.
     storage: dict[str, Any] | None = None
     without_layout: bool = True
@@ -527,12 +530,12 @@ def evaluate_contract(
     tp_err = gt_err_set & pred_err_set
 
     mut_confusion: dict[str, dict[str, int]] = {}
-    mut_exact = 0
-    for sel in tp_s:
+    wrong_mutability = []
+    for sel in sorted(tp_s):
         expected = gt_fn_map[sel][1]
         predicted = pred_fn_map[sel]
-        if predicted == expected:
-            mut_exact += 1
+        if predicted != expected:
+            wrong_mutability.append(f"{sel} {predicted} for {expected}")
         _increment_confusion(mut_confusion, expected, predicted)
 
     own = own_code(code or b"", own_instructions)
@@ -553,6 +556,7 @@ def evaluate_contract(
         gt_events=len(gt_e_set),
         pred_events=len(pred_ev_set),
         tp_events=len(tp_e),
+        missed_events=[f"{topic0} ({gt_ev_map[topic0]})" for topic0 in sorted(gt_e_set - tp_e)],
         extra_events=sorted(pred_ev_set - gt_e_set),
         gt_errors=len(gt_err_set),
         pred_errors=len(pred_err_set),
@@ -567,7 +571,8 @@ def evaluate_contract(
         tp_fallback=int(gt_fallback and pred_fallback),
         **score_compiler(analysis, compiler_version, compiler),
         mut_checked=len(tp_s),
-        mut_exact=mut_exact,
+        mut_exact=len(tp_s) - len(wrong_mutability),
+        wrong_mutability=wrong_mutability,
         storage=score_storage(storage_layout, analysis, code),
         without_layout=declared_variables(storage_layout) is None,
         code=score_code(
@@ -689,12 +694,18 @@ def fresh_catalog(db_path: Path, cli_bin: Path) -> Iterator[Path]:
         yield copy
 
 
-def evaluate_store(db_path: Path) -> dict[str, Any]:
-    """Score stored analyses against verified ABIs.
+class ScoredContract(NamedTuple):
+    stratum: str
+    compiler: str
+    result: ContractEvalResult
+    confusion: dict[str, dict[str, int]]
 
-    A blind holdout catalog yields aggregates only: no `per_contract` or `by_compiler`, strata too
-    small to stay anonymous are pooled, and storage and operations are omitted where too few
-    contracts are judged.
+
+def score_store(db_path: Path) -> tuple[bool, list[ScoredContract]]:
+    """Score each stored analysis against its verified ABI, and tell if the catalog is blind.
+
+    The strata of a blind catalog are those that may be published. Everything else about a single
+    contract of it may only leave the caller as a sum over a stratum.
     """
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -725,10 +736,7 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
     finally:
         conn.close()
 
-    results: list[ContractEvalResult] = []
-    overall: dict[str, dict[str, Any]] = {"all": _new_bucket()}
-    compiler_totals: dict[str, dict[str, Any]] = {}
-    stratum_totals: dict[str, dict[str, Any]] = {}
+    scored: list[ScoredContract] = []
     strata = [compiler_stratum(r["compiler_version"], r["compiler"], r["via_ir"]) for r in rows]
     published = blind_strata(strata) if blind else {stratum: stratum for stratum in strata}
 
@@ -751,20 +759,30 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
             storage_layout=_load_json(row["storage_layout"], None),
             own_instructions=row["own_instructions"],
         )
-        results.append(result)
+        group = _compiler_group(compiler_version, compiler)
+        scored.append(ScoredContract(published[stratum], group, result, contract_confusion))
+    return blind, scored
 
-        _add_to_group(overall, "all", result, contract_confusion)
-        _add_to_group(
-            compiler_totals,
-            _compiler_group(compiler_version, compiler),
-            result,
-            contract_confusion,
-        )
-        _add_to_group(stratum_totals, published[stratum], result, contract_confusion)
+
+def evaluate_store(db_path: Path) -> dict[str, Any]:
+    """Score stored analyses against verified ABIs.
+
+    A blind holdout catalog yields aggregates only: no `per_contract` or `by_compiler`, strata too
+    small to stay anonymous are pooled, and storage and operations are omitted where too few
+    contracts are judged.
+    """
+    blind, scored = score_store(db_path)
+    overall: dict[str, dict[str, Any]] = {"all": _new_bucket()}
+    compiler_totals: dict[str, dict[str, Any]] = {}
+    stratum_totals: dict[str, dict[str, Any]] = {}
+    for stratum, compiler, result, confusion in scored:
+        _add_to_group(overall, "all", result, confusion)
+        _add_to_group(compiler_totals, compiler, result, confusion)
+        _add_to_group(stratum_totals, stratum, result, confusion)
 
     min_known = MIN_BLIND_STRATUM if blind else 1
     report: dict[str, Any] = {
-        "contracts_evaluated": len(results),
+        "contracts_evaluated": len(scored),
         **_summarize(overall["all"], min_known),
         "by_stratum": _summarize_groups(stratum_totals, min_known),
     }
@@ -772,5 +790,5 @@ def evaluate_store(db_path: Path) -> dict[str, Any]:
         report["blind"] = True
     else:
         report["by_compiler"] = _summarize_groups(compiler_totals, min_known)
-        report["per_contract"] = [r.__dict__ for r in results]
+        report["per_contract"] = [s.result.__dict__ for s in scored]
     return report

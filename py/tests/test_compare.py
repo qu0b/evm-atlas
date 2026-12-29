@@ -1,0 +1,336 @@
+"""Tests for the comparison of two engine builds on the same contracts."""
+
+import json
+import sqlite3
+import stat
+import sys
+
+import pytest
+
+from evm_atlas import cli
+from evm_atlas.compare import (
+    Facts,
+    chance_of_so_few,
+    compare_engines,
+    contract_facts,
+    format_comparison,
+    verdict,
+)
+from evm_atlas.eval_loop import ContractEvalResult, evaluate_contract, keccak256_hex
+from evm_atlas.split import mark_split
+
+NAMES = ("alpha", "beta", "gamma")
+SELECTORS = {name: keccak256_hex(f"{name}()")[:10] for name in NAMES}
+# An engine that reads what it finds from a file: codehash -> [functions, slots].
+ENGINE = """#!{python} -I
+import json, sqlite3, sys
+assert sys.argv[1] == "reanalyze"
+conn = sqlite3.connect(sys.argv[3])
+found = json.load(open({found!r}))
+{extra}
+for (codehash,) in conn.execute("SELECT codehash FROM bytecodes").fetchall():
+    functions, slots = found.get(codehash, found["*"])
+    report = {{
+        "engine": {{"fingerprint": sys.argv[0]}},
+        "dispatch": {{"functions": [{{"selector": s, "mutability": m}} for s, m in functions]}},
+        "symbolic": {{"storage_slots": [{{"slot": hex(s), "is_mapping": False}} for s in slots]}},
+    }}
+    conn.execute("UPDATE bytecodes SET analysis_json = ? WHERE codehash = ?", (json.dumps(report), codehash))
+conn.commit()
+"""
+
+
+def functions(*names, label="view", extra=()):
+    return [[SELECTORS[name], label] for name in names] + [[s, label] for s in extra]
+
+
+def engine(path, found, extra=""):
+    truth = path.with_suffix(".json")
+    truth.write_text(json.dumps({"*": [functions(*NAMES), [0, 1]], **found}))
+    path.write_text(ENGINE.format(python=sys.executable, found=str(truth), extra=extra))
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def add(db, number, version="0.8.20", name="Token"):
+    abi = [{"type": "function", "name": n, "inputs": [], "stateMutability": "view"} for n in NAMES]
+    types = {"t_uint256": {"encoding": "inplace", "numberOfBytes": "32", "label": "uint256"}}
+    storage = [{"label": f"v{i}", "slot": str(i), "offset": 0, "type": "t_uint256"} for i in (0, 1)]
+    sources = {"storageLayout": {"storage": storage, "types": types}}
+    codehash = f"0x{number:064x}"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS bytecodes (codehash TEXT PRIMARY KEY, analysis_json TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS verified_ground_truth (codehash TEXT PRIMARY KEY, "
+        "contract_name TEXT, compiler_version TEXT, abi_json TEXT, sources_json TEXT)"
+    )
+    conn.execute("INSERT INTO bytecodes VALUES (?, '{}')", (codehash,))
+    row = (codehash, name, version, json.dumps(abi), json.dumps(sources))
+    conn.execute("INSERT INTO verified_ground_truth VALUES (?, ?, ?, ?, ?)", row)
+    conn.commit()
+    conn.close()
+    return codehash
+
+
+def catalog(path, split, numbers, **kwargs):
+    mark_split(path, split)
+    return path, [add(path, number, **kwargs) for number in numbers]
+
+
+def test_a_verdict_needs_both_counts_and_names():
+    def facts(right, wrong, *faults):
+        return Facts(right, wrong, 9, frozenset(faults))
+
+    assert verdict(facts(3, 1), facts(3, 1)) is None
+    assert verdict(facts(3, 1), facts(4, 1)) == verdict(facts(3, 1), facts(3, 0)) == "better"
+    assert verdict(facts(3, 1), facts(2, 1)) == verdict(facts(3, 1), facts(3, 2)) == "worse"
+    assert verdict(facts(3, 1), facts(4, 2)) == verdict(facts(3, 1), facts(2, 0)) == "mixed"
+    # One lost, another one found: every count stays.
+    assert verdict(facts(3, 1, "missed a"), facts(3, 1, "missed b")) == "mixed"
+
+
+def test_storage_and_operations_are_facts_too():
+    storage = {
+        "counts": {
+            "access_checked": 5,
+            "missed_writes": 1,
+            "extra_writes": 1,
+            **{"gt_namespaces": 4, "found_namespaces": 2},
+            **{"pred_namespaces": 3, "correct_namespaces": 2},
+            # Three slots of one array.
+            **{"gt_values": 2, "found_values": 1, "pred_values": 4, "correct_values": 3},
+        },
+        "missed_writes": ["0x1"],
+        "extra_writes": ["0x2"],
+        "missed_namespaces": ["0x8", "0x9"],
+        "extra_namespaces": ["0x7"],
+        "unattainable_values": ["0x3"],
+        "extra_values": ["0x4"],
+    }
+    code = {
+        "counts": {
+            **{"contracts": 1, "undecided": 3, "misplaced_events": 1, "misplaced_functions": 2},
+            **{"tp_call": 1, "pred_call": 1, "gt_call": 1, "pred_create": 1, "gt_selfdestruct": 1},
+        },
+        "missed_operations": ["selfdestruct"],
+        "extra_operations": ["create"],
+    }
+    result = ContractEvalResult("0x", "C", "0.8.20", 0, 0, 0, storage=storage, code=code)
+    facts = contract_facts(result)
+    assert facts["writes"] == Facts(3, 2, 5, {"missed 0x1", "extra 0x2"})
+    assert facts["namespaces"] == Facts(2, 1, 4, {"missed 0x8", "missed 0x9", "extra 0x7"})
+    assert facts["values"] == Facts(1, 1, 2, {"unattainable 0x3", "extra 0x4"})
+    assert facts["operations"] == Facts(1, 4, 2, {"missed selfdestruct", "extra create"})
+    unknown = contract_facts(ContractEvalResult("0x", "C", "0.8.20", 0, 0, 0))
+    assert {"mappings", "values", "writes", "operations"}.isdisjoint(unknown)
+
+
+@pytest.mark.parametrize(("version", "wrong"), [("0.8.3", 0), ("0.8.4", 1)])
+def test_an_error_is_only_wrong_if_an_abi_could_list_it(version, wrong):
+    analysis = {"symbolic": {"revert_selectors": ["0x12345678"]}}
+    before, after = (
+        contract_facts(evaluate_contract([], report, compiler_version=version)[0])["errors"]
+        for report in ({}, analysis)
+    )
+    assert (before.wrong, after.wrong) == (0, wrong)
+    assert verdict(before, after) == ("worse" if wrong else None)
+
+
+def test_facts_are_counted_and_a_loss_is_not_hidden_by_a_gain(tmp_path):
+    db, (better, worse, swapped, same) = catalog(tmp_path / "dev.db", "dev", range(4))
+    before = engine(
+        tmp_path / "before",
+        {
+            better: [functions("alpha", "beta"), [0, 1]],
+            swapped: [functions("alpha", "beta"), [0]],
+        },
+    )
+    after = engine(
+        tmp_path / "after",
+        {
+            worse: [functions("alpha", "beta"), [0, 1, 7]],
+            swapped: [functions("alpha", "gamma"), [1]],
+        },
+    )
+    report = compare_engines(before, after, [db])
+    result = report["catalogs"]["dev: dev.db"]
+    assert (result["contracts"], result["reports"]["changed"]) == (4, 3)
+    assert result["reports"]["fields"] == {"dispatch.functions": 3, "symbolic.storage_slots": 2}
+    selectors = result["metrics"]["selectors"]
+    assert (selectors["right"], selectors["wrong"], selectors["total"]) == (
+        [10, 10],
+        [0, 0],
+        [12, 12],
+    )
+    assert selectors["contracts"] == {"better": 1, "worse": 1, "mixed": 1}
+    values = result["metrics"]["values"]
+    assert (values["right"], values["wrong"], values["total"]) == ([7, 7], [0, 1], [8, 8])
+    assert values["contracts"] == {"better": 0, "worse": 1, "mixed": 1}
+    assert values["precision"] == [1.0, 0.875]
+    changes = {(c["codehash"], c["metric"]): c for c in result["changes"]}
+    assert same not in {codehash for codehash, _ in changes}
+    assert changes[swapped, "values"]["now"] == ["missed 0x0"]
+    # Nothing in the code shows slot 1, so `eval` does not call it missed. It is lost all the same.
+    assert changes[swapped, "values"]["no_longer"] == ["unattainable 0x1"]
+    assert changes[worse, "values"]["now"] == ["extra 0x7"]
+    assert [(f["finding"], f["metric"], f["contracts"]) for f in report["findings"]] == [
+        ("worse", "mutability", 1),
+        ("worse", "selectors", 2),
+        ("worse", "values", 2),
+    ]
+    text = format_comparison(report)
+    assert "| selectors | 10 | 0 | 1.0000 | 0.8333 | 1 / 1 / 1 |" in text
+    assert "| solidity 0.8: values | 7 | 0 → 1 | 1.0000 → 0.8750 | 0.8750 | 0 / 1 / 1 |" in text
+    assert "- WORSE in dev: dev.db, values: 2 (solidity 0.8 2)" in text
+    lost = "right 1 → 1, wrong 0 → 0: now missed 0x0; no longer unattainable 0x1"
+    assert f"  - {swapped[:14]} Token, {lost}" in text
+
+
+def test_labels_are_compared_by_function(tmp_path):
+    db, (first, second) = catalog(tmp_path / "dev.db", "dev", range(2))
+    wrong = functions("alpha", label="nonpayable") + functions("beta", "gamma")
+    other = functions("beta", label="nonpayable") + functions("alpha", "gamma")
+    before = engine(tmp_path / "before", {first: [wrong, [0, 1]], second: [wrong, [0, 1]]})
+    after = engine(tmp_path / "after", {second: [other, [0, 1]]})
+    labels = compare_engines(before, after, [db])["catalogs"]["dev: dev.db"]["metrics"][
+        "mutability"
+    ]
+    assert (labels["right"], labels["wrong"], labels["total"]) == ([4, 5], [2, 1], [6, 6])
+    assert labels["contracts"] == {"better": 1, "worse": 0, "mixed": 1}
+
+
+def test_both_engines_see_the_contracts_of_the_start(tmp_path):
+    """The first engine takes a while, and somebody adds a contract to the shared catalog meanwhile."""
+    db, _ = catalog(tmp_path / "dev.db", "dev", range(3))
+    other, _ = catalog(tmp_path / "other.db", "dev", range(10, 12))
+    grow = "\n".join(
+        f"shared = sqlite3.connect({str(path)!r})\n"
+        "shared.execute(\"INSERT INTO bytecodes VALUES (hex(randomblob(8)), '{}')\")\n"
+        "shared.execute(\"INSERT INTO verified_ground_truth SELECT codehash, 'New', '0.8.20', '[]', '{}' "
+        "FROM bytecodes WHERE codehash NOT LIKE '0x%' ON CONFLICT DO NOTHING\")\nshared.commit()"
+        for path in (db, other)
+    )
+    before = engine(tmp_path / "before", {}, extra=grow)
+    report = compare_engines(before, engine(tmp_path / "after", {}), [db, other])
+    assert [c["contracts"] for c in report["catalogs"].values()] == [3, 2]
+    assert not report["findings"]
+    for path, contracts in ((db, 5), (other, 4)):  # one more per run of the first engine
+        conn = sqlite3.connect(path)
+        assert conn.execute("SELECT count(*) FROM bytecodes").fetchone() == (contracts,)
+        conn.close()
+
+
+def test_an_engine_is_not_compared_with_itself(tmp_path):
+    db, _ = catalog(tmp_path / "dev.db", "dev", range(1))
+    before = engine(tmp_path / "before", {})
+    copy = tmp_path / "after"
+    copy.write_bytes(before.read_bytes())
+    with pytest.raises(ValueError, match="the same program"):
+        compare_engines(before, copy, [db])
+
+
+def test_catalogs_are_told_apart_and_have_to_exist(tmp_path):
+    db, _ = catalog(tmp_path / "dev.db", "dev", range(1))
+    (tmp_path / "more").mkdir()
+    twin, _ = catalog(tmp_path / "more" / "dev.db", "dev", range(1))
+    engines = engine(tmp_path / "before", {}), engine(tmp_path / "after", {}, extra="pass")
+    with pytest.raises(ValueError, match="different names"):
+        compare_engines(*engines, [db, twin])
+    with pytest.raises(FileNotFoundError):
+        compare_engines(*engines, [tmp_path / "typo.db"])
+    assert not (tmp_path / "typo.db").exists()
+
+
+@pytest.mark.parametrize(
+    ("dev", "blind", "chance"),
+    [(0, 0, 1.0), (4, 0, 1 / 16), (5, 0, 1 / 32), (6, 1, 1 / 16), (8, 1, 10 / 512), (0, 9, 1.0)],
+)
+def test_chance_of_a_gain_that_only_dev_has(dev, blind, chance):
+    assert chance_of_so_few(dev, 100, blind, 100) == pytest.approx(chance)
+
+
+def test_a_small_holdout_misses_more_by_chance():
+    assert chance_of_so_few(5, 1000, 0, 100) == pytest.approx((10 / 11) ** 5)
+
+
+@pytest.mark.parametrize(("gained", "transfers"), [(4, True), (5, False)])
+def test_a_gain_that_the_holdout_lacks_is_a_finding(tmp_path, capsys, gained, transfers):
+    dev, hashes = catalog(tmp_path / "dev.db", "dev", range(20))
+    blind, _ = catalog(tmp_path / "blind.db", "holdout", range(100, 120))
+    before = engine(tmp_path / "before", {h: [functions("alpha"), [0, 1]] for h in hashes[:gained]})
+    after = engine(tmp_path / "after", {})
+    command = [
+        "compare",
+        "--before",
+        str(before),
+        "--after",
+        str(after),
+        "--db",
+        str(dev),
+        str(blind),
+    ]
+    assert cli.main(command) == (0 if transfers else 1)
+    printed = capsys.readouterr().out
+    assert "**dev: dev.db**, 20 contracts" in printed and "**blind: blind.db**, 20" in printed
+    assert (
+        "NO TRANSFER of selectors: 5 dev contracts are better and 0 blind ones" in printed
+    ) != transfers
+    assert ("No contract got worse." in printed) == transfers
+
+
+def test_a_blind_catalog_shows_only_sums(tmp_path, capsys):
+    """Contracts of the holdout get worse, one of them in a family with too few to stay anonymous."""
+    blind, hashes = catalog(tmp_path / "blind.db", "holdout", range(100, 110), name="Secret")
+    rare = add(blind, 200, version="0.5.17", name="Secret")
+    before = engine(tmp_path / "before", {})
+    lost = {h: [functions("alpha", extra=["0xdeadbeef"]), [1]] for h in (hashes[0], rare)}
+    after = engine(tmp_path / "after", lost)
+    command = ["compare", "--before", str(before), "--after", str(after), "--db", str(blind)]
+    assert cli.main(command) == 1
+    text = capsys.readouterr().out
+    assert cli.main([*command, "--json"]) == 1
+    printed = capsys.readouterr().out
+    report = json.loads(printed)
+    result = report["catalogs"]["blind: blind.db"]
+    assert result["blind"] and "changes" not in result
+    assert result["metrics"]["selectors"]["right"] == [33, 29]
+    assert result["metrics"]["selectors"]["wrong"] == [0, 2]
+    # The family with one contract is pooled with the other one, or a subtraction would show it.
+    assert list(result["strata"]) == ["other"]
+    assert "WORSE in blind: blind.db, selectors: 2 (other 2)" in text
+    for shown in (text, printed):
+        for secret in ("Secret", rare[2:], hashes[0][2:], "deadbeef", SELECTORS["beta"], "0.5"):
+            assert secret not in shown
+
+
+def test_metrics_of_a_few_blind_contracts_are_left_out(tmp_path):
+    """Four contracts of the holdout have a layout, so their storage would be about single contracts."""
+    blind, hashes = catalog(tmp_path / "blind.db", "holdout", range(100, 110))
+    conn = sqlite3.connect(blind)
+    conn.executemany(
+        "UPDATE verified_ground_truth SET sources_json = '{}' WHERE codehash = ?",
+        [(h,) for h in hashes[4:]],
+    )
+    conn.commit()
+    engines = (
+        engine(tmp_path / "before", {}),
+        engine(tmp_path / "after", {hashes[0]: [functions(*NAMES), [0]]}),
+    )
+
+    def metrics():
+        return compare_engines(*engines, [blind])["catalogs"]["blind: blind.db"]["metrics"]
+
+    assert "selectors" in metrics() and "values" not in metrics()
+    layout = json.dumps({"storageLayout": {"storage": [], "types": {}}})
+    whole = conn.execute(
+        "SELECT sources_json FROM verified_ground_truth WHERE codehash = ?", (hashes[0],)
+    ).fetchone()[0]
+    assert layout != whole
+    conn.execute(
+        "UPDATE verified_ground_truth SET sources_json = ? WHERE codehash = ?", (whole, hashes[4])
+    )
+    conn.commit()
+    conn.close()
+    assert metrics()["values"]["contracts"]["worse"] == 1

@@ -244,11 +244,9 @@ def score_storage(layout: Any, analysis: Any, code: bytes | None) -> dict[str, A
         counts[f"attainable_{kind}"] = len(declared) - len(unused)
         counts["unlisted"] += len(unmatched) - len(extra)
         errors[f"extra_{kind}"] = [hex(slot) for slot in sorted(extra)]
-        errors[f"missed_{kind}"] = [
-            hex(v.slots.start)
-            for v in sorted(missed, key=lambda v: v.slots.start)
-            if v not in unused
-        ]
+        missed.sort(key=lambda v: v.slots.start)
+        errors[f"missed_{kind}"] = [hex(v.slots.start) for v in missed if v not in unused]
+        errors[f"unattainable_{kind}"] = [hex(v.slots.start) for v in missed if v in unused]
     errors |= _score_writes(layout, analysis, counts)
     errors |= _score_namespaces(layout, analysis, counts)
     return {"counts": dict(counts), **errors}

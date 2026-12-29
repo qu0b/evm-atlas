@@ -8,7 +8,34 @@
 | Generated | made on demand by `generate-catalog`, and 28 contracts in `corpus/generated/` (in git, CI gate) | everyone |
 
 An engine change generalizes when dev **and** holdout improve. If golden or dev improves while the
-holdout stays flat or loses precision, treat the change as overfit.
+holdout stays flat or loses precision, treat the change as overfit. `compare` measures both at once.
+
+## Comparing two engines
+
+Run from `py/`. Build the engine of `main` and yours, keep both binaries, and give both catalogs:
+
+```bash
+uv run evm-atlas-py compare --before /path/to/main/evm-atlas --after /path/to/yours/evm-atlas --db "$DEV" "$HOLDOUT"
+```
+
+It prints Markdown tables for the description of a PR (`--json`: everything) and exits with 1 if there is a finding.
+
+- **Both engines analyze one copy of each catalog,** made before the first engine starts. Shared catalogs grow, and
+  two runs of `eval` an hour apart have scored other contracts more than once.
+- It counts right and wrong facts, because a precision with four digits hides one fact in ten thousand. `right` is a
+  found variable for storage, also if several slots of an array were found, so its precision can differ from `eval`.
+- **`WORSE`: a contract lost something right or got something wrong,** also if others make up for it. `mixed` contracts
+  count too: one variable lost and another one found leaves every total as it was. For dev it names the facts, so read
+  each one. A "wrong" fact can be right, see the notes below.
+- **`NO TRANSFER`: dev contracts got better, and fewer of the holdout than chance explains** (exact binomial test, 5 %).
+  With catalogs of the same size, 5 better dev contracts and no blind one are a finding, 4 are not. So a silent test
+  says nothing about a rare form, and such a rule needs its reason from the compiler's code generator all the more.
+- Fields that differ are listed with the number of reports. No score reads all of them, so look at those that
+  the change should not touch.
+- A finding is a question, not a verdict. Example: two functions of a token from solc 0.3 refuse ether, an engine that
+  had seen this was `WORSE`, and the expected label was wrong, because it is derived from the release alone.
+- Two copies of the same program are refused. That happens if a build did not finish or a path falls back to another one.
+- A holdout shows sums over published strata, and no metric for which fewer than 5 of its contracts can be judged.
 
 ## Scoring
 
