@@ -16,7 +16,7 @@
 //! is checked is collected for the whole contract, and the types are worked out at the end. A type
 //! that the code does not show, such as that of a constant, is not claimed.
 
-use super::returns::UNKNOWN;
+use super::returns::{UNKNOWN, needs_a_word};
 use super::storage_types::{Field, StorageType, StorageTypes};
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
@@ -945,8 +945,10 @@ impl Program<'_> {
 
     /// The type of a result, if it is not one that may have been converted without a trace.
     fn result(&self, origins: &[Origin], known: &BTreeMap<Origin, Finding>) -> Option<Kind> {
-        let Finding::Known(kind) = self.kind(origins.iter(), known) else {
-            return None;
+        let kind = match self.kind(origins.iter(), known) {
+            Finding::Known(kind) => kind,
+            Finding::Nothing => return constant_kind(origins),
+            Finding::Unclear => return None,
         };
         // Hardly anything returns its argument as it is.
         let is_argument = |origin: &Origin| match *origin {
@@ -1664,6 +1666,12 @@ impl Program<'_> {
         let start = self.place(Place::Slot(start));
         Some(self.place(Place::Element(start)))
     }
+}
+
+/// The type of a result that is one of these literals, if no narrower type has them.
+fn constant_kind(origins: &[Origin]) -> Option<Kind> {
+    let is_whole = |origin: &Origin| matches!(origin, Origin::Literal(word) if needs_a_word(*word));
+    (!origins.is_empty() && origins.iter().all(is_whole)).then_some(Kind::Full)
 }
 
 /// What `RETURN(from, len)` hands to the caller. Results of unknown size start with an offset. Only
