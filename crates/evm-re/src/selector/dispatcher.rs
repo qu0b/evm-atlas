@@ -1760,11 +1760,25 @@ fn operands<const N: usize>(
     found
 }
 
-/// Whether the runtime is a solc library.
+/// Whether the runtime is a solc library: it compares its own address with the one it was deployed at, and leaves the
+/// result on the stack for the functions that only run by `DELEGATECALL`. A contract that wants to know its address acts
+/// on the result at once.
 pub(super) fn is_solidity_library(insns: &[Instruction], cfg: &ControlFlowGraph) -> bool {
     cfg.blocks.get(&0).is_some_and(|entry| {
-        let insns = &insns[entry.insn_start..entry.insn_end];
-        (0..insns.len()).any(|at| is_library_check(insns, at))
+        let block = &insns[entry.insn_start..entry.insn_end];
+        // The `EQ` of the check, and each `ISZERO` of its result.
+        let mut results = BTreeSet::new();
+        let (left, _) = crate::trace_operands(block, |at, operands| {
+            let is_result = match block[at].opcode.byte {
+                0x14 => (at.saturating_sub(2)..at).any(|address| is_library_check(block, address)),
+                0x15 => operands.iter().flatten().any(|of| results.contains(of)),
+                _ => false,
+            };
+            if is_result {
+                results.insert(at);
+            }
+        });
+        left.iter().flatten().any(|of| results.contains(of))
     })
 }
 
