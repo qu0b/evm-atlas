@@ -218,6 +218,8 @@ pub(super) struct Body {
     pub(super) text: String,
     /// Whether every call fails.
     pub(super) only_fails: bool,
+    /// How deep its instructions reach into the stack.
+    reach: usize,
     pub(super) names_arguments: bool,
     pub(super) names_results: bool,
     /// Whether it needs [`Bodies::loader`].
@@ -236,6 +238,13 @@ pub(super) struct Body {
     pub(super) asks: [bool; 16],
     /// The types of the results, if they were not known and the body shows them.
     pub(super) returns: Option<Vec<AbiType>>,
+}
+
+impl Body {
+    /// Whether solc still has a stack for it if so many more results are declared. Each of them takes one slot.
+    pub(super) fn has_room_for(&self, results: usize) -> bool {
+        self.reach + results <= MAX_REACH
+    }
 }
 
 /// Statements that a call ends with.
@@ -793,6 +802,7 @@ impl<'a> Bodies<'a> {
         Some(Body {
             text,
             only_fails: end.as_ref().is_some_and(End::is_refusal),
+            reach: speller.reach,
             names_arguments: speller.uses_arguments,
             names_results: returns.len() > MAX_RETURNED_AT_ONCE,
             loads: speller.uses_loader,

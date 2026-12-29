@@ -26,6 +26,7 @@ use super::vyper;
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
+use crate::selector::Mutability;
 use crate::selector::word::Word;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -1225,6 +1226,18 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
     }
 }
 
+/// Whether every path returns one constant word, a one or also a zero. A function that changes something has no other
+/// reason to return a number that never changes than to say that it worked, as `transfer` does. The same holds for
+/// Vyper, see [`vyper`].
+fn always_says_yes_or_no(observed: &[Returned]) -> bool {
+    let returns = |returned: &Returned, word: Word| {
+        let constant = Value::Const(word, None).evidence();
+        matches!(returned, Returned::Words(words) if words[..] == [constant])
+    };
+    let is_answer = |one: &Returned| returns(one, Word::ONE) || returns(one, Word::ZERO);
+    observed.iter().all(is_answer) && observed.iter().any(|one| returns(one, Word::ONE))
+}
+
 fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
@@ -1643,11 +1656,27 @@ fn return_types_within(
         let Ok(selector) = u32::from_str_radix(digits, 16) else {
             continue;
         };
-        let mut observed = program.run(selector, MAX_EXACT_VISITS, budget);
+        // What it returns, and whether the budget was enough for all paths.
+        let mut run = |exact_visits| {
+            let (before, limit) = (*budget, MAX_FUNCTION_WORK.min(*budget));
+            let observed = program.run(selector, exact_visits, budget);
+            (observed, before - *budget < limit)
+        };
+        let (mut observed, mut is_complete) = run(MAX_EXACT_VISITS);
         if observed.is_empty() {
-            observed = program.run(selector, 0, budget);
+            (observed, is_complete) = run(0);
         }
-        if let Some(found) = agreed_types(&observed, compiler) {
+        if let Some(mut found) = agreed_types(&observed, compiler) {
+            // A `payable` function may change nothing.
+            let changes_state = function.mutability == Mutability::Nonpayable;
+            let is_everything = is_complete && !function.has_dynamic_jumps;
+            if found == [UNKNOWN]
+                && changes_state
+                && is_everything
+                && always_says_yes_or_no(&observed)
+            {
+                found = vec!["bool".to_string()];
+            }
             types.insert(function.selector.clone(), found);
         }
     }

@@ -1,9 +1,12 @@
 use super::abicoder::{AbiCoder, V2_MAX_SLOTS};
 use super::bodies::{ARGUMENT, Bodies, RESULT};
 use super::returns::UNKNOWN;
+use super::standards;
 use super::structs::StructRegistry;
 use super::types::AbiType;
-use super::{ParsedSig, SigKind, parse_signature, sanitize_block_comment, selector_identifier};
+use super::{
+    ParsedSig, Shown, SigKind, parse_signature, sanitize_block_comment, selector_identifier,
+};
 use crate::ContractAnalysis;
 use crate::ir::UNKNOWN_TYPE;
 use crate::selector::dispatcher::UnmatchedCalls;
@@ -168,14 +171,28 @@ pub(crate) fn plan<'a>(
         .collect()
 }
 
+/// What a standard says about the results of a function with a known name, if the code leaves a type open.
+fn standard_of(
+    row: &FunctionDecl,
+    shown: &Shown,
+) -> Option<(&'static str, &'static [&'static str])> {
+    let sig = row
+        .sig
+        .as_ref()
+        .filter(|_| row.is_named && shown.has_code)?;
+    let returned = shown.returns.get(&row.func.selector).map(Vec::as_slice);
+    standards::completed(&sig.canonical, returned, shown.is_vyper)
+}
+
 pub(crate) fn write_functions(
     out: &mut String,
     rows: &[FunctionDecl],
-    returns: &BTreeMap<String, Vec<String>>,
+    shown: &Shown,
     coder: AbiCoder,
     structs: &mut StructRegistry,
     mut bodies: Option<Bodies>,
 ) {
+    let returns = &shown.returns;
     if !rows.is_empty() {
         let _ = writeln!(out, "    // --- Recovered External Functions ---");
     }
@@ -192,6 +209,12 @@ pub(crate) fn write_functions(
             out,
             "    // Return types are read from the code, where some look the same: `uint256` can be `int256` or
     // `bytes32`, `address` can be `uint160`, `string` can be `bytes`, and an enum is a `uint8`."
+        );
+    }
+    if rows.iter().any(|row| standard_of(row, shown).is_some()) {
+        let _ = writeln!(
+            out,
+            "    // `returns=ERC-..`: the code does not show the types, and that standard says what a function with this name returns."
         );
     }
     if bodies.is_some() && !rows.is_empty() {
@@ -250,6 +273,26 @@ pub(crate) fn write_functions(
         let found = body.as_ref().and_then(|body| body.returns.clone());
         let note = if found.is_some() { String::new() } else { note };
         declared = found.unwrap_or(declared);
+        // What the code leaves open, the standard with this signature may say. That changes no body.
+        let standard = (standard_of(row, shown).filter(|_| declared.is_empty()))
+            .and_then(|(standard, types)| {
+                let types = types.iter().map(|name| AbiType::from_return(name));
+                Some((
+                    standard,
+                    coder.declarable_returns(sig_params, types.collect())?,
+                ))
+            })
+            .filter(|(_, types)| {
+                body.as_ref()
+                    .is_none_or(|body| body.has_room_for(types.len()))
+            });
+        let note = match standard {
+            Some((standard, types)) => {
+                declared = types;
+                format!(" returns={standard}")
+            }
+            None => note,
+        };
         let names_results = body.as_ref().is_some_and(|body| body.names_results);
         let results = render_returns(&declared, names_results, structs);
         if body.as_ref().is_some_and(|body| body.names_arguments) {
@@ -391,6 +434,14 @@ fn render_returns(types: &[AbiType], are_named: bool, structs: &mut StructRegist
 mod tests {
     use super::*;
 
+    fn with_returns(returns: BTreeMap<String, Vec<String>>) -> Shown {
+        Shown {
+            returns,
+            has_code: true,
+            ..Shown::default()
+        }
+    }
+
     #[test]
     fn a_payable_fallback_is_only_assumed_if_no_call_shows_what_accepts_it() {
         // CALLDATASIZE, PUSH1 5, JUMPI, STOP, JUMPDEST, STOP
@@ -440,7 +491,8 @@ mod tests {
             let bodies = Bodies::new(&code, &analysis, &[], none, events, &taken, &names);
             let mut structs = StructRegistry::new(&taken);
             let mut out = String::new();
-            write_functions(&mut out, &rows, &returns, coder, &mut structs, Some(bodies));
+            let shown = with_returns(returns);
+            write_functions(&mut out, &rows, &shown, coder, &mut structs, Some(bodies));
             let line = out.lines().find(|line| line.contains("function")).unwrap();
             let is_declared = line.contains(") external view returns (address");
             assert_eq!(is_declared, line.contains("msg.sender"), "{line}");
@@ -472,9 +524,9 @@ mod tests {
             let rows = plan(&analysis, &BTreeMap::new(), &parameters, "Contract");
             let taken = BTreeSet::new();
             let mut structs = StructRegistry::new(&taken);
-            let (returns, coder) = (BTreeMap::new(), AbiCoder::V2);
+            let (shown, coder) = (Shown::default(), AbiCoder::V2);
             let mut out = String::new();
-            write_functions(&mut out, &rows, &returns, coder, &mut structs, None);
+            write_functions(&mut out, &rows, &shown, coder, &mut structs, None);
             assert!(out.contains("unresolved_12345678("), "{out}");
             out.contains(" params=")
         };
@@ -485,6 +537,45 @@ mod tests {
         assert!(remark(&["?[]"]));
         // It is declared.
         assert!(!remark(&["address"]));
+    }
+
+    /// What the code does not show about a result, the standard with this signature may say.
+    #[test]
+    fn a_standard_says_what_the_code_leaves_open() {
+        let line = |signature: &str, is_named: bool, shown: &[&str]| {
+            let selector = crate::keccak256_hex(signature.as_bytes())[..10].to_string();
+            let code = format!("5f3560e01c63{}1461001057005b00", &selector[2..]);
+            let analysis = crate::analyze_bytecode(&hex::decode(code).unwrap()).0;
+            let mut names = BTreeMap::new();
+            if is_named {
+                names.insert(selector.clone(), vec![signature.to_string()]);
+            }
+            let types = shown.iter().map(ToString::to_string).collect();
+            let returns = BTreeMap::from([(selector.clone(), types)]);
+            let rows = plan(&analysis, &names, &BTreeMap::new(), "Contract");
+            let taken = BTreeSet::new();
+            let mut structs = StructRegistry::new(&taken);
+            let mut out = String::new();
+            let shown = with_returns(returns);
+            write_functions(&mut out, &rows, &shown, AbiCoder::V2, &mut structs, None);
+            let line = out.lines().find(|line| line.contains(&selector));
+            line.expect("the function").to_string()
+        };
+        let open = line("decimals()", true, &["?"]);
+        assert!(open.contains(" returns (uint8) {"), "{open}");
+        assert!(open.contains(" returns=ERC-20 "), "{open}");
+        let known = line("decimals()", true, &["uint256"]);
+        assert!(known.contains(" returns (uint256) {"), "{known}");
+        assert!(!known.contains("ERC-20"), "{known}");
+        // Without the name, or with a name that no ERC has, nobody knows.
+        for line in [
+            line("decimals()", false, &["?"]),
+            line("precision()", true, &["?"]),
+            line("decimals()", true, &["?", "?"]),
+        ] {
+            assert!(!line.contains(" returns ("), "{line}");
+            assert!(line.contains(" returns=?"), "{line}");
+        }
     }
 
     fn declared(types: &[&str]) -> Option<String> {

@@ -30,6 +30,7 @@ mod layout;
 mod lengths;
 mod returns;
 mod solar;
+mod standards;
 mod storage;
 mod storage_types;
 mod structs;
@@ -64,8 +65,18 @@ pub fn emit_solidity_skeleton(
     fn_names: &BTreeMap<String, Vec<String>>,
     ev_names: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    let (returns, storage) = (BTreeMap::new(), StorageTypes::default());
-    emit(None, analysis, &returns, &storage, None, fn_names, ev_names)
+    emit(None, analysis, &Shown::default(), None, fn_names, ev_names)
+}
+
+/// The types that the code shows.
+#[derive(Default)]
+struct Shown {
+    /// Without the code, nothing is known about any type.
+    has_code: bool,
+    /// Functions whose results are not understood are missing.
+    returns: BTreeMap<String, Vec<String>>,
+    storage: StorageTypes,
+    is_vyper: bool,
 }
 
 /// Like [`emit_solidity_skeleton`], with the types of results and storage variables that the bytecode
@@ -77,28 +88,29 @@ pub fn emit_solidity_skeleton_with_code(
     fn_names: &BTreeMap<String, Vec<String>>,
     ev_names: &BTreeMap<String, Vec<String>>,
 ) -> String {
-    let (returns, storage) = match vyper::types(code, analysis) {
-        Some(found) => (found.returns, found.storage),
-        None => (return_types(code, analysis), storage_types(code, analysis)),
+    let shown = match vyper::types(code, analysis) {
+        Some(found) => Shown {
+            has_code: true,
+            returns: found.returns,
+            storage: found.storage,
+            is_vyper: true,
+        },
+        None => Shown {
+            has_code: true,
+            returns: return_types(code, analysis),
+            storage: storage_types(code, analysis),
+            is_vyper: false,
+        },
     };
     let runtime = code.get(..analysis.exec_len).unwrap_or(code);
     let unmatched = unmatched_calls(runtime, &analysis.dispatch.functions);
-    emit(
-        Some(code),
-        analysis,
-        &returns,
-        &storage,
-        unmatched,
-        fn_names,
-        ev_names,
-    )
+    emit(Some(code), analysis, &shown, unmatched, fn_names, ev_names)
 }
 
 fn emit(
     code: Option<&[u8]>,
     analysis: &ContractAnalysis,
-    returns: &BTreeMap<String, Vec<String>>,
-    storage: &StorageTypes,
+    shown: &Shown,
     unmatched: Option<UnmatchedCalls>,
     fn_names: &BTreeMap<String, Vec<String>>,
     ev_names: &BTreeMap<String, Vec<String>>,
@@ -138,7 +150,7 @@ fn emit(
     events::write_events(&mut body, &events, &mut structs);
     errors::write_errors(&mut body, &errors, &mut structs);
     let mut slots = String::new();
-    let variables = storage::write_storage(&mut slots, analysis, storage, &taken);
+    let variables = storage::write_storage(&mut slots, analysis, &shown.storage, &taken);
     let bodies = code.map(|code| {
         Bodies::new(
             code,
@@ -150,7 +162,7 @@ fn emit(
             fn_names,
         )
     });
-    functions::write_functions(&mut body, &functions, returns, coder, &mut structs, bodies);
+    functions::write_functions(&mut body, &functions, shown, coder, &mut structs, bodies);
     functions::write_fallbacks(&mut body, analysis, unmatched);
 
     let mut out = String::new();
