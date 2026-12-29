@@ -2463,13 +2463,18 @@ impl Walker<'_> {
             };
             let call = Call::Selector(u32::from_be_bytes(selector));
             let ways = self.follow_call(call, None, Some(pc), &mut budget);
-            // A way that was not followed may write, and take a value if it has not refused one.
-            let (ends, takes_value) = ways.map_or((Effects::ANY, may_take_value), |ways| {
-                (ways.ends, ways.accepts_value)
-            });
-            if let Some(entry) = self.found.entries.get_mut(&selector) {
-                entry.before = entry.before.or(ends);
-                entry.takes_value_elsewhere = takes_value;
+            let Some(entry) = self.found.entries.get_mut(&selector) else {
+                continue;
+            };
+            if let Some(ways) = ways {
+                entry.before = entry.before.or(ways.ends).or(ways.done);
+                entry.takes_value_elsewhere = ways.accepts_value;
+                // The dispatcher is not the only way to the function: `if callvalue() { deposit() }` can be another one.
+                entry.value_rejected &= !ways.takes_value;
+            } else {
+                // A way that was not followed may write, and take a value if it has not refused one.
+                entry.before = Effects::ANY;
+                entry.takes_value_elsewhere = may_take_value;
             }
         }
     }
