@@ -22,7 +22,8 @@ pub enum StorageAccessKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageSlotSummary {
-    /// Hex representation of static slot (e.g. `0x0`) or `mapping(slot=0x2)`.
+    /// The slot of the variable in hex, such as `0x2`. For a mapping, that is what is hashed with each key. Hand-written code
+    /// hashes a constant of its own there: `0x87a211a2` for the balances of Solady's tokens.
     pub slot: String,
     pub is_mapping: bool,
     pub access: StorageAccessKind,

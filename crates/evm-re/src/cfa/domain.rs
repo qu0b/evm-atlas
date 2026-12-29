@@ -27,6 +27,12 @@ pub(super) const MAX_MEM_RETS: usize = 4;
 /// this, and every selector may explore thousands of states on hostile bytecode.
 const MAX_CONST_MEM_ENTRIES: usize = 128;
 const MAX_CONST_MEM_OFFSET: u16 = 0x4000;
+
+/// solc leaves the memory below it to hand-written code: two words, the pointer to free memory, and a zero.
+const SCRATCH_SPACE: u16 = 0x80;
+
+/// Length in bytes of the longest seed. Solady's have four or eight.
+const MAX_SEED: usize = 8;
 /// Known stack items per state.
 pub(super) const MAX_STACK: usize = 128;
 
@@ -154,6 +160,13 @@ impl Extent {
         self.hashed.is_none().then_some(&self.first)
     }
 
+    /// Whether the bytes that were hashed for this can end with a constant and a part of a key, as those of
+    /// `Layout::Seeded` do. The number of a variable is too small for that.
+    fn may_be_seeded(&self) -> bool {
+        let ends_with_slot = matches!(self.hashed, Some((Layout::Array | Layout::KeyThenSlot, 1)));
+        !ends_with_slot || !is_small_number(&self.first)
+    }
+
     pub(super) fn may_meet(&self, other: &Self) -> bool {
         // The optimizer computes the hashes of constants, and then nothing shows which variable it is.
         let is_hash = |extent: &Self| is_like_a_hash(&extent.first);
@@ -166,7 +179,13 @@ impl Extent {
                 let offsets = [self.offset, other.offset];
                 let is_same_member = offsets[0] == offsets[1] || offsets.contains(&UNKNOWN_OFFSET);
                 let is_same_variable = self.first == other.first && layout == other_layout;
-                is_same_variable && may_be_as_deep && is_same_member
+                match (layout, other_layout) {
+                    // The bytes around the constant may look like another one.
+                    (Layout::Seeded, Layout::Seeded) => true,
+                    (Layout::Seeded, _) => other.may_be_seeded(),
+                    (_, Layout::Seeded) => self.may_be_seeded(),
+                    _ => is_same_variable && may_be_as_deep && is_same_member,
+                }
             }
         }
     }
@@ -176,6 +195,11 @@ impl Extent {
 /// negative numbers.
 fn is_like_a_hash(word: &Word) -> bool {
     word[..8] != [0; 8] && word[..8] != [0xff; 8]
+}
+
+/// Whether a compiler may have numbered a variable with it, and nobody would choose it as a seed.
+fn is_small_number(word: &Word) -> bool {
+    word[..29] == [0; 29]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -312,6 +336,9 @@ pub(super) enum Layout {
     KeyThenSlot,
     /// Vyper mapping: `keccak256(slot . key)`.
     SlotThenKey,
+    /// Bytes that are not known around a constant, as Solady hashes a key and a seed: `keccak256(key . seed)`. The
+    /// constant names the variable.
+    Seeded,
 }
 
 /// The operands of a `KECCAK256`.
@@ -358,7 +385,7 @@ impl OrderEvidence {
             return;
         };
         match r.layout {
-            Layout::Array => {}
+            Layout::Array | Layout::Seeded => {}
             _ if !r.shows_order => self.ambiguous = true,
             Layout::KeyThenSlot => self.key_first = true,
             Layout::SlotThenKey => self.slot_first = true,
@@ -402,7 +429,7 @@ impl StorageAccess {
         let is_element = matches!(address, AbsVal::Region(r) if r.layout == Layout::Array);
         let (slot, is_mapping) = match address {
             AbsVal::Region(r) => {
-                let is_mapping = matches!(r.layout, Layout::KeyThenSlot | Layout::SlotThenKey);
+                let is_mapping = r.layout != Layout::Array;
                 (r.root, is_mapping)
             }
             // An element of an array in place.
@@ -1079,6 +1106,12 @@ impl<T: Copy + PartialEq> SlotMap<T> {
         self.0.iter().copied()
     }
 
+    /// The entry with the highest offset below `end`.
+    fn last_before(&self, end: u64) -> Option<(u16, T)> {
+        let next = self.0.partition_point(|e| u64::from(e.0) < end);
+        self.0[..next].last().copied()
+    }
+
     /// Removes the entries at `start..end`, and adds `entry`, which lies there. If there are more than
     /// `limit` then, the last one is forgotten.
     ///
@@ -1127,6 +1160,36 @@ pub(super) struct Below {
     pub(super) end: usize,
 }
 
+/// The end of a word in memory, behind bytes that were overwritten.
+///
+/// Solady hashes a key and a seed in words that overlap: `mstore(0x0c, seed); mstore(0, key); keccak256(0x0c, 0x20)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Remains {
+    word: ValueId,
+    /// Where the word was stored.
+    at: u16,
+    /// The bytes of memory that it still fills.
+    from: u16,
+    to: u16,
+}
+
+impl Remains {
+    /// What a write to the bytes `start..end` leaves of it.
+    fn without(self, start: u64, end: u64) -> Option<Self> {
+        let (from, to) = (u64::from(self.from), u64::from(self.to));
+        let left = if end <= from || to <= start {
+            self
+        } else if start <= from {
+            let from = u16::try_from(end).ok()?;
+            Self { from, ..self }
+        } else {
+            let to = u16::try_from(start).ok()?;
+            Self { to, ..self }
+        };
+        (left.from < left.to).then_some(left)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct AbsState {
     pub(super) stack: Vec<ValueId>,
@@ -1140,6 +1203,8 @@ pub(super) struct AbsState {
     last_store: Option<ValueId>,
     /// Where that is, if known.
     last_store_at: Option<u64>,
+    /// What is left of a word in the scratch space. Of two, that of the later store.
+    remains: Option<Remains>,
     /// True if all paths reaching this state have already enforced `CALLVALUE == 0`.
     pub(super) callvalue_guarded: bool,
     /// Whether no path to this state has made a call or a creation, so that `RETURNDATASIZE` is 0 (EIP-211).
@@ -1165,6 +1230,7 @@ impl AbsState {
             mem_returns: SlotMap::new(),
             last_store: None,
             last_store_at: None,
+            remains: None,
             callvalue_guarded: false,
             nothing_returned: false,
             nothing_written: false,
@@ -1288,6 +1354,10 @@ impl AbsState {
             self.last_store_at = None;
             changed = true;
         }
+        if self.remains.is_some() && self.remains != other.remains {
+            self.remains = None;
+            changed = true;
+        }
         if self.function.is_some() && self.function != other.function {
             self.function = None;
             changed = true;
@@ -1338,6 +1408,7 @@ impl AbsState {
         self.nothing_written &= other.nothing_written;
         self.callvalue_guarded &= other.callvalue_guarded;
         self.below = None;
+        self.remains = self.remains.filter(|left| other.remains == Some(*left));
         let extra = self.stack.len().saturating_sub(other.stack.len());
         self.stack.drain(..extra);
         for (mine, theirs) in self.stack.iter_mut().rev().zip(other.stack.iter().rev()) {
@@ -1385,11 +1456,16 @@ impl AbsState {
                 let Ok(low) = u64::try_from(low) else { return };
                 let high = u64::try_from(high).unwrap_or(u64::MAX);
                 let end = len.as_u64().map_or(u64::MAX, |l| high.saturating_add(l));
+                self.leave_remains(low, end);
                 (low.saturating_sub(31), end)
             }
             None if offset.as_word32().is_some() => return,
-            None if private.is_empty() => (0, u64::MAX),
+            None if private.is_empty() => {
+                self.remains = None;
+                (0, u64::MAX)
+            }
             None => {
+                self.remains = None;
                 // The word at the end is private if all of it is.
                 self.const_mem.replace(0, private.start, None, limit);
                 self.mem_returns.replace(0, private.start, None, limit);
@@ -1406,6 +1482,71 @@ impl AbsState {
         // Nor is one that had to make room.
         let forgotten = self.const_mem.0.last().map_or(0, |e| u64::from(e.0) + 1);
         self.mem_returns.replace(forgotten, u64::MAX, None, limit);
+    }
+
+    /// The bytes of memory that a constant still fills although a part of it was overwritten.
+    #[cfg(test)]
+    pub(super) fn bytes_left(&self, values: &Values) -> Vec<(usize, u8)> {
+        let known = self
+            .remains
+            .and_then(|left| Some((left, values.word(left.word)?)));
+        known.map_or_else(Vec::new, |(left, word)| {
+            let bytes = left.from..left.to;
+            bytes
+                .map(|at| (at.into(), word[usize::from(at - left.at)]))
+                .collect()
+        })
+    }
+
+    /// The bytes `start..end` are about to be overwritten.
+    fn leave_remains(&mut self, start: u64, end: u64) {
+        let cut = self.const_mem.last_before(end).and_then(|(at, word)| {
+            let to = at + 0x20;
+            let from = u16::try_from(end).ok()?;
+            let is_cut = from < to && at < SCRATCH_SPACE;
+            is_cut.then_some(Remains { word, at, from, to })
+        });
+        let left = self.remains.and_then(|left| left.without(start, end));
+        self.remains = cut.or(left);
+    }
+
+    /// The hash of a key and the end of a constant word, see [`Remains`]. Another key gives another slot, and the
+    /// constant is the same for all of them.
+    pub(super) fn hash_with_seed(
+        &self,
+        hashed: &HashedRange<'_>,
+        order: HashOrder,
+        values: &Values,
+    ) -> Option<Region> {
+        // Vyper cannot store words that overlap, and its slots are in front.
+        let left = self.remains.filter(|_| order != HashOrder::SlotFirst)?;
+        let word = values.word(left.word)?;
+        let start = hashed.offset.as_u64()?;
+        let end = start.checked_add(hashed.len.as_u64()?)?;
+        let (from, to) = (start.max(left.from.into()), end.min(left.to.into()));
+        let in_word = |at: u64| usize::try_from(at.checked_sub(left.at.into())?).ok();
+        let seed = word.get(in_word(from)?..in_word(to)?)?;
+        let first = seed.iter().position(|&byte| byte != 0)?;
+        let last = seed.iter().rposition(|&byte| byte != 0)?;
+        // An address is longer, so it is one of the keys, and the seed is not known.
+        if last - first >= MAX_SEED {
+            return None;
+        }
+        // If the caller chose all of the last 32 bytes, they could be the slot of any mapping.
+        if from + first as u64 + 0x20 < end {
+            return None;
+        }
+        let mut root = [0; 32];
+        root[32 - seed.len()..].copy_from_slice(seed);
+        (!is_small_number(&root)).then_some(Region {
+            root,
+            layout: Layout::Seeded,
+            shows_order: false,
+            position: Position::Start(ValueId::TOP),
+            depth: 1,
+            offset: UNKNOWN_OFFSET,
+            trusts: ValueId::TOP,
+        })
     }
 
     /// The hash of constants. Before 0.6.12, solc computes slots like `keccak256("..")`, which proxies choose by
@@ -2382,7 +2523,14 @@ mod tests {
         assert!(!known.nothing_written);
         known.nothing_written = true;
         let word = values.id(AbsVal::from_u64(8));
-        let changes: [&dyn Fn(&mut AbsState); 12] = [
+        let left = Remains {
+            word: values.id(AbsVal::from_u64(9)),
+            at: 0x0c,
+            from: 0x20,
+            to: 0x2c,
+        };
+        known.remains = Some(left);
+        let changes: [&dyn Fn(&mut AbsState); 15] = [
             &|s| s.stack[0] = word,
             &|s| s.stack[1] = ValueId::TOP,
             &|s| s.stack = s.stack[1..].into(),
@@ -2393,6 +2541,9 @@ mod tests {
             },
             &|s| s.last_store = Some(word),
             &|s| s.last_store = None,
+            &|s| s.remains = Some(Remains { word, ..left }),
+            &|s| s.remains = Some(Remains { to: 0x2b, ..left }),
+            &|s| s.remains = None,
             &|s| s.last_store_at = Some(0x120),
             &|s| s.last_store_at = None,
             &|s| s.function = NonZeroU32::new(0x51),
@@ -2438,6 +2589,11 @@ mod tests {
                     joined.last_store_at.is_some(),
                 );
                 agree(
+                    mine.remains.is_some(),
+                    mine.remains == theirs.remains,
+                    joined.remains.is_some(),
+                );
+                agree(
                     mine.function.is_some(),
                     mine.function == theirs.function,
                     joined.function.is_some(),
@@ -2463,10 +2619,68 @@ mod tests {
                 }
                 // What is lost is all that has to be explored again.
                 let knows_less = !std::ptr::eq(mine, &known);
-                let forgot = [1, 2, 3, 6, 8, 10, 11].contains(&i);
+                let forgot = [1, 2, 3, 6, 9, 11, 13, 14].contains(&i);
                 assert_eq!(lost, !(knows_less && forgot), "{i}");
             }
         }
+    }
+
+    /// Random stores at places that overlap, next to a memory that knows which bytes are still those of a constant.
+    #[test]
+    fn what_is_left_of_a_constant_is_in_memory() {
+        let mut random = 1_u64;
+        let mut random = |below: u64| {
+            random = random.wrapping_mul(6_364_136_223_846_793_005) + 1;
+            (random >> 33) % below
+        };
+        let nowhere = 0..0;
+        let (mut checked, mut cut) = (0, 0);
+        for _ in 0..500 {
+            let mut values = Values::new([].into(), BTreeSet::new());
+            let mut state = AbsState::at_start();
+            let mut memory = [Some(0_u8); 0x100];
+            for _ in 0..10 {
+                let places = [0, 0x0c, 0x14, 0x1c, 0x20, 0x28, 0x34, 0x40, 0x60];
+                let at = places[usize::try_from(random(9)).unwrap()];
+                let offset = AbsVal::from_u64(at);
+                let at = usize::try_from(at).unwrap();
+                let first = u8::try_from(random(200)).unwrap();
+                let word: Word = std::array::from_fn(|i| first + u8::try_from(i).unwrap());
+                let end = match random(6) {
+                    0 | 1 => {
+                        let word = values.id(AbsVal::Const(word));
+                        state.store_word(offset, word, &values, &nowhere);
+                        at + 0x20
+                    }
+                    2 | 3 => {
+                        state.store_word(offset, ValueId::TOP, &values, &nowhere);
+                        at + 0x20
+                    }
+                    4 => {
+                        state.clobber_memory(offset, AbsVal::from_u64(1), &nowhere);
+                        at + 1
+                    }
+                    _ => {
+                        // One byte at one of eight places.
+                        let low = u128::try_from(at).unwrap();
+                        let offset = AbsVal::between(low, low + 7, low, Origin::Checked);
+                        state.clobber_memory(offset, AbsVal::from_u64(1), &nowhere);
+                        at + 8
+                    }
+                };
+                memory[at..end].fill(None);
+                if state.last_store.is_some() {
+                    memory[at..end].copy_from_slice(&word.map(Some));
+                }
+                let left = state.bytes_left(&values);
+                cut += usize::from(!left.is_empty());
+                for (at, byte) in left {
+                    assert_eq!(memory[at], Some(byte), "{at:#x}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(cut > 500 && checked > 5_000, "{cut} {checked}");
     }
 
     #[test]

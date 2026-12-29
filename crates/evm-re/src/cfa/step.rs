@@ -557,7 +557,11 @@ pub(super) fn step_insn(
             let region = if is_string {
                 None
             } else {
-                state.hash_region(&hashed, program.hash_order, values, is_namespaced)
+                let order = program.hash_order;
+                let region = state.hash_region(&hashed, order, values, is_namespaced);
+                let is_unknown = constant.is_unknown();
+                let seeded = || state.hash_with_seed(&hashed, order, values);
+                region.or_else(|| seeded().filter(|_| is_unknown))
             };
             let address = region.map_or(constant, |region| {
                 let offset = if program.stored_bounds == StoredBounds::Checked {

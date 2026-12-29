@@ -65,7 +65,11 @@ fn contradiction(
             return Some(format!("memory at {offset:#x} is {word:x?}, not {claim:?}"));
         }
     }
-    None
+    let mut left = state.bytes_left(values).into_iter();
+    let wrong = left.find(|&(at, byte)| machine.memory.get(at).copied().unwrap_or(0) != byte);
+    wrong.map(|(at, byte)| {
+        format!("byte {at:#x} of memory is not {byte:#x}, which was left of a word")
+    })
 }
 
 /// Whether the two words that the state compares between two blocks are in that order.
