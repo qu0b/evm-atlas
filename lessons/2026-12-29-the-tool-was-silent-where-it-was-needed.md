@@ -16,6 +16,14 @@
   3. A function whose name nobody knows was compared with one of the source only if 75 % of their instructions are the
      same. A first draft that took its argument from `calldata` and not from `memory` had 73 %, and the output said
      nothing at all. Of 111 first drafts, 19 had no partner and 4 a wrong one. Now all 111 have the right one.
+- Then a third source, for `0x3d8062f9126f6904d387c0eac611f044afe11f88` (2,627 bytes, solc 0.8.24 with `viaIR`), an
+  account that belongs to an NFT. 179 of 40,713 random mainnet codes are the same but for immutables and metadata, and
+  no source is on Sourcify. In the first draft, 1,542 of 1,545 instructions were the same. The others are the
+  selectors of two custom errors, whose names I had made up, and exactly there no line was shown: with the optimizer,
+  solc writes the selector of an error with instructions of its own, and they come from no line. Those behind them,
+  which use it, do. So the nearest line around a difference is shown now if it has none itself. In 15 real contracts,
+  one custom error got another name: of 18 differences, 5 were at the line that throws it and 13 had none. Now all 18
+  are there.
 - Trap: "the fewest different instructions first" is not "the most alike first". Two short functions with little in
   common have fewer than two long ones with much, take each other's partner, and both pairs are wrong.
 - Trap: without a minimum, two functions that have nothing to do with each other are compared as soon as the source
@@ -26,6 +34,7 @@
   tested number by chance). Nobody had run them before the gate.
 - Retry of: 2026-12-29-the-first-source-from-bytecode.md
 - Killed by: -
-- Worth retrying: yes, with a contract that has storage and events. Both sources so far had nearly none. If the change
-  is in a contract that this one creates, only the size of that code is another number, and nothing says so.
+- Worth retrying: yes, with a contract that has mappings and arrays. All three sources so far had one variable at
+  most. If the change is in a contract that this one creates, only the size of that code is another number, and
+  nothing says so.
 - Evidence: `crates/evm-store/src/verify/source_lines.rs`, `Code::copied` and `Comparer::alike` in `comparison.rs`.
