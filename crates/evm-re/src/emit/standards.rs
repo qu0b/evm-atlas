@@ -10,9 +10,12 @@
 use super::returns::UNKNOWN;
 use crate::selector::word::Word;
 
+/// A signature and the types that it returns.
+type Function = (&'static str, &'static [&'static str]);
+
 /// The results of the functions in each ERC. Those that return nothing are only listed if another ERC has a function with
 /// the same signature that returns something.
-const RESULTS: &[(&str, &[(&str, &[&str])])] = &[
+const RESULTS: &[(&str, &[Function])] = &[
     (
         "ERC-20",
         &[
