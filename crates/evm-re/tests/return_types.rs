@@ -70,7 +70,7 @@ fn not_shown(row: &Row) -> Vec<&'static str> {
     let mut names = Vec::new();
     if row.contract == "Structs" {
         // Elements of several words, dynamic elements, and more than one dynamic part.
-        names.extend(["allNames", "allPairs", "allPositions", "named"]);
+        names.extend(["allNames", "allPairs", "allPositions"]);
         if is_ir {
             names.push("first");
         }
@@ -1078,24 +1078,113 @@ fn a_text_from_storage_next_to_values_is_no_number() {
         for function in &row.functions {
             let label = format!("{} ({})", function.name, row.compiler);
             let types = types.get(&function.selector);
-            if ["five", "fiveOnTwoPaths", "three"].contains(&function.name.as_str()) {
-                let types = types.unwrap_or_else(|| panic!("{label} has no types"));
-                assert_eq!(same_words(types, &function.returns), Ok(()), "{label}");
-            } else if let Some(types) = types {
-                assert_eq!(*types, function.returns, "{label}");
+            match function.name.as_str() {
+                // The data of two texts cannot be told apart.
+                "twos" => assert_eq!(types, None, "{label}"),
+                "five" | "fiveOnTwoPaths" | "three" | "withList" => {
+                    let is_list = function.name == "withList";
+                    let types = types.map_or("nothing", String::as_str);
+                    let is_open = is_list && ["nothing", "uint256,?[]"].contains(&types);
+                    let agrees = is_open || same_words(types, &function.returns).is_ok();
+                    assert!(agrees, "{label}: {types}");
+                }
+                _ => assert_eq!(types, Some(&function.returns), "{label}"),
             }
         }
     }
 }
 
-/// Whether both lists have as many words, and each that is known is the declared one.
+/// Whether both lists have the same form, and each type that is known is the declared one.
 fn same_words(types: &str, declared: &str) -> Result<(), String> {
-    let (found, expected): (Vec<_>, Vec<_>) =
-        (types.split(',').collect(), declared.split(',').collect());
-    let agrees = found.len() == expected.len()
-        && (found.iter().zip(&expected))
-            .all(|(found, expected)| *found == "?" || found == expected);
-    agrees.then_some(()).ok_or_else(|| types.to_string())
+    let parts = |types: &str| -> Vec<String> {
+        types
+            .split_inclusive(['(', ')', ',', '['])
+            .map(str::to_string)
+            .collect()
+    };
+    let (found, expected) = (parts(types), parts(declared));
+    let agrees = |(found, expected): (&String, &String)| {
+        let form = expected.trim_start_matches(char::is_alphanumeric);
+        found == expected || found.strip_prefix('?') == Some(form)
+    };
+    let is_same = found.len() == expected.len() && found.iter().zip(&expected).all(agrees);
+    is_same.then_some(()).ok_or_else(|| types.to_string())
+}
+
+/// `among.sol` in five builds: one text or list among other results or in a struct, and what could be taken for that:
+/// several of them, structs in structs, lists of texts and of structs, numbers that lead to another word, and lists and
+/// texts with a constant length.
+#[test]
+fn only_one_text_or_list_among_the_results_is_declared() {
+    let builds = parse(include_str!("fixtures/return_types/among.txt"));
+    assert_eq!(builds.len(), 5);
+    let several = "twoTexts textAndList listAndText valueTwoTexts valueAndNames valueAndFlats";
+    let nested = "deep valueAndStruct valueAndFront valueAndDeep";
+    let (mut right, mut open) = (0, 0);
+    for row in builds {
+        let types = found(&row.runtime);
+        for function in &row.functions {
+            let label = format!("{} ({})", function.name, row.compiler);
+            let name = function.name.as_str();
+            let is_one_of = |names: &str| names.split(' ').any(|other| other == name);
+            match types.get(&function.selector) {
+                None => {
+                    let certain = "textOnly one echo echoBytes call";
+                    assert!(!is_one_of(certain), "{label} has no types");
+                }
+                Some(types) => {
+                    assert!(
+                        !is_one_of(several) && !is_one_of(nested),
+                        "{label}: {types}"
+                    );
+                    assert_eq!(same_words(types, &function.returns), Ok(()), "{label}");
+                    if types.contains('?') {
+                        open += 1;
+                    } else {
+                        right += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!((right, open), (94, 18));
+}
+
+/// The encoding of a struct with a text starts with an offset of its own, so a plain `string` would be read wrongly.
+#[test]
+fn a_struct_with_a_text_is_declared_as_a_struct() {
+    let builds = parse(include_str!("fixtures/return_types/among.txt"));
+    let row = (builds.iter()).find(|row| row.compiler == "solc 0.8.28 optimized");
+    let row = row.expect("a build with 0.8.28");
+    let analysis = analyze_bytecode(&row.runtime).0;
+    let none = BTreeMap::new();
+    let source = emit_solidity_skeleton_with_code(&row.runtime, &analysis, &none, &none);
+    for (name, members) in [
+        ("one", "string field0;"),
+        ("pairStruct", "uint256 field0; string field1;"),
+        (
+            "frontStruct",
+            "string field0; uint256 field1; address field2;",
+        ),
+        ("listedStruct", "uint256 field0; uint256[] field1;"),
+    ] {
+        let selector = &(row.functions.iter().find(|f| f.name == name))
+            .expect("a function of the fixture")
+            .selector;
+        let digits = selector.trim_start_matches("0x");
+        let declared = (source.lines())
+            .find(|line| line.contains("function ") && line.contains(digits))
+            .unwrap_or_else(|| panic!("{name} is not declared: {source}"));
+        let result = (declared
+            .split_once(" returns (")
+            .and_then(|(_, rest)| rest.split_once(" memory)")))
+        .unwrap_or_else(|| panic!("{name}: {declared}"));
+        let declaration = format!("struct {} {{ {members} }}", result.0);
+        assert!(
+            source.contains(&declaration),
+            "{name}: {declaration} {source}"
+        );
+    }
 }
 
 /// An element that the encoder loads from memory may not have been cleaned, and a value that it compares

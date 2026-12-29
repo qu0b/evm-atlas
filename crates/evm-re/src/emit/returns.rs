@@ -772,6 +772,8 @@ enum Returned {
     /// As many words, or fewer of them and a text from storage: one is a constant that leads to another one, which may
     /// be the length of the text. Then other paths return more.
     WordsOrText(Vec<Evidence>),
+    /// One text or list among other results.
+    Among(Among),
     /// As many words, one of which could also be the offset of something that is not understood.
     Ambiguous(Vec<Evidence>),
     /// The same, but it is known to be no text: more than the zeros that fill its last word follows behind the
@@ -788,6 +790,21 @@ enum Returned {
     /// A dynamic array of dynamic elements, which are not followed.
     Nested,
     Unclear,
+}
+
+/// `values`, one of which is the offset of a text or a list. That offset is the size of all of them, because the
+/// data follow right behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Among {
+    values: Vec<Evidence>,
+    /// Which of the values is the offset.
+    at: usize,
+    /// What it leads to.
+    data: Box<Returned>,
+    /// They are the members of a struct, which is the only result.
+    is_struct: bool,
+    /// What this is if the offset is a number.
+    otherwise: Box<Returned>,
 }
 
 impl Machine {
@@ -856,17 +873,31 @@ impl Machine {
     /// Read the result that `RETURN(from, len)` hands to the caller.
     fn returned(&self, from: Value, len: Value, is_measured: bool) -> Returned {
         let mut returned = self.encoded(from, len);
-        if let Returned::Words(words)
-        | Returned::WordsOrText(words)
-        | Returned::Ambiguous(words)
-        | Returned::NoText(words) = &mut returned
-            && let Some((region, start, _)) = from.address()
-        {
+        if let Some((region, start, _)) = from.address() {
+            self.settle_all(&mut returned, region, start, is_measured);
+        }
+        returned
+    }
+
+    /// [`Machine::settle`] for each word of `returned`, which starts at this address.
+    fn settle_all(&self, returned: &mut Returned, region: Region, start: usize, is_measured: bool) {
+        let settle = |words: &mut Vec<Evidence>, start| {
             for (i, word) in words.iter_mut().enumerate() {
                 self.settle(word, (region, start + 32 * i), is_measured);
             }
+        };
+        match returned {
+            Returned::Words(words)
+            | Returned::WordsOrText(words)
+            | Returned::Ambiguous(words)
+            | Returned::NoText(words) => settle(words, start),
+            Returned::Among(among) => {
+                let members = start + 32 * usize::from(among.is_struct);
+                settle(&mut among.values, members);
+                self.settle_all(&mut among.otherwise, region, start, is_measured);
+            }
+            _ => {}
         }
-        returned
     }
 
     /// What the pipeline of the compiler adds to what the returned word at this address shows.
@@ -913,16 +944,105 @@ impl Machine {
             words.collect::<Vec<_>>()
         });
         if starts_dynamic && len.is_none_or(|len| len >= 0x40) {
-            let returned = self.returned_dynamic(region, start, len, is_rounded);
-            return match words {
-                Some(words) if returned == Returned::Unclear => {
+            let mut returned = match (self.returned_dynamic(region, start, len, is_rounded), words)
+            {
+                (Returned::Unclear, Some(words)) => {
                     Returned::Ambiguous(words.into_iter().map(evidence_of).collect())
                 }
-                _ => returned,
+                (returned, _) => returned,
+            };
+            let (members, rest) = (start + 0x20, len.map(|len| len - 0x20));
+            // If the length of a text is a constant, so is the size of the result. So this one is an offset, and there
+            // is no text on other paths either.
+            let stated = cell(1).and_then(|value| value.word()).and_then(small);
+            let is_offset = stated.is_some_and(|n| n > 0 && n % 32 == 0)
+                || self.offsets_from(region, members, rest).next().is_some();
+            if returned == Returned::Text && len.is_none() && is_offset {
+                returned = Returned::Nested;
+            }
+            return match self.among(region, members, rest, is_rounded) {
+                Some(among) => Returned::Among(Among {
+                    is_struct: true,
+                    otherwise: Box::new(returned),
+                    ..among
+                }),
+                None => returned,
             };
         }
         let is_end = |at| start.is_multiple_of(32) && self.memory.is_end(region, start + at);
-        words.map_or(Returned::Unclear, |words| returned_words(&words, is_end))
+        let returned = words.map_or(Returned::Unclear, |words| returned_words(&words, is_end));
+        if !matches!(returned, Returned::Unclear | Returned::WordsOrText(_)) {
+            return returned;
+        }
+        match self.among(region, start, len, is_rounded) {
+            Some(among) => Returned::Among(Among {
+                otherwise: Box::new(returned),
+                ..among
+            }),
+            None => returned,
+        }
+    }
+
+    /// Which of the values from `start` on can be the offset of a text or a list, and how many values there are then:
+    /// it leads right behind them, to the length.
+    fn offsets_from(
+        &self,
+        region: Region,
+        start: usize,
+        len: Option<usize>,
+    ) -> impl Iterator<Item = (usize, usize)> {
+        let cell = move |i: usize| self.memory.cells.get(&(region, start + 32 * i));
+        let known = (0..=MAX_RETURNED_WORDS).take_while(|&i| cell(i).is_some());
+        let known = known.count();
+        // The code that clears the end of a text starts less than a word in front of the data, for all that is known,
+        // so the length may be gone.
+        let is_vague = move |i: usize| {
+            let length = start + 32 * i;
+            let mut stores =
+                (self.memory.beyond).range((region, length + 1)..(region, length + 32));
+            len.is_none() && stores.next().is_some()
+        };
+        (0..known.min(MAX_RETURNED_WORDS)).filter_map(move |at| {
+            let offset = cell(at)?.word().and_then(small)?;
+            let size = Some(offset / 32).filter(|size| offset % 32 == 0 && *size > at)?;
+            let is_inside = len.is_none_or(|len| size < len / 32);
+            let leads_on = size < known || (size == known && is_vague(size));
+            (is_inside && leads_on).then_some((at, size))
+        })
+    }
+
+    /// The values from `start` on, if one of them is the offset of a text or a list behind them. `None` if there is no
+    /// such offset, or if more than one word could be it.
+    fn among(
+        &self,
+        region: Region,
+        start: usize,
+        len: Option<usize>,
+        is_rounded: bool,
+    ) -> Option<Among> {
+        let mut offsets = self.offsets_from(region, start, len);
+        let (at, size) = offsets.next().filter(|_| offsets.next().is_none())?;
+        let value = |i: usize| self.memory.cells.get(&(region, start + 32 * i));
+        let values = (0..size).map(|i| Some(value(i)?.evidence()));
+        let (behind, rest) = (start + 32 * size, len.map(|len| len - 32 * size));
+        let data = if self.offsets_from(region, behind, rest).next().is_some() {
+            Returned::Nested
+        } else {
+            // It reads the offset of an only result in front of the length.
+            self.returned_dynamic(
+                region,
+                behind - 0x20,
+                rest.map(|len| len + 0x20),
+                is_rounded,
+            )
+        };
+        Some(Among {
+            values: values.collect::<Option<_>>()?,
+            at,
+            data: Box::new(data),
+            is_struct: false,
+            otherwise: Box::new(Returned::Unclear),
+        })
     }
 
     /// `is_rounded` if the size of the result was rounded to whole words.
@@ -1169,6 +1289,17 @@ fn version_number(version: &str) -> Option<([u32; 3], bool)> {
 /// The return types that all observations of one function agree on. `?` stands for a word whose type
 /// the code does not show.
 fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>> {
+    if observed
+        .iter()
+        .any(|path| matches!(path, Returned::Among(_)))
+    {
+        let otherwise = observed.iter().map(|path| match path {
+            Returned::Among(among) => (*among.otherwise).clone(),
+            other => other.clone(),
+        });
+        let otherwise: Vec<_> = otherwise.collect();
+        return types_among(observed, compiler).or_else(|| agreed_types(&otherwise, compiler));
+    }
     let name = |evidence: Evidence| evidence.type_name(compiler);
     let or_unknown = |name: Option<String>| name.unwrap_or_else(|| UNKNOWN.to_string());
     let mut words: Option<Vec<Evidence>> = None;
@@ -1184,9 +1315,8 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
         Returned::Words(found) | Returned::WordsOrText(found) => Some(found.len()),
         _ => None,
     };
-    let has_one_size = observed
-        .windows(2)
-        .all(|two| size(&two[0]) == size(&two[1]));
+    let one_size = observed.first().and_then(size);
+    let has_one_size = one_size.is_some() && observed.iter().all(|other| size(other) == one_size);
     // What one path returns as a text cannot be anything else on another one.
     let is_denied = |returned: &Returned| matches!(returned, Returned::NoText(_));
     if observed.iter().any(is_text) && observed.iter().any(is_denied) {
@@ -1209,6 +1339,8 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
                 Some(_) => return None,
                 None => words = Some(found.clone()),
             },
+            // Only with other paths like it, see above.
+            Returned::Among(_) => return None,
         }
     }
     // If the results are as many words, these are values of the same types.
@@ -1246,6 +1378,65 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
         }
         _ => None,
     }
+}
+
+/// The types of results, one of which is a text or a list. All paths have to agree on which one that is.
+fn types_among(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>> {
+    let mut paths = observed.iter().filter_map(|returned| match returned {
+        Returned::Among(among) => Some(among),
+        _ => None,
+    });
+    let mut found = paths.next()?.clone();
+    let mut data_of = vec![*found.data];
+    for path in paths {
+        let is_same = (path.at, path.is_struct) == (found.at, found.is_struct);
+        if !is_same || path.values.len() != found.values.len() {
+            return None;
+        }
+        for (known, value) in found.values.iter_mut().zip(&path.values) {
+            *known = known.join(*value);
+        }
+        data_of.push((*path.data).clone());
+    }
+    for returned in observed {
+        match returned {
+            Returned::Among(_) | Returned::Unclear => {}
+            // The size of a result with a list or a text depends on it.
+            _ => return None,
+        }
+    }
+    let [data] = &agreed_types(&data_of, compiler)?[..] else {
+        return None;
+    };
+    // A list with a constant length, such as 64, looks like a struct that starts with a list. But such a list is too long
+    // for a result of known size.
+    let has_known_size = data_of
+        .iter()
+        .any(|path| matches!(path, Returned::Array { words: Some(_), .. }));
+    let could_be_length = found.is_struct && found.at == 0 && !has_known_size;
+    // Where the encoder copies elements as they are, only the end of a text is cleared like a `bytesN`.
+    let could_be_end = data.starts_with("bytes") && !compiler.cleans_elements;
+    if data != "string" && (could_be_length || could_be_end) {
+        return None;
+    }
+    // The offset of another text or list, whose data cannot be told apart from those of the first one.
+    let is_offset = |value: &Evidence| value.cleanup == Some(Cleanup::Distance);
+    if found.values.iter().any(is_offset) {
+        return None;
+    }
+    let types = found.values.iter().enumerate().map(|(i, value)| {
+        if i == found.at {
+            data.clone()
+        } else {
+            (value.type_name(compiler)).unwrap_or_else(|| UNKNOWN.to_string())
+        }
+    });
+    let types: Vec<_> = types.collect();
+    Some(if found.is_struct {
+        vec![format!("({})", types.join(","))]
+    } else {
+        types
+    })
 }
 
 fn gcd(a: usize, b: usize) -> usize {

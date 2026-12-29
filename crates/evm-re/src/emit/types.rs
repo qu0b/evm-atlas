@@ -25,8 +25,11 @@ impl AbiType {
         }
     }
 
-    /// An elementary type or a dynamic array of one, as [`super::return_types`] names them.
+    /// An elementary type, a dynamic array of one, or a struct of these, as [`super::return_types`] names them.
     pub(crate) fn from_return(name: &str) -> Self {
+        if let Some(members) = name.strip_prefix('(').and_then(|n| n.strip_suffix(')')) {
+            return Self::tuple(members.split(',').map(Self::from_return).collect());
+        }
         let (base, dims) = match name.strip_suffix("[]") {
             Some(base) => (base, vec![None]),
             None => (name, Vec::new()),
