@@ -294,7 +294,9 @@ pub(super) fn assume(
         let known = (!holds || condition.is_flag).then(|| AbsVal::from_u64(u64::from(holds)));
         narrow(&condition.copies, &|v| match known {
             None => not_zero(v),
-            Some(known) if v.is_unknown() || matches!(v, AbsVal::Loaded(_)) => known,
+            Some(known) if v.is_unknown() || matches!(v, AbsVal::Loaded(_) | AbsVal::Range(_)) => {
+                known
+            }
             Some(_) => v,
         });
     }

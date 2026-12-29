@@ -904,11 +904,13 @@ fn numbers_of_different_paths_form_a_range() {
 
 #[test]
 fn a_loop_over_an_array_keeps_the_return_address() {
-    // mem[0x80] = <sink>; mem[0x40] = 0;
+    // mem[0x80] = <sink>; mem[0x40] = <first>;
     // do { i = mem[0x40]; <check>; mem[0xa0 + i * 32] = 7; mem[0x40] = i + 1 } while (i + 1 != 10);
     // goto mem[0x80]
-    let program = |check: &[u8]| {
-        let mut body = vec![0x60, 0x80, 0x52, 0x60, 0, 0x60, 0x40, 0x52];
+    let program = |first: &[u8], check: &[u8]| {
+        let mut body = vec![0x60, 0x80, 0x52];
+        body.extend(first);
+        body.extend([0x60, 0x40, 0x52]);
         let head = 3 + body.len() as u8;
         body.extend([JUMPDEST, 0x60, 0x40, 0x51]);
         if !check.is_empty() {
@@ -922,10 +924,20 @@ fn a_loop_over_an_array_keeps_the_return_address() {
         body.extend([0x60, 0x80, 0x51, 0x56]);
         with_target(&[], &body)
     };
-    let (code, sink) = program(&[0x60, 10, 0x81, 0x10]);
-    assert!(reaches(&code, sink));
-    assert!(!has_unresolved_jump(&code));
-    let (code, _) = program(&[]);
+    let (zero, word_of_caller) = ([0x60, 0], [0x60, 4, 0x35]);
+    let is_below_ten = [0x60, 10, 0x81, 0x10];
+    // From 0 on, every turn stores behind the return address, with or without the check.
+    for (first, check) in [
+        (&zero[..], &is_below_ten[..]),
+        (&zero, &[]),
+        (&word_of_caller, &is_below_ten),
+    ] {
+        let (code, sink) = program(first, check);
+        assert!(reaches(&code, sink));
+        assert!(!has_unresolved_jump(&code));
+    }
+    // An index of -1 would overwrite it.
+    let (code, _) = program(&word_of_caller, &[]);
     assert!(has_unresolved_jump(&code), "nothing bounds the index");
 }
 

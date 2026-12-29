@@ -19,12 +19,12 @@ mod oracle;
 /// Generated programs often loop forever, so more programs are worth more than longer runs.
 const MAX_STEPS: usize = 300;
 
-/// The first claim about a value that is wrong for the current concrete state.
+/// The first claim about a value that is wrong for the current concrete state. `stored` is what the claims assume.
 fn contradiction(
     program: &Program<'_>,
     state: &AbsState,
     values: &Values,
-    machine: &Machine,
+    (machine, stored): (&Machine, StoredBounds),
     input: &Input,
 ) -> Option<String> {
     let number = |v: u128| U256::from_be(&v.to_be_bytes());
@@ -33,7 +33,12 @@ fn contradiction(
         AbsVal::CallValueIsZero => actual.is_zero() != input.value.is_zero(),
         AbsVal::Range(_) => claim.range().is_none_or(|(low, high)| {
             // The end of a wider range may be assumed, also after a division.
-            high >= MAX_STORED_BOUND >> 32 || (number(low)..=number(high)).contains(&actual)
+            let is_assumed = stored != StoredBounds::Unknown && high >= MAX_STORED_BOUND >> 32;
+            is_assumed || (number(low)..=number(high)).contains(&actual)
+        }),
+        AbsVal::Elements(_) => claim.slots_in_place().is_none_or(|slots| {
+            let ends = [slots.first, slots.last].map(|word| U256::from_be(&word));
+            stored != StoredBounds::Unknown || (ends[0]..=ends[1]).contains(&actual)
         }),
         AbsVal::TableEntry(entry) => {
             let mut numbers = program.numbers(*entry);
@@ -120,7 +125,8 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> usize {
         if machine.step().is_some() {
             break;
         }
-        if let Some(wrong) = contradiction(&program, &state, &values, &machine, input) {
+        let run = (&machine, StoredBounds::Assumed);
+        if let Some(wrong) = contradiction(&program, &state, &values, run, input) {
             let (name, pc) = (insn.opcode.name, insn.pc);
             panic!("{name} at {pc:#x}: {wrong}\n{}", hex::encode(code));
         }
@@ -187,4 +193,110 @@ fn a_limit_on_values_keeps_every_claim_true() {
         claims[0] < claims[1],
         "the limit was not reached: {claims:?}"
     );
+}
+
+/// A loop without an end that computes new values for a few words on the stack from the old ones, and its address. The
+/// words start as small numbers, slots behind a hash, and words from the call data.
+fn endless_loop(rng: &mut Rng) -> (Vec<u8>, usize) {
+    const VARIABLES: u8 = 4;
+    let (add, mul, div, and, shl, shr) = (0x01, 0x02, 0x04, 0x16, 0x1b, 0x1c);
+    let mut code = Vec::new();
+    for _ in 0..VARIABLES {
+        match rng.below(8) {
+            0 => code.extend([0x60, 4 + 0x20 * rng.below(2) as u8, 0x35]),
+            1..=3 => {
+                code.push(0x7f);
+                code.extend([0x77; 31]);
+                code.push(rng.below(9) as u8);
+            }
+            _ => code.extend([0x60, rng.pick(&[0, 1, 2, 0x20, 0xff])]),
+        }
+    }
+    let head = code.len();
+    code.push(0x5b);
+    for _ in 0..1 + rng.below(4) {
+        let changed = rng.below(VARIABLES.into()) as u8;
+        code.push(0x80 + changed);
+        for _ in 0..1 + rng.below(2) {
+            // Another one, a small number, a large one, or a word from the call data.
+            match rng.below(12) {
+                0 => code.push(0x81 + rng.below(VARIABLES.into()) as u8),
+                1 => code.extend([0x64, 1, 0, 0, 0, rng.pick(&[0, 1])]),
+                2 => code.extend([0x60, 0x24, 0x35]),
+                3 => code.extend([0x60, 0x24, 0x35, 0x60, 0xff, and]),
+                _ => code.extend([0x60, rng.pick(&[0, 1, 1, 1, 2, 3, 0x20])]),
+            }
+            let other = rng.pick(&[mul, div, and, shl, shr, 0x03, 0x17, 0x19]);
+            match rng.below(5) {
+                0 if other == 0x19 => code.extend([other, add]),
+                0 => code.push(other),
+                _ => code.push(add),
+            }
+        }
+        // The new value takes the place of the old one.
+        code.extend([0x90 + changed, 0x50]);
+    }
+    code.extend([0x60, head as u8, 0x56]);
+    (code, head)
+}
+
+/// At the start of a loop, the states of all turns are joined until one covers the others. Every limit that is left then
+/// has to hold on every later turn. A number that doubles needs a hundred turns to pass the limit of those that count.
+#[test]
+fn limits_that_are_left_in_a_loop_hold_on_every_turn() {
+    const TURNS: usize = 420;
+    let pool = interesting_words();
+    let (mut kept, mut lost, mut arrays) = (0, 0, 0);
+    for seed in 0..1_500 {
+        let mut rng = Rng(seed);
+        let (code, head) = endless_loop(&mut rng);
+        let input = Input::random(&mut rng, &[], &pool);
+        let insns = disassemble(&code);
+        let program = Program::new(&insns, HashOrder::default());
+        let mut values = Values::new(return_pcs(&BTreeSet::new()), BTreeSet::new());
+        let mut machine = Machine::new(&code, &input);
+        let mut state = AbsState::at_start();
+        let mut joined: Option<AbsState> = None;
+        let (mut turns, mut last_change) = (0, 0);
+        while turns < TURNS {
+            let at = insns.partition_point(|insn| insn.pc < machine.pc);
+            if insns[at].pc == head {
+                turns += 1;
+                let joined = joined.get_or_insert_with(|| state.clone());
+                if joined.join_from(&state, true, &mut values) {
+                    last_change = turns;
+                }
+                state = joined.clone();
+            }
+            step_insn(
+                &mut state,
+                &insns[at],
+                &program,
+                &mut values,
+                &mut Exit::default(),
+                None,
+            );
+            assert_eq!(machine.step(), None);
+            let run = (&machine, StoredBounds::Unknown);
+            if let Some(wrong) = contradiction(&program, &state, &values, run, &input) {
+                panic!("seed {seed}, turn {turns}: {wrong}\n{}", hex::encode(&code));
+            }
+        }
+        // The lowest number of `x := x / 2` changes with every turn until it is 0, and a step as often.
+        assert!(
+            last_change < 300,
+            "seed {seed}: still changes on turn {last_change}"
+        );
+        let left = joined.expect("one turn").stack;
+        for value in left.iter().map(|&v| values.get(v)) {
+            match value {
+                AbsVal::Range(_) => kept += 1,
+                AbsVal::Elements(_) if !value.may_be_any_slot() => arrays += 1,
+                _ if value.as_word32().is_none() => lost += 1,
+                _ => {}
+            }
+        }
+    }
+    let seen = [kept, lost, arrays];
+    assert!(seen.iter().all(|&n| n > 300), "{seen:?}");
 }

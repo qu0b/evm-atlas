@@ -1,5 +1,6 @@
 use super::hash::Seeded;
 use super::hash_end::HashEnd;
+use super::limit::Limit;
 use super::values::{HASHED_WORDS, ValueId, Values};
 use super::word::{Word, fold_binary};
 use crate::cfg::CfgEdge;
@@ -184,6 +185,41 @@ pub(super) struct Elements {
     stride: Number,
     /// As in `Range`.
     trusts: ValueId,
+    /// Whether an index or a loop leads from the first slot to the others. If not, they are constants next to each other,
+    /// and each may be a variable of its own.
+    is_one_array: bool,
+}
+
+impl Elements {
+    fn limit(self) -> Option<Limit> {
+        self.reach.map(|n| Limit::of_number(n.0))
+    }
+
+    /// As `AbsVal::join`, if both are close to each other.
+    fn join(self, other: Self, is_loop: bool) -> Option<Self> {
+        // A loop that goes backwards would find another first slot on every turn.
+        let is_in_order = is_loop || self.first <= other.first;
+        let (a, b) = if is_in_order {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let distance = fold_binary(0x03, &b.first, &a.first)?;
+        let (distance, _) = AbsVal::Const(distance).range()?;
+        let end = b
+            .limit()
+            .and_then(|reach| reach.plus(Limit::exact(distance)));
+        let reach = a.limit().zip(end);
+        let reach = reach.and_then(|(mine, theirs)| mine.join(theirs, is_loop));
+        let is_all = |e: Self, end: Option<Limit>| e.is_one_array && end == reach;
+        Some(Self {
+            first: a.first,
+            reach: reach.map(|limit| Number(limit.number())),
+            stride: Number(gcd(gcd(a.stride.0, b.stride.0), distance)),
+            trusts: both(a.trusts, b.trusts),
+            is_one_array: is_loop || is_all(a, a.limit()) || distance == 0 && is_all(b, end),
+        })
+    }
 }
 
 /// The slots of an array in place.
@@ -207,7 +243,7 @@ pub(super) fn gcd(mut a: u128, mut b: u128) -> u128 {
 #[derive(Clone, Copy)]
 struct Bounds {
     low: u128,
-    high: u128,
+    high: Limit,
     start: u128,
     /// 0 for a constant.
     stride: u128,
@@ -215,7 +251,7 @@ struct Bounds {
 
 impl Bounds {
     fn is_constant(self) -> bool {
-        self.low == self.high
+        self.low == self.high.number()
     }
 }
 
@@ -375,7 +411,7 @@ impl AbsVal {
     pub(super) fn may_be_any_slot(self) -> bool {
         match self {
             AbsVal::Region(r) => r.position == Position::Unbounded,
-            AbsVal::Elements(e) => e.reach.is_none(),
+            AbsVal::Elements(e) => e.reach.is_none() || !e.is_one_array,
             _ => StorageAccess::new(self, false).is_none(),
         }
     }
@@ -452,6 +488,10 @@ impl Range {
         }
     }
 
+    fn limit(self) -> Limit {
+        Limit::of_number(self.high.0)
+    }
+
     /// Whether this is the address of an element of an array in place, if it is one of storage.
     fn is_element(self) -> bool {
         match self.origin {
@@ -489,8 +529,9 @@ impl AbsVal {
         self.as_u64().and_then(|v| usize::try_from(v).ok())
     }
 
-    /// The most precise value covering both operands, among numbers only if they may form a `range`.
-    pub(super) fn join(self, other: Self, range: bool) -> Self {
+    /// The most precise value covering both operands. In a loop, `other` comes back from a turn, and more of them may
+    /// follow: numbers only have a limit then if it holds after any number of turns.
+    pub(super) fn join(self, other: Self, is_loop: bool) -> Self {
         if self == other {
             return self;
         }
@@ -531,35 +572,23 @@ impl AbsVal {
             };
             return AbsVal::Loaded(Loaded { kind, ..a });
         }
-        if let (AbsVal::Elements(a), AbsVal::Elements(b)) = (self, other)
-            && a.first == b.first
+        if let (Some(a), Some(b)) = (self.as_elements(), other.as_elements())
+            && let Some(joined) = a.join(b, is_loop)
         {
-            let reach = a.reach.zip(b.reach);
-            return AbsVal::Elements(Elements {
-                first: a.first,
-                // A loop could extend it on every turn.
-                reach: reach
-                    .filter(|(a, b)| range || a == b)
-                    .map(|(a, b)| Number(a.0.max(b.0))),
-                stride: Number(gcd(a.stride.0, b.stride.0)),
-                trusts: both(a.trusts, b.trusts),
-            });
+            return AbsVal::Elements(joined);
         }
-        if range && let (Some(a), Some(b)) = (self.bounds(), other.bounds()) {
+        if let (Some(a), Some(b)) = (self.bounds(), other.bounds())
+            && let Some(high) = a.high.join(b.high, is_loop)
+        {
             let origin = |v: Self| match v {
                 AbsVal::Range(r) => r.origin,
                 _ => Origin::Varying,
             };
             let origin = origin(self).max(origin(other));
             let stride = gcd(gcd(a.stride, b.stride), a.start.abs_diff(b.start));
-            return AbsVal::between(
-                a.low.min(b.low),
-                a.high.max(b.high),
-                a.start.min(b.start),
-                origin,
-            )
-            .in_steps_of(stride)
-            .trusting(both(self.trusts(), other.trusts()));
+            return AbsVal::within(a.low.min(b.low), high, a.start.min(b.start), origin)
+                .in_steps_of(stride)
+                .trusting(both(self.trusts(), other.trusts()));
         }
         let was_constant = |v: Self| v.is_varying() || v.as_word32().is_some();
         if was_constant(self) || was_constant(other) {
@@ -601,9 +630,13 @@ impl AbsVal {
     }
 
     fn between(low: u128, high: u128, start: u128, origin: Origin) -> Self {
+        Self::within(low, Limit::exact(high), start, origin)
+    }
+
+    fn within(low: u128, high: Limit, start: u128, origin: Origin) -> Self {
         AbsVal::Range(Range {
             low: Number(low),
-            high: Number(high),
+            high: Number(high.number()),
             start: Number(start),
             stride: Number(1),
             origin,
@@ -642,9 +675,9 @@ impl AbsVal {
     /// [`Self::range`], and what the number is when the index in it is zero.
     fn bounds(&self) -> Option<Bounds> {
         let (low, high) = self.range()?;
-        let (start, stride) = match self {
-            AbsVal::Range(r) => (r.start.0, r.stride.0),
-            _ => (low, 0),
+        let (high, start, stride) = match self {
+            AbsVal::Range(r) => (r.limit(), r.start.0, r.stride.0),
+            _ => (Limit::exact(high), low, 0),
         };
         Some(Bounds {
             low,
@@ -701,11 +734,13 @@ impl AbsVal {
             0x1c => Some(b / power(a)?),
             _ => None,
         };
+        let ends = [a.high.number(), b.high.number()];
         let (low, high) = match op {
+            0x01 => (apply(a.low, b.low)?, a.high.plus(b.high)?),
             // A larger divisor or shift distance gives a smaller result.
-            0x04 => (apply(a.low, b.high)?, apply(a.high, b.low)?),
-            0x1c => (apply(a.high, b.low)?, apply(a.low, b.high)?),
-            _ => (apply(a.low, b.low)?, apply(a.high, b.high)?),
+            0x04 => (apply(a.low, ends[1])?, Limit::exact(apply(ends[0], b.low)?)),
+            0x1c => (apply(ends[0], b.low)?, Limit::exact(apply(a.low, ends[1])?)),
+            _ => (apply(a.low, b.low)?, Limit::exact(apply(ends[0], ends[1])?)),
         };
         // Addresses of elements are an index times a constant and then plus one. Anything else that is
         // computed from an index, such as `1 << index`, is another number that counts from zero.
@@ -729,9 +764,9 @@ impl AbsVal {
                 0x1b => b.stride.checked_mul(power(a.low)?).unwrap_or(1),
                 _ => divided(b, power(a.low)?),
             };
-            AbsVal::between(low, high, apply(a.start, b.start)?, origin).in_steps_of(stride)
+            AbsVal::within(low, high, apply(a.start, b.start)?, origin).in_steps_of(stride)
         } else {
-            AbsVal::between(low, high, 0, origin.max(Origin::Masked))
+            AbsVal::within(low, high, 0, origin.max(Origin::Masked))
         };
         Some(result.trusting(trusts))
     }
@@ -841,28 +876,18 @@ impl AbsVal {
     /// Sum of an index, or the offset of a member, and a slot that is a hash.
     pub(super) fn fold_element(a: Self, b: Self) -> Option<Self> {
         // `n - 1` is the sum of `n` and a word that starts with ones.
-        let is_index = |v: Self| matches!(v, AbsVal::Range(r) if r.origin != Origin::Varying);
-        let base = |v: Self, other: Self| match v {
-            AbsVal::Elements(e) => Some(e),
-            _ => v
-                .as_word32()
-                .filter(|w| is_like_a_hash(w) && is_index(other))
-                .map(|first| Elements {
-                    first,
-                    reach: Some(Number(0)),
-                    stride: Number(0),
-                    trusts: ValueId::TOP,
-                }),
+        let base = |v: Self, other: Self| match (v, other) {
+            (AbsVal::Elements(_), _) | (_, AbsVal::Range(_)) => v.as_elements(),
+            _ => None,
         };
         let (base, offset) = match base(a, b) {
             Some(elements) => (elements, b),
             None => (base(b, a)?, a),
         };
-        let reach = base.reach.map(|n| n.0);
+        let reach = base.limit();
         let (by, reach, stride) = match offset {
             AbsVal::Range(r) => {
-                let more = r.high.0 - r.start.0;
-                let reach = reach.and_then(|n| n.checked_add(more));
+                let reach = reach.and_then(|reach| reach.plus(r.limit().behind(r.start.0)));
                 (word_from(r.start.0), reach, gcd(base.stride.0, r.stride.0))
             }
             _ => (offset.as_word32()?, reach, base.stride.0),
@@ -871,7 +896,7 @@ impl AbsVal {
         let trusts = both(base.trusts, offset.trusts());
         // Code that nobody compiled can add any number, and so go on from a hash to slots that a compiler numbered.
         if let Some((start, _)) = AbsVal::Const(first).range() {
-            let last = start.checked_add(reach?)?;
+            let last = start.checked_add(reach?.number())?;
             let elements = AbsVal::between(start, last, start, Origin::Checked);
             return Some(elements.in_steps_of(stride).trusting(trusts));
         }
@@ -879,10 +904,28 @@ impl AbsVal {
         let ends = first[..16] == [0xff; 16];
         (!ends).then_some(AbsVal::Elements(Elements {
             first,
-            reach: reach.map(Number),
+            reach: reach.map(|limit| Number(limit.number())),
             stride: Number(stride),
             trusts,
+            is_one_array: base.is_one_array,
         }))
+    }
+
+    /// As the address of an element, if it is one or the slot of an array that is a hash itself.
+    fn as_elements(self) -> Option<Elements> {
+        match self {
+            AbsVal::Elements(e) => Some(e),
+            _ => self
+                .as_word32()
+                .filter(is_like_a_hash)
+                .map(|first| Elements {
+                    first,
+                    reach: Some(Number(0)),
+                    stride: Number(0),
+                    trusts: ValueId::TOP,
+                    is_one_array: true,
+                }),
+        }
     }
 
     /// The slot an array in place starts at, if this is the address of one of its elements. An index
@@ -1081,10 +1124,9 @@ impl AbsState {
         self.stack.pop().unwrap_or(ValueId::TOP)
     }
 
-    /// Widen `self` to cover `other` as well; returns whether anything was lost. Different numbers
-    /// become a range, or unknown without `ranges`.
-    pub(super) fn join_from(&mut self, other: &Self, ranges: bool, values: &mut Values) -> bool {
-        let mut changed = join_stack(&mut self.stack, &other.stack, ranges, values);
+    /// Widen `self` to cover `other` as well; returns whether anything was lost. In a loop, `other` comes back from a turn.
+    pub(super) fn join_from(&mut self, other: &Self, is_loop: bool, values: &mut Values) -> bool {
+        let mut changed = join_stack(&mut self.stack, &other.stack, is_loop, values);
         if self.last_store.is_some() && self.last_store != other.last_store {
             self.last_store = None;
             changed = true;
@@ -1115,7 +1157,7 @@ impl AbsState {
         let mut theirs = other.const_mem.0.iter().peekable();
         let mut joined_word = |slot: u16, mine: ValueId| {
             while theirs.next_if(|e| e.0 < slot).is_some() {}
-            let word = values.join(theirs.next_if(|e| e.0 == slot)?.1, mine, ranges);
+            let word = values.join(mine, theirs.next_if(|e| e.0 == slot)?.1, is_loop);
             (!word.is_unknown()).then_some((slot, word))
         };
         let words = self.const_mem.iter();
@@ -1419,7 +1461,7 @@ impl AbsState {
 fn join_stack(
     stack: &mut Vec<ValueId>,
     other: &[ValueId],
-    ranges: bool,
+    is_loop: bool,
     values: &mut Values,
 ) -> bool {
     let extra = stack.len().saturating_sub(other.len());
@@ -1429,7 +1471,7 @@ fn join_stack(
         if mine == theirs {
             continue; // As for most values.
         }
-        let joined = values.join(*mine, *theirs, ranges);
+        let joined = values.join(*mine, *theirs, is_loop);
         changed |= joined != *mine && !mine.is_unknown();
         *mine = joined;
     }
@@ -1646,10 +1688,9 @@ impl Frontier {
             }
             Ok(place) => {
                 let seen = &mut self.seen[place];
-                // A loop could extend a range on every turn. Each one has a jump that does not go
-                // forward, so it is enough to give up there.
-                let ranges = block_pc > from || seen.visits < self.precise_visits;
-                seen.explored &= !seen.joined.join_from(&state, ranges, &mut self.values);
+                // Each loop has a jump that does not go forward, so it is enough to look for limits there that last.
+                let is_loop = block_pc <= from;
+                seen.explored &= !seen.joined.join_from(&state, is_loop, &mut self.values);
                 if seen.explored {
                     return;
                 }
@@ -1759,22 +1800,35 @@ mod tests {
         };
         let (map, list) = (Layout::KeyThenSlot, Layout::Array);
         let checked = |limit| AbsVal::Top.at_most(limit);
-        // With ranges, and without.
-        for (a, b, ranged, plain) in [
+        let counted = |start, origin| AbsVal::within(start, counted_limit(), start, origin);
+        // On two ways that meet, and in a loop.
+        for (a, b, ranged, in_loop) in [
             (number(5), number(5), number(5), number(5)),
             (number(5), immutable(5), immutable(5), immutable(5)),
             (
                 number(5),
                 number(9),
                 AbsVal::between(5, 9, 5, Origin::Varying).in_steps_of(4),
-                AbsVal::Varying,
+                counted(5, Origin::Varying).in_steps_of(4),
             ),
-            (checked(3), checked(8), checked(8), AbsVal::Top),
+            (
+                checked(3),
+                checked(8),
+                checked(8),
+                counted(0, Origin::Checked),
+            ),
             (
                 checked(3),
                 number(8),
                 AbsVal::between(0, 8, 0, Origin::Varying),
-                AbsVal::Varying,
+                counted(0, Origin::Varying),
+            ),
+            // Too large to count from there.
+            (
+                checked(3),
+                checked(1 << 100),
+                checked(1 << 100),
+                AbsVal::Top,
             ),
             (
                 region(1, map, true),
@@ -1810,10 +1864,16 @@ mod tests {
             (AbsVal::Top, AbsVal::CallValue, AbsVal::Top, AbsVal::Top),
         ] {
             for (a, b) in [(a, b), (b, a)] {
-                assert_eq!(a.join(b, true), ranged, "{a:?} {b:?}");
-                assert_eq!(a.join(b, false), plain, "{a:?} {b:?}");
+                assert_eq!(a.join(b, false), ranged, "{a:?} {b:?}");
+                assert_eq!(a.join(b, true), in_loop, "{a:?} {b:?}");
             }
         }
+    }
+
+    /// The one that a loop ends with.
+    fn counted_limit() -> Limit {
+        let joined = Limit::exact(0).join(Limit::exact(1), true);
+        joined.expect("a loop may count")
     }
 
     #[test]
@@ -1843,7 +1903,10 @@ mod tests {
                 })
             };
             for (a, b) in [(a, b), (b, a)] {
-                assert_eq!(region(a).join(region(b), true), region(both), "{a:?} {b:?}");
+                for is_loop in [false, true] {
+                    let joined = region(a).join(region(b), is_loop);
+                    assert_eq!(joined, region(both), "{a:?} {b:?}");
+                }
             }
         }
     }
@@ -1900,7 +1963,7 @@ mod tests {
         assert_eq!(table(0x100, 0x110), Some(0x100..=0x110));
         assert_eq!(table(9000, 9000 + MAX_JUMP_TABLE), Some(9000..=13096));
         assert_eq!(table(9000, 9001 + MAX_JUMP_TABLE), None);
-        // The variable of a loop may start anywhere, so it shows neither a table nor an array.
+        // The variable of a loop may start anywhere, so it shows neither a table nor where an array starts.
         let slot = AbsVal::from_u64(3);
         let varying = AbsVal::between(5, 9, 3, Origin::Varying);
         assert_eq!(
@@ -1909,8 +1972,13 @@ mod tests {
         );
         assert_eq!(varying.jump_table(), None);
         let hash = AbsVal::Const([0x77; 32]);
-        assert!(AbsVal::fold_element(hash, index(5, 9)).is_some());
-        assert_eq!(AbsVal::fold_element(hash, varying), None);
+        // Behind a hash, the slot that it starts at is one of the array.
+        for number in [index(5, 9), varying] {
+            let element = AbsVal::fold_element(hash, number).expect("an element");
+            let slots = element.slots_in_place().expect("a limit");
+            assert_eq!((slots.first[31], slots.last[31]), (0x7a, 0x80));
+            assert!(!element.may_be_any_slot());
+        }
     }
 
     /// Random operations on indexes and constants, next to every number that they can give.
@@ -1953,10 +2021,13 @@ mod tests {
                     6 => claim.remainder(other),
                     7 => AbsVal::fold_range(0x1b, other, claim),
                     8 => AbsVal::fold_range(0x1c, other, claim),
-                    _ if n % 2 == 0 => Some(claim.join(other, true)),
+                    _ if n % 2 == 0 => Some(claim.join(other, n % 4 == 0)),
                     _ => Some(claim.at_most(n.into())),
                 };
-                let Some(folded) = folded else { break };
+                // No limit may be left in a loop.
+                let Some(folded) = folded.filter(|v| !v.is_unknown()) else {
+                    break;
+                };
                 let pairs = results
                     .iter()
                     .flat_map(|&a| others.iter().map(move |&b| (a, b)));
@@ -1980,8 +2051,8 @@ mod tests {
                 };
                 assert!(start <= low, "{claim:?}");
                 for n in &results {
-                    let is_known =
-                        (low..=high).contains(n) && (n - start).is_multiple_of(stride.max(1));
+                    let is_in_steps = (n - start).is_multiple_of(stride.max(1));
+                    let is_known = (low..=high.number()).contains(n) && is_in_steps;
                     assert!(is_known, "{n} is not in {claim:?}");
                 }
                 steps += usize::from(stride > 1);
@@ -2022,7 +2093,6 @@ mod tests {
         assert!(steps > 5_000 && numbered > 1_000, "{steps} {numbered}");
     }
 
-    /// A loop that goes on from element to element ends, and then nothing is known about how far it goes.
     #[test]
     fn elements_of_two_ways_reach_as_far_as_the_farther_one() {
         let elements = |first, reach: Option<u128>, stride| {
@@ -2031,15 +2101,23 @@ mod tests {
                 reach: reach.map(Number),
                 stride: Number(stride),
                 trusts: ValueId::TOP,
+                is_one_array: true,
             })
         };
         let near = elements(7, Some(8), 4);
-        for (other, ranged, plain) in [
+        let counted = counted_limit().number();
+        for (other, ranged, in_loop) in [
             (near, near, near),
             (
                 elements(7, Some(18), 6),
                 elements(7, Some(18), 2),
-                elements(7, None, 2),
+                elements(7, Some(counted), 2),
+            ),
+            // Too far to count from there.
+            (
+                elements(7, Some(1 << 100), 4),
+                elements(7, Some(1 << 100), 4),
+                elements(7, None, 4),
             ),
             (
                 elements(7, Some(8), 6),
@@ -2054,10 +2132,50 @@ mod tests {
             (elements(8, Some(8), 4), AbsVal::Top, AbsVal::Top),
         ] {
             for (a, b) in [(near, other), (other, near)] {
-                assert_eq!(a.join(b, true), ranged, "{other:?}");
-                assert_eq!(a.join(b, false), plain, "{other:?}");
+                assert_eq!(a.join(b, false), ranged, "{other:?}");
+                assert_eq!(a.join(b, true), in_loop, "{other:?}");
                 assert_eq!(ranged.may_be_any_slot(), ranged.slots_in_place().is_none());
             }
+        }
+        // Slots next to each other: the first, how far the others are, and whether they are those of one array.
+        let slot = |last: u8| {
+            let mut word = [7; 32];
+            word[31] = last;
+            AbsVal::Const(word)
+        };
+        let known = |value: AbsVal| {
+            let slots = value.slots_in_place()?;
+            let distance = fold_binary(0x03, &slots.last, &slots.first)?;
+            let (reach, _) = AbsVal::Const(distance).range()?;
+            Some((
+                slots.first[31],
+                reach,
+                slots.stride,
+                !value.may_be_any_slot(),
+            ))
+        };
+        let two = slot(5).join(slot(9), false);
+        assert_eq!(known(two), Some((5, 4, 4, false)));
+        assert_eq!(slot(9).join(slot(5), false), two);
+        assert_eq!(known(two.join(slot(7), false)), Some((5, 4, 2, false)));
+        // A loop goes from one to the other. If it goes back, every turn has another first slot.
+        let turns = slot(5).join(slot(9), true);
+        assert_eq!(known(turns), Some((5, counted, 4, true)));
+        assert_eq!(slot(9).join(slot(5), true), AbsVal::Varying);
+        // What an array covers is no variable of its own, on whichever way it is found first.
+        let array = AbsVal::fold_element(slot(5), AbsVal::Top.at_most(8)).expect("an index");
+        for (other, first, reach, is_known) in [
+            (slot(7), 5, 8, true),
+            (slot(13), 5, 8, true),
+            (slot(14), 5, 9, false),
+            (slot(4), 4, 9, false),
+            (two, 5, 8, true),
+        ] {
+            for joined in [array.join(other, false), other.join(array, false)] {
+                let (at, end, _, is_array) = known(joined).expect("near");
+                assert_eq!((at, end, is_array), (first, reach, is_known), "{other:?}");
+            }
+            assert!(known(turns.join(other, false)).is_some());
         }
         // Behind the last slot is the first one.
         let last = AbsVal::Const([0xff; 32]);

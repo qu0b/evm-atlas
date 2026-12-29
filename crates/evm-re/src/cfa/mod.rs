@@ -9,6 +9,7 @@ mod bounds;
 mod domain;
 pub(crate) mod hash;
 mod hash_end;
+mod limit;
 #[cfg(test)]
 mod lockstep;
 mod reachability;

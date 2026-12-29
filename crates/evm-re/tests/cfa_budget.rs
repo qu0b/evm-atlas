@@ -30,6 +30,8 @@ const JUMP: u8 = 0x56;
 const JUMPI: u8 = 0x57;
 const JUMPDEST: u8 = 0x5b;
 const DUP1: u8 = 0x80;
+const DUP3: u8 = 0x82;
+const SWAP1: u8 = 0x90;
 const DUP2: u8 = 0x81;
 const LOG1: u8 = 0xa1;
 const STOP: u8 = 0x00;
@@ -320,15 +322,20 @@ fn code_that_cannot_run_is_left_out_once_all_paths_are_known() {
     assert_eq!(written(None), ["0x2a", "0x2b"]);
 }
 
-/// Keeps its return address in memory, stores `turns` unknown words behind it, and returns. The loop ends
-/// when the index equals `turns`, which bounds nothing.
-fn return_behind_loop(turns: u8) -> Vec<u8> {
+/// Keeps its return address in memory, stores `turns` unknown words behind it, and returns. Their distance grows by one
+/// word on every turn, or it doubles.
+fn return_behind_loop(turns: u8, doubles: bool) -> Vec<u8> {
     let mut code = Code::default();
-    code.push_label("back").push(0x20).ops(&[MSTORE]).push(0);
-    code.label("loop").ops(&[CALLER, DUP2]).push(5).ops(&[SHL]);
-    code.push(0x80).ops(&[ADD, MSTORE]).push(1).ops(&[ADD]);
+    code.push_label("back").push(0x20).ops(&[MSTORE]);
+    code.push(1).push(0);
+    code.label("loop").ops(&[CALLER, DUP3]).push(5).ops(&[SHL]);
+    code.push(0x80).ops(&[ADD, MSTORE]);
+    // The distance is below the number of turns.
+    code.ops(&[SWAP1]).push(1);
+    code.ops(&[if doubles { SHL } else { ADD }, SWAP1]);
+    code.push(1).ops(&[ADD]);
     code.ops(&[DUP1]).push(turns).ops(&[EQ, ISZERO]);
-    code.push_label("loop").ops(&[JUMPI, POP]);
+    code.push_label("loop").ops(&[JUMPI, POP, POP]);
     code.push(0x20).ops(&[MLOAD, JUMP]);
     code.label("back").ops(&[STOP]);
     code.finish()
@@ -337,18 +344,30 @@ fn return_behind_loop(turns: u8) -> Vec<u8> {
 #[test]
 fn an_unresolved_jump_gets_more_visits() {
     for turns in 1..=6 {
-        assert!(!is_unresolved(&return_behind_loop(turns), 2_048), "{turns}");
+        let code = return_behind_loop(turns, true);
+        assert!(!is_unresolved(&code, 2_048), "{turns}");
+    }
+}
+
+/// Every turn stores behind the one before it, however many there are, and the return address lies in front of all.
+#[test]
+fn a_loop_that_counts_does_not_need_more_visits() {
+    for turns in [1, 6, 40, 200] {
+        let code = return_behind_loop(turns, false);
+        assert!(!is_unresolved(&code, 2_048), "{turns}");
     }
 }
 
 #[test]
 fn more_visits_do_not_help_against_long_loops_or_without_budget() {
-    // Any word may be overwritten once the index is unknown, so the jump must stay unresolved.
+    // Any word may be overwritten once the distance is unknown, so the jump must stay unresolved.
     for turns in [40, 200] {
-        assert!(is_unresolved(&return_behind_loop(turns), 2_048), "{turns}");
+        let code = return_behind_loop(turns, true);
+        assert!(is_unresolved(&code, 2_048), "{turns}");
     }
-    // An exploration that was cut off proves nothing about the jumps it did not reach.
-    assert!(is_unresolved(&return_behind_loop(6), 8));
+    // The first exploration leaves too little of this for one with more visits, and one that was cut off proves nothing
+    // about the jumps it did not reach.
+    assert!(is_unresolved(&return_behind_loop(6, true), 12));
 }
 
 #[test]
@@ -375,7 +394,8 @@ fn truncated_programs_never_panic() {
     let programs = [
         (recursion_behind(&[TIMESTAMP, POP]), 23),
         (slot_behind_branches(2), 1),
-        (return_behind_loop(6), 1),
+        (return_behind_loop(6, false), 1),
+        (return_behind_loop(6, true), 1),
     ];
     for (code, step) in programs {
         for len in (0..code.len()).step_by(step) {

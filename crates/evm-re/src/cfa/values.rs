@@ -230,18 +230,18 @@ impl Values {
     }
 
     /// `AbsVal::join` of two numbers.
-    pub(super) fn join(&mut self, a: ValueId, b: ValueId, range: bool) -> ValueId {
+    pub(super) fn join(&mut self, a: ValueId, b: ValueId, is_loop: bool) -> ValueId {
         if a == b {
             return a;
         }
         let at = (a.0 ^ b.0.rotate_left(5)) as usize % RECENT_JOINS;
-        let operands = (a, b, range);
+        let operands = (a, b, is_loop);
         if let Some((known, joined)) = self.recent_joins[at]
             && known == operands
         {
             return joined;
         }
-        let joined = self.get(a).join(self.get(b), range);
+        let joined = self.get(a).join(self.get(b), is_loop);
         let joined = self.id(joined);
         self.recent_joins[at] = Some((operands, joined));
         joined
