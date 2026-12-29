@@ -557,12 +557,12 @@ impl Evidence {
                 Some(Cleanup::Uint(256))
             }
             // The decoder has loaded the word first. Assembly that loads it again gets all bits.
-            // Other compilers load a parameter wherever they need it.
+            // Other compilers load a parameter wherever they need it, and so does a source without a decoder.
             _ => (self
                 .first_uses
                 .read(compiler)
                 .narrow()
-                .filter(|_| compiler.is_solc))
+                .filter(|_| compiler.is_solc && !compiler.reads_by_hand))
             .or_else(|| {
                 let uses = self.uses.read(compiler);
                 if uses.used {
@@ -605,6 +605,10 @@ struct Compiler {
     is_solar: bool,
     /// Solar has built the code without its optimizer: each check is a condition of its own.
     has_separate_checks: bool,
+    /// The decoder asks for the size of the calldata first, whatever the parameters are. solc does so since 0.5.0.
+    asks_for_size: bool,
+    /// The function did not ask although the compiler does, so its source reads the calldata on its own.
+    reads_by_hand: bool,
     /// Vyper has built the code without its experimental pipeline, which came with 0.4.0. Then parameters are decoded
     /// before anything else, and what was checked goes to memory next.
     decodes_first: bool,
@@ -1764,7 +1768,8 @@ impl Calldata {
         (0..=size.min(MAX_PARAMETER_WORDS)).find(|&heads| heads + behind(heads) == size)
     }
 
-    fn types(&self, compiler: Compiler) -> Vec<String> {
+    fn types(&self, mut compiler: Compiler) -> Vec<String> {
+        compiler.reads_by_hand = compiler.asks_for_size && self.size.is_none();
         let size = self.size.unwrap_or(self.end().max(self.least_size));
         let mut count = (size / 32) as usize;
         if !compiler.is_solc && self.size.is_some() {
@@ -2837,6 +2842,9 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
         has_separate_checks: is_solar
             && checked > 0
             && !functions.iter().any(|(_, calldata)| calldata.joins_checks),
+        // The version is in the metadata since 0.5.9.
+        asks_for_size: is_solc && has_version,
+        reads_by_hand: false,
         decodes_first: false,
     };
     // The normal pipeline evaluates the operands of an instruction from the last to the first one: `36, calldatasize, lt`

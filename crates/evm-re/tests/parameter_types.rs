@@ -262,6 +262,17 @@ const SOLC_SCALED: &[(&str, &str)] = &[
         "(uint64,(address,uint256)[],bytes)",
     ),
 ];
+/// A `fallback` finds the function and reads the arguments, each time with a load of its own.
+const SOLC_BY_HAND: &[(&str, &str)] = &[
+    ("packed(uint256)", "uint256"),
+    ("flagged(uint256)", "uint256"),
+    ("leading(uint256)", "uint256"),
+    ("negative(uint256)", "uint256"),
+    ("fields(uint256)", "uint256"),
+    ("whole(uint256)", "uint256"),
+    ("masked(uint24)", "uint24"),
+    ("owned(address)", "address"),
+];
 const SOLC_CALLS: &[(&str, &str)] = &[
     ("multicall((address,bytes)[])", "(address,bytes)[]"),
     (
@@ -416,6 +427,8 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("ignores(address,uint256,uint256)", _) if mode == "via-ir-optimized" => {
             Some("address uint256 ?")
         }
+        // A shift to the right can also look at the first bytes of a `bytes4`, so it does not show that all bits are used.
+        ("packed(uint256)" | "flagged(uint256)" | "fields(uint256)", "HandProbe") => Some("?"),
         // Only the length of the data is read.
         ("steps((address,uint256,bytes)[],uint256)", _) => Some("(address,uint256,?)[] uint256"),
         // WRONG: with an `address`, the code would be the same. The experimental pipeline of 0.5 writes a comparison.
@@ -494,6 +507,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "CallProbe" => SOLC_CALLS,
             "SizeProbe" => SOLC_SIZES,
             "ScaledProbe" => SOLC_SCALED,
+            "HandProbe" => SOLC_BY_HAND,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -509,7 +523,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 228);
+    assert_eq!(rows, 232);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
