@@ -434,6 +434,9 @@ struct Condition {
     predicate: Predicate,
     if_nonzero: Option<bool>,
     if_zero: Option<bool>,
+    /// Joined with a check of the call value: `Some(true)` if a nonzero word shows that no value was sent,
+    /// `Some(false)` if a zero does.
+    no_value_if: Option<bool>,
     /// The value itself, if it is the difference of the compared numbers. Code can go on with it:
     /// `(msg.sig ^ KEY) & mask == X`.
     number: Option<SelectorHash>,
@@ -446,13 +449,44 @@ impl Condition {
             predicate: Predicate::IsShort,
             if_nonzero: (!is_nonzero).then_some(true),
             if_zero: is_nonzero.then_some(true),
+            no_value_if: None,
             number: None,
         }
     }
 
-    fn proves_match_if_nonzero(&self) -> bool {
-        self.if_nonzero == Some(true)
-            && matches!(self.predicate, Predicate::Selector { op: 0x14, .. })
+    /// Whether the predicate holds, if the word turns out to be nonzero or not.
+    fn implies(&self, is_nonzero: bool) -> Option<bool> {
+        if is_nonzero {
+            self.if_nonzero
+        } else {
+            self.if_zero
+        }
+    }
+
+    /// Whether a word that is nonzero or not shows that no value was sent.
+    fn excludes_value(&self, is_nonzero: bool) -> bool {
+        self.no_value_if == Some(is_nonzero)
+            || self.predicate == Predicate::ValueIsZero && self.implies(is_nonzero) == Some(true)
+    }
+
+    /// `AND` or `OR` of two conditions. A nonzero `AND` needs both operands nonzero, a zero `OR` both zero, so
+    /// on that side both say something, and on the other side neither does.
+    fn join(op: u8, x: Self, y: Self) -> Value {
+        let side = op == 0x16;
+        let excludes_value = x.excludes_value(side) || y.excludes_value(side);
+        // Only one predicate can be tracked besides the call value: the one that can prove a selector match, or
+        // else one about the selector.
+        let rank = |c: &Self| match c.predicate {
+            Predicate::Selector { op: 0x14, .. } if c.implies(side) == Some(true) => 3,
+            Predicate::Selector { .. } => 2,
+            Predicate::ValueIsZero => 1,
+            Predicate::IsShort => 0,
+        };
+        let mut kept = if rank(&y) > rank(&x) { y } else { x };
+        if excludes_value && kept.predicate != Predicate::ValueIsZero {
+            kept.no_value_if = Some(side);
+        }
+        weaken(op, kept)
     }
 }
 
@@ -525,6 +559,7 @@ impl Value {
             predicate: Predicate::ValueIsZero,
             if_nonzero: Some(false),
             if_zero: Some(true),
+            no_value_if: None,
             number: None,
         }))
     }
@@ -537,6 +572,7 @@ impl Value {
                 predicate: Predicate::equals(hash.clone(), Word::ZERO, false),
                 if_nonzero: Some(false),
                 if_zero: Some(true),
+                no_value_if: None,
                 number: Some(hash.clone()),
             }),
             Self::AnyCallSize => Some(Condition::unless_short(true)),
@@ -558,16 +594,12 @@ impl Value {
         let Some(condition) = self.as_condition() else {
             return Some(false);
         };
-        let implied = if taken {
-            condition.if_nonzero
-        } else {
-            condition.if_zero
-        };
+        let excludes_value = condition.excludes_value(taken);
         if condition.predicate == Predicate::ValueIsZero {
-            return Some(implied == Some(true));
+            return Some(excludes_value);
         }
-        let holds = holds(&condition.predicate);
-        (implied.is_none() || holds.is_none() || implied == holds).then_some(false)
+        let (implied, holds) = (condition.implies(taken), holds(&condition.predicate));
+        (implied.is_none() || holds.is_none() || implied == holds).then_some(excludes_value)
     }
 }
 
@@ -580,10 +612,7 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
         });
     }
     if let (0x16 | 0x17, Some(x), Some(y)) = (op, a.as_condition(), b.as_condition()) {
-        // Only one operand can be tracked; keep the one that can prove a selector match, or that is about it.
-        let prefers_y = y.proves_match_if_nonzero() || x.predicate == Predicate::IsShort;
-        let keep = if prefers_y { y } else { x };
-        return weaken(op, keep);
+        return Condition::join(op, x, y);
     }
     if let Some(known) = compare_call_size(op, &a, &b) {
         return if [&a, &b].contains(&&Value::AnyCallSize) {
@@ -613,6 +642,16 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
             (0x14, Word::ZERO) => return is_zero(other),
             _ => {}
         }
+        // `x > 0` is nonzero exactly when `x` is, and `x < 1` when `x` is not.
+        if matches!(other, Value::Condition(_) | Value::Selector(_)) {
+            match (op, word, constant_on_top) {
+                (0x11, Word::ZERO, false) | (0x10, Word::ZERO, true) => {
+                    return is_zero(&is_zero(other));
+                }
+                (0x10, Word::ONE, false) | (0x11, Word::ONE, true) => return is_zero(other),
+                _ => {}
+            }
+        }
         match other {
             Value::CalldataHead => {
                 if is_shift_down(op, word, constant_on_top) {
@@ -638,6 +677,7 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
                         },
                         if_nonzero: equal.filter(|_| op == 0x14),
                         if_zero: equal.filter(|_| op != 0x14),
+                        no_value_if: None,
                         number: None,
                     }));
                 }
@@ -651,6 +691,7 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
                         },
                         if_nonzero: Some(true),
                         if_zero: Some(false),
+                        no_value_if: None,
                         number: None,
                     }));
                 }
@@ -691,6 +732,7 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
                         },
                         if_nonzero: Some(!is_difference),
                         if_zero: Some(is_difference),
+                        no_value_if: None,
                         number: (is_difference && !from_code && hash.len() < MAX_HASH_STEPS)
                             .then(next),
                     }));
@@ -759,8 +801,10 @@ fn compare_call_size(op: u8, a: &Value, b: &Value) -> Option<bool> {
 /// `AND`/`OR` of a condition with an unrelated value keeps one direction only: a nonzero `AND`
 /// needs both operands nonzero, a zero `OR` needs both operands zero.
 fn weaken(op: u8, mut condition: Condition) -> Value {
+    let side = op == 0x16;
     condition.number = None;
-    if op == 0x16 {
+    condition.no_value_if = condition.no_value_if.filter(|&shown| shown == side);
+    if side {
         condition.if_zero = None;
     } else {
         condition.if_nonzero = None;
@@ -783,6 +827,7 @@ fn is_zero(value: &Value) -> Value {
         Value::Condition(Rc::new(Condition {
             if_nonzero: c.if_zero,
             if_zero: c.if_nonzero,
+            no_value_if: c.no_value_if.map(|shown| !shown),
             predicate: c.predicate,
             number: None,
         }))
@@ -1443,14 +1488,12 @@ pub(super) fn rejects_value(
             let decided = condition.as_word().map(|word| word != Word::ZERO);
             let on_value = condition
                 .as_condition()
-                .filter(|c| c.predicate == Predicate::ValueIsZero);
+                .filter(|c| c.excludes_value(true) || c.excludes_value(false));
             let possible = |taken: bool| {
-                let value_is_zero = on_value
-                    .as_ref()
-                    .and_then(|c| if taken { c.if_nonzero } else { c.if_zero });
-                decided.is_none_or(|d| d == taken) && value_is_zero != Some(true)
+                let needs_no_value = on_value.as_ref().is_some_and(|c| c.excludes_value(taken));
+                decided.is_none_or(|d| d == taken) && !needs_no_value
             };
-            value_decided |= on_value.is_some() && !(possible(true) && possible(false));
+            value_decided |= on_value.is_some();
             if !possible(false) {
                 next.clear();
             }
@@ -2790,11 +2833,13 @@ impl Walker<'_> {
             let mut machine = machine.clone();
             let mut history = history.clone();
             let mut proven = None;
+            if condition.as_ref().is_some_and(|c| c.excludes_value(taken)) {
+                machine.reject_value();
+            }
             if let Some(c) = &condition
-                && let Some(holds) = if taken { c.if_nonzero } else { c.if_zero }
+                && let Some(holds) = c.implies(taken)
             {
                 match &c.predicate {
-                    Predicate::ValueIsZero if holds => machine.reject_value(),
                     Predicate::ValueIsZero => {}
                     Predicate::IsShort => history.is_settled |= holds,
                     Predicate::Selector {
