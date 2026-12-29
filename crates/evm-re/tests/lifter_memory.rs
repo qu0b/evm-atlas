@@ -17,13 +17,14 @@ fn lift_bounded(code: &[u8], name: &str) -> [Result<usize, LiftError>; 2] {
     assert!(code.len() <= MAX_CODE_LEN, "{name}");
     let insns = disassemble(code);
     let cfg = ControlFlowGraph::build(&insns);
-    let copies = || lift(&insns, &cfg, SELECTOR).map(|function| vec![function]);
-    let calls = || lift_with_calls(&insns, &cfg, SELECTOR).map(|program| program.functions);
+    let copies = || lift(code, &insns, &cfg, SELECTOR).map(|function| vec![function]);
+    let calls = || lift_with_calls(code, &insns, &cfg, SELECTOR).map(|program| program.functions);
     let runs: [&dyn Fn() -> _; 2] = [&copies, &calls];
     runs.map(|run| {
         let ((functions, mib), took) = timing::timed(|| peak::peak_mib(run));
         assert!(mib < 192, "{name} held {mib} MiB");
-        assert!(took.as_secs() < 5, "{name} took {took:?}");
+        // Without a limit on what is made, the memory is what fails. This took 4 s on a busy machine, and CI has slower ones.
+        assert!(took.as_secs() < 10, "{name} took {took:?}");
         let blocks = functions.iter().flatten().flat_map(|f| &f.blocks);
         let effects = blocks.map(|block| block.effects.len()).sum();
         functions.map(|_| effects)
@@ -239,7 +240,7 @@ fn lift_all(code: &[u8], functions: usize, seconds: u64, name: &str) -> [Results
     let cfg = ControlFlowGraph::build(&insns);
     [false, true].map(|with_calls| {
         let run = || {
-            let mut contract = Contract::new(&insns, &cfg);
+            let mut contract = Contract::new(code, &insns, &cfg);
             let lifted = (0..functions).map(|i| match with_calls {
                 true => contract.lift_with_calls(selector(i)).map(|p| p.functions),
                 false => contract.lift(selector(i)).map(|function| vec![function]),
@@ -272,7 +273,7 @@ fn fails_as_a_whole(code: &[u8], functions: usize, name: &str) {
     // On its own, the last one has all that a function may cost.
     let insns = disassemble(code);
     let cfg = ControlFlowGraph::build(&insns);
-    let last = lift(&insns, &cfg, selector(functions - 1));
+    let last = lift(code, &insns, &cfg, selector(functions - 1));
     assert_eq!(last, Err(LiftError::TooLarge), "{name}");
 }
 
@@ -312,6 +313,24 @@ fn a_contract_whose_functions_are_only_too_large_together() {
     }
 }
 
+/// What an instruction reads from memory is listed for each one, so five bytes of code can stand for 256 words. None of
+/// these functions is too large, and all that are lifted are kept.
+#[test]
+fn a_contract_whose_functions_read_much() {
+    // 256 words, and log0(0, 8192)
+    let word = |n: usize| [&[0x34][..], &push2(32 * n), &[0x52]].concat();
+    let words: Vec<u8> = (0..256).flat_map(word).collect();
+    let log = [&push2(8_192)[..], &[0x5f, 0xa0]].concat();
+    let body = [words, log.repeat(1_500), vec![0x00]].concat();
+    let code = contract(100, 1, |_, _| body.clone());
+    for results in lift_all(&code, 100, 15, "read") {
+        let lifted = results.iter().take_while(|r| r.is_ok()).count();
+        assert!((3..100).contains(&lifted), "{lifted}");
+        let mut rest = results[lifted..].iter();
+        assert!(rest.all(|r| *r == Err(LiftError::ContractTooLarge)));
+    }
+}
+
 /// What contracts really have does not come near the limit, and no function changes what another one becomes.
 #[test]
 fn a_contract_with_many_ordinary_functions() {
@@ -325,7 +344,7 @@ fn a_contract_with_many_ordinary_functions() {
     let code = contract(FUNCTIONS, FUNCTIONS, body);
     let insns = disassemble(&code);
     let cfg = ControlFlowGraph::build(&insns);
-    let mut contract = Contract::new(&insns, &cfg);
+    let mut contract = Contract::new(&code, &insns, &cfg);
     for i in 0..FUNCTIONS {
         let (copies, calls) = (
             contract.lift(selector(i)),
@@ -334,8 +353,8 @@ fn a_contract_with_many_ordinary_functions() {
         assert!(copies.is_ok() && calls.is_ok(), "{i}");
         // Each of them stores to its own slot.
         if i % 50 == 0 {
-            assert_eq!(copies, lift(&insns, &cfg, selector(i)), "{i}");
-            let own = lift_with_calls(&insns, &cfg, selector(i));
+            assert_eq!(copies, lift(&code, &insns, &cfg, selector(i)), "{i}");
+            let own = lift_with_calls(&code, &insns, &cfg, selector(i));
             assert_eq!(calls, own, "{i}");
             assert_ne!(copies, contract.lift(selector(i + 1)), "{i}");
         }

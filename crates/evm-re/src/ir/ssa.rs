@@ -12,18 +12,31 @@
 //! a call if the address right behind it is on the stack. That alone proves nothing, so what is called is
 //! lifted without knowing anything about its caller, and it only stays a function if it never touches
 //! more than its arguments and always returns the same number of items. Everything else is copied.
+//! A caller knows what such a function wrote and returned as far as that follows from its arguments.
 //!
 //! What an instruction computes from its operands alone is a `Value`. Everything that reads or writes
 //! memory, storage, or the outside is an `Effect`, and they keep their number and order.
+//!
+//! What an effect reads from memory is listed as pieces of values as far as it is known, so a hash is a value
+//! over what is hashed. Right behind them there can be all that one copy wrote, of a length that only a run
+//! would tell: calldata that a proxy passes on, or the error of another contract.
+//!
+//! Nothing is taken for granted about the free memory pointer of Solidity. As long as it is a constant, all that is
+//! written behind it is known. Behind data of unknown length it is some value, and a write there may hit everything.
 
 mod known_branches;
+mod memory;
+mod summary;
 
 use crate::cfa::hash::Seeded;
 use crate::cfa::{Word, fold_binary, fold_unary};
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
+use memory::Memory;
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::fmt;
+use std::rc::Rc;
+use summary::Summary;
 
 /// Copies of blocks in one function.
 const MAX_BLOCKS: usize = 4_096;
@@ -41,8 +54,6 @@ const MAX_SAME_CALLS: usize = 8;
 /// Runs of one block before what is known at its start can only become less.
 const MAX_FREE_VISITS: usize = 16;
 const MAX_STACK: usize = 1_024;
-/// Words in memory whose value is tracked.
-const MAX_WORDS: usize = 256;
 
 /// Where a jump to an invalid target leads.
 const EXCEPTION: usize = usize::MAX;
@@ -67,6 +78,8 @@ pub enum Value {
         op: u8,
         args: Vec<ValueId>,
     },
+    /// `KECCAK256` of these bytes.
+    Hash(Vec<Piece>),
     /// What the effect at `pc` returned when `block` last ran.
     Result {
         block: usize,
@@ -83,11 +96,60 @@ pub enum Value {
     ReturnAddress,
 }
 
+/// Bytes in a row that come from one value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Piece {
+    pub value: ValueId,
+    /// Bytes of the value before the first one that is meant. The first byte is the highest one.
+    pub skip: u8,
+    /// How many bytes, at least 1. `skip + len` is at most 32.
+    pub len: u8,
+}
+
+/// What an instruction reads from memory: the pieces, and right behind them the rest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Data {
+    pub pieces: Vec<Piece>,
+    pub rest: Rest,
+}
+
+impl Data {
+    /// The pieces, if they are all that is read.
+    pub fn whole(&self) -> Option<&[Piece]> {
+        (self.rest == Rest::Nothing).then_some(&self.pieces)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Rest {
+    /// The pieces are everything.
+    #[default]
+    Nothing,
+    Copied(Copied),
+    /// The same, and as many bytes as it takes to fill the last word. Those are not known, but should be zero.
+    Padded(Copied),
+    /// The operands tell how many bytes are read. If that depends on the run, the last pieces may already be
+    /// more than that.
+    Unknown,
+}
+
+/// All bytes that the `CALLDATACOPY`, `CODECOPY`, `EXTCODECOPY`, `RETURNDATACOPY`, or `MCOPY` at `pc` wrote when
+/// `block` last ran. Its operands tell how many, which can be none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Copied {
+    pub block: usize,
+    pub pc: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Effect {
     pub pc: usize,
     pub op: u8,
     pub args: Vec<ValueId>,
+    /// The bytes that it reads from memory: what is hashed, logged, copied within memory, or passed to another
+    /// contract. `None` for everything else, and for an `MLOAD`, whose value is used instead of `result`.
+    pub data: Option<Data>,
+    /// Where it is known what an `MLOAD`, `KECCAK256`, or `RETURNDATASIZE` gives, nothing uses this.
     pub result: Option<ValueId>,
 }
 
@@ -113,6 +175,8 @@ pub enum Exit {
     Halt {
         op: u8,
         args: Vec<ValueId>,
+        /// The bytes that it returns or reverts with. `None` for the others.
+        data: Option<Data>,
     },
     /// Runs another function, and then goes on at `next`. Without `next`, it never returns.
     Call {
@@ -188,8 +252,7 @@ impl Function {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiftError {
-    /// The target of the jump in the block at this address is not known. Vyper since 0.3.10 finds its functions with a
-    /// table that is copied out of the code, and none of them can be lifted yet.
+    /// The target of the jump in the block at this address is not known.
     UnknownJump(usize),
     /// A function calls itself and wants to return to this address. Copying it would not end.
     Recursion(usize),
@@ -232,6 +295,7 @@ struct Costs {
 /// selectors that lead to the same costly place would cost a thousand times as much. Which functions fail when it is
 /// used up depends on their order, so start with those that matter.
 pub struct Contract<'a> {
+    code: &'a [u8],
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
     return_addresses: BTreeSet<usize>,
@@ -239,9 +303,11 @@ pub struct Contract<'a> {
 }
 
 impl<'a> Contract<'a> {
-    /// `insns` has to contain all code that can run: what follows it counts as `STOP`.
-    pub fn new(insns: &'a [Instruction], cfg: &'a ControlFlowGraph) -> Self {
+    /// `code` is the whole deployed bytecode, because contracts copy tables and constants out of it. `insns` has to
+    /// contain all of it that can run: what follows them counts as `STOP`.
+    pub fn new(code: &'a [u8], insns: &'a [Instruction], cfg: &'a ControlFlowGraph) -> Self {
         Self {
+            code,
             insns,
             cfg,
             return_addresses: return_addresses(insns, cfg),
@@ -297,26 +363,28 @@ impl<'a> Contract<'a> {
 
 /// `Contract::lift` for one function.
 pub fn lift(
+    code: &[u8],
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     selector: [u8; 4],
 ) -> Result<Function, LiftError> {
-    Contract::new(insns, cfg).lift(selector)
+    Contract::new(code, insns, cfg).lift(selector)
 }
 
 /// `Contract::lift_with_calls` for one function.
 pub fn lift_with_calls(
+    code: &[u8],
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
     selector: [u8; 4],
 ) -> Result<Program, LiftError> {
-    Contract::new(insns, cfg).lift_with_calls(selector)
+    Contract::new(code, insns, cfg).lift_with_calls(selector)
 }
 
 /// Lift every function that is called, and go on behind a call once it is known what comes back.
 ///
-/// A function counts as one that never returns until a way back is found. What is known about it only
-/// changes from there to a number of results and to code that has to be copied, so this ends.
+/// A function counts as one that never returns until a way back is found. From then on, what is known about it can only
+/// become less, down to code that has to be copied, so this ends.
 fn find_calls(
     contract: &Contract,
     selector: [u8; 4],
@@ -338,7 +406,7 @@ fn find_calls(
         for callee in std::mem::take(&mut lifter.new_callees) {
             callers.entry(callee).or_default().insert(entry);
             match callees.entry(callee) {
-                btree_map::Entry::Occupied(known) => lifter.learn(callee, *known.get()),
+                btree_map::Entry::Occupied(known) => lifter.learn(callee, known.get()),
                 btree_map::Entry::Vacant(unknown) => {
                     unknown.insert(Callee::NeverReturns);
                     found.push(callee);
@@ -360,19 +428,19 @@ fn find_calls(
                 continue;
             }
         };
-        let old = callees[&callee];
-        let new = old.join(outcome);
-        callees.insert(callee, new);
+        let old = &callees[&callee];
+        let new = old.clone().join(outcome);
         if new == Callee::Copied {
             lifters.remove(&entry);
         }
-        if new != old {
+        if new != *old {
             for caller in callers.get(&callee).into_iter().flatten() {
                 if let Some(lifter) = lifters.get_mut(caller) {
-                    lifter.learn(callee, new);
+                    lifter.learn(callee, &new);
                     waiting.push(*caller);
                 }
             }
+            callees.insert(callee, new);
         }
     }
 
@@ -427,9 +495,15 @@ fn word(number: usize) -> Word {
     word
 }
 
+fn signed(number: i64) -> Word {
+    let mut word = [if number < 0 { 0xff } else { 0 }; 32];
+    word[24..].copy_from_slice(&number.to_be_bytes());
+    word
+}
+
 /// Whether the result depends on nothing but the operands and the call. `op` is a defined opcode.
 fn is_pure(op: u8) -> bool {
-    matches!(op, 0x01..=0x1e | 0x30 | 0x32..=0x36 | 0x38 | 0x3a | 0x40..=0x46 | 0x48..=0x4a)
+    matches!(op, 0x01..=0x1e | 0x30 | 0x32..=0x36 | 0x3a | 0x40..=0x46 | 0x48..=0x4a)
 }
 
 /// Equal values have equal numbers, and operands have smaller ones than what uses them.
@@ -439,6 +513,12 @@ struct Values {
     made: usize,
     ids: HashMap<Value, ValueId, Seeded>,
     selector: [u8; 4],
+    /// What functions returned, as an expression with the same number. The value itself stays `Value::Returned`, and this
+    /// only tells where in memory something is. Whoever changes an entry has to run all blocks again.
+    same: HashMap<ValueId, ValueId>,
+    /// Results of `MLOAD` that were loaded before this function wrote anything, and from which address. A caller may know
+    /// them.
+    early: HashMap<ValueId, ValueId>,
 }
 
 impl Values {
@@ -448,6 +528,8 @@ impl Values {
             made: 0,
             ids: HashMap::default(),
             selector,
+            same: HashMap::new(),
+            early: HashMap::new(),
         }
     }
 
@@ -542,6 +624,7 @@ impl Values {
                     _ => UNKNOWN,
                 }
             }
+            Value::Returned { .. } => self.same.get(&id).map_or(UNKNOWN, |&same| of(same)),
             _ => UNKNOWN,
         };
         (
@@ -571,13 +654,19 @@ impl Values {
         let folded = folded.or_else(|| match op {
             0x03 | 0x10..=0x13 | 0x18 if same(&args) => Some(word(0)),
             0x14 if same(&args) => Some(word(1)),
+            // How far apart two places in memory are.
+            0x03 => match (self.address(args[0]), self.address(args[1])) {
+                ((a, to), (b, from)) if a == b => Some(signed(to - from)),
+                _ => None,
+            },
             _ => self.known_from_selector(op, &args),
         });
         if let Some(word) = folded {
             return self.constant(word);
         }
         // A `switch` in Yul compares with 0.
-        let is_zero = |id: ValueId| self.as_const(id) == Some(&[0; 32]);
+        let is = |id: ValueId, word: Word| self.as_const(id) == Some(&word);
+        let is_zero = |id: ValueId| is(id, [0; 32]);
         let inverted = |id: ValueId| match self.get(id) {
             Value::Op { op: 0x15, args } => Some(args[0]),
             _ => None,
@@ -590,6 +679,27 @@ impl Values {
                     && inverted(y).is_some() =>
             {
                 y
+            }
+            // Code that was not optimized is full of operations that change nothing.
+            (0x01 | 0x17 | 0x18, &[x, n] | &[n, x]) | (0x03, &[x, n]) | (0x1b..=0x1d, &[n, x])
+                if is_zero(n) =>
+            {
+                x
+            }
+            (0x02 | 0x16, &[_, n] | &[n, _]) if is_zero(n) => n,
+            (0x02, &[x, n] | &[n, x]) | (0x04, &[x, n]) if is(n, word(1)) => x,
+            (0x16, &[x, n] | &[n, x]) if is(n, [0xff; 32]) => x,
+            // The size of what was written up to an address, which legacy solc computes as `end - start`.
+            (0x03, &[end, start]) => {
+                match self.difference(self.address(end), self.address(start)) {
+                    Some((None, size)) => self.constant(signed(size)),
+                    Some((Some(rest), 0)) => rest,
+                    Some((Some(rest), more)) => {
+                        let more = self.constant(signed(more));
+                        self.op(0x01, vec![more, rest])
+                    }
+                    None => self.id(Value::Op { op, args }),
+                }
             }
             _ => self.id(Value::Op { op, args }),
         }
@@ -643,11 +753,11 @@ struct State {
     /// Whether values on the stack are zero, from branches on the way. Legacy solc tests the result of a
     /// `try` twice, and where the tests seem to disagree, the stack does not fit the code.
     is_zero: BTreeMap<ValueId, bool>,
-    /// Words in memory by address, if they have the same value on all paths. Vyper keeps its variables
-    /// there, and return addresses as well before 0.4.
-    memory: BTreeMap<usize, ValueId>,
-    /// Memory was never written before this address, so it is zero.
-    clean: usize,
+    /// What has the same value on all paths. Vyper keeps its variables in memory, and return addresses as
+    /// well before 0.4.
+    memory: Memory,
+    /// `RETURNDATASIZE`, which only changes with a call.
+    returned: Option<ValueId>,
 }
 
 impl State {
@@ -655,8 +765,8 @@ impl State {
         Self {
             stack: Vec::new(),
             is_zero: BTreeMap::new(),
-            memory: BTreeMap::new(),
-            clean: usize::MAX,
+            memory: Memory::new(),
+            returned: None,
         }
     }
 
@@ -664,20 +774,12 @@ impl State {
     fn restrict_facts(&mut self, other: &Self) {
         self.is_zero
             .retain(|id, known| other.is_zero.get(id) == Some(known));
-        self.memory
-            .retain(|at, known| other.memory.get(at) == Some(known));
-        self.clean = self.clean.min(other.clean);
-    }
-
-    /// Forget what is in memory at `first` and behind.
-    fn write_from(&mut self, first: usize) {
-        self.memory
-            .retain(|&word, _| word.saturating_add(32) <= first);
-        self.clean = self.clean.min(first);
+        self.memory.restrict(&other.memory);
+        self.returned = self.returned.filter(|_| self.returned == other.returned);
     }
 
     fn size(&self) -> usize {
-        1 + self.stack.len() + self.is_zero.len() + self.memory.len()
+        1 + self.stack.len() + self.is_zero.len() + self.memory.size()
     }
 }
 
@@ -700,15 +802,13 @@ struct Draft {
 type Entry = (usize, usize);
 
 /// What a caller has to know about an internal function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Callee {
     NeverReturns,
     Returns {
-        count: usize,
-        /// Memory before this address stays as it is.
-        written_from: usize,
-        /// Where the return address still is among the results, not counted in `count`. Getters of legacy
-        /// solc go back with `DUP2 JUMP`.
+        summary: Rc<Summary>,
+        /// Where the return address still is among the results, not counted as one. Getters of legacy solc go back with
+        /// `DUP2 JUMP`.
         address_at: Option<usize>,
     },
     /// Not a function of its own.
@@ -722,20 +822,20 @@ impl Callee {
             (Callee::NeverReturns, known) | (known, Callee::NeverReturns) => known,
             (
                 Callee::Returns {
-                    count,
-                    written_from: a,
+                    mut summary,
                     address_at,
                 },
                 Callee::Returns {
-                    count: same,
-                    written_from: b,
+                    summary: other,
                     address_at: same_place,
                 },
-            ) if (count, address_at) == (same, same_place) => Callee::Returns {
-                count,
-                written_from: a.min(b),
-                address_at,
-            },
+            ) if (summary.count(), address_at) == (other.count(), same_place) => {
+                Rc::make_mut(&mut summary).join(&other);
+                Callee::Returns {
+                    summary,
+                    address_at,
+                }
+            }
             _ => Callee::Copied,
         }
     }
@@ -746,14 +846,20 @@ impl Callee {
 enum DraftExit {
     Goto(usize, EdgeId),
     Branch(ValueId, usize, usize),
-    Halt(u8, Vec<ValueId>),
+    Halt(u8, Vec<ValueId>, Option<Data>),
     /// Goes on along the edge that a jump would take.
     Call(Entry, Vec<ValueId>, Option<usize>),
-    /// The results, and what else the caller has to know.
-    Return(Vec<ValueId>, Callee),
+    Return {
+        results: Vec<ValueId>,
+        /// See `Callee::Returns`.
+        address_at: Option<usize>,
+        /// As it is then.
+        memory: Memory,
+    },
 }
 
 struct Lifter<'a> {
+    code: &'a [u8],
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
     values: Values,
@@ -783,6 +889,7 @@ impl<'a> Lifter<'a> {
         finds_calls: bool,
     ) -> Self {
         Self {
+            code: contract.code,
             insns: contract.insns,
             cfg: contract.cfg,
             values: Values::new(selector),
@@ -815,30 +922,43 @@ impl Lifter<'_> {
             state.stack.push(self.values.id(Value::ReturnAddress));
             let arguments = (0..arguments).map(|n| self.values.id(Value::Argument(n)));
             state.stack.extend(arguments);
+        } else {
+            state.returned = Some(self.values.constant(word(0)));
         }
         self.enter(START, self.entry.map_or(0, |(pc, _)| pc), state)?;
         Ok(())
     }
 
     /// Take into account what was found out about a function that is called here.
-    fn learn(&mut self, callee: Entry, known: Callee) {
-        if self.callees.insert(callee, known) != Some(known) {
+    fn learn(&mut self, callee: Entry, known: &Callee) {
+        if self.callees.get(&callee) != Some(known) {
+            self.callees.insert(callee, known.clone());
             self.waiting
                 .extend(self.calls.get(&callee).into_iter().flatten());
         }
     }
 
     /// What callers have to know about this function, as far as it was explored.
-    fn outcome(&self) -> Result<Callee, LiftError> {
+    fn outcome(&mut self) -> Result<Callee, LiftError> {
         let mut outcome = Callee::NeverReturns;
+        let mut work = 0;
         for draft in &self.blocks {
-            if let DraftExit::Return(_, returns) = draft.exit {
-                outcome = outcome.join(returns);
+            if let DraftExit::Return {
+                results,
+                address_at,
+                memory,
+            } = &draft.exit
+            {
+                outcome = outcome.join(Callee::Returns {
+                    summary: Rc::new(self.values.summary(results, memory, &mut work)),
+                    address_at: *address_at,
+                });
                 if outcome == Callee::Copied {
                     return Err(LiftError::NoFunction(draft.pc));
                 }
             }
         }
+        self.spend(work)?;
         Ok(outcome)
     }
 
@@ -899,7 +1019,7 @@ impl Lifter<'_> {
         }
         for block in (0..self.blocks.len()).filter(|&block| !is_reached[block]) {
             let successors = [false, true].map(|side| Some((self.successor(block, side)?, side)));
-            self.blocks[block].exit = DraftExit::Halt(INVALID, Vec::new());
+            self.blocks[block].exit = DraftExit::Halt(INVALID, Vec::new(), None);
             self.blocks[block].visits = 0;
             for (next, side) in successors.into_iter().flatten() {
                 self.blocks[next].incoming.remove(&(block, side));
@@ -939,7 +1059,7 @@ impl Lifter<'_> {
             DraftExit::Goto(to, edge) => (edge.1 == side).then_some(to),
             DraftExit::Branch(_, then, otherwise) => Some(if side { otherwise } else { then }),
             DraftExit::Call(_, _, next) => next.filter(|_| !side),
-            DraftExit::Halt(..) | DraftExit::Return(..) => None,
+            DraftExit::Halt(..) | DraftExit::Return { .. } => None,
         }
     }
 
@@ -969,8 +1089,8 @@ impl Lifter<'_> {
         let on_stack = state.stack.iter().enumerate();
         let on_stack = on_stack.filter_map(|(at, &id)| Some((at, self.return_address(id)?)));
         let on_stack: Vec<(usize, usize)> = on_stack.collect();
-        let in_memory = state.memory.iter();
-        let in_memory = in_memory.filter_map(|(&at, &id)| Some((at, self.return_address(id)?)));
+        let in_memory = state.memory.words();
+        let in_memory = in_memory.filter_map(|(at, id)| Some((at, self.return_address(id)?)));
         let context = (pc, state.stack.len(), on_stack, in_memory.collect());
         if let Some(&block) = self.ids.get(&context) {
             return Ok(block);
@@ -995,7 +1115,7 @@ impl Lifter<'_> {
             incoming: BTreeMap::new(),
             visits: 0,
             effects: Vec::new(),
-            exit: DraftExit::Halt(INVALID, Vec::new()),
+            exit: DraftExit::Halt(INVALID, Vec::new(), None),
         });
         Ok(block)
     }
@@ -1004,8 +1124,11 @@ impl Lifter<'_> {
         self.spend(state.size())?;
         // Going back to an address uses it up. Without this, what earlier calls left in memory would tell
         // blocks apart.
-        let used_up = self.values.known(&Value::Const(word(pc)));
-        state.memory.retain(|_, id| Some(*id) != used_up);
+        if self.return_addresses.contains(&pc)
+            && let Some(used_up) = self.values.known(&Value::Const(word(pc)))
+        {
+            state.memory.forget(used_up);
+        }
         if !state.is_zero.is_empty() {
             let tested = state.stack.iter().map(|&id| self.values.tested(id).0);
             let tested: BTreeSet<ValueId> = tested.collect();
@@ -1071,16 +1194,17 @@ impl Lifter<'_> {
         let mut state = entry.clone();
         let mut stack = std::mem::take(&mut state.stack);
         let mut effects = Vec::new();
-        let failure = |effects| Ok((effects, DraftExit::Halt(INVALID, Vec::new())));
+        let failure = |effects| Ok((effects, DraftExit::Halt(INVALID, Vec::new(), None)));
         if pc == EXCEPTION {
             return failure(effects);
         }
         let (insns, cfg) = (self.insns, self.cfg);
         let Some(code) = cfg.blocks.get(&pc) else {
-            return Ok((effects, DraftExit::Halt(0x00, Vec::new())));
+            return Ok((effects, DraftExit::Halt(0x00, Vec::new(), None)));
         };
         let next = code.end_pc;
-        self.work += stack.len() + code.insn_end - code.insn_start;
+        // A block can run again although nothing leads there that is new, so nobody else has counted what is copied here.
+        self.work += stack.len() + state.memory.size() / 2 + code.insn_end - code.insn_start;
         for insn in &insns[code.insn_start..code.insn_end] {
             let op = insn.opcode.byte;
             let Some(bottom) = stack.len().checked_sub(insn.opcode.inputs.into()) else {
@@ -1094,9 +1218,9 @@ impl Lifter<'_> {
                 0x50 => {
                     stack.pop();
                 }
-                0x58 => {
-                    stack.push(self.values.constant(word(insn.pc)));
-                }
+                // The constructor changes words of the code, but not how many there are.
+                0x38 => stack.push(self.values.constant(word(self.code.len()))),
+                0x58 => stack.push(self.values.constant(word(insn.pc))),
                 0x5f..=0x7f => {
                     let word = insn.imm_as_word32().unwrap_or_default();
                     stack.push(self.values.constant(word));
@@ -1125,7 +1249,8 @@ impl Lifter<'_> {
                     }
                     match op {
                         0x00 | 0xf3 | 0xfd | 0xff => {
-                            return Ok((effects, DraftExit::Halt(op, args)));
+                            let data = self.read_memory(op, &args, &state.memory);
+                            return Ok((effects, DraftExit::Halt(op, args, data)));
                         }
                         0x56 | 0x57 => {
                             state.stack = stack;
@@ -1133,8 +1258,9 @@ impl Lifter<'_> {
                             return Ok((effects, exit));
                         }
                         _ if is_pure(op) => {
-                            // DIV, MOD, and EXP take as long as several other instructions.
-                            if matches!(op, 0x04 | 0x06 | 0x0a) {
+                            // DIV, MOD, and EXP take as long as several other instructions, and SUB looks for a
+                            // common part of its operands.
+                            if matches!(op, 0x03 | 0x04 | 0x06 | 0x0a) {
                                 self.work += 7;
                             }
                             stack.push(self.values.op(op, args));
@@ -1143,12 +1269,37 @@ impl Lifter<'_> {
                             let pc = insn.pc;
                             let result = (insn.opcode.outputs > 0)
                                 .then(|| self.values.id(Value::Result { block, pc }));
-                            let loaded = self.use_memory(op, &args, &mut state);
-                            stack.extend(loaded.or(result));
+                            let data = self.read_memory(op, &args, &state.memory);
+                            let known = match &data {
+                                _ if op == 0x3d => state.returned,
+                                _ if op == 0x51 => result.and_then(|new| {
+                                    let State {
+                                        is_zero, memory, ..
+                                    } = &mut state;
+                                    match self.entry.is_some() && memory.is_untouched() {
+                                        true => self.values.early.insert(new, args[0]),
+                                        false => self.values.early.remove(&new),
+                                    };
+                                    self.load(args[0], new, is_zero, memory)
+                                }),
+                                Some(data) if op == 0x20 => data
+                                    .whole()
+                                    .map(|pieces| self.values.id(Value::Hash(pieces.to_vec()))),
+                                _ => None,
+                            };
+                            match op {
+                                0x3d => state.returned = known.or(result),
+                                0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa => state.returned = None,
+                                _ => {}
+                            }
+                            let at = Copied { block, pc };
+                            self.write_memory(op, &args, data.as_ref(), at, &mut state);
+                            stack.extend(known.or(result));
                             effects.push(Effect {
                                 pc,
                                 op,
                                 args,
+                                data,
                                 result,
                             });
                         }
@@ -1175,54 +1326,6 @@ impl Lifter<'_> {
         self.work += is_zero.len();
         let limits = self.values.limits(is_zero);
         self.values.range(at, &limits, 0, &mut self.work)
-    }
-
-    /// Keep track of what is in memory. Returns what an `MLOAD` certainly reads.
-    fn use_memory(&mut self, op: u8, args: &[ValueId], state: &mut State) -> Option<ValueId> {
-        let constant = |id: ValueId| self.values.as_const(id).and_then(number);
-        let (at, len) = match op {
-            0x51 => return state.memory.get(&constant(args[0])?).copied(),
-            0x52 => (args[0], Some(32)),
-            0x53 => (args[0], Some(1)),
-            0x37 | 0x39 | 0x3e | 0x5e => (args[0], constant(args[2])),
-            0x3c => (args[1], constant(args[3])),
-            0xf1 | 0xf2 => (args[5], constant(args[6])),
-            0xf4 | 0xfa => (args[4], constant(args[5])),
-            _ => return None,
-        };
-        if len == Some(0) {
-            return None;
-        }
-        // Writing beyond the largest address runs out of gas.
-        let (first, last) = self.range(at, &state.is_zero);
-        let end = last.saturating_add(len.unwrap_or(usize::MAX));
-        // The limits can contradict each other where nothing ever runs.
-        let hit = first.saturating_sub(31).min(end)..end;
-        let hit: Vec<usize> = state.memory.range(hit).map(|(&word, _)| word).collect();
-        for word in hit {
-            state.memory.remove(&word);
-        }
-        let clean = state.clean;
-        state.clean = clean.min(first);
-        if op != 0x52 || first != last {
-            return None;
-        }
-        let at = first;
-        let mut stored = (at, args[1]);
-        // Vyper before 0.3.4 moves the selector to the end of a word: `mstore(28, calldataload(0))`.
-        if let Some(word_at) = at.checked_sub(28)
-            && clean >= at
-            && self.entry.is_none()
-            && self.values.is_first_word(args[1])
-        {
-            let mut selector = [0; 32];
-            selector[28..].copy_from_slice(&self.values.selector);
-            stored = (word_at, self.values.constant(selector));
-        }
-        if state.memory.len() < MAX_WORDS {
-            state.memory.insert(stored.0, stored.1);
-        }
-        None
     }
 
     /// Where on the stack the address may be that a call at the end of `block` returns to, the likeliest place
@@ -1305,12 +1408,11 @@ impl Lifter<'_> {
             if taken.is_none() || results.iter().any(|&id| self.is_return_address(id)) {
                 return Err(LiftError::NoFunction(pc));
             }
-            let returns = Callee::Returns {
-                count: results.len(),
-                written_from: state.clean,
+            return Ok(DraftExit::Return {
+                results,
                 address_at,
-            };
-            return Ok(DraftExit::Return(results, returns));
+                memory: state.memory,
+            });
         }
         let target = self.values.as_const(args[0]);
         let target = target.ok_or(LiftError::UnknownJump(pc))?;
@@ -1327,34 +1429,43 @@ impl Lifter<'_> {
                 }
                 let callee = (target, state.stack.len() - at - 1);
                 self.calls.entry(callee).or_default().insert(block);
-                let known = *self.callees.entry(callee).or_insert_with(|| {
+                let known = self.callees.entry(callee).or_insert_with(|| {
                     self.new_callees.push(callee);
                     Callee::NeverReturns
                 });
-                let (count, written_from, address_at) = match known {
+                let (summary, address_at) = match known.clone() {
                     Callee::Copied => continue,
                     Callee::NeverReturns => {
                         let args = state.stack.split_off(at + 1);
                         return Ok(DraftExit::Call(callee, args, None));
                     }
                     Callee::Returns {
-                        count,
-                        written_from,
+                        summary,
                         address_at,
-                    } => (count, written_from, address_at),
+                    } => (summary, address_at),
                 };
                 let back = self.values.as_const(state.stack[at]).and_then(number);
                 let back = back.ok_or(LiftError::UnknownJump(pc))?;
                 let args = state.stack.split_off(at + 1);
                 let address = state.stack.pop();
-                let results = (0..count).map(|index| Value::Returned { block, index });
-                let results = results.map(|value| self.values.id(value));
-                state.stack.extend(results);
+                let known = self.apply(&summary, &args, &state.is_zero, &mut state.memory);
+                for (index, same) in known.into_iter().enumerate() {
+                    let id = self.values.id(Value::Returned { block, index });
+                    state.stack.push(id);
+                    let old = match same {
+                        Some(same) => self.values.same.insert(id, same),
+                        None => self.values.same.remove(&id),
+                    };
+                    // `id` stays what it is, so nothing else tells the blocks that have used this.
+                    if old.is_some() && old != same {
+                        self.waiting.extend(0..self.blocks.len());
+                    }
+                }
                 if let Some((among_results, address)) = address_at.zip(address) {
                     state.stack.insert(at + among_results, address);
                     self.used_up.insert(back);
                 }
-                state.write_from(written_from);
+                state.returned = None;
                 let next = self.enter(jumps, back, state)?;
                 return Ok(DraftExit::Call(callee, args, Some(next)));
             }
@@ -1428,16 +1539,17 @@ impl Lifter<'_> {
                     then: edge(*then, (block, false)),
                     otherwise: edge(*otherwise, (block, true)),
                 },
-                DraftExit::Halt(op, args) => Exit::Halt {
+                DraftExit::Halt(op, args, data) => Exit::Halt {
                     op: *op,
                     args: args.clone(),
+                    data: data.clone(),
                 },
                 DraftExit::Call(callee, args, next) => Exit::Call {
                     function: functions[callee],
                     args: args.clone(),
                     next: next.map(|to| edge(to, (block, false))),
                 },
-                DraftExit::Return(items, _) => Exit::Return(items.clone()),
+                DraftExit::Return { results, .. } => Exit::Return(results.clone()),
             };
             Block {
                 pc: draft.pc,
@@ -1446,7 +1558,7 @@ impl Lifter<'_> {
             }
         });
         let results = self.blocks.iter().find_map(|draft| match &draft.exit {
-            DraftExit::Return(items, _) => Some(items.len()),
+            DraftExit::Return { results, .. } => Some(results.len()),
             _ => None,
         });
         let mut function = Function {
@@ -1474,6 +1586,18 @@ impl Function {
                 *block = numbers.get(*block).copied().unwrap_or(usize::MAX);
             }
         }
+        for block in &mut self.blocks {
+            let end = match &mut block.exit {
+                Exit::Halt { data, .. } => data.as_mut(),
+                _ => None,
+            };
+            let data = block.effects.iter_mut().filter_map(|e| e.data.as_mut());
+            for data in data.chain(end) {
+                if let Rest::Copied(copied) | Rest::Padded(copied) = &mut data.rest {
+                    copied.block = numbers.get(copied.block).copied().unwrap_or(usize::MAX);
+                }
+            }
+        }
     }
 
     /// Drop parameters that no effect, condition, or end depends on.
@@ -1482,10 +1606,15 @@ impl Function {
         let mut used = Vec::new();
         for block in &self.blocks {
             used.extend(block.effects.iter().flat_map(|effect| &effect.args));
+            let data = block.effects.iter().flat_map(|effect| &effect.data);
+            used.extend(data.flat_map(|data| &data.pieces).map(|piece| piece.value));
             match &block.exit {
-                Exit::Halt { args, .. } | Exit::Call { args, .. } | Exit::Return(args) => {
+                Exit::Halt { args, data, .. } => {
                     used.extend(args);
+                    let pieces = data.iter().flat_map(|data| &data.pieces);
+                    used.extend(pieces.map(|piece| piece.value));
                 }
+                Exit::Call { args, .. } | Exit::Return(args) => used.extend(args),
                 Exit::Branch { condition, .. } => used.push(*condition),
                 Exit::Goto(_) => {}
             }
@@ -1500,6 +1629,7 @@ impl Function {
             }
             match self.value(id) {
                 Value::Op { args, .. } => used.extend(args),
+                Value::Hash(data) => used.extend(data.iter().map(|piece| piece.value)),
                 Value::Param { .. } => used.extend(sources.get(&id).into_iter().flatten()),
                 Value::Const(_)
                 | Value::Result { .. }
