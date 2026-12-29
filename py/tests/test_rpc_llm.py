@@ -1204,6 +1204,7 @@ def test_a_reason_that_is_no_text_is_an_early_end(provider: str, answer: Any):
         (["stop"], "['stop']"),
         ({"stop": 1}, "{'stop': 1}"),
         (0, "0"),
+        ("", ""),
     ]:
         body = answer(LIFTED, reason)
         out = _run_chat(lambda _, body=body: httpx.Response(200, json=body), _chat_cfg(provider))
@@ -1222,6 +1223,7 @@ def test_only_whole_answers_are_stored_and_a_failure_costs_no_other(
         "0xe": (400, {"error": {"message": "too long"}}),
         "0xf": (200, answer(LIFTED, "stop")),
         "0x1": (200, answer(LIFTED[:20], "content_filter")),
+        "0x2": (200, answer(LIFTED[:20], "")),
     }
     asked: list[str] = []
 
@@ -1255,13 +1257,13 @@ def test_only_whole_answers_are_stored_and_a_failure_costs_no_other(
             )
         )
 
-    with pytest.raises(llm.LlmProviderError, match="5 of 7 contracts failed, the others are"):
+    with pytest.raises(llm.LlmProviderError, match="6 of 8 contracts failed, the others are"):
         lift()
     with closing(sqlite3.connect(db)) as conn:
         stored = conn.execute("SELECT codehash, source_code FROM decompilations ORDER BY 1")
         assert stored.fetchall() == [("0xa", LIFTED), ("0xf", LIFTED)]
     # The next run asks for the rest only.
-    failed = ["0x1", "0xb", "0xc", "0xd", "0xe"]
+    failed = ["0x1", "0x2", "0xb", "0xc", "0xd", "0xe"]
     asked.clear()
     answers.update({ch: (200, answer(LIFTED, "stop")) for ch in failed})
     lift()

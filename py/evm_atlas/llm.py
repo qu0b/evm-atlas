@@ -719,8 +719,8 @@ async def batch_lift_contracts(
                     reasoning_effort=reasoning_effort,
                 )
             early = out["ended_early"]
-            if early or not out["content"].strip():
-                what = f"ended early ({early})" if early else "is empty"
+            if early is not None or not out["content"].strip():
+                what = "is empty" if early is None else f"ended early ({early!r})"
                 raise LlmProviderError(cfg["provider"] or "openai", f"the answer {what}")
             row = {"codehash": ch, **out}
             store(row)
