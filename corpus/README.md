@@ -538,9 +538,10 @@ uv run evm-atlas-py refine-labels --db "$DEV" --sources "$SOURCES" --solc ~/.sol
 This stores the strictest mutability of each function in the catalog, once for all engines. Every function starts as
 `pure`, and what solc's own check refuses is loosened until nothing is. A function also gets the label of those that it
 overrides or that override it, 16 % of all from solc 0.4 to 0.6. So solc then judges its body alone, in a copy with a name
-of its own. All that takes six to ten runs without code generation per contract, and the release that the contract was
-built with. The command only looks at contracts that have no labels yet, keeps what it has when it is stopped, and prints
-totals, with the reasons why some have none. So run it after each draw, like `refine-layouts`.
+of its own. That takes four runs without code generation for most contracts and nine for those with copies, half a second
+of CPU time on average, and the release that the contract was built with. The command only looks at contracts that have no
+labels yet, keeps what it has when it is stopped, and prints totals, with the reasons why some have none. So run it after
+each draw, like `refine-layouts`.
 
 ### Other catalogs
 
