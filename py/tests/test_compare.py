@@ -10,6 +10,7 @@ import pytest
 from evm_atlas import cli
 from evm_atlas.compare import (
     Facts,
+    _untransferred,
     chance_of_so_few,
     compare_engines,
     contract_facts,
@@ -363,3 +364,23 @@ def test_metrics_of_a_few_blind_contracts_are_left_out(tmp_path):
     conn.commit()
     conn.close()
     assert metrics()["values"]["contracts"]["worse"] == 1
+
+
+@pytest.mark.parametrize(
+    ("dev", "blind", "transfers"),
+    [
+        # Contracts that are judged, and those that got better.
+        ((300, 10), None, True),
+        ((1000, 40), (100, 4), True),
+        ((100, 20), (1000, 20), False),
+        ((1000, 20), (1000, 4), False),
+    ],
+)
+def test_only_judged_contracts_can_show_that_a_gain_does_not_transfer(dev, blind, transfers):
+    def catalog(is_blind, counts):
+        metrics = {"selectors": (1000, 0)} | ({"values": counts} if counts else {})
+        sums = {m: {"judged": n, "contracts": {"better": k}} for m, (n, k) in metrics.items()}
+        return {"blind": is_blind, "contracts": 1000, "metrics": sums}
+
+    findings = list(_untransferred([catalog(False, dev), catalog(True, blind)]))
+    assert [f["metric"] for f in findings] == ([] if transfers else ["values"])

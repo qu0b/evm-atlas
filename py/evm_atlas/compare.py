@@ -225,16 +225,17 @@ def _losses(name: str, catalog: dict[str, Any]) -> Iterator[dict[str, Any]]:
 
 def _untransferred(catalogs: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     """Metrics that improve on dev and hardly on the holdout, which is what an overfit rule does."""
-    contracts, better = Counter[bool](), Counter[tuple[str, bool]]()
+    # A contract without truth for a metric cannot get better in it, and the splits can have different shares of those.
+    judged, better = Counter[tuple[str, bool]](), Counter[tuple[str, bool]]()
     for catalog in catalogs:
-        contracts[catalog["blind"]] += catalog["contracts"]
         for metric, s in catalog["metrics"].items():
+            judged[metric, catalog["blind"]] += s["judged"]
             better[metric, catalog["blind"]] += s["contracts"]["better"]
-    if not contracts[False] or not contracts[True]:
-        return
     for metric in sorted({metric for metric, _ in better}):
+        if not judged[metric, False] or not judged[metric, True]:
+            continue
         dev, blind = better[metric, False], better[metric, True]
-        chance = chance_of_so_few(dev, contracts[False], blind, contracts[True])
+        chance = chance_of_so_few(dev, judged[metric, False], blind, judged[metric, True])
         if chance < UNLIKELY:
             gain = {"dev_better": dev, "blind_better": blind, "chance": round(chance, 6)}
             yield {"finding": "no_transfer", "metric": metric, **gain}
