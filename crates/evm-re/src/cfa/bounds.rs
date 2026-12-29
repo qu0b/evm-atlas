@@ -4,21 +4,24 @@
 //! The check consumes a copy, so what it proves has to be carried over to the other copies.
 //! Legacy solc also tests the result of a `try` twice, with the copies one `DUP1` apart.
 
-use super::domain::{AbsState, AbsVal, Loaded, LoadedKind, MAX_STACK};
+use super::domain::{AbsState, AbsVal, Below, MAX_STACK, Place};
 use super::step::Exit;
 use super::values::{ValueId, Values};
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
 
+const ADD: u8 = 0x01;
 const SUB: u8 = 0x03;
 const LT: u8 = 0x10;
 const GT: u8 = 0x11;
 const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
 const XOR: u8 = 0x18;
+const MSTORE: u8 = 0x52;
 const SLOAD: u8 = 0x54;
 const JUMPI: u8 = 0x57;
 const PUSH0: u8 = 0x5f;
+const PUSH1: u8 = 0x60;
 /// Compilers write a number with as few bytes as it needs, and one of 256 selectors starts with a zero.
 const PUSH3: u8 = 0x62;
 const PUSH4: u8 = 0x63;
@@ -48,11 +51,18 @@ pub(super) struct Comparison {
 
 /// Values of one block, named by the instruction that produced them. Items that were on the stack
 /// before get the names behind those, from the top down.
+#[derive(Debug)]
 pub(super) struct Names {
     /// Without the items from before that no instruction has moved yet. They lie below.
     stack: Vec<usize>,
     /// Name of the first item below `stack`.
     next_entry: usize,
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl Names {
@@ -148,6 +158,32 @@ pub(super) struct BlockTest {
     is_negated: bool,
     /// Whether the jump is taken if two numbers are equal of which one is as long as a selector.
     is_taken_for_selector: Option<bool>,
+    turn: Option<Turn>,
+    /// The words behind the block.
+    names: Names,
+    /// Instructions in the block. The names of words from before it begin here.
+    len: usize,
+}
+
+/// The end of a turn, where a loop adds one to its variable and goes on unless that is the end.
+#[derive(Debug)]
+struct Turn {
+    /// Names of the variable before, and of the end.
+    before: usize,
+    end: usize,
+    /// Depths of the next number behind the jump.
+    next: Vec<usize>,
+    /// Where it is in memory. Vyper kept the variables of loops there up to 0.3.1.
+    kept_at: Option<Address>,
+    goes_on_if_taken: bool,
+}
+
+/// Where a block has stored a word.
+#[derive(Debug, Clone, Copy)]
+enum Address {
+    Literal(u16),
+    /// Depth of the address behind the block.
+    Copy(usize),
 }
 
 #[derive(Debug)]
@@ -180,7 +216,11 @@ impl BlockTest {
         let last = block.last().zip(operands.last());
         let jump = last.filter(|(insn, _)| insn.opcode.byte == JUMPI);
         let Some((_, &[_, mut condition])) = jump else {
-            return Self::default();
+            return Self {
+                names,
+                len: block.len(),
+                ..Self::default()
+            };
         };
 
         let opcode = |name: usize| block.get(name).map(|insn| insn.opcode.byte);
@@ -231,13 +271,64 @@ impl BlockTest {
             Some(SUB | XOR) => Some(false),
             _ => None,
         };
+        test.turn = tests_equality.and_then(|is_equality| {
+            let [a, b] = operands[condition];
+            let is_one = |of: usize| {
+                let pushed = block.get(of).filter(|insn| insn.opcode.byte == PUSH1);
+                pushed.is_some_and(|insn| insn.immediate[..] == [1])
+            };
+            let find = |next: usize, end: usize| {
+                let [x, y] = (opcode(next) == Some(ADD)).then(|| operands[next])?;
+                let before = if is_one(x) {
+                    y
+                } else {
+                    Some(x).filter(|_| is_one(y))?
+                };
+                // Nothing else was stored since.
+                let last_write = block.iter().rposition(writes_memory);
+                let is_kept =
+                    |at: &usize| block[*at].opcode.byte == MSTORE && operands[*at][1] == next;
+                let kept_at = last_write.filter(is_kept).and_then(|at| {
+                    let address = operands[at][0];
+                    match block.get(address).and_then(Instruction::imm_as_word32) {
+                        Some(word) => {
+                            let offset = u16::try_from(AbsVal::Const(word).as_u64()?);
+                            offset.ok().map(Address::Literal)
+                        }
+                        None => names.copies(address).last().map(Address::Copy),
+                    }
+                });
+                Some(Turn {
+                    before,
+                    end,
+                    next: names.copies(next).collect(),
+                    kept_at,
+                    goes_on_if_taken: is_equality == test.is_negated,
+                })
+            };
+            find(a, b).or_else(|| find(b, a))
+        });
         test.is_taken_for_selector = tests_equality
             .filter(|_| {
                 let is_selector = |name| matches!(opcode(name), Some(PUSH3 | PUSH4));
                 operands[condition].into_iter().any(is_selector)
             })
             .map(|is_equality| is_equality != test.is_negated);
+        test.len = block.len();
+        test.names = names;
         test
+    }
+
+    /// What is still known behind the block about two words from before it.
+    pub(super) fn carry(&self, below: Below) -> Option<Below> {
+        let depth = |before: usize| self.names.copies(self.len + before).last();
+        let Place::Stack(number) = below.number else {
+            return None;
+        };
+        Some(Below {
+            number: Place::Stack(depth(number)?),
+            end: depth(below.end)?,
+        })
     }
 
     /// Which side of the jump starts a function, if this is how a dispatcher tests for one: true for the
@@ -245,6 +336,68 @@ impl BlockTest {
     pub(super) fn function_side(&self) -> Option<bool> {
         self.is_taken_for_selector
     }
+}
+
+impl Turn {
+    /// The loop goes on: its variable is not equal to the end. If it was below that a turn before, it still is. Returns
+    /// whether this can be.
+    fn go_on(
+        &self,
+        test: &BlockTest,
+        state: &mut AbsState,
+        exit: &Exit,
+        values: &mut Values,
+    ) -> bool {
+        let Some(end) = test.names.copies(self.end).last() else {
+            return true;
+        };
+        let kept_at = self.kept_at.and_then(|address| match address {
+            Address::Literal(offset) => Some(offset),
+            Address::Copy(depth) => {
+                let offset = values.get(state.word_at(Place::Stack(depth))).as_u64()?;
+                offset.try_into().ok()
+            }
+        });
+        let places = self.next.iter().map(|&depth| Place::Stack(depth));
+        let places: Vec<_> = places.chain(kept_at.map(Place::Memory)).collect();
+        let Some(&number) = places.last() else {
+            return true;
+        };
+        let range = |place| values.get(state.word_at(place)).range();
+        let (next, ends_at) = (range(number), range(Place::Stack(end)));
+        let entry = |name: usize| name.checked_sub(test.len);
+        let was_below = exit.before.is_some_and(|before| {
+            let number = entry(self.before).map(Place::Stack);
+            number == Some(before.number) && entry(self.end) == Some(before.end)
+        });
+        let is_at_most = |((_, high), (low, _)): ((u128, u128), (u128, u128))| high <= low;
+        if !was_below && !next.zip(ends_at).is_some_and(is_at_most) {
+            return true;
+        }
+        if let Some((_, high)) = ends_at {
+            let Some(last) = high.checked_sub(1) else {
+                return false;
+            };
+            if next.is_some_and(|(low, _)| low > last) {
+                return false;
+            }
+            for place in places {
+                let value = values.get(state.word_at(place)).counted_to(last);
+                let value = values.id(value);
+                state.narrow(place, value);
+            }
+        }
+        state.below = Some(Below { number, end });
+        true
+    }
+}
+
+/// Whether `insn` may change memory.
+fn writes_memory(insn: &Instruction) -> bool {
+    matches!(
+        insn.opcode.byte,
+        MSTORE | 0x53 | 0x37 | 0x39 | 0x3c | 0x3e | 0x5e | 0xf1 | 0xf2 | 0xf4 | 0xfa
+    )
 }
 
 /// Blocks followed to a `REVERT`. solc jumps to a shared helper for a panic, and the helper may start with
@@ -269,8 +422,26 @@ pub(super) fn always_reverts(cfg: &ControlFlowGraph, mut pc: usize) -> bool {
 
 /// Narrow every copy of a value that a block tested against zero or found to be below a bound. `state` is
 /// the one after the jump, which was `taken` or not, and `exit` what the block has computed for it. `is_required`
-/// tells whether the other side of the jump only reverts.
+/// tells whether the other side of the jump only reverts. Returns whether the jump can go this way.
 pub(super) fn assume(
+    state: &mut AbsState,
+    test: &BlockTest,
+    (exit, stored): (&Exit, StoredBounds),
+    taken: bool,
+    is_required: impl Fn() -> bool,
+    values: &mut Values,
+) -> bool {
+    let turn = test.turn.as_ref();
+    if let Some(turn) = turn.filter(|turn| turn.goes_on_if_taken == taken)
+        && !turn.go_on(test, state, exit, values)
+    {
+        return false;
+    }
+    narrow_compared(state, test, (exit, stored), taken, is_required, values);
+    true
+}
+
+fn narrow_compared(
     state: &mut AbsState,
     test: &BlockTest,
     (exit, stored): (&Exit, StoredBounds),
@@ -293,7 +464,7 @@ pub(super) fn assume(
         // What is not zero is only known if it is a flag.
         let known = (!holds || condition.is_flag).then(|| AbsVal::from_u64(u64::from(holds)));
         narrow(&condition.copies, &|v| match known {
-            None => not_zero(v),
+            None => v.not_zero(),
             Some(known) if v.is_unknown() || matches!(v, AbsVal::Loaded(_) | AbsVal::Range(_)) => {
                 known
             }
@@ -322,7 +493,7 @@ pub(super) fn assume(
     let bound = compared.operands[greater];
     let least = compared.operands[lesser].range().map_or(0, |(low, _)| low);
     if holds || least > 0 {
-        narrow(&test.copies[greater], &not_zero);
+        narrow(&test.copies[greater], &AbsVal::not_zero);
         if let Some((_, slot)) = exit.loaded.filter(|(pc, _)| at == Some(*pc)) {
             state.not_zero = slot;
         }
@@ -357,17 +528,6 @@ pub(super) fn assume(
         Some(slot) => v.at_most_stored(high, slot),
         None => v.at_most(high),
     });
-}
-
-/// The same value, if it is known not to be zero.
-fn not_zero(value: AbsVal) -> AbsVal {
-    match value {
-        AbsVal::Loaded(l) if l.kind == LoadedKind::Same => AbsVal::Loaded(Loaded {
-            kind: LoadedKind::Positive,
-            ..l
-        }),
-        _ => value,
-    }
 }
 
 #[cfg(test)]

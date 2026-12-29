@@ -1,6 +1,6 @@
 use super::bounds::{BlockTest, Comparison, MAX_STORED_BOUND, StoredBounds};
 use super::domain::{
-    AbsState, AbsVal, Extent, HashOrder, HashedRange, InPlace, Layout, Loaded, LoadedKind,
+    AbsState, AbsVal, Below, Extent, HashOrder, HashedRange, InPlace, Layout, Loaded, LoadedKind,
     MAX_STACK, OrderEvidence, Position, Region, ResolvedLogTopic, StorageAccess, TableEntry,
     UNKNOWN_OFFSET, both, gcd, is_likely_bitmask,
 };
@@ -83,11 +83,12 @@ impl Facts {
         plain.map(|a| (keccak(&[&a.slot]), a.slot)).collect()
     }
 
-    /// The `SSTORE`s to an array in place whose index can be larger than the array, because it reaches another variable.
+    /// An `SSTORE` to an array in place may reach the next variables, if its index can be larger than the array. They count
+    /// as written then. If nothing says how far it goes, the `SSTORE` counts as one to any slot.
     ///
     /// The members of the structs in an array are arrays that overlap. Their elements are as far apart as the structs
     /// are, so no element of one is an element of another.
-    pub(super) fn writes_beyond_arrays(&self) -> BTreeSet<usize> {
+    pub(super) fn settle_writes_to_arrays(&mut self) {
         let accessed = || {
             let variables = self.storage.iter().filter(|a| !a.is_mapping);
             variables.map(|a| a.slot)
@@ -105,15 +106,17 @@ impl Facts {
         let lists = OnceCell::new();
         let list_of = |slot: &Word| list_at(lists.get_or_init(|| self.known_lists()), slot);
         let mut left = MAX_COMPARED_ARRAYS;
-        let mut is_beyond = |array: &InPlace| {
+        let mut reached = BTreeSet::new();
+        let mut is_open = |array: &InPlace| {
             if array.first >= array.last {
                 return false;
             }
+            let width = fold_binary(0x03, &array.last, &array.first);
+            let is_narrow = width.is_some_and(|width| AbsVal::Const(width).as_u64().is_some());
             let list = list_of(&array.first);
             let behind = strides.range((Bound::Excluded(array.first), Bound::Included(array.last)));
-            let mut others =
-                behind.flat_map(|(slot, of)| of.iter().map(move |stride| (slot, stride)));
-            others.any(|(slot, &stride)| {
+            let others = behind.flat_map(|(slot, of)| of.iter().map(move |stride| (slot, stride)));
+            let is_met = |&(slot, &stride): &(&Word, &u128)| {
                 left = left.saturating_sub(1);
                 let distance = fold_binary(0x03, slot, &array.first);
                 let distance = distance.and_then(|word| AbsVal::Const(word).range());
@@ -121,14 +124,28 @@ impl Facts {
                 let meets = |(n, _): (u128, u128)| n.is_multiple_of(step);
                 let is_same_list = || list.is_some() && list_of(slot) == list;
                 left == 0 || distance.is_none_or(meets) && !is_same_list()
-            })
+            };
+            let mut met = others.filter(is_met).map(|(slot, _)| *slot);
+            if !is_narrow {
+                return met.next().is_some();
+            }
+            reached.extend(met);
+            left == 0
         };
         let written = self
             .in_place
             .iter()
             .filter(|(_, writes)| !writes.is_empty());
-        let beyond = written.filter(|(array, _)| is_beyond(array));
-        beyond.flat_map(|(_, writes)| writes).copied().collect()
+        let open = written.filter(|(array, _)| is_open(array));
+        let open: BTreeSet<usize> = open.flat_map(|(_, writes)| writes).copied().collect();
+        self.unknown_writes.extend(open);
+        self.storage
+            .extend(reached.into_iter().map(|slot| StorageAccess {
+                slot,
+                is_mapping: false,
+                is_element: false,
+                is_write: true,
+            }));
     }
 }
 
@@ -212,6 +229,17 @@ impl<'a> Program<'a> {
             code.truncate(code.len() - zeros.saturating_sub(1));
             code
         })
+    }
+
+    /// The block in `start..end` ends. Keep what was known about two words when it began.
+    pub(super) fn leave(
+        &self,
+        (start, end): (usize, usize),
+        state: &mut AbsState,
+        exit: &mut Exit,
+    ) {
+        exit.before = state.below.take();
+        state.below = (exit.before).and_then(|below| self.block_test(start, end).carry(below));
     }
 
     /// What the `JUMPI` at the end of the instructions in `start..end` tests.
@@ -379,6 +407,8 @@ pub(super) struct Exit {
     /// Address of the last `SLOAD` and its slot, if that is a constant whose number cannot have changed since. Only with
     /// `StoredBounds::Checked`.
     pub(super) loaded: Option<(usize, ValueId)>,
+    /// What was known about two words when the block began.
+    pub(super) before: Option<Below>,
 }
 
 pub(super) fn step_insn(

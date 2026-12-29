@@ -165,6 +165,7 @@ fn explore_function(
             let (values, facts) = (&mut frontier.values, facts.as_deref_mut());
             step_insn(&mut state, insn, program, values, &mut exit, facts);
         }
+        program.leave((blk.insn_start, blk.insn_end), &mut state, &mut exit);
 
         let Some(last_insn) = b_insns.last() else {
             continue;
@@ -227,15 +228,17 @@ fn explore_function(
                 {
                     let mut state = state.fork();
                     let (is_required, values) = (|| reverts(false_pc), &mut frontier.values);
-                    assume(&mut state, &test, compared, true, is_required, values);
-                    frontier.push(block_pc, tpc, state);
+                    if assume(&mut state, &test, compared, true, is_required, values) {
+                        frontier.push(block_pc, tpc, state);
+                    }
                 }
                 if const_cond != Some(true)
                     && let Some(fpc) = false_pc
                 {
                     let (is_required, values) = (|| reverts(true_pc), &mut frontier.values);
-                    assume(&mut state, &test, compared, false, is_required, values);
-                    frontier.push(block_pc, fpc, state);
+                    if assume(&mut state, &test, compared, false, is_required, values) {
+                        frontier.push(block_pc, fpc, state);
+                    }
                 }
             }
             0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {}
@@ -475,7 +478,7 @@ fn facts_in_order(
         facts.unknown_writes.extend(anywhere.unknown_writes);
         facts.large_numbers.extend(anywhere.large_numbers);
     }
-    facts.unknown_writes.extend(facts.writes_beyond_arrays());
+    facts.settle_writes_to_arrays();
     let has_broken_length = facts.has_broken_length();
     let known = ContractFacts {
         is_cut_off: result.hit_state_cap,
@@ -644,6 +647,7 @@ fn explore(
                 let (values, facts) = (&mut frontier.values, Some(&mut facts));
                 step_insn(&mut state, insn, program, values, &mut exit, facts);
             }
+            program.leave((blk.insn_start, blk.insn_end), &mut state, &mut exit);
             // Enqueue successor states
             let Some(last_insn) = b_insns.last() else {
                 continue;
@@ -735,16 +739,12 @@ fn explore(
                     let values = &mut frontier.values;
                     let reverts = |pc: Option<usize>| pc.is_some_and(|pc| always_reverts(cfg, pc));
                     let is_required = || reverts(false_pc);
-                    assume(&mut true_state, &test, compared, true, is_required, values);
+                    let take_true = take_true
+                        & assume(&mut true_state, &test, compared, true, is_required, values);
                     let is_required = || reverts(true_pc);
-                    assume(
-                        &mut false_state,
-                        &test,
-                        compared,
-                        false,
-                        is_required,
-                        values,
-                    );
+                    let state = &mut false_state;
+                    let take_false =
+                        take_false & assume(state, &test, compared, false, is_required, values);
                     let function_side = test.function_side().filter(|_| states_by_function > 0);
                     match (function_side, true_pc, false_pc) {
                         (Some(true), Some(pc), _) => true_state.enter_function(pc),

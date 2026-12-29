@@ -1,8 +1,8 @@
 //! Every instruction is executed on a concrete machine and on the abstract state side by side, and
 //! each value the abstract state claims to know must be the concrete one.
 
-use super::bounds::{BlockTest, MAX_STORED_BOUND, StoredBounds, assume};
-use super::domain::{AbsState, AbsVal, HashOrder};
+use super::bounds::{MAX_STORED_BOUND, StoredBounds, assume};
+use super::domain::{AbsState, AbsVal, HashOrder, Place};
 use super::step::{Exit, Program, step_insn};
 use super::values::{Values, return_pcs};
 use crate::disasm::disassemble;
@@ -68,8 +68,29 @@ fn contradiction(
     None
 }
 
+/// Whether the two words that the state compares between two blocks are in that order.
+fn is_in_order(state: &AbsState, machine: &Machine) -> bool {
+    state.below.is_none_or(|below| {
+        let number = match below.number {
+            Place::Stack(depth) => machine.peek(depth),
+            Place::Memory(offset) => {
+                let byte = |i: usize| machine.memory.get(usize::from(offset) + i).copied();
+                let word: [u8; 32] = std::array::from_fn(|i| byte(i).unwrap_or(0));
+                Some(U256::from_be(&word))
+            }
+        };
+        let end = machine.peek(below.end);
+        number.zip(end).is_some_and(|(number, end)| number < end)
+    })
+}
+
 /// Runs `code` with at most `limit` different values and returns how many claims were checked.
 fn run(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> usize {
+    run_and_compare(code, input, rng, limit).0
+}
+
+/// [`run`], and how often two words were compared between two blocks.
+fn run_and_compare(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> (usize, usize) {
     let insns = disassemble(code);
     let jumpdests: BTreeSet<usize> = insns
         .iter()
@@ -80,9 +101,10 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> usize {
     let mut values = Values::with_limit(return_pcs(&jumpdests), BTreeSet::new(), limit);
     let mut machine = Machine::new(code, input);
     let mut state = AbsState::at_start();
-    let mut claims = 0;
-    // First instruction of the current block, and what the block compared.
+    let (mut claims, mut comparisons) = (0, 0);
+    // First instruction of the current block, whether a jump ended it, and what the block compared.
     let mut block_start = 0;
+    let mut has_jumped = false;
     let mut exit = Exit::default();
     // States seen at jump destinations. Joining with any of them must keep every claim true.
     let mut earlier: Vec<AbsState> = Vec::new();
@@ -93,7 +115,13 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> usize {
         let insn = &insns[at];
         let after_jump = at.checked_sub(1).map(|i| insns[i].opcode.byte);
         if insn.opcode.byte == 0x5b || after_jump == Some(0x57) {
+            if !has_jumped {
+                program.leave((block_start, at), &mut state, &mut exit);
+            }
+            assert!(is_in_order(&state, &machine), "{}", hex::encode(code));
+            comparisons += usize::from(state.below.is_some());
             block_start = at;
+            has_jumped = false;
             exit = Exit::default();
         }
         if insn.opcode.byte == 0x5b {
@@ -108,12 +136,16 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> usize {
             }
         }
         step_insn(&mut state, insn, &program, &mut values, &mut exit, None);
+        if matches!(insn.opcode.byte, 0x56 | 0x57) {
+            program.leave((block_start, at + 1), &mut state, &mut exit);
+            has_jumped = true;
+        }
         if insn.opcode.byte == 0x57
             && let Some(condition) = machine.peek(1)
         {
-            let test = BlockTest::new(&insns[block_start..=at]);
+            let test = program.block_test(block_start, at + 1);
             let taken = !condition.is_zero();
-            assume(
+            let can_be = assume(
                 &mut state,
                 &test,
                 (&exit, StoredBounds::Assumed),
@@ -121,6 +153,7 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> usize {
                 || true,
                 &mut values,
             );
+            assert!(can_be, "{:#x} goes on\n{}", insn.pc, hex::encode(code));
         }
         if machine.step().is_some() {
             break;
@@ -133,7 +166,94 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> usize {
         claims += state.stack.iter().filter(|v| !v.is_unknown()).count();
         claims += state.const_mem.iter().count();
     }
-    claims
+    (claims, comparisons)
+}
+
+/// A loop that goes on until its variable is equal to its end, in most programs as Vyper writes it. In the others, that
+/// says less: nobody checks the end, the variable starts behind it or steps over it, or the end moves.
+fn counting_loop(rng: &mut Rng) -> Vec<u8> {
+    let (push1, dup1, dup2) = (0x60, 0x80, 0x81);
+    let word = |rng: &mut Rng, at: u8, mask: u8| match rng.below(4) {
+        0 => vec![push1, rng.below(5) as u8],
+        1 => vec![push1, at, 0x35],
+        _ => vec![push1, at, 0x35, push1, mask, 0x16],
+    };
+    let mut exits = Vec::new();
+    let mut code = word(rng, 0x04, 7);
+    if rng.below(4) > 0 {
+        // GT(end, limit) leaves.
+        code.extend([push1, rng.below(7) as u8, dup2, 0x11, push1, 0, 0x57]);
+        exits.push(code.len() - 2);
+    }
+    if rng.below(4) > 0 {
+        code.extend([dup1, 0x15, push1, 0, 0x57]);
+        exits.push(code.len() - 2);
+    }
+    let start = match rng.below(4) {
+        0 => word(rng, 0x24, 3),
+        _ => vec![push1, rng.pick(&[0, 0, 0, 1, 2])],
+    };
+    let step = rng.pick(&[1, 1, 1, 1, 1, 2]);
+    let is_in_memory = rng.below(3) == 0;
+    code.extend(start);
+    if is_in_memory {
+        code.extend([push1, 0x80, 0x52, push1, 0x80, 0x90]);
+    }
+    let head = code.len() as u8;
+    code.push(0x5b);
+    if is_in_memory {
+        // The address and the end are on the stack.
+        code.extend([dup2, 0x51, push1, step, 0x01, dup1, 0x83, 0x52]);
+        code.extend([dup2, 0x14, 0x15, push1, head, 0x57]);
+    } else {
+        for _ in 0..rng.below(3) {
+            match rng.below(8) {
+                // The end moves.
+                0 => code.extend([0x90, push1, rng.below(3) as u8, 0x01, 0x90]),
+                1 => code.extend([0x90, push1, 1, 0x1c, 0x90]),
+                // Both change places and back.
+                2 => code.extend([0x90, 0x90]),
+                // Another block.
+                3 => code.push(0x5b),
+                4 => code.extend([dup1, push1, 9, 0x01, 0x50]),
+                5 => code.extend([dup2, dup2, 0x01, 0x90, 0x50]),
+                6 => code.extend([dup1, 0x90, 0x50]),
+                _ => code.extend([dup2, 0x91, 0x50]),
+            }
+        }
+        code.extend([push1, step, 0x01]);
+        let compare: [&[u8]; 3] = [&[0x18], &[0x03], &[0x14, 0x15]];
+        code.extend([[dup2, dup2], [dup1, 0x82]][rng.below(2)]);
+        code.extend(compare[rng.below(3)]);
+        code.extend([push1, head, 0x57]);
+    }
+    let end = code.len() as u8;
+    exits.into_iter().for_each(|at| code[at] = end);
+    code.extend([0x5b, 0x00]);
+    code
+}
+
+#[test]
+fn a_loop_only_stays_below_its_end_if_it_does_on_every_turn() {
+    let pool = interesting_words();
+    let (mut claims, mut comparisons) = (0, 0);
+    for seed in 0..30_000 {
+        let mut rng = Rng(seed);
+        let code = counting_loop(&mut rng);
+        let mut input = Input::random(&mut rng, &[], &pool);
+        // Small numbers of the caller, so that loops come to an end.
+        for at in [4, 0x24] {
+            if rng.below(4) > 0 && input.calldata.len() >= at + 32 {
+                input.calldata[at..at + 32].fill(0);
+                input.calldata[at + 31] = rng.below(9) as u8;
+            }
+        }
+        let (checked, compared) = run_and_compare(&code, &input, &mut rng, usize::MAX);
+        claims += checked;
+        comparisons += compared;
+    }
+    let seen = [claims, comparisons];
+    assert!(claims > 1_000_000 && comparisons > 4_000, "{seen:?}");
 }
 
 #[test]

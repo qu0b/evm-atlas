@@ -502,6 +502,13 @@ impl Range {
         Limit::of_number(self.high.0)
     }
 
+    /// Whether this can be each of the numbers that `other` can be.
+    fn covers(self, other: Bounds) -> bool {
+        let is_inside = self.start.0 <= other.low && other.high.number() <= self.high.0;
+        let distance = other.start.abs_diff(self.start.0);
+        is_inside && [distance, other.stride].map(|n| n.is_multiple_of(self.stride.0)) == [true; 2]
+    }
+
     /// Whether this is the address of an element of an array in place, if it is one of storage.
     fn is_element(self) -> bool {
         match self.origin {
@@ -594,7 +601,12 @@ impl AbsVal {
                 AbsVal::Range(r) => r.origin,
                 _ => Origin::Varying,
             };
-            let origin = origin(self).max(origin(other));
+            // Constants that an array covers are elements of it, and no variables of their own.
+            let origin = match (self, other) {
+                (AbsVal::Range(r), _) if r.origin == Origin::Checked && r.covers(b) => r.origin,
+                (_, AbsVal::Range(r)) if r.origin == Origin::Checked && r.covers(a) => r.origin,
+                _ => origin(self).max(origin(other)),
+            };
             let stride = gcd(gcd(a.stride, b.stride), a.start.abs_diff(b.start));
             return AbsVal::within(a.low.min(b.low), high, a.start.min(b.start), origin)
                 .in_steps_of(stride)
@@ -721,6 +733,42 @@ impl AbsVal {
         } else {
             // This branch is never taken.
             self
+        }
+    }
+
+    /// The variable of a loop when it is known not to exceed `last` on any turn. It counts from where it began, and the
+    /// loop goes on until it gets to its end, so this is the index of an array and not one of a few constants.
+    pub(super) fn counted_to(self, last: u128) -> Self {
+        match self {
+            AbsVal::Range(r) if r.low.0 <= last => {
+                let high = if last < r.high.0 {
+                    Limit::exact(last)
+                } else {
+                    r.limit()
+                };
+                AbsVal::Range(Range {
+                    high: Number(high.number()),
+                    origin: Origin::Checked,
+                    trusts: r.trusts_below(last),
+                    ..r
+                })
+            }
+            _ => self,
+        }
+    }
+
+    /// The same number, if it is known not to be zero.
+    pub(super) fn not_zero(self) -> Self {
+        match self {
+            AbsVal::Loaded(l) if l.kind == LoadedKind::Same => AbsVal::Loaded(Loaded {
+                kind: LoadedKind::Positive,
+                ..l
+            }),
+            AbsVal::Range(r) if r.low.0 == 0 && r.high.0 > 0 => AbsVal::Range(Range {
+                low: Number(1),
+                ..r
+            }),
+            _ => self,
         }
     }
 
@@ -1047,6 +1095,24 @@ impl<T: Copy + PartialEq> SlotMap<T> {
     }
 }
 
+/// A word on the stack, by its depth, or in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    Stack(usize),
+    Memory(u16),
+}
+
+/// Between two blocks: `number` is less than `end`, as numbers without a sign.
+///
+/// A loop that goes on until its variable is equal to `end` tests nothing else. That this ever happens, and that the
+/// variable is no larger before, is only known from the turn before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Below {
+    pub(super) number: Place,
+    /// Depth on the stack.
+    pub(super) end: usize,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct AbsState {
     pub(super) stack: Vec<ValueId>,
@@ -1069,6 +1135,8 @@ pub(super) struct AbsState {
     /// A constant slot whose number is not 0 on any path to this state, as after `require(list.length > 0)`. Otherwise
     /// `TOP`.
     pub(super) not_zero: ValueId,
+    /// What the last turn of a loop has shown about its variable. Only between two blocks.
+    pub(super) below: Option<Below>,
     /// PC where the external function that was called starts. None before the dispatcher has found it, and
     /// where functions were joined.
     function: Option<NonZeroU32>,
@@ -1087,6 +1155,7 @@ impl AbsState {
             nothing_returned: false,
             nothing_written: false,
             not_zero: ValueId::TOP,
+            below: None,
             function: None,
         }
     }
@@ -1134,9 +1203,68 @@ impl AbsState {
         self.stack.pop().unwrap_or(ValueId::TOP)
     }
 
+    /// The word at `place`, `TOP` if it is not known.
+    pub(super) fn word_at(&self, place: Place) -> ValueId {
+        let word = match place {
+            Place::Stack(depth) => {
+                let at = self.stack.len().checked_sub(depth + 1);
+                at.map(|at| self.stack[at])
+            }
+            Place::Memory(offset) => self.const_mem.get(offset.into()),
+        };
+        word.unwrap_or(ValueId::TOP)
+    }
+
+    /// Narrow the word at `place`, which is known, to `value`.
+    pub(super) fn narrow(&mut self, place: Place, value: ValueId) {
+        match place {
+            Place::Stack(depth) => {
+                let at = self.stack.len().checked_sub(depth + 1);
+                if let Some(word) = at.and_then(|at| self.stack.get_mut(at)) {
+                    *word = value;
+                }
+            }
+            Place::Memory(offset) => {
+                let start = u64::from(offset);
+                let word = Some((offset, value));
+                (self.const_mem).replace(start, start + 1, word, MAX_CONST_MEM_ENTRIES);
+            }
+        }
+    }
+
+    fn is_below(&self, below: Below, values: &Values) -> bool {
+        let range = |place| values.get(self.word_at(place)).range();
+        let ranges = || range(below.number).zip(range(Place::Stack(below.end)));
+        self.below == Some(below) || ranges().is_some_and(|((_, high), (low, _))| high < low)
+    }
+
     /// Widen `self` to cover `other` as well; returns whether anything was lost. In a loop, `other` comes back from a turn.
     pub(super) fn join_from(&mut self, other: &Self, is_loop: bool, values: &mut Values) -> bool {
-        let mut changed = join_stack(&mut self.stack, &other.stack, is_loop, values);
+        let below = self.below.or(other.below);
+        let below = below.filter(|&b| self.is_below(b, values) && other.is_below(b, values));
+        // The variable of a loop is below the end on every turn, so that limits it, however many turns follow.
+        let last = below.and_then(|below| {
+            let end = |state: &Self| values.get(state.word_at(Place::Stack(below.end))).range();
+            let last = end(self)?.1.max(end(other)?.1).checked_sub(1)?;
+            Some((below.number, last))
+        });
+        let mut join = |place: Place, mine: ValueId, theirs: ValueId| {
+            let joined = values.join(mine, theirs, is_loop);
+            match last.filter(|(number, _)| *number == place) {
+                Some((_, last)) => {
+                    let number = values.get(joined).counted_to(last);
+                    values.id(number)
+                }
+                None => joined,
+            }
+        };
+        let mut changed = join_stack(&mut self.stack, &other.stack, |depth, mine, theirs| {
+            join(Place::Stack(depth), mine, theirs)
+        });
+        if self.below != below {
+            self.below = below;
+            changed = true;
+        }
         if self.last_store.is_some() && self.last_store != other.last_store {
             self.last_store = None;
             changed = true;
@@ -1167,7 +1295,8 @@ impl AbsState {
         let mut theirs = other.const_mem.0.iter().peekable();
         let mut joined_word = |slot: u16, mine: ValueId| {
             while theirs.next_if(|e| e.0 < slot).is_some() {}
-            let word = values.join(mine, theirs.next_if(|e| e.0 == slot)?.1, is_loop);
+            let theirs = theirs.next_if(|e| e.0 == slot)?.1;
+            let word = join(Place::Memory(slot), mine, theirs);
             (!word.is_unknown()).then_some((slot, word))
         };
         let words = self.const_mem.iter();
@@ -1193,6 +1322,7 @@ impl AbsState {
         self.nothing_returned &= other.nothing_returned;
         self.nothing_written &= other.nothing_written;
         self.callvalue_guarded &= other.callvalue_guarded;
+        self.below = None;
         let extra = self.stack.len().saturating_sub(other.stack.len());
         self.stack.drain(..extra);
         for (mine, theirs) in self.stack.iter_mut().rev().zip(other.stack.iter().rev()) {
@@ -1474,21 +1604,21 @@ impl AbsState {
 }
 
 /// Widen `stack` to cover `other` as well; returns whether anything was lost. Stacks align at the
-/// top, and a dropped bottom item reads back as `Top` through stack underflow.
+/// top, and a dropped bottom item reads back as `Top` through stack underflow. `join` gets the depth of two words.
 fn join_stack(
     stack: &mut Vec<ValueId>,
     other: &[ValueId],
-    is_loop: bool,
-    values: &mut Values,
+    mut join: impl FnMut(usize, ValueId, ValueId) -> ValueId,
 ) -> bool {
     let extra = stack.len().saturating_sub(other.len());
     stack.drain(..extra);
     let mut changed = extra > 0;
-    for (mine, theirs) in stack.iter_mut().rev().zip(other.iter().rev()) {
+    let words = stack.iter_mut().rev().zip(other.iter().rev());
+    for (depth, (mine, theirs)) in words.enumerate() {
         if mine == theirs {
             continue; // As for most values.
         }
-        let joined = values.join(*mine, *theirs, is_loop);
+        let joined = join(depth, *mine, *theirs);
         changed |= joined != *mine && !mine.is_unknown();
         *mine = joined;
     }
