@@ -14,12 +14,22 @@
   - **The first version only counted the clones that call a contract outside of the index.** The most important
     contracts were behind that number: one without a source on Sourcify has 40,780 clones, 90 times more than any in the
     index. They are listed by their address now.
-  - Grouping the list by program does not pay. With zeros in every `PUSH32`, where solc puts immutables, only 71 of
-    3,196 codes are the same as one with a source in this index, and the other 3,125 are 2,976 programs. (Codes that a
-    blind catalog has were left out before counting.)
+  - **"Grouping by program does not pay" was wrong, and stood here for a day.** A factory gives each contract other
+    immutables, so each has another hash, and one source proves them all. In this index, only 71 of 3,196 codes are the
+    same program as one with a source, and the other 3,125 are 2,976 programs. That answered another question, on an
+    index that is too small: repeats need two contracts of one program in it, so their share grows with its size. Of
+    1,000 random mainnet codes, 12 % are a program that is counted already, of 10,000 23 %, and of 40,702 29 %. There,
+    786 codes are one program without a source. They were 786 lines at the end of the list, and are its first line now.
+  - **Not every operand of 32 bytes is an immutable.** solc pushes short strings of the source like that as well. The
+    first version took them for the same program: 59 of 1,964 groups, most of them traps that each hide another address
+    in eight strings, and tokens with other names. One source proves none of the others. No test and no comparison had
+    shown it, because all of them had the same rule. Writing a source for the eleventh entry of the list did. An operand
+    that is a text with zeros behind it counts now.
   - Without a catalog, the first version wrote `"clones": 0`, which says that there are none. The field is absent now.
 - Retry of: no
 - Killed by: -
 - Worth retrying: yes, with an index of all blocks. In this one, 160,388 of the clones call a contract that was created
   in some other block.
-- Evidence: `progress_unresolved_lists_what_to_work_on_first` in `crates/evm-atlas-cli/tests/cli_progress_verify.rs`.
+- Evidence: `progress_unresolved_lists_what_to_work_on_first` and
+  `progress_unresolved_lists_the_contracts_of_a_factory_once` in `crates/evm-atlas-cli/tests/cli_progress_verify.rs`,
+  `crates/evm-store/src/program_tests.rs`.

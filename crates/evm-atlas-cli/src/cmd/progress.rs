@@ -91,10 +91,11 @@ pub struct UnresolvedArgs {
     pub chain_id: u64,
     /// Catalog with the code of the contracts. Those that only pass their calls on (EIP-1167 clones,
     /// EIP-7702 accounts) are left out, because no submission can be about them, and count for the
-    /// contract that they call. Without it, they are most of what is listed
+    /// contract that they call. Contracts that are the same program, but for immutables and metadata, are
+    /// one entry, because one source proves them all. Without a catalog, most of the list is clones
     #[arg(long)]
     pub db: Option<PathBuf>,
-    /// List at most this many contracts, and as many of those outside of the index that clones call
+    /// List at most this many programs, and as many contracts outside of the index that clones call
     #[arg(long, default_value_t = 25)]
     pub limit: usize,
     /// Print the list as JSON instead of a table

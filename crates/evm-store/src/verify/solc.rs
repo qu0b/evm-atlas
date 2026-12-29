@@ -230,6 +230,15 @@ fn compile(
 /// The first version whose metadata names only the files that the contract uses, not all of the input.
 const FIRST_WITH_USED_SOURCES: [u64; 3] = [0, 4, 14];
 
+/// The first version with immutables. In code from before, the operand of a `PUSH32` is a constant.
+const FIRST_WITH_IMMUTABLES: [u64; 3] = [0, 6, 5];
+
+/// Whether code of this compiler can have immutables as operands of `PUSH32`. Vyper has them behind the
+/// code.
+pub(crate) fn has_immutables(compiler: Option<&str>, version: Option<&str>) -> bool {
+    compiler == Some("solc") && version.is_some_and(|v| !is_before(v, FIRST_WITH_IMMUTABLES))
+}
+
 /// Bytes of the hash in the metadata. IPFS puts two bytes before it that say which hash it is.
 const DIGEST_LEN: usize = 32;
 const IPFS_PREFIX: &str = "0x1220";

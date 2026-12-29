@@ -1073,18 +1073,19 @@ fn progress_unresolved_lists_what_to_work_on_first() {
     let expected = serde_json::json!({
         "chain_id": 1,
         "unresolved": {"unique_codehashes": 2, "addresses": 3},
+        "programs": 2,
         "clones": {
             "unique_codehashes": 2, "addresses": 4, "of_unindexed": 1,
             "unindexed": [{"address": format!("0x{}", "ee".repeat(20)), "clones": 1}],
         },
         "contracts": [
             {
-                "codehash": keccak256_hex(&contract), "addresses": 1, "clones": 3,
+                "codehash": keccak256_hex(&contract), "contracts": 1, "addresses": 1, "clones": 3,
                 "address": address(1), "block_number": 100,
                 "bytes": contract.len(), "functions": 1,
             },
             {
-                "codehash": keccak256_hex(&other), "addresses": 2, "clones": 0,
+                "codehash": keccak256_hex(&other), "contracts": 1, "addresses": 2, "clones": 0,
                 "address": address(2), "block_number": 200,
                 "bytes": other.len(), "functions": 1,
             },
@@ -1094,10 +1095,11 @@ fn progress_unresolved_lists_what_to_work_on_first() {
 
     let table = run(&["--db", db]);
     let lines: Vec<&str> = table.lines().collect();
-    assert_eq!(lines.len(), 10, "{table}");
+    assert_eq!(lines.len(), 11, "{table}");
     assert!(lines[1].contains("2 clones that the catalog knows, at 4 addresses"));
-    assert_eq!(lines[9].trim(), format!("1  0x{}", "ee".repeat(20)));
-    for (line, code, digit, counts) in [(4, &contract, 1, "1 3"), (5, &other, 2, "2 0")] {
+    assert!(lines[2].contains("The contracts are 2 programs"));
+    assert_eq!(lines[10].trim(), format!("1  0x{}", "ee".repeat(20)));
+    for (line, code, digit, counts) in [(5, &contract, 1, "1 1 3"), (6, &other, 2, "1 2 0")] {
         let shown: Vec<&str> = lines[line].split_whitespace().collect();
         let (bytes, codehash, address) = (code.len(), keccak256_hex(code), address(digit));
         assert_eq!(
@@ -1105,7 +1107,113 @@ fn progress_unresolved_lists_what_to_work_on_first() {
             format!("{counts} {bytes} 1 {codehash} {address} {digit}00")
         );
     }
-    assert!(run(&[]).contains("Clones are among them"));
+    let table = run(&["--limit", "1"]);
+    assert!(table.contains("Clones are among them"), "{table}");
+    // Without a catalog, nobody knows how many contracts are the same program.
+    let last: Vec<&str> = table.lines().last().unwrap().split_whitespace().collect();
+    assert_eq!(last[..3], ["-", "3", "0"], "{table}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A factory gives each of its contracts other immutables, so each has another hash. The same source proves them.
+#[test]
+fn progress_unresolved_lists_the_contracts_of_a_factory_once() {
+    let root = temp_dir("unresolved-programs");
+    let pool = |immutable: u8| {
+        let mut code = make_single_selector_contract([0xcc; 4], 1, None);
+        code.extend([&[0x7f][..], &[immutable; 32], &[0x50, 0x00]].concat());
+        code
+    };
+    let alone = make_single_selector_contract([0xdd; 4], 0, None);
+    let (db, indexed) = (root.join("atlas.db"), root.join("indexed.ndjson"));
+    let mut store = AtlasStore::open(&db).unwrap();
+    // The catalog has contracts that are not in the index, and pools among them count for nothing.
+    for code in [make_single_selector_contract([0xee; 4], 0, None), pool(9)] {
+        store
+            .upsert_bytecode(&code, None, None, "rpc", None)
+            .unwrap();
+    }
+    let mut rows = String::new();
+    // Each pool has one address, and the contract that is alone has three.
+    let codes = [
+        &alone,
+        &alone,
+        &alone,
+        &pool(1),
+        &pool(2),
+        &pool(3),
+        &pool(4),
+        &pool(5),
+    ]
+    .map(Clone::clone);
+    for (digit, code) in (1..).zip(&codes) {
+        let (address, codehash) = (digit.to_string().repeat(40), keccak256_hex(code));
+        rows += &format!(
+            "{{\"address\":\"0x{address}\",\"codehash\":\"{codehash}\",\"block_number\":{digit},\"bytecode_ref\":{{\"kind\":\"rpc\"}}}}\n"
+        );
+        store
+            .upsert_bytecode(code, None, None, "rpc", None)
+            .unwrap();
+    }
+    drop(store);
+    fs::write(&indexed, rows).unwrap();
+    // Somebody verified the last one.
+    let submissions = root.join("submissions.ndjson");
+    let verified = keccak256_hex(&codes[7]);
+    let record = |tier: &str| {
+        let record = format!(
+            r#"{{"codehash":"{verified}","tier":"{tier}","submitter":"a","license":"MIT"}}"#
+        );
+        fs::write(&submissions, record).unwrap();
+    };
+    let run = |args: &[&str]| {
+        let out = Command::new(cli_bin())
+            .args(["progress", "unresolved", "--indexed"])
+            .arg(&indexed)
+            .arg("--submissions")
+            .arg(&submissions)
+            .args(["--db", db.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    record("bytecode_exec_match");
+    let list: serde_json::Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    assert_eq!(list["unresolved"]["unique_codehashes"], 5);
+    assert_eq!(list["programs"], 2);
+    // All four pools without a source are at one address each, so the first codehash stands for them.
+    let first = codes[3..7].iter().map(|code| keccak256_hex(code)).min();
+    let first = first.unwrap();
+    let digit = 1 + (3..7).find(|&i| keccak256_hex(&codes[i]) == first).unwrap();
+    let expected = serde_json::json!([
+        {
+            "codehash": first, "contracts": 4, "source_of": verified, "addresses": 4, "clones": 0,
+            "address": format!("0x{}", digit.to_string().repeat(40)), "block_number": digit,
+            "bytes": codes[3].len(), "functions": 1,
+        },
+        {
+            "codehash": keccak256_hex(&alone), "contracts": 1, "addresses": 3, "clones": 0,
+            "address": format!("0x{}", "1".repeat(40)), "block_number": 1,
+            "bytes": alone.len(), "functions": 1,
+        },
+    ]);
+    assert_eq!(list["contracts"], expected);
+    let table = run(&[]);
+    let source = format!("most likely proven by the source of {verified}");
+    let lines: Vec<&str> = table.lines().map(str::trim).collect();
+    assert!(
+        lines[5].starts_with("4          4          0") && lines[6] == source,
+        "{table}"
+    );
+
+    // A candidate says nothing about the source of the others.
+    record("candidate_compiled");
+    let list: serde_json::Value = serde_json::from_str(&run(&["--json"])).unwrap();
+    assert_eq!(list["contracts"][0]["contracts"], 4);
+    assert_eq!(list["contracts"][0].get("source_of"), None);
     let _ = fs::remove_dir_all(&root);
 }
 
