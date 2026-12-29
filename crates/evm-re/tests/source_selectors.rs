@@ -471,5 +471,7 @@ fn work_is_bounded_with_many_candidates_and_much_state() {
             dispatch(&asm(&source));
         }
     });
-    assert!(spent < Duration::from_secs(5), "{spent:?}");
+    // This took 2.9 to 3.7 s, and all tests of this file up to 4.1 s on slow runners of GitHub. With a budget for each
+    // candidate, it took 20.6 s.
+    assert!(spent < Duration::from_secs(10), "{spent:?}");
 }
