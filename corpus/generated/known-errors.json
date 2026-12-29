@@ -1396,5 +1396,42 @@
     "type of value 0x17": "missed address",
     "type of value 0x2": "missed uint8",
     "type of value 0xf": "missed bool"
+  },
+  "47-solc-0.9.0-ee79bad5": {
+    "parameter 0 of 0x5c40345f": "predicted (?,(?*2),?)[], expected (int24,bytes,uint256[])[]",
+    "parameter 0 of 0xfaa48b5f": "missed uint256",
+    "parameter 3 of 0x145cfb6e": "missed (int24,bytes,uint256[])[]",
+    "parameter 4 of 0x5a522101": "missed (uint256,address,bool)[]",
+    "parameter 4 of 0xfaa48b5f": "missed (int24,bytes,uint256[])"
+  },
+  "48-solc-0.9.0-63ababb3": {
+    "parameter 2 of 0xa9f08657": "predicted (?,(?*2),?)[], expected (int24,bytes,uint256[])[]",
+    "parameter 3 of 0x5746fc42": "missed uint256",
+    "parameter 4 of 0xa7d98ec5": "missed (int24,bytes,uint256[])[]",
+    "result 0 of 0xa7d98ec5": "missed uint256",
+    "result 0 of 0xed8ebd28": "missed (uint256,address,bool)[]",
+    "result 1 of 0xa7d98ec5": "missed bytes[]",
+    "result 1 of 0xed8ebd28": "missed uint128",
+    "type of mapping 0x35f/key": "predicted address, expected uint256"
+  },
+  "49-solc-0.9.0-13c6e008": {
+    "parameter 1 of 0xd51813c0": "missed (bytes*2)",
+    "parameter 2 of 0x8e1bc691": "missed uint256[]",
+    "parameter 2 of 0xd51813c0": "predicted (?,(?*2),?)[], expected (int24,bytes,uint256[])[]",
+    "parameter 4 of 0x0e6fec44": "missed (int24,bytes,uint256[])[]",
+    "parameter 4 of 0xd51813c0": "predicted (?,(?*2),?)[], expected (int24,bytes,uint256[])[]",
+    "result 0 of 0x0e6fec44": "missed uint64",
+    "result 0 of 0x54f04a1a": "missed bytes16",
+    "result 0 of 0x653cddcd": "missed uint128",
+    "result 0 of 0x6e60327b": "missed uint8",
+    "result 1 of 0x54f04a1a": "missed bytes",
+    "type of mapping 0x3/key": "predicted uint32, expected address",
+    "type of mapping 0x3/value": "predicted uint24, expected int24",
+    "type of mapping 0x3/value.3": "predicted uint24, expected int24",
+    "type of mapping 0x3/value.6": "predicted uint24, expected int24",
+    "type of mapping 0x3/value.9": "predicted uint24, expected int24",
+    "type of mapping 0x9/value/value": "predicted uint24, expected int24",
+    "type of mapping 0x9/value/value.3": "predicted uint24, expected int24",
+    "type of value 0x5/element/key": "predicted uint32, expected address"
   }
 }
