@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::verify::comparison::tests::Part::{Hex, Place};
-use crate::verify::comparison::tests::{Block, contract};
+use crate::verify::comparison::tests::{Block, TIME_LIMIT, contract, timed};
 
 /// Both `set` and `other` store a number, through a block that they share. `alone` has no code in common
 /// with them.
@@ -293,6 +293,31 @@ fn code_that_is_made_to_be_slow_ends_the_reading_of_it() {
 }
 
 /// The first function is one of the target, the others are too many to read.
+/// A contract can have thousands of functions that differ only in a number, and so can another one.
+#[test]
+fn many_functions_with_the_same_shape_are_not_compared_one_by_one() {
+    let functions = 30_000;
+    let mut search = SimilarSearch::new(&[]);
+    for number in 0..functions {
+        search.selectors.push(format!("{number:#010x}"));
+        search.functions.push(Function {
+            exact: number,
+            shape: 7,
+            pieces: Vec::new(),
+        });
+    }
+    search
+        .by_shape
+        .insert(7, (0..search.functions.len()).collect());
+    // The other one has every third number, and one function of another shape.
+    let other = (0..functions).map(|number| (number * 3, 7));
+    let other = KnownFunctions(other.chain([(1, 8)]).collect());
+    let (found, spent) = timed(|| search.compare(&other));
+    let expected = (0..search.functions.len()).map(|number| (number, number % 3 == 0));
+    assert_eq!(found, Some((expected.collect(), 1)));
+    assert!(spent < TIME_LIMIT, "{spent:?}");
+}
+
 #[test]
 fn what_was_read_of_a_contract_that_is_too_large_counts() {
     let target = contract(&[("11111111", "f")], &[("f", vec![Hex("60015f5500")])]);

@@ -16,7 +16,7 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
@@ -251,18 +251,21 @@ impl SimilarSearch {
 
     /// Which functions another contract has, and how many others. None if it has none of them.
     pub fn compare(&self, other: &KnownFunctions) -> Option<(Shared, usize)> {
-        let (mut shared, mut others) = (BTreeMap::new(), 0);
-        for (exact, shape) in &other.0 {
-            let Some(same_shape) = self.by_shape.get(shape) else {
+        // Thousands of functions of both can have the same shape, so they are not compared one by one.
+        let (mut exact, mut shapes, mut others) = (HashSet::new(), HashSet::new(), 0);
+        for (digest, shape) in &other.0 {
+            if self.by_shape.contains_key(shape) {
+                exact.insert(*digest);
+                shapes.insert(shape);
+            } else {
                 others += 1;
-                continue;
-            };
-            for &number in same_shape {
-                let is_exact = self.functions[number].exact == *exact;
-                *shared.entry(number).or_insert(false) |= is_exact;
             }
         }
-        (!shared.is_empty()).then(|| (shared.into_iter().collect(), others))
+        let shared = shapes.into_iter().flat_map(|shape| &self.by_shape[shape]);
+        let shared = shared.map(|&number| (number, exact.contains(&self.functions[number].exact)));
+        let mut shared: Shared = shared.collect();
+        shared.sort_unstable();
+        (!shared.is_empty()).then_some((shared, others))
     }
 
     /// Keep what [`Self::compare`] found.

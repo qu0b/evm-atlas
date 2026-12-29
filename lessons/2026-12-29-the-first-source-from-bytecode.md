@@ -19,6 +19,10 @@
 - Trap: half of all instructions are the same in codes that have nothing in common but the source, because `POP`, `DUP`,
   and `SWAP` are everywhere. With the optimizer turned on or off, 13 to 80 % were the same in 27 real contracts, and
   with one changed number or operator at least 97 %. "Fewer than half" would have been the wrong sign of wrong settings.
+- Trap: the limit for hostile code counted compared instructions, and two costs were not in it. Each block of a run
+  looked for the end of the run again (6.6 s for 48 KB of `JUMPDEST`), and each difference sorted its functions once
+  more for each of them (7 s for 2,000 functions that share 2,000 differences). The first test for hostile code had
+  neither shape, and it had no limit for the time either.
 - Retry of: no
 - Killed by: -
 - Worth retrying: yes. Selectors without a known name are what stops the next one: a source needs a name with the same
