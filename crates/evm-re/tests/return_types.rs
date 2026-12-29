@@ -218,13 +218,11 @@ fn the_version_may_be_a_text() {
         let without = found(&without_metadata);
         assert!(without.keys().eq(unknown.keys()), "{}", row.compiler);
         for (selector, types) in &without {
-            let same = |(a, b): (&str, &str)| a == b || a == "?";
-            let words = types.split(',').zip(unknown[selector].split(','));
-            assert!(
-                words.clone().all(same),
-                "{} {selector} {types}",
-                row.compiler
-            );
+            let words = |types: &str| types.split(',').map(str::to_string).collect::<Vec<_>>();
+            let (types, known) = (words(types), words(&unknown[selector]));
+            let is_same = types.len() == known.len()
+                && (types.iter().zip(&known)).all(|(a, b)| a == b || a == "?");
+            assert!(is_same, "{} {selector} {types:?} {known:?}", row.compiler);
         }
         for version in [
             cbor_text(""),
