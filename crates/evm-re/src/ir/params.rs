@@ -1124,6 +1124,7 @@ impl Calldata {
             (Some(times), Some(plus)) => {
                 if let Some(array) = self.array_of(word)
                     && times % 32 == 0
+                    && !self.has_members(array)
                 {
                     let unit = &mut self.evidence(array).unit_in_memory;
                     unit.get_or_insert(times);

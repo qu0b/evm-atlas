@@ -240,6 +240,28 @@ const SOLC_SIZES: &[(&str, &str)] = &[
         "address uint256 uint256",
     ),
 ];
+/// The first member of a struct, or the length of a list, is multiplied by 32 or more.
+const SOLC_SCALED: &[(&str, &str)] = &[
+    (
+        "scaled((uint64,address,uint128,bytes))",
+        "(uint64,address,uint128,bytes)",
+    ),
+    (
+        "shifted((uint64,address,uint128,bytes))",
+        "(uint64,address,uint128,bytes)",
+    ),
+    ("wide((uint256,address,bytes))", "(uint256,address,bytes)"),
+    (
+        "plain((uint64,address,uint128,bytes))",
+        "(uint64,address,uint128,bytes)",
+    ),
+    ("rows((address,uint256)[])", "(address,uint256)[]"),
+    ("words(uint256[],uint256)", "uint256[] uint256"),
+    (
+        "book((uint64,(address,uint256)[],bytes))",
+        "(uint64,(address,uint256)[],bytes)",
+    ),
+];
 const SOLC_CALLS: &[(&str, &str)] = &[
     ("multicall((address,bytes)[])", "(address,bytes)[]"),
     (
@@ -471,6 +493,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "BehindProbe" => VYPER_BEHIND,
             "CallProbe" => SOLC_CALLS,
             "SizeProbe" => SOLC_SIZES,
+            "ScaledProbe" => SOLC_SCALED,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -486,7 +509,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 223);
+    assert_eq!(rows, 228);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
