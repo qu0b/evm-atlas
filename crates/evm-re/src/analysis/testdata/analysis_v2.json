@@ -1,0 +1,187 @@
+{
+  "analysis_version": 2,
+  "engine": {
+    "crate_version": "0.1.0",
+    "fingerprint": "f81540ae3371ddc8"
+  },
+  "codehash": "0x39c8cb6e0733f6c388be078a42b219658a16d669c99a79094fd52ba33f131653",
+  "raw_len": 1149,
+  "exec_len": 1096,
+  "instruction_count": 749,
+  "block_count": 91,
+  "valid_jumpdest_count": 52,
+  "dynamic_jump_block_count": 15,
+  "metadata": {
+    "offset": 1096,
+    "tail_len": 53,
+    "compiler": "solc",
+    "compiler_version": "0.8.28",
+    "ipfs_hex": "0x1220cda43103dd2498fe79afc306aa6434a161f303a7cf9569adf2808a335c9ce140",
+    "swarm_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+    "experimental": false,
+    "keys": [
+      "ipfs",
+      "solc"
+    ]
+  },
+  "proxy": {
+    "kind": "custom_delegatecall_proxy",
+    "static_target": "0x1111111111111111111111111111111111111111",
+    "slots_to_probe": [
+      "0x0000000000000000000000000000000000000000000000000000000000000001"
+    ],
+    "has_delegatecall": true,
+    "targets": [
+      "slot 0x0000000000000000000000000000000000000000000000000000000000000001",
+      "0x1111111111111111111111111111111111111111"
+    ],
+    "targets_incomplete": true
+  },
+  "dispatch": {
+    "functions": [
+      {
+        "selector": "0x1b9265b8",
+        "entry_pc": 155,
+        "mutability": "payable",
+        "has_nonpayable_guard": false,
+        "reachable_blocks": 7,
+        "has_dynamic_jumps": false
+      },
+      {
+        "selector": "0x541aea0f",
+        "entry_pc": 163,
+        "mutability": "nonpayable",
+        "has_nonpayable_guard": true,
+        "reachable_blocks": 11,
+        "has_dynamic_jumps": false
+      },
+      {
+        "selector": "0x63f5563b",
+        "entry_pc": 194,
+        "mutability": "nonpayable",
+        "has_nonpayable_guard": true,
+        "reachable_blocks": 17,
+        "has_dynamic_jumps": false
+      },
+      {
+        "selector": "0x70a08231",
+        "entry_pc": 225,
+        "mutability": "view",
+        "has_nonpayable_guard": true,
+        "reachable_blocks": 11,
+        "has_dynamic_jumps": false
+      },
+      {
+        "selector": "0x95270080",
+        "entry_pc": 296,
+        "mutability": "pure",
+        "has_nonpayable_guard": true,
+        "reachable_blocks": 13,
+        "has_dynamic_jumps": false
+      },
+      {
+        "selector": "0xc6dad082",
+        "entry_pc": 327,
+        "mutability": "nonpayable",
+        "has_nonpayable_guard": true,
+        "reachable_blocks": 10,
+        "has_dynamic_jumps": false
+      },
+      {
+        "selector": "0xefbe1c1c",
+        "entry_pc": 371,
+        "mutability": "nonpayable",
+        "has_nonpayable_guard": true,
+        "reachable_blocks": 3,
+        "has_dynamic_jumps": false
+      }
+    ],
+    "events": [
+      {
+        "topic0": "0x5f8c326f855a74f7f47586fc81870663692268d15d98e8f20c0ab3847641a6e7",
+        "log_arity": 2,
+        "pc": 477
+      }
+    ],
+    "has_fallback_or_receive": true,
+    "dispatcher_blocks": [
+      13,
+      29,
+      40,
+      51,
+      62,
+      77,
+      89,
+      100
+    ],
+    "resolved_dynamic_jump_blocks": 10,
+    "cfa_states_explored": 100
+  },
+  "symbolic": {
+    "storage_slots": [
+      {
+        "slot": "0x0",
+        "is_mapping": true,
+        "access": "read_write"
+      },
+      {
+        "slot": "0x1",
+        "is_mapping": false,
+        "access": "read"
+      },
+      {
+        "slot": "0x2",
+        "is_mapping": false,
+        "access": "write"
+      },
+      {
+        "slot": "0x52c63247e1f47db19d5ce0460030c497f067ca4cebf71ba98eeadabe20bace00",
+        "is_mapping": false,
+        "access": "write"
+      }
+    ],
+    "unresolved_storage_writes": 1,
+    "calldata_offsets": [
+      4,
+      36
+    ],
+    "external_call_count": 1,
+    "staticcall_count": 1,
+    "delegatecall_count": 1,
+    "callcode_count": 1,
+    "unlisted_logs": 1,
+    "create_count": 1,
+    "selfdestruct_count": 1,
+    "revert_selectors": [
+      "0x4e487b71",
+      "0x590a5151"
+    ],
+    "erc7201_slots": [
+      "0x52c63247e1f47db19d5ce0460030c497f067ca4cebf71ba98eeadabe20bace00"
+    ]
+  },
+  "sections": {
+    "example": {
+      "version": 3,
+      "data": {
+        "functions": [
+          {
+            "selector": "0x1b9265b8",
+            "blocks": [
+              155,
+              163
+            ]
+          }
+        ],
+        "note": null
+      }
+    }
+  },
+  "diagnostics": [
+    {
+      "pass": "dispatch",
+      "kind": "exploration_cap",
+      "message": "stopped at 24000 states"
+    }
+  ]
+}
