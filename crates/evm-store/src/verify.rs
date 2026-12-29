@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tiny_keccak::{Hasher, Keccak};
 
-mod comparison;
+pub(crate) mod comparison;
 mod compiler;
 mod creation;
 mod json_values;

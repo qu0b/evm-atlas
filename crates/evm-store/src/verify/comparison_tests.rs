@@ -5,17 +5,17 @@ use super::*;
 use crate::verify::ImmutableRange;
 
 /// A piece of code: bytes as hex, or the place of the block with this name.
-enum Part {
+pub(crate) enum Part {
     Hex(&'static str),
     Place(&'static str),
 }
 use Part::{Hex, Place};
 
 /// A block starts with a `JUMPDEST`, which is where its name leads to.
-type Block = (&'static str, Vec<Part>);
+pub(crate) type Block = (&'static str, Vec<Part>);
 
 /// `PUSH2` in front of each place, and the blocks in the given order behind a dispatcher for `functions`.
-fn contract(functions: &[(&'static str, &'static str)], blocks: &[Block]) -> Vec<u8> {
+pub(crate) fn contract(functions: &[(&'static str, &'static str)], blocks: &[Block]) -> Vec<u8> {
     let mut places: BTreeMap<&str, usize> = BTreeMap::new();
     let mut code = Vec::new();
     // The first round finds the places, the second one writes them.

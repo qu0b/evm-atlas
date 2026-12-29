@@ -4,6 +4,7 @@ mod read_only;
 mod segment;
 mod sha256;
 pub mod sigs;
+pub mod similar;
 pub mod verify;
 
 use anyhow::{Context, Result, ensure};

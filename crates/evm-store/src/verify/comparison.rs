@@ -107,8 +107,14 @@ pub struct Difference {
 /// Two instructions at the same step, as positions in the lists of the target and the compiled code.
 type Pair = (usize, usize);
 
-struct Code {
-    insns: Vec<Instruction>,
+/// Whether nothing runs on from an instruction to the one behind it.
+pub(crate) fn ends(insn: &Instruction) -> bool {
+    let byte = insn.opcode.byte;
+    matches!(byte, 0x00 | 0x56 | 0xf3 | 0xfd | 0xfe | 0xff)
+}
+
+pub(crate) struct Code {
+    pub(crate) insns: Vec<Instruction>,
     /// Positions of the instructions that a jump can go to, by offset.
     places: HashMap<usize, usize>,
     /// How many bytes the pushes in front of jumps have. Compilers write all places with as many, so a
@@ -119,7 +125,7 @@ struct Code {
 }
 
 impl Code {
-    fn new(runtime: &[u8], open: impl Iterator<Item = usize>) -> Self {
+    pub(crate) fn new(runtime: &[u8], open: impl Iterator<Item = usize>) -> Self {
         let insns = disassemble(evm_re::split_executable(runtime).0);
         let places = insns.iter().enumerate();
         let places = places.filter(|(_, insn)| insn.opcode.byte == 0x5b);
@@ -137,7 +143,7 @@ impl Code {
     }
 
     /// The block that the instruction pushes the place of.
-    fn place(&self, at: usize) -> Option<usize> {
+    pub(crate) fn place(&self, at: usize) -> Option<usize> {
         let insn = &self.insns[at];
         let offset = usize::try_from(insn.imm_as_u64()?).ok()?;
         let place = self.places.get(&offset)?;
@@ -148,15 +154,11 @@ impl Code {
 
     /// The position behind the next instruction that never runs on to the one behind it.
     fn end(&self, at: usize) -> usize {
-        let ends = |insn: &Instruction| {
-            let byte = insn.opcode.byte;
-            matches!(byte, 0x00 | 0x56 | 0xf3 | 0xfd | 0xfe | 0xff)
-        };
         let rest = &self.insns[at..];
         at + rest.iter().position(ends).map_or(rest.len(), |end| end + 1)
     }
 
-    fn at_offset(&self, pc: usize) -> Option<usize> {
+    pub(crate) fn at_offset(&self, pc: usize) -> Option<usize> {
         self.insns.binary_search_by_key(&pc, |insn| insn.pc).ok()
     }
 
@@ -595,4 +597,4 @@ pub fn compare_submission(
 
 #[cfg(test)]
 #[path = "comparison_tests.rs"]
-mod tests;
+pub(crate) mod tests;

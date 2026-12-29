@@ -45,6 +45,9 @@ enum Command {
     Stats(cmd::stats::Args),
     /// Query stored contracts implementing a 4-byte selector (e.g. 0xa9059cbb).
     QuerySelector(cmd::query_selector::Args),
+    /// Find the contracts with a source that have the most of a contract's code, function by function.
+    /// A new source for it can start with theirs.
+    Similar(cmd::similar::Args),
     /// Turn a compiler input, a build of Foundry or Hardhat, or a source file into a submission for a
     /// stored contract. It is verified first, as by verify-submission.
     NewSubmission(cmd::new_submission::Args),
@@ -114,6 +117,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitCode> {
         Command::Reanalyze(args) => cmd::reanalyze::run(args),
         Command::Stats(args) => cmd::stats::run(args),
         Command::QuerySelector(args) => cmd::query_selector::run(args),
+        Command::Similar(args) => cmd::similar::run(args),
         Command::NewSubmission(args) => cmd::new_submission::run(args),
         Command::VerifySubmission(args) => cmd::verify_submission::run(args),
         Command::Progress(args) => cmd::progress::run(args),

@@ -11,6 +11,7 @@ pub mod progress;
 pub mod query_selector;
 pub mod reanalyze;
 pub mod schema;
+pub mod similar;
 pub mod stats;
 pub mod verify_submission;
 pub mod version;
