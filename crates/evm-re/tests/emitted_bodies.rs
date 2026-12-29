@@ -766,7 +766,7 @@ fn conditions_that_a_body_cannot_say_give_none() {
         // So can a loop, see `loops.rs`.
         let (_, body) = function(&skeleton, &selector("counts(uint256)"));
         let counts = "uint256 loop0 = 0; uint256 loop1 = 0; while (loop1 < arg0) { \
-                      if (mapping_slot_4[loop1] == 7) { loop0 = loop1; loop1 = loop1 + 1; continue; } \
+                      if (mapping_slot_4[loop1] == 7) { loop0 = loop1; } \
                       loop1 = loop1 + 1; } return loop0;";
         let unchecked = format!("unchecked {{ {counts} }}");
         assert!(

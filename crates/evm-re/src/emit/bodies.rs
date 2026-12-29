@@ -240,6 +240,63 @@ pub(super) struct Body {
     pub(super) returns: Option<Vec<AbiType>>,
 }
 
+/// A statement, and the variable that it declares for those behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Statement {
+    text: String,
+    declares: Option<String>,
+}
+
+impl Statement {
+    fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            text,
+            declares: None,
+        }
+    }
+
+    fn declaring(name: String, text: String) -> Self {
+        Self {
+            text,
+            declares: Some(name),
+        }
+    }
+
+    /// Whether this variable is in it.
+    fn has(&self, name: &str) -> bool {
+        let is_part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        self.text.match_indices(name).any(|(at, _)| {
+            let behind = self.text[at + name.len()..].chars().next();
+            !is_part(self.text[..at].chars().next_back()) && !is_part(behind)
+        })
+    }
+}
+
+fn text_of(statements: &[Statement]) -> String {
+    let texts: Vec<&str> = statements.iter().map(|one| one.text.as_str()).collect();
+    texts.join(" ")
+}
+
+/// How many statements at the end of both ways are the same and can be written once, behind the two. They must not use
+/// a variable that one of the ways has declared before.
+fn shared_end(yes: &[Statement], no: &[Statement]) -> usize {
+    let ends = yes.iter().rev().zip(no.iter().rev());
+    let mut shared = ends.take_while(|(a, b)| a == b).count();
+    while shared > 0 {
+        let (first, rest) = yes.split_at(yes.len() - shared);
+        let other = &no[..no.len() - shared];
+        let names = (first.iter().chain(other)).filter_map(|one| one.declares.as_deref());
+        // Without the statement that uses it, all that come before are left out, too.
+        let used = names.filter_map(|name| rest.iter().rposition(|one| one.has(name)));
+        let Some(last) = used.max() else {
+            break;
+        };
+        shared -= last + 1;
+    }
+    shared
+}
+
 /// Statements that a call ends with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Ending {
@@ -249,17 +306,28 @@ enum Ending {
     Revert(String),
     /// This statement, which always fails.
     Failure(String),
-    Other(String),
+    /// These statements, one behind the other.
+    Other(Vec<Statement>),
 }
 
 impl Ending {
-    fn text(&self) -> String {
+    fn one(statement: impl Into<String>) -> Self {
+        Self::Other(vec![Statement::new(statement)])
+    }
+
+    fn statements(self) -> Vec<Statement> {
         match self {
-            Self::Flag(value) => format!("return {value};"),
-            Self::Revert(reason) => format!("revert({reason});"),
-            Self::Failure(statement) => statement.clone(),
-            Self::Other(text) => text.clone(),
+            Self::Flag(value) => vec![Statement::new(format!("return {value};"))],
+            Self::Revert(reason) => vec![Statement::new(format!("revert({reason});"))],
+            Self::Failure(statement) => vec![Statement::new(statement)],
+            Self::Other(statements) => statements,
         }
+    }
+
+    /// What `first` does, and then this.
+    fn behind(self, mut first: Vec<Statement>) -> Self {
+        first.extend(self.statements());
+        Self::Other(first)
     }
 }
 
@@ -752,7 +820,7 @@ impl<'a> Bodies<'a> {
         // It takes many calls to show this, so it comes last.
         let mut has_text = false;
         let text = match ending {
-            Some(ending) => ending.text(),
+            Some(ending) => text_of(&ending.statements()),
             None if is_text => {
                 has_text = true;
                 let mut found = None;
@@ -1206,10 +1274,11 @@ fn word_at(data: &[Byte], at: usize) -> Option<Bytes> {
     Some(std::array::from_fn(|i| word[31 - i]))
 }
 
-/// Statements that revert with `reason` unless `condition` holds, and end with `other`.
-fn required(condition: &str, reason: &str, other: &Ending) -> String {
+/// The statement that reverts with `reason` unless `condition` holds.
+fn required(condition: &str, reason: &str) -> Vec<Statement> {
     let comma = if reason.is_empty() { "" } else { ", " };
-    format!("require({condition}{comma}{reason}); {}", other.text())
+    let text = format!("require({condition}{comma}{reason});");
+    vec![Statement::new(text)]
 }
 
 /// The text that `data` encodes as solc does, as a literal. Characters that need more than `\` to be written or read
@@ -1463,7 +1532,7 @@ impl<'a> Speller<'a> {
                 let statement = self.checked(|speller| speller.emitted(&event))?;
                 self.changes = true;
                 let rest = self.ending(end, has_signature, returns)?;
-                Some(Ending::Other(format!("{statement} {}", rest.text())))
+                Some(rest.behind(vec![Statement::new(statement)]))
             }
             End::Loop(repeated) => self.repeated(repeated, has_signature, returns),
             End::Again(number, words) => self.again(*number, words),
@@ -1535,40 +1604,45 @@ impl<'a> Speller<'a> {
                             (_, "true") => Ending::Flag(format!("{is_not} || {yes}")),
                             ("false", _) => Ending::Flag(all(is_not, no)),
                             (_, "false") => Ending::Flag(all(is_so, yes)),
-                            _ => Ending::Other(format!(
-                                "if ({is_so}) {{ return {yes}; }} return {no};"
-                            )),
+                            _ => Ending::Other(vec![
+                                Statement::new(format!("if ({is_so}) {{ return {yes}; }}")),
+                                Statement::new(format!("return {no};")),
+                            ]),
                         }
                     }
-                    (Ending::Revert(reason), other) => {
-                        Ending::Other(required(&is(false)?, &reason, &other))
+                    (Ending::Revert(reason), other) => other.behind(required(&is(false)?, &reason)),
+                    (other, Ending::Revert(reason)) => other.behind(required(&is(true)?, &reason)),
+                    (Ending::Failure(failure), other) => {
+                        let fails = format!("if ({}) {{ {failure} }}", is(true)?);
+                        other.behind(vec![Statement::new(fails)])
                     }
-                    (other, Ending::Revert(reason)) => {
-                        Ending::Other(required(&is(true)?, &reason, &other))
+                    (other, Ending::Failure(failure)) => {
+                        let fails = format!("if ({}) {{ {failure} }}", is(false)?);
+                        other.behind(vec![Statement::new(fails)])
                     }
-                    (Ending::Failure(failure), other) => Ending::Other(format!(
-                        "if ({}) {{ {failure} }} {}",
-                        is(true)?,
-                        other.text()
-                    )),
-                    (other, Ending::Failure(failure)) => Ending::Other(format!(
-                        "if ({}) {{ {failure} }} {}",
-                        is(false)?,
-                        other.text()
-                    )),
-                    // Named results are assigned, and that does not leave the function.
-                    (yes, no) if returns.are_named() => Ending::Other(format!(
-                        "if ({}) {{ {} }} else {{ {} }}",
-                        is(true)?,
-                        yes.text(),
-                        no.text()
-                    )),
-                    (yes, no) => Ending::Other(format!(
-                        "if ({}) {{ {} }} {}",
-                        is(true)?,
-                        yes.text(),
-                        no.text()
-                    )),
+                    (yes, no) => {
+                        let (mut yes, mut no) = (yes.statements(), no.statements());
+                        let shared = shared_end(&yes, &no);
+                        yes.truncate(yes.len() - shared);
+                        let rest = no.split_off(no.len() - shared);
+                        // Named results are assigned, and that does not leave the function.
+                        let is_left = shared == 0 && !returns.are_named();
+                        let block =
+                            |statements: &[Statement]| format!("{{ {} }}", text_of(statements));
+                        if yes.is_empty() {
+                            let first = format!("if ({}) {}", is(false)?, block(&no));
+                            return Some(Ending::Other(rest).behind(vec![Statement::new(first)]));
+                        }
+                        let first = format!("if ({}) {}", is(true)?, block(&yes));
+                        if is_left {
+                            return Some(Ending::Other(no).behind(vec![Statement::new(first)]));
+                        }
+                        let other = match no.is_empty() {
+                            true => String::new(),
+                            false => format!(" else {}", block(&no)),
+                        };
+                        Ending::Other(rest).behind(vec![Statement::new(first + &other)])
+                    }
                 })
             }
         }
@@ -1597,9 +1671,11 @@ impl<'a> Speller<'a> {
                 .enumerate()
                 .map(|(i, (variable, ty))| {
                     let value = speller.inside(i, |speller| speller.spell(&variable.word, ty))?;
-                    Some(format!("{ty} {LOOP}{} = {value}; ", known + i))
+                    let name = format!("{LOOP}{}", known + i);
+                    let text = format!("{ty} {name} = {value};");
+                    Some(Statement::declaring(name, text))
                 });
-            values.collect::<Option<String>>()
+            values.collect::<Option<Vec<_>>>()
         })?;
         for (i, (variable, ty)) in first.iter().zip(types).enumerate() {
             let waiting = self.waiting + i;
@@ -1610,12 +1686,12 @@ impl<'a> Speller<'a> {
         let rest = |speller: &mut Self| speller.rounds(repeated, has_signature, returns);
         let written = self.inside(first.len(), |speller| match before == state {
             true => rest(speller),
-            false => speller.changed(before, state, |_| Some(String::new()), rest),
+            false => speller.changed(before, state, |_| Some(Vec::new()), rest),
         });
         self.not_zero.truncate(facts.0);
         self.in_range.truncate(facts.1);
         self.carried.truncate(known);
-        Some(Ending::Other(declared + &written?.text()))
+        Some(written?.behind(declared))
     }
 
     /// The loop itself, and what comes behind it. If each round begins with a question, and only one answer to it leads
@@ -1635,11 +1711,11 @@ impl<'a> Speller<'a> {
             speller.blocks.push(number);
             let block = speller.ending(end, has_signature, returns);
             speller.blocks.pop();
-            let block = block?.text();
-            Some(match block.strip_suffix("continue;") {
-                Some(block) => block.trim_end().to_string(),
-                None => block,
-            })
+            let mut block = block?.statements();
+            if block.last().is_some_and(|last| last.text == "continue;") {
+                block.pop();
+            }
+            Some(text_of(&block))
         };
         if let End::Either(either) = &repeated.end {
             let (question, ends) = &**either;
@@ -1654,14 +1730,12 @@ impl<'a> Speller<'a> {
                 let rest = self.given(question, !answer, |speller| {
                     speller.ending(&ends[rest], has_signature, returns)
                 })?;
-                let rest = rest.text();
-                return Some(Ending::Other(format!(
-                    "while ({condition}) {{ {block} }} {rest}"
-                )));
+                let rounds = format!("while ({condition}) {{ {block} }}");
+                return Some(rest.behind(vec![Statement::new(rounds)]));
             }
         }
         let block = block(self, &repeated.end)?;
-        Some(Ending::Other(format!("while (true) {{ {block} }}")))
+        Some(Ending::one(format!("while (true) {{ {block} }}")))
     }
 
     /// The statements that begin another round of the loop with this number, with these words.
@@ -1693,7 +1767,7 @@ impl<'a> Speller<'a> {
             Some(left)
         })?;
         // All words are computed from those that this round has begun with.
-        let mut statements = String::new();
+        let mut statements = Vec::new();
         while !left.is_empty() {
             let is_needed = |name: &str, but: usize| {
                 let mut others = left.iter().enumerate().filter(|(i, _)| *i != but);
@@ -1701,13 +1775,14 @@ impl<'a> Speller<'a> {
             };
             let Some(free) = (0..left.len()).find(|&i| !is_needed(&left[i].0, i)) else {
                 let (names, values): (Vec<_>, Vec<_>) = left.into_iter().unzip();
-                statements += &format!("({}) = ({}); ", names.join(", "), values.join(", "));
+                let all = format!("({}) = ({});", names.join(", "), values.join(", "));
+                statements.push(Statement::new(all));
                 break;
             };
             let (name, value) = left.remove(free);
-            statements += &format!("{name} = {value}; ");
+            statements.push(Statement::new(format!("{name} = {value};")));
         }
-        Some(Ending::Other(statements + "continue;"))
+        Some(Ending::one("continue;").behind(statements))
     }
 
     /// Whether the body gets to an end in a `STATICCALL` after a write that it leaves out, where the code has failed.
@@ -1800,11 +1875,15 @@ impl<'a> Speller<'a> {
             let amount = speller.inside(declared + CALLED, |speller| {
                 speller.spell(&value, "uint256")
             })?;
+            let name = format!("{SENT}{number}");
             if kind == Kind::Send {
-                return Some(match on_success {
-                    Some(_) => format!("payable({to}).transfer({amount}); "),
-                    None => format!("bool {SENT}{number} = payable({to}).send({amount}); "),
-                });
+                return Some(vec![match on_success {
+                    Some(_) => Statement::new(format!("payable({to}).transfer({amount});")),
+                    None => {
+                        let text = format!("bool {name} = payable({to}).send({amount});");
+                        Statement::declaring(name, text)
+                    }
+                }]);
             }
             let data = match data.is_empty() {
                 true => String::from("\"\""),
@@ -1814,9 +1893,8 @@ impl<'a> Speller<'a> {
                 Some(Word::ZERO) => String::new(),
                 _ => format!("{{value: {amount}}}"),
             };
-            Some(format!(
-                "(bool {SENT}{number}, ) = {to}.call{value}({data}); "
-            ))
+            let text = format!("(bool {name}, ) = {to}.call{value}({data});");
+            Some(vec![Statement::declaring(name, text)])
         };
         let behind = self.sources.state_behind(call);
         self.changed(state, behind, call_it, |speller| {
@@ -1876,13 +1954,17 @@ impl<'a> Speller<'a> {
             };
             let answer = format!("{ANSWER}{}", speller.answers.len());
             let ask = &speller.ask[function];
-            Some(match words {
-                1 => format!("uint256 {answer} = {ask}({target}, {amount}{data}); "),
-                0 => format!("{ask}({target}, {amount}{data}, 0); "),
-                _ => format!(
-                    "uint256[] memory {answer} = {ask}({target}, {amount}{data}, {words}); "
-                ),
-            })
+            let text = match words {
+                1 => format!("uint256 {answer} = {ask}({target}, {amount}{data});"),
+                0 => format!("{ask}({target}, {amount}{data}, 0);"),
+                _ => {
+                    format!("uint256[] memory {answer} = {ask}({target}, {amount}{data}, {words});")
+                }
+            };
+            Some(vec![match words {
+                0 => Statement::new(text),
+                _ => Statement::declaring(answer, text),
+            }])
         };
         let rest = |speller: &mut Self| {
             speller.uses_state = true;
@@ -1895,7 +1977,7 @@ impl<'a> Speller<'a> {
         if is_static {
             let statement = self.checked(call_it)?;
             let rest = rest(self)?;
-            return Some(Ending::Other(statement + &rest.text()));
+            return Some(rest.behind(statement));
         }
         let behind = self.sources.state_behind(call);
         self.changed(state, behind, call_it, rest)
@@ -1911,18 +1993,26 @@ impl<'a> Speller<'a> {
         self.changed(
             write.before,
             state,
-            |speller| speller.assigned(&write.slot, &write.word),
+            |speller| {
+                let text = speller.assigned(&write.slot, &write.word)?;
+                let text = text.trim_end();
+                Some(
+                    (!text.is_empty())
+                        .then(|| Statement::new(text))
+                        .into_iter()
+                        .collect(),
+                )
+            },
             rest,
         )
     }
 
-    /// The statement that `write` gives, which leads from the state `before` to `state`, and the end that `rest`
-    /// writes.
+    /// What `write` gives, which leads from the state `before` to `state`, and the end that `rest` writes.
     fn changed(
         &mut self,
         before: State,
         state: State,
-        write: impl FnOnce(&mut Self) -> Option<String>,
+        write: impl FnOnce(&mut Self) -> Option<Vec<Statement>>,
         rest: impl FnOnce(&mut Self) -> Option<Ending>,
     ) -> Option<Ending> {
         let kept = self.kept.len();
@@ -1935,31 +2025,28 @@ impl<'a> Speller<'a> {
                 continue;
             }
             let (value, ty) = self.inside(1, |speller| speller.typed(&word))?;
-            declarations.push((
-                format!("{KEPT}{number}"),
-                format!("{ty} {KEPT}{number} = {value}; "),
-            ));
+            let name = format!("{KEPT}{number}");
+            let text = format!("{ty} {name} = {value};");
+            declarations.push(Statement::declaring(name, text));
             self.kept.push((number, ty, self.waiting));
             self.waiting += 1;
         }
         let words = declarations.len();
-        let statement = self.checked(write);
+        let written = self.checked(write);
         self.state = Some(state);
         self.changes = true;
-        let rest = statement
-            .as_ref()
-            .and_then(|_| rest(self))
-            .map(|rest| rest.text());
+        let rest = written.as_ref().and_then(|_| rest(self));
         self.state = Some(before);
         self.waiting -= words;
         self.kept.truncate(kept);
-        let statements = format!("{}{}", statement?, rest?);
+        let statements = rest?.behind(written?).statements();
         // Not every way through the code needs all of them.
-        let declarations = (declarations.into_iter())
-            .filter_map(|(name, declaration)| statements.contains(&name).then_some(declaration));
-        Some(Ending::Other(
-            declarations.collect::<String>() + &statements,
-        ))
+        let is_used = |kept: &Statement| {
+            let name = kept.declares.as_deref();
+            name.is_some_and(|name| statements.iter().any(|one| one.has(name)))
+        };
+        declarations.retain(is_used);
+        Some(Ending::Other(statements).behind(declarations))
     }
 
     /// Whether `word`, which is read from storage or is about an account, is what is there in `state`.
@@ -2447,12 +2534,12 @@ impl<'a> Speller<'a> {
             Results::Words(count) => return self.returned_words(data, *count),
         };
         if returns.is_empty() && data.is_empty() {
-            return Some(Ending::Other("return;".to_string()));
+            return Some(Ending::one("return;"));
         }
         if let [ty] = returns
             && ty.canonical() == "string"
         {
-            return Some(Ending::Other(format!("return {};", literal_text(data)?)));
+            return Some(Ending::one(format!("return {};", literal_text(data)?)));
         }
         if returns.is_empty() {
             return None;
@@ -2465,14 +2552,14 @@ impl<'a> Speller<'a> {
         };
         Some(if values.len() > MAX_RETURNED_AT_ONCE {
             let assigned = (values.iter().enumerate())
-                .map(|(number, value)| format!("{RESULT}{number} = {value};"));
-            Ending::Other(assigned.collect::<Vec<_>>().join(" "))
+                .map(|(number, value)| Statement::new(format!("{RESULT}{number} = {value};")));
+            Ending::Other(assigned.collect())
         } else if values.len() > 1 {
-            Ending::Other(format!("return ({});", values.join(", ")))
+            Ending::one(format!("return ({});", values.join(", ")))
         } else if returns[0].canonical() == "bool" {
             Ending::Flag(values.remove(0))
         } else {
-            Ending::Other(format!("return {};", values.remove(0)))
+            Ending::one(format!("return {};", values.remove(0)))
         })
     }
 
@@ -2481,7 +2568,7 @@ impl<'a> Speller<'a> {
         let word = word_at(data, 0)?;
         // The variable for the word is on the stack already.
         let value = self.inside(1, |speller| speller.spell(&word, "uint256"))?;
-        Some(Ending::Other(match known(&word) {
+        Some(Ending::one(match known(&word) {
             Some(_) => format!("assembly {{ mstore(0, {value}) return(0, 32) }}"),
             None => {
                 format!("uint256 word = {value}; assembly {{ mstore(0, word) return(0, 32) }}")
@@ -2503,7 +2590,7 @@ impl<'a> Speller<'a> {
                 self.inside(1 + number, |speller| speller.word(&word))
             })
             .collect();
-        Some(Ending::Other(format!(
+        Some(Ending::one(format!(
             "bytes memory words = abi.encode({}); \
              assembly {{ return(add(words, 32), mload(words)) }}",
             words?.join(", ")
@@ -3735,13 +3822,54 @@ mod tests {
         let flag = Results::Types(types(&["bool"]));
         for (end, expected) in cases {
             let ending = speller.ending(&end, true, &flag).unwrap();
-            assert_eq!(ending.text(), expected);
+            assert_eq!(text_of(&ending.statements()), expected);
         }
         // Without the signature, the call that fails may lack arguments.
         assert_eq!(
             speller.ending(&either(&p, nothing, yes), false, &flag),
             None
         );
+    }
+
+    /// What both ways do in the end is written once if it means the same behind the two.
+    #[test]
+    fn an_end_that_needs_a_variable_of_one_way_is_not_shared() {
+        let plain = |text: &str| Statement::new(text);
+        let asks = |name: &str, from: u8| {
+            Statement::declaring(name.into(), format!("uint256 {name} = _ask({from});"))
+        };
+        let (keep, leave) = (plain("slot_0 = answer1;"), plain("return true;"));
+        let shared = |yes: &[&Statement], no: &[&Statement]| {
+            let [yes, no] = [yes, no].map(|way| way.iter().copied().cloned().collect::<Vec<_>>());
+            assert_eq!(shared_end(&yes, &no), shared_end(&no, &yes));
+            shared_end(&yes, &no)
+        };
+        let (first, second, other) = (asks("answer1", 1), asks("answer1", 2), asks("answer10", 1));
+        let write = plain("slot_1 = 1;");
+        assert_eq!(shared(&[&write, &leave], &[&leave]), 1);
+        assert_eq!(shared(&[&write, &keep, &leave], &[&keep, &leave]), 2);
+        assert_eq!(shared(&[&write, &keep], &[&keep, &leave]), 0);
+        // Each way has asked for its own answer, or only one has.
+        assert_eq!(
+            shared(&[&first, &keep, &leave], &[&second, &keep, &leave]),
+            1
+        );
+        assert_eq!(shared(&[&first, &keep, &leave], &[&keep, &leave]), 1);
+        assert_eq!(shared(&[&first, &keep], &[&second, &keep]), 0);
+        // What is in front of such a statement stays there, too: nothing changes its place in a way.
+        assert_eq!(
+            shared(
+                &[&first, &write, &keep, &leave],
+                &[&second, &write, &keep, &leave]
+            ),
+            1
+        );
+        // The question belongs to what is shared, or the variable is another one.
+        assert_eq!(
+            shared(&[&write, &first, &keep, &leave], &[&first, &keep, &leave]),
+            3
+        );
+        assert_eq!(shared(&[&other, &keep, &leave], &[&keep, &leave]), 2);
     }
 
     #[test]

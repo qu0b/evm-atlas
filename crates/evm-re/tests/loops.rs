@@ -131,10 +131,14 @@ fn a_loop_reads_and_writes_storage() {
     let shrink = body(&builds, "shrink(uint256)");
     let start = "while (arg0 < slot_4) { slot_4 = slot_4 / 2; } _log1(abi.encode(arg0, slot_4), 0x";
     assert!(shrink.starts_with(start), "{shrink}");
-    // A round that ends early.
+    // A round that ends early. Whatever it does, the next one begins in the same way.
     let announce = body(&builds, "announce(uint256,uint256)");
-    let early = "if (slot_5 == loop0) { loop0 = loop0 + 1; continue; } _log1(";
+    let early = "while (loop0 < arg1) { if (slot_5 != loop0) { _log1(abi.encode(loop0, mapping_slot_2[msg.sender]), 0x";
     assert!(announce.contains(early), "{announce}");
+    assert!(
+        announce.ends_with("); } loop0 = loop0 + 1; } }"),
+        "{announce}"
+    );
     // A loop in a loop.
     let table = body(&builds, "table(uint256,uint256)");
     assert_eq!(table.matches("while (").count(), 2, "{table}");

@@ -215,15 +215,14 @@ fn the_same_question_is_asked_each_time() {
             false => format!("uint256 answer0 = _askContract{ask}"),
         };
         let second = format!("uint256 answer1 = _ask{ask}");
-        let refused = "if (arg0 < answer0) { return; } ";
         assert_eq!(
             body(&skeleton, "buy(uint256)"),
-            format!("{first}{refused}{second}slot_1 = answer1;"),
+            format!("{first}if (arg0 >= answer0) {{ {second}slot_1 = answer1; }}"),
             "{build}"
         );
         assert_eq!(
             body(&skeleton, "kept(uint256)"),
-            format!("{first}{refused}slot_1 = answer0;"),
+            format!("{first}if (arg0 >= answer0) {{ slot_1 = answer0; }}"),
             "{build}"
         );
         let steady = body(&skeleton, "steady()");

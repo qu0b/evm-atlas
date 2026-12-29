@@ -38,7 +38,9 @@ const WRITES: &[(&str, &[&str])] = &[
     ),
     (
         "either(uint256)",
-        &["if (arg0 > 5) { slot_2 = arg0; return; } emit Plain(arg0, msg.sender, slot_1_byte_20);"],
+        &[
+            "if (arg0 > 5) { slot_2 = arg0; } else { emit Plain(arg0, msg.sender, slot_1_byte_20); }",
+        ],
     ),
     // Both slots may be the same one, so the first is read again.
     (
@@ -258,7 +260,7 @@ const FAIL_TOO: &[(&str, &[&str])] = &[
     ),
     (
         "either(uint256)",
-        &["if (arg0 > 5) { slot_0 = arg0; return; } emit Seen(arg0);"],
+        &["if (arg0 > 5) { slot_0 = arg0; } else { emit Seen(arg0); }"],
     ),
 ];
 
