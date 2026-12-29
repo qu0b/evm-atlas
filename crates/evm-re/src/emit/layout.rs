@@ -443,11 +443,19 @@ impl DivCeil for i128 {
 }
 
 /// A part of the memory that something was written to.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Region {
     start: Sum,
     len: Sum,
     mark: Option<Mark>,
+}
+
+impl Region {
+    /// Whether it has the same bytes at the same place for every call.
+    fn is_plain(&self) -> bool {
+        let is_number = |sum: &Sum| sum.as_number().is_some();
+        self.mark.is_none() && is_number(&self.start) && is_number(&self.len)
+    }
 }
 
 /// The marks of the words on the stack, by their place from the bottom, and of what is in memory, the latest last.
@@ -489,6 +497,56 @@ impl Marks {
 
     pub(super) fn push(&mut self, at: usize, mark: Option<Mark>) {
         self.stack.extend(mark.map(|mark| (at, mark)));
+    }
+
+    /// The mark of the word at this place on the stack.
+    pub(super) fn at(&self, at: usize) -> Option<&Mark> {
+        self.stack.get(&at)
+    }
+
+    /// Another word is at this place on the stack now, which has none.
+    pub(super) fn forget(&mut self, at: usize) {
+        self.stack.remove(&at);
+    }
+
+    pub(super) fn forget_copy(&mut self) {
+        self.copied = None;
+    }
+
+    /// Other bytes are at this place in memory now, which have none.
+    pub(super) fn overwrite(&mut self, from: usize, len: usize) {
+        let [start, len] = [from, len].map(|number| Sum::number(number as i128));
+        self.memory
+            .retain(|region| region.start != start || region.len != len);
+        let mark = None;
+        self.memory.push(Region { start, len, mark });
+    }
+
+    /// Whether these bytes of memory are the same for all sizes that a caller may choose.
+    pub(super) fn is_plain(&self, from: usize, len: usize) -> bool {
+        let (from, to) = (from as i128, (from + len) as i128);
+        (self.memory.iter()).all(|region| {
+            let start = region.start.as_number();
+            let end = start
+                .zip(region.len.as_number())
+                .map(|(start, len)| start + len);
+            let is_apart =
+                start.is_some_and(|start| start >= to) || end.is_some_and(|end| end <= from);
+            is_apart || region.is_plain()
+        })
+    }
+
+    /// Whether what was written since `start` is the same and at the same place for all sizes that a caller may choose,
+    /// and is not mixed with what is not.
+    pub(super) fn are_plain_since(&self, start: &Self) -> bool {
+        let mut new = (self.memory.iter()).filter(|region| !start.memory.contains(region));
+        let is_anything = new.next().is_some();
+        !is_anything
+            || self
+                .memory
+                .iter()
+                .chain(&start.memory)
+                .all(Region::is_plain)
     }
 
     /// What it costs to go on with this instruction, next to following it: a load looks at all that was written.

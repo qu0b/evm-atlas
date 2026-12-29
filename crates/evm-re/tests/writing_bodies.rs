@@ -98,7 +98,6 @@ const LOOKALIKES: &[&str] = &[
     "delegates(address)",
     "creates()",
     "ends(address)",
-    "fills(uint256)",
     "logs(uint256[])",
     "gasUsed()",
 ];
@@ -215,7 +214,8 @@ fn what_is_not_only_a_write_or_an_event_has_no_body() {
     let builds = builds("Lookalikes");
     assert_eq!(builds.len(), 5);
     for (build, code) in builds {
-        let known = LOOKALIKES.iter().copied().chain(["sets(uint256)"]);
+        let bodies = ["sets(uint256)", "fills(uint256)"];
+        let known = LOOKALIKES.iter().copied().chain(bodies);
         let skeleton = skeleton(&code, known, EVENTS);
         for signature in LOOKALIKES {
             assert_eq!(body(&skeleton, signature), "", "{build} {signature}");
@@ -224,6 +224,13 @@ fn what_is_not_only_a_write_or_an_event_has_no_body() {
         assert_eq!(
             body(&skeleton, "sets(uint256)"),
             "slot_0 = arg0;",
+            "{build}"
+        );
+        // A write in each round of a loop is followed, see `loops.rs`.
+        assert_eq!(
+            body(&skeleton, "fills(uint256)"),
+            "unchecked { uint256 loop0 = 0; while (loop0 < arg0) \
+             { mapping_slot_2[loop0] = 1; loop0 = loop0 + 1; } }",
             "{build}"
         );
     }

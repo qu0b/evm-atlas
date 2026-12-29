@@ -42,8 +42,8 @@
 
 use super::ParsedSig;
 use super::follow::{
-    Byte, Bytes, Call, Decision, End, Event, Kind, Log, MAX_FORKS, Program, Request, Run, Source,
-    Sources, State, ZERO, keccak, known, literal, some_behind,
+    Byte, Bytes, Call, Carried, Decision, End, Event, Kind, Log, MAX_FORKS, Place, Program,
+    Repeated, Request, Run, Source, Sources, State, ZERO, keccak, known, literal, some_behind,
 };
 use super::layout::Layout;
 use super::lengths::{
@@ -119,6 +119,8 @@ const MAX_PIECES: usize = 6;
 const MAX_ASSIGNED: usize = 8;
 /// Values that a body keeps from before a write.
 const MAX_KEPT: usize = 8;
+/// Variables of loops that the stack may have at once.
+const MAX_CARRIED: usize = 8;
 /// Characters in the number of a slot. Hashes that contain others grow quickly.
 const MAX_SLOT: usize = 512;
 /// Characters in something computed. A word that is used twice is written twice.
@@ -133,6 +135,8 @@ const ANSWER: &str = "answer";
 const KEPT: &str = "before";
 /// Whether a call succeeded is called this, with its number.
 const SENT: &str = "sent";
+/// And of the variables that a loop changes.
+const LOOP: &str = "loop";
 /// Fails with the data that the last call has returned.
 const FORWARD: &str =
     "assembly { returndatacopy(0, 0, returndatasize()) revert(0, returndatasize()) }";
@@ -330,6 +334,11 @@ struct Speller<'a> {
     /// Calls whose results have a name where the expression is that is written now, and the number of words
     /// that waited on the stack before each.
     answers: Vec<(u32, usize)>,
+    /// The variables of loops: the number of the loop, the place that its code has them at, their type, and the number
+    /// of words that waited on the stack before each.
+    carried: Vec<(u32, Place, String, usize)>,
+    /// The loops whose blocks are around the statement that is written now.
+    blocks: Vec<u32>,
     /// Whether something is computed that solc would check for an overflow.
     can_wrap: bool,
     /// How this body treats overflows, tried in this order: with the checks of solc, and without them.
@@ -371,6 +380,8 @@ impl Speller<'_> {
         (self.is_checked, self.may_divide, self.can_wrap) = (is_checked, may_divide, false);
         self.pending.clear();
         self.in_range.clear();
+        self.carried.clear();
+        self.blocks.clear();
     }
 }
 
@@ -642,6 +653,8 @@ impl<'a> Bodies<'a> {
             divides: [false; 2],
             asks: [false; 16],
             answers: Vec::new(),
+            carried: Vec::new(),
+            blocks: Vec::new(),
             can_wrap: false,
             is_checked: true,
             may_divide: false,
@@ -1169,11 +1182,21 @@ fn selector(signature: &str) -> [u8; 4] {
 fn returned_data<'a>(end: &'a End, found: &mut Vec<&'a [Byte]>) {
     match end {
         End::Return(data) => found.push(data),
-        End::Revert(_) | End::Forwarded(_) | End::Invalid => {}
+        End::Revert(_) | End::Forwarded(_) | End::Invalid | End::Again(..) => {}
         End::Called(_, _, end) | End::Sent(_, end) | End::Wrote(_, end) | End::Logged(_, end) => {
             returned_data(end, found);
         }
+        End::Loop(repeated) => returned_data(&repeated.end, found),
         End::Either(either) => either.1.iter().for_each(|end| returned_data(end, found)),
+    }
+}
+
+/// The type of a variable that needs so many bytes, or only one bit.
+fn number_of(width: u8) -> String {
+    match width {
+        0 => "bool".to_string(),
+        20 => "address".to_string(),
+        _ => format!("uint{}", 8 * u32::from(width)),
     }
 }
 
@@ -1442,6 +1465,8 @@ impl<'a> Speller<'a> {
                 let rest = self.ending(end, has_signature, returns)?;
                 Some(Ending::Other(format!("{statement} {}", rest.text())))
             }
+            End::Loop(repeated) => self.repeated(repeated, has_signature, returns),
+            End::Again(number, words) => self.again(*number, words),
             End::Either(either) => {
                 let (question, ends) = &**either;
                 // The check that a contract is there belongs to the call that follows.
@@ -1549,6 +1574,142 @@ impl<'a> Speller<'a> {
         }
     }
 
+    /// A loop, with a variable for each word that its rounds change.
+    fn repeated(
+        &mut self,
+        repeated: &Repeated,
+        has_signature: bool,
+        returns: &Results,
+    ) -> Option<Ending> {
+        let known = self.carried.len();
+        let first = &repeated.first;
+        if !first.iter().all(|variable| variable.is_settled) || known + first.len() > MAX_CARRIED {
+            return None;
+        }
+        let types: Vec<String> = first
+            .iter()
+            .map(|variable| number_of(variable.width))
+            .collect();
+        let declared = self.checked(|speller| {
+            let values = first
+                .iter()
+                .zip(&types)
+                .enumerate()
+                .map(|(i, (variable, ty))| {
+                    let value = speller.inside(i, |speller| speller.spell(&variable.word, ty))?;
+                    Some(format!("{ty} {LOOP}{} = {value}; ", known + i))
+                });
+            values.collect::<Option<String>>()
+        })?;
+        for (i, (variable, ty)) in first.iter().zip(types).enumerate() {
+            let waiting = self.waiting + i;
+            (self.carried).push((repeated.number, variable.place, ty, waiting));
+        }
+        let facts = (self.not_zero.len(), self.in_range.len());
+        let [before, state] = repeated.states;
+        let rest = |speller: &mut Self| speller.rounds(repeated, has_signature, returns);
+        let written = self.inside(first.len(), |speller| match before == state {
+            true => rest(speller),
+            false => speller.changed(before, state, |_| Some(String::new()), rest),
+        });
+        self.not_zero.truncate(facts.0);
+        self.in_range.truncate(facts.1);
+        self.carried.truncate(known);
+        Some(Ending::Other(declared + &written?.text()))
+    }
+
+    /// The loop itself, and what comes behind it. If each round begins with a question, and only one answer to it leads
+    /// to another round, that is the condition of the loop.
+    fn rounds(
+        &mut self,
+        repeated: &Repeated,
+        has_signature: bool,
+        returns: &Results,
+    ) -> Option<Ending> {
+        let number = repeated.number;
+        let block = |speller: &mut Self, end: &End| {
+            // Named results are assigned, and that does not leave the loop.
+            if returns.are_named() && end.may_return() {
+                return None;
+            }
+            speller.blocks.push(number);
+            let block = speller.ending(end, has_signature, returns);
+            speller.blocks.pop();
+            let block = block?.text();
+            Some(match block.strip_suffix("continue;") {
+                Some(block) => block.trim_end().to_string(),
+                None => block,
+            })
+        };
+        if let End::Either(either) = &repeated.end {
+            let (question, ends) = &**either;
+            let go_on = [&ends[0], &ends[1]].map(|end| end.has_round(number));
+            for (answer, inner, rest) in [(true, 0, 1), (false, 1, 0)] {
+                let is_failure = matches!(ends[rest], End::Revert(_) | End::Invalid);
+                if !go_on[inner] || go_on[rest] || is_failure {
+                    continue;
+                }
+                let condition = self.checked(|speller| speller.answered(question, answer))?;
+                let block = self.given(question, answer, |speller| block(speller, &ends[inner]))?;
+                let rest = self.given(question, !answer, |speller| {
+                    speller.ending(&ends[rest], has_signature, returns)
+                })?;
+                let rest = rest.text();
+                return Some(Ending::Other(format!(
+                    "while ({condition}) {{ {block} }} {rest}"
+                )));
+            }
+        }
+        let block = block(self, &repeated.end)?;
+        Some(Ending::Other(format!("while (true) {{ {block} }}")))
+    }
+
+    /// The statements that begin another round of the loop with this number, with these words.
+    fn again(&mut self, number: u32, words: &[Carried]) -> Option<Ending> {
+        // `continue` is about the innermost loop.
+        if self.blocks.last() != Some(&number) {
+            return None;
+        }
+        let mut left = self.checked(|speller| {
+            let mut left = Vec::new();
+            for variable in words {
+                let place = variable.place;
+                let known = (speller.carried.iter())
+                    .rposition(|(of, at, ..)| (*of, *at) == (number, place))?;
+                let ty = speller.carried[known].2.clone();
+                let is_bool = variable.width == 0;
+                let source = Source::Carried(number, place, is_bool);
+                let len = usize::from(variable.width.max(1));
+                if speller.sources.word(source, len) == variable.word {
+                    continue;
+                }
+                if !variable.is_settled {
+                    return None;
+                }
+                let value =
+                    speller.inside(left.len(), |speller| speller.spell(&variable.word, &ty))?;
+                left.push((format!("{LOOP}{known}"), value));
+            }
+            Some(left)
+        })?;
+        // All words are computed from those that this round has begun with.
+        let mut statements = String::new();
+        while !left.is_empty() {
+            let is_needed = |name: &str, but: usize| {
+                let mut others = left.iter().enumerate().filter(|(i, _)| *i != but);
+                others.any(|(_, (_, value))| value.contains(name))
+            };
+            let Some(free) = (0..left.len()).find(|&i| !is_needed(&left[i].0, i)) else {
+                let (names, values): (Vec<_>, Vec<_>) = left.into_iter().unzip();
+                statements += &format!("({}) = ({}); ", names.join(", "), values.join(", "));
+                break;
+            };
+            let (name, value) = left.remove(free);
+            statements += &format!("{name} = {value}; ");
+        }
+        Some(Ending::Other(statements + "continue;"))
+    }
+
     /// Whether the body gets to an end in a `STATICCALL` after a write that it leaves out, where the code has failed.
     /// `has_failed` says whether there was such a write on the way to `end`.
     fn goes_on_if_static(&mut self, end: &End, has_failed: bool) -> bool {
@@ -1567,7 +1728,10 @@ impl<'a> Speller<'a> {
             End::Sent(_, end) => self.goes_on_if_static(end, has_failed),
             // If this call fails, its data is passed on.
             End::Called(_, _, end) => has_failed || self.goes_on_if_static(end, false),
-            End::Return(_) | End::Revert(_) | End::Forwarded(_) | End::Invalid => has_failed,
+            End::Loop(repeated) => self.goes_on_if_static(&repeated.end, has_failed),
+            End::Return(_) | End::Revert(_) | End::Forwarded(_) | End::Invalid | End::Again(..) => {
+                has_failed
+            }
         }
     }
 
@@ -2426,6 +2590,7 @@ impl<'a> Speller<'a> {
                 Source::Argument(..)
                 | Source::Signed(..)
                 | Source::Environment(_)
+                | Source::Carried(..)
                 | Source::Returned(..),
             ) => true,
             Some(Source::Load(_) | Source::Reload(..)) => self.is_current(word, now),
@@ -2759,6 +2924,20 @@ impl<'a> Speller<'a> {
                     speller.computed(op, [a, b], result)
                 })?;
                 part(run, word)
+            }
+            Source::Carried(number, place, _) => {
+                let known = (self.carried.iter())
+                    .rposition(|(of, at, ..)| (*of, *at) == (number, place))?;
+                let (.., ty, waiting) = &self.carried[known];
+                let (ty, depth) = (ty.clone(), self.waiting - waiting);
+                let name = format!("{LOOP}{known}");
+                let is_whole = (run.at, run.from) == (0, 0) && number_of(run.len) == ty;
+                if is_whole || ty == "bool" {
+                    self.reach = self.reach.max(depth);
+                    return (run.at == 0).then_some((name, ty));
+                }
+                self.reach = self.reach.max(depth + CONSTANT * usize::from(run.from > 0));
+                part(run, converted((name, ty), "uint256")?)
             }
             Source::Given(_) | Source::Other(..) => None,
         }
@@ -3262,6 +3441,8 @@ mod tests {
             ask: &NO_ASKERS,
             asks: [false; 16],
             answers: Vec::new(),
+            carried: Vec::new(),
+            blocks: Vec::new(),
             signatures: &NO_SIGNATURES,
             is_payable: false,
             can_wrap: false,

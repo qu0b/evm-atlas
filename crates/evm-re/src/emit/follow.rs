@@ -19,6 +19,10 @@
 //! every slot, balance, and code may be another one. If the code asks for words, it has to treat them as solc
 //! does. Otherwise it gets a flag that says whether the call succeeded, and data of unknown size, on which
 //! nothing may depend but a `REVERT` with all of it.
+//!
+//! A loop whose number of rounds is not known would never end. So where one begins, each word that a round changes
+//! becomes [some word](Source::Carried), and the storage some storage. What is followed from there is any round, and it
+//! ends where the next one begins with words that are allowed there.
 
 use super::layout::{Layout, Marks};
 use super::lengths::is_same_inside_a_word;
@@ -27,6 +31,7 @@ use crate::disasm::Instruction;
 use crate::selector::word::Word;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use tiny_keccak::{Hasher, Keccak};
 
 /// Tables that contracts choose the keys of. See [`Seeded`].
@@ -47,6 +52,14 @@ const MAX_LOGGED: usize = 1024;
 const MAX_COMPARED: usize = 16;
 /// Jumps of one call that may depend on something unknown.
 pub(super) const MAX_FORKS: usize = 16;
+/// Places in the code where loops begin, and words that one of them changes.
+const MAX_LOOPS: usize = 4;
+/// Loops that a call may be in or have been in. Each is followed inside of the ones before, which takes stack.
+const MAX_ROUNDS: usize = 8;
+const MAX_CHANGED: usize = 32;
+/// The word of memory in which solc keeps the first address that is free. If a loop moves it, all that is written then
+/// has no known address.
+const FREE_POINTER: Place = Place::Memory(2);
 /// How often a call may go another way than all calls that the ABI wants, because of bits that a type does not have.
 /// Code that looks at them refuses the call the first time.
 const MAX_STRAYED: usize = 16;
@@ -104,8 +117,17 @@ pub(super) enum Source {
     FailureSize(u32),
     /// A value of the call with this number as the caller writes it, see [`Sources::given`].
     Given(u32),
+    /// What the loop with this number has at a place when a round begins, and whether that is zero or one.
+    Carried(u32, Place, bool),
     /// Anything else, with a number of its own, and whether it is zero or one.
     Other(u32, bool),
+}
+
+/// Where a word is: on the stack, counted from the bottom, or in memory, counted in words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Place {
+    Stack(u32),
+    Memory(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,6 +199,8 @@ enum Change {
     Write(Box<Write>),
     /// This one of [`Sources::calls`], which knows the state before it.
     Call(u32),
+    /// Some rounds of the loop with this number, which began in this state.
+    Loop(u32, State),
 }
 
 /// An event: its topics, and its data.
@@ -258,6 +282,14 @@ pub(super) struct Sources {
     events: Vec<Event>,
     event_numbers: HashMap<Event, u32>,
     others: u32,
+    /// The loops that a call goes through: where they begin, and how many it was in before.
+    loops: Vec<(Head, usize)>,
+    /// The places where loops begin that this walk has to look at as such.
+    heads: Vec<Head>,
+    /// Such a place that was not known yet.
+    found: Option<Head>,
+    /// What a round of the loop with this number has changed although it was thought to stay the same.
+    missed: Option<(u32, Changed)>,
     /// What the ABI says about the call, if it is to be found out what depends on more than that.
     pub(super) layout: Option<Layout>,
     /// The values of the call as the ABI wants them, if it is to be found out what depends on the bits that their
@@ -416,7 +448,7 @@ impl Sources {
     pub(super) fn write(&self, state: State) -> Option<Write> {
         match self.change(state)? {
             Change::Write(write) => Some(**write),
-            Change::Call(_) => None,
+            Change::Call(_) | Change::Loop(..) => None,
         }
     }
 
@@ -724,6 +756,54 @@ impl Sources {
         })
     }
 
+    /// How many bytes a variable needs for this word, or zero if one bit is enough.
+    fn width(&self, word: &Bytes) -> u8 {
+        let is_zero = |byte: &&Byte| **byte == ZERO;
+        match self.is_bool(word) {
+            true => 0,
+            false => 32 - word.iter().rev().take_while(is_zero).count() as u8,
+        }
+    }
+
+    /// The number of the loop that begins here if the call was in so many others before.
+    fn loop_at(&mut self, head: Head, before: usize) -> u32 {
+        let known = self.loops.iter().position(|known| *known == (head, before));
+        known.unwrap_or_else(|| {
+            self.loops.push((head, before));
+            self.loops.len() - 1
+        }) as u32
+    }
+
+    /// The places whose words matter in a loop with this number, of which each round ends with `end`: something depends
+    /// on them, or another one that matters. And the number of bytes that were looked at for that.
+    fn used(&self, number: u32, end: &End) -> (BTreeSet<Place>, usize) {
+        let mut words = Words {
+            sources: self,
+            seen: HashSet::default(),
+            left: Vec::new(),
+            places: BTreeSet::new(),
+            number,
+            bytes: 0,
+        };
+        words.add_end(end);
+        let mut again = Vec::new();
+        rounds_of(end, number, &mut again);
+        let mut used = BTreeSet::new();
+        loop {
+            words.look();
+            let new: Vec<Place> = words.places.difference(&used).copied().collect();
+            if new.is_empty() {
+                return (used, words.bytes);
+            }
+            for variable in again.iter().copied().flatten() {
+                if new.contains(&variable.place) {
+                    words.add(&variable.word);
+                }
+            }
+            used.extend(new);
+        }
+    }
+
     pub(super) fn is_bool(&self, bytes: &Bytes) -> bool {
         self.largest(bytes) <= Word::ONE
     }
@@ -741,6 +821,7 @@ impl Sources {
                     | Source::Compared(..)
                     | Source::Computed(0x16 | 0x17, ..)
                     | Source::Sent(_)
+                    | Source::Carried(_, _, true)
                     | Source::Other(_, true) => 1,
                     _ => 0xff,
                 },
@@ -1188,6 +1269,33 @@ pub(super) enum End {
     Logged(u32, Box<End>),
     /// `INVALID`, which solc before 0.8 uses for `assert` and its own checks. All gas is lost.
     Invalid,
+    /// A loop, and what a round of it does.
+    Loop(Box<Repeated>),
+    /// The next round of the loop with this number begins, with these words.
+    Again(u32, Vec<Carried>),
+}
+
+/// A loop that is at its beginning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Repeated {
+    pub(super) number: u32,
+    /// What the first round begins with.
+    pub(super) first: Vec<Carried>,
+    /// The state before the loop, and the one that each round begins with.
+    pub(super) states: [State; 2],
+    /// How a call ends that is at the beginning of any round.
+    pub(super) end: End,
+}
+
+/// A word that is not the same in each round of a loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Carried {
+    pub(super) place: Place,
+    /// How many bytes it needs, or zero if one bit is enough.
+    pub(super) width: u8,
+    pub(super) word: Bytes,
+    /// Whether it is the same for all sizes that a caller may choose.
+    pub(super) is_settled: bool,
 }
 
 impl End {
@@ -1214,7 +1322,7 @@ impl End {
     fn is_refusal(&self) -> bool {
         match self {
             Self::Revert(_) | Self::Forwarded(_) | Self::Invalid => true,
-            Self::Return(_) => false,
+            Self::Return(_) | Self::Loop(_) | Self::Again(..) => false,
             Self::Either(ends) => ends.1.iter().all(Self::is_refusal),
             Self::Sent(_, end)
             | Self::Called(_, _, end)
@@ -1222,10 +1330,226 @@ impl End {
             | Self::Logged(_, end) => end.is_refusal(),
         }
     }
+
+    /// Whether another round of this loop may begin.
+    pub(super) fn has_round(&self, number: u32) -> bool {
+        match self {
+            Self::Again(of, _) => *of == number,
+            Self::Return(_) | Self::Revert(_) | Self::Forwarded(_) | Self::Invalid => false,
+            Self::Either(ends) => ends.1.iter().any(|end| end.has_round(number)),
+            Self::Loop(inner) => inner.end.has_round(number),
+            Self::Sent(_, end)
+            | Self::Called(_, _, end)
+            | Self::Wrote(_, end)
+            | Self::Logged(_, end) => end.has_round(number),
+        }
+    }
+
+    /// Whether the call may end in another way than with a failure.
+    pub(super) fn may_return(&self) -> bool {
+        match self {
+            Self::Return(_) => true,
+            Self::Revert(_) | Self::Forwarded(_) | Self::Invalid | Self::Again(..) => false,
+            Self::Either(ends) => ends.1.iter().any(Self::may_return),
+            Self::Loop(inner) => inner.end.may_return(),
+            Self::Sent(_, end)
+            | Self::Called(_, _, end)
+            | Self::Wrote(_, end)
+            | Self::Logged(_, end) => end.may_return(),
+        }
+    }
+
+    /// Forgets all words of this loop that are at other places than these.
+    fn keep(&mut self, number: u32, places: &BTreeSet<Place>) {
+        match self {
+            Self::Again(of, words) if *of == number => {
+                words.retain(|variable| places.contains(&variable.place));
+            }
+            Self::Again(..)
+            | Self::Return(_)
+            | Self::Revert(_)
+            | Self::Forwarded(_)
+            | Self::Invalid => {}
+            Self::Either(ends) => ends.1.iter_mut().for_each(|end| end.keep(number, places)),
+            Self::Loop(inner) => inner.end.keep(number, places),
+            Self::Sent(_, end)
+            | Self::Called(_, _, end)
+            | Self::Wrote(_, end)
+            | Self::Logged(_, end) => end.keep(number, places),
+        }
+    }
+}
+
+/// The instruction behind a place in the code, and the number of words on the stack there.
+type Head = (usize, usize);
+
+/// The words on the stack that are places in the code, with the places that they are at. Functions return there.
+type Returns = Vec<(usize, usize)>;
+
+/// What the rounds of a loop change.
+#[derive(Debug, Clone, Default)]
+struct Changed {
+    /// How many bytes the word at each place needs, or zero if one bit is enough.
+    places: BTreeMap<Place, u8>,
+    has_state: bool,
+    has_outcome: bool,
+}
+
+impl Changed {
+    /// Adds what was found later, or gives `None` if that is too much.
+    fn add(&mut self, more: Self) -> Option<()> {
+        for (place, width) in more.places {
+            let known = self.places.entry(place).or_default();
+            *known = width.max(*known);
+        }
+        self.has_state |= more.has_state;
+        self.has_outcome |= more.has_outcome;
+        let is_known = self.places.len() <= MAX_CHANGED && !self.places.contains_key(&FREE_POINTER);
+        is_known.then_some(())
+    }
+}
+
+/// A loop that a path is in, or was in.
+#[derive(Debug)]
+struct Round {
+    number: u32,
+    /// Where the functions return to that the loop is in.
+    returns: Returns,
+    /// What any round begins with.
+    start: Path,
+    changed: Changed,
+}
+
+/// What each end of a round begins the next one with.
+fn rounds_of<'a>(end: &'a End, number: u32, found: &mut Vec<&'a [Carried]>) {
+    match end {
+        End::Again(of, words) if *of == number => found.push(words),
+        End::Again(..) | End::Return(_) | End::Revert(_) | End::Forwarded(_) | End::Invalid => {}
+        End::Either(ends) => (ends.1.iter()).for_each(|end| rounds_of(end, number, found)),
+        End::Loop(inner) => rounds_of(&inner.end, number, found),
+        End::Sent(_, end) | End::Called(_, _, end) | End::Wrote(_, end) | End::Logged(_, end) => {
+            rounds_of(end, number, found);
+        }
+    }
+}
+
+/// Looks for the words of one loop in all that others are computed from.
+struct Words<'a> {
+    sources: &'a Sources,
+    number: u32,
+    seen: HashSet<u32>,
+    left: Vec<u32>,
+    places: BTreeSet<Place>,
+    /// How many bytes it has looked at.
+    bytes: usize,
+}
+
+impl Words<'_> {
+    fn add(&mut self, bytes: &[Byte]) {
+        self.bytes += bytes.len();
+        for byte in bytes {
+            if let Byte::Of(source, _) = byte
+                && self.seen.insert(*source)
+            {
+                self.left.push(*source);
+            }
+        }
+    }
+
+    fn add_end(&mut self, end: &End) {
+        let sources = self.sources;
+        match end {
+            End::Return(data) | End::Revert(data) => self.add(data),
+            End::Forwarded(_) | End::Invalid => {}
+            End::Either(either) => {
+                self.add(&either.0);
+                either.1.iter().for_each(|end| self.add_end(end));
+            }
+            End::Sent(call, end) | End::Called(call, _, end) => {
+                self.add_call(*call);
+                self.add_end(end);
+            }
+            End::Wrote(state, end) => {
+                if let Some(write) = sources.write(*state) {
+                    self.add(&write.slot);
+                    self.add(&write.word);
+                }
+                self.add_end(end);
+            }
+            End::Logged(event, end) => {
+                let event = sources.logged(*event);
+                event.topics.iter().for_each(|topic| self.add(topic));
+                self.add(&event.data);
+                self.add_end(end);
+            }
+            End::Loop(inner) => {
+                inner
+                    .first
+                    .iter()
+                    .for_each(|variable| self.add(&variable.word));
+                self.add_end(&inner.end);
+            }
+            End::Again(of, _) if *of == self.number => {}
+            End::Again(_, words) => words.iter().for_each(|variable| self.add(&variable.word)),
+        }
+    }
+
+    fn add_call(&mut self, call: u32) {
+        let sources = self.sources;
+        let request = sources.called(call);
+        self.add(&request.target);
+        self.add(&request.value);
+        self.add(&request.data);
+    }
+
+    /// Goes through what the words are computed from that were added.
+    fn look(&mut self) {
+        let sources = self.sources;
+        while let Some(source) = self.left.pop() {
+            let terms = match sources.list[source as usize].0 {
+                Source::Carried(number, place, _) => {
+                    if number == self.number {
+                        self.places.insert(place);
+                    }
+                    continue;
+                }
+                Source::Packed(number) => {
+                    self.add(sources.hashed(number));
+                    continue;
+                }
+                Source::Sent(call) | Source::Returned(call, _) | Source::FailureSize(call) => {
+                    self.add_call(call);
+                    continue;
+                }
+                Source::Load(a)
+                | Source::Reload(a, _)
+                | Source::Data(a)
+                | Source::Behind(a, _)
+                | Source::Extended(a, _)
+                | Source::IsZero(a)
+                | Source::IsNotZero(a)
+                | Source::About(_, a, _)
+                | Source::CodeSize(a, _) => [a, a],
+                Source::Hash(a, b)
+                | Source::Compared(_, a, b)
+                | Source::Difference(_, a, b)
+                | Source::Computed(_, a, b) => [a, b],
+                Source::Argument(..)
+                | Source::Signed(..)
+                | Source::Environment(_)
+                | Source::Gas(_)
+                | Source::Given(_)
+                | Source::Other(..) => continue,
+            };
+            for term in terms {
+                self.add(&sources.bytes(term));
+            }
+        }
+    }
 }
 
 /// What the last call has returned.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Outcome {
     #[default]
     Nothing,
@@ -1238,6 +1562,8 @@ enum Outcome {
     Failed(u32),
     /// The data of a failure is in memory from this byte on. Whatever was there is lost.
     Copied(u32, usize),
+    /// Something else in each round of a loop.
+    Unclear,
 }
 
 /// Something that a call does before it ends.
@@ -1275,6 +1601,8 @@ enum Stop {
         to_go_on: bool,
         target: usize,
     },
+    /// A place where a loop begins.
+    Head,
 }
 
 /// What a call has done so far.
@@ -1304,9 +1632,87 @@ struct Path {
     done: Vec<Effect>,
     /// How often it went another way than the calls that the ABI wants, with only one way for those.
     strayed: usize,
+    /// Each `JUMPDEST` that it came through, with the number of words on the stack there.
+    trail: Vec<Head>,
+    /// The jumps that depended on something unknown, where the functions returned to then, and the length of the trail.
+    asked: Vec<(Head, Returns, usize)>,
+    /// The loops that it is in, or was in.
+    rounds: Vec<Rc<Round>>,
 }
 
 impl Path {
+    /// Where the loop begins that this path is in, if it has come to the jump that it is at before. That is the first
+    /// place that the way from there to here has in common with the way that led there. `returns` is where the functions
+    /// return to that it is in: two calls of one function are no loop.
+    fn loop_head(&mut self, returns: Returns) -> Option<Head> {
+        let (jump, now) = ((self.at, self.stack.len()), self.trail.len());
+        let earlier = (self.asked.iter().rev())
+            .find(|(asked, returned, _)| *asked == jump && *returned == returns)
+            .map(|(.., then)| *then);
+        self.asked.push((jump, returns, now));
+        let ways = [&self.trail[..earlier?], &self.trail[..now]];
+        let [first, second] = ways.map(|way| way.iter().rev());
+        first
+            .zip(second)
+            .take_while(|(a, b)| a == b)
+            .last()
+            .map(|(head, _)| *head)
+    }
+
+    fn word(&self, place: Place) -> Bytes {
+        match place {
+            Place::Stack(at) => self.stack[at as usize],
+            Place::Memory(nth) => {
+                let end = 32 * nth as usize + 31;
+                std::array::from_fn(|i| self.memory.get(end - i).copied().unwrap_or(ZERO))
+            }
+        }
+    }
+
+    /// Whether the word at this place is the same for all sizes that a caller may choose.
+    fn is_settled(&self, place: Place) -> bool {
+        match place {
+            Place::Stack(at) => {
+                let at = at as usize;
+                !self.flags.contains_key(&at) && self.marks.at(at).is_none()
+            }
+            // What is written in a loop has no mark.
+            Place::Memory(nth) => self.marks.is_plain(32 * nth as usize, 32),
+        }
+    }
+
+    /// Puts any value at each place that the loop with this number changes.
+    fn vary(&mut self, number: u32, changed: &Changed, sources: &mut Sources) {
+        for (&place, &width) in &changed.places {
+            let len = usize::from(width.max(1));
+            let word = sources.word(Source::Carried(number, place, width == 0), len);
+            match place {
+                Place::Stack(at) => {
+                    let at = at as usize;
+                    self.stack[at] = word;
+                    self.flags.remove(&at);
+                    self.marks.forget(at);
+                }
+                Place::Memory(nth) => {
+                    let from = 32 * nth as usize;
+                    if self.memory.len() < from + 32 {
+                        self.memory.resize(from + 32, ZERO);
+                    }
+                    for (i, byte) in word.iter().enumerate() {
+                        self.memory[from + 31 - i] = *byte;
+                    }
+                    self.marks.overwrite(from, 32);
+                }
+            }
+        }
+        if changed.has_state {
+            self.state = sources.changed(Change::Loop(number, self.state));
+        }
+        if changed.has_outcome {
+            self.outcome = Outcome::Unclear;
+        }
+    }
+
     /// This path if the answer to `question` is `answer`, which everything computed from it now shows.
     fn assume(mut self, question: Bytes, answer: bool, sources: &mut Sources) -> Self {
         let mut seen = HashMap::default();
@@ -1336,6 +1742,55 @@ impl Path {
         }
         self.answers.push((question, answer));
         self
+    }
+}
+
+impl Round {
+    /// The end of a round that has led to `path`, where the next one begins. If something has changed that is the same
+    /// in each round so far, it is [noted](Sources::missed), and there is no end.
+    fn again(&self, path: &Path, sources: &mut Sources) -> Option<End> {
+        // Otherwise the places and marks of the memory are no longer those of the first round.
+        if !path.marks.are_plain_since(&self.start.marks) {
+            return None;
+        }
+        let stack = (0..path.stack.len() as u32).map(Place::Stack);
+        let words = self.start.memory.len().max(path.memory.len()) / 32;
+        let memory = (0..words as u32).map(Place::Memory);
+        let mut missed = Changed::default();
+        let mut variables = Vec::new();
+        for place in stack.chain(memory) {
+            let (old, word) = (self.start.word(place), path.word(place));
+            let width = sources.width(&word);
+            let known = self.changed.places.get(&place);
+            if let Some(&width) = known.filter(|&&known| known >= width) {
+                let is_settled = path.is_settled(place);
+                variables.push(Carried {
+                    place,
+                    width,
+                    word,
+                    is_settled,
+                });
+                continue;
+            }
+            let is_same = match place {
+                Place::Stack(at) => {
+                    let (at, start) = (at as usize, &self.start);
+                    start.flags.get(&at) == path.flags.get(&at)
+                        && start.marks.at(at) == path.marks.at(at)
+                }
+                Place::Memory(_) => true,
+            };
+            if known.is_some() || old != word || !is_same {
+                missed.places.insert(place, width.max(sources.width(&old)));
+            }
+        }
+        missed.has_state = !self.changed.has_state && path.state != self.start.state;
+        missed.has_outcome = !self.changed.has_outcome && path.outcome != self.start.outcome;
+        if missed.has_state || missed.has_outcome || !missed.places.is_empty() {
+            sources.missed = Some((self.number, missed));
+            return None;
+        }
+        Some(End::Again(self.number, variables))
     }
 }
 
@@ -1392,6 +1847,19 @@ pub(super) struct Call<'a> {
 }
 
 impl Call<'_> {
+    /// Whether loops are looked at as such. The one that copies a text from storage is followed to its end, for each of
+    /// some lengths that the text has then.
+    fn may_repeat(&self) -> bool {
+        self.storage.is_empty()
+    }
+
+    /// Forgets the decisions of a walk that begins again.
+    fn forget_since(&self, logged: usize) {
+        if let Some(log) = self.log {
+            log.borrow_mut().truncate(logged);
+        }
+    }
+
     fn behind(&self, call: u32) -> usize {
         let known = self.behind.get(call as usize).copied();
         known.unwrap_or_else(|| some_behind(call as usize))
@@ -1412,9 +1880,97 @@ impl Program<'_> {
         call: &Call<'_>,
         sources: &mut Sources,
         budget: &mut usize,
-        mut forks: usize,
+        forks: usize,
     ) -> Option<End> {
-        self.go_on(Path::default(), call, sources, budget, &mut forks)
+        let logged = call.log.map_or(0, |log| log.borrow().len());
+        loop {
+            sources.found = None;
+            let end = self.go_on(Path::default(), call, sources, budget, &mut { forks });
+            if end.is_some() {
+                return end;
+            }
+            let head = sources.found.take()?;
+            if !call.may_repeat()
+                || sources.heads.len() == MAX_LOOPS
+                || sources.heads.contains(&head)
+            {
+                return None;
+            }
+            sources.heads.push(head);
+            call.forget_since(logged);
+        }
+    }
+
+    /// The words on the stack that are places in the code, and where they are: functions return there.
+    fn returns(&self, stack: &[Bytes]) -> Returns {
+        let places = (stack.iter().enumerate()).map(|(at, word)| Some((at, small(word)?)));
+        let is_place = |(_, pc): &(usize, usize)| self.jumpdests.contains(pc);
+        places.flatten().filter(is_place).collect()
+    }
+
+    /// Follows any round of the loop that `path` is at the beginning of. What a round changes is found out by following
+    /// one, and then the next one with that, until nothing is missing.
+    fn repeat(
+        &self,
+        path: &Path,
+        returns: &[(usize, usize)],
+        call: &Call<'_>,
+        sources: &mut Sources,
+        budget: &mut usize,
+        forks: &mut usize,
+    ) -> Option<End> {
+        if path.rounds.len() == MAX_ROUNDS {
+            return None;
+        }
+        let head = (path.at, path.stack.len());
+        let number = sources.loop_at(head, path.rounds.len());
+        let logged = call.log.map_or(0, |log| log.borrow().len());
+        let mut changed = Changed::default();
+        loop {
+            let words = path.stack.len() + path.memory.len() / 32 + path.trail.len() / 16;
+            *budget = budget.checked_sub(2 * words)?;
+            let mut start = path.clone();
+            start.marks.forget_copy();
+            start.vary(number, &changed, sources);
+            let mut inner = start.clone();
+            (start.trail, start.asked, start.rounds) = Default::default();
+            let state = start.state;
+            inner.rounds.push(Rc::new(Round {
+                number,
+                returns: returns.to_vec(),
+                start,
+                changed: changed.clone(),
+            }));
+            let mut left = *forks;
+            let end = self.go_on(inner, call, sources, budget, &mut left);
+            if let Some((of, more)) = sources.missed.take() {
+                if of != number {
+                    sources.missed = Some((of, more));
+                    return None;
+                }
+                changed.add(more)?;
+                call.forget_since(logged);
+                continue;
+            }
+            let mut end = end?;
+            *forks = left;
+            let (used, bytes) = sources.used(number, &end);
+            *budget = budget.checked_sub(bytes / 32)?;
+            end.keep(number, &used);
+            let first = (changed.places.iter()).filter(|(place, _)| used.contains(place));
+            let first = first.map(|(&place, &width)| Carried {
+                place,
+                width,
+                word: path.word(place),
+                is_settled: path.is_settled(place),
+            });
+            return Some(End::Loop(Box::new(Repeated {
+                number,
+                first: first.collect(),
+                states: [path.state, state],
+                end,
+            })));
+        }
     }
 
     /// Follows `path` to its end. This calls itself for each way that it splits into, and a thread has little stack for
@@ -1437,12 +1993,30 @@ impl Program<'_> {
                 Stop::Asked { asked, to, size } => {
                     break self.answer(&path, (asked, to, size), call, sources, budget, forks)?;
                 }
+                Stop::Head => {
+                    *budget = budget.checked_sub(path.stack.len() + path.memory.len() / 32)?;
+                    let returns = self.returns(&path.stack);
+                    let is_here = |round: &&Rc<Round>| {
+                        let head = (round.start.at, round.start.stack.len());
+                        head == (path.at, path.stack.len()) && round.returns == returns
+                    };
+                    let round = path.rounds.iter().rev().find(is_here).cloned();
+                    break match round {
+                        Some(round) => round.again(&path, sources)?,
+                        None => self.repeat(&path, &returns, call, sources, budget, forks)?,
+                    };
+                }
                 Stop::Question {
                     question,
                     to_go_on,
                     target,
                 } => {
-                    *budget = budget.checked_sub(path.stack.len() + path.memory.len() / 32)?;
+                    let words = path.stack.len() + path.memory.len() / 32 + path.trail.len() / 16;
+                    *budget = budget.checked_sub(words)?;
+                    let returns = self.returns(&path.stack);
+                    if let Some(head) = path.loop_head(returns) {
+                        sources.found.get_or_insert(head);
+                    }
                     let mut jumped = path.clone();
                     jumped.at = target;
                     let ways = match to_go_on {
@@ -1608,6 +2182,9 @@ impl Program<'_> {
                 settled,
                 done,
                 strayed: _,
+                trail,
+                asked: _,
+                rounds: _,
             } = &mut *path;
             *budget = budget.checked_sub(1)?;
             if *at == NOWHERE {
@@ -1833,6 +2410,7 @@ impl Program<'_> {
                     Outcome::Failed(call) | Outcome::Copied(call, _) => {
                         sources.word(Source::FailureSize(call), 32)
                     }
+                    Outcome::Unclear => return None,
                 },
                 0x3e => {
                     match *outcome {
@@ -1921,7 +2499,15 @@ impl Program<'_> {
                     let since = sources.last_call(*state);
                     sources.word(Source::About(0x31, this, since), 32)
                 }
-                0x50 | 0x5b => continue,
+                0x50 => continue,
+                0x5b => {
+                    let head = (*at, stack.len());
+                    trail.push(head);
+                    if call.may_repeat() && sources.heads.contains(&head) {
+                        return Some(Stop::Head);
+                    }
+                    continue;
+                }
                 0x51 => {
                     let from = room(a, 32)?;
                     std::array::from_fn(|i| memory[from + 31 - i])
@@ -2558,10 +3144,133 @@ mod tests {
         }
         let mut budget = 100_000;
         assert_eq!(ways(&code(MAX_FORKS + 1), MAX_FORKS, &mut budget), None);
-        // A loop that asks something new each time ends at the limit as well.
-        let counting = "5f loop: 6001 01 80 54 @loop 57 00";
-        assert_eq!(ways(counting, MAX_FORKS, &mut budget), None);
+        // So does what asks something new each time and leaves another word on the stack, which is no loop.
+        let growing = "5f loop: 6001 01 80 80 54 @loop 57 00";
+        assert_eq!(ways(growing, MAX_FORKS, &mut budget), None);
         assert!(budget > 90_000, "{budget}");
+        // Without that word, it is one.
+        let counting = "5f loop: 6001 01 80 54 @loop 57 00";
+        let end = ways(counting, MAX_FORKS, &mut budget);
+        assert!(matches!(end, Some(End::Loop(_))), "{end:?}");
+        assert!(budget > 80_000, "{budget}");
+    }
+
+    /// The loop that a call begins with.
+    fn repeated(source: &str) -> Option<Repeated> {
+        match ways(source, 3, &mut 4000)? {
+            End::Loop(repeated) => Some(*repeated),
+            other => panic!("{source}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_loop_has_a_word_for_what_each_round_changes() {
+        // `for (i = 0; i < slot 0; i++) {}`
+        let counts = "5f on: 5f 54 81 10 15 @end 57 6001 01 @on 56 end: 00";
+        let found = repeated(counts).unwrap();
+        let [counter] = &found.first[..] else {
+            panic!("{found:?}");
+        };
+        assert_eq!((counter.place, counter.width), (Place::Stack(0), 32));
+        assert_eq!(
+            (counter.word, counter.is_settled),
+            (literal(Word::ZERO), true)
+        );
+        assert_eq!(found.states, [0, 0]);
+        let End::Either(either) = &found.end else {
+            panic!("{found:?}");
+        };
+        let [End::Again(0, next), End::Return(data)] = &either.1 else {
+            panic!("{either:?}");
+        };
+        assert!(data.is_empty());
+        assert!(
+            matches!(&next[..], [next] if next.place == counter.place && known(&next.word).is_none())
+        );
+    }
+
+    #[test]
+    fn what_no_round_needs_is_no_variable() {
+        // The loop above, which also puts its counter where nothing reads it, on the stack and in memory.
+        let counts = "5f 5f on: 5f 54 82 10 15 @end 57 81 5f 52 50 80 90 6001 01 90 @on 56 end: 00";
+        let found = repeated(counts).unwrap();
+        assert_eq!(found.first.len(), 1, "{found:?}");
+        // And one that returns what it has put there.
+        let returns =
+            "5f 5f on: 5f 54 82 10 15 @end 57 81 5f 52 50 80 90 6001 01 90 @on 56 end: 6020 5f f3";
+        let places: Vec<Place> = repeated(returns)
+            .unwrap()
+            .first
+            .iter()
+            .map(|word| word.place)
+            .collect();
+        assert_eq!(places, [Place::Stack(0), Place::Memory(0)]);
+    }
+
+    #[test]
+    fn a_loop_that_writes_begins_a_new_state() {
+        // `while (slot 0 != 0) slot 0 = slot 1;`
+        let writes = "on: 5f 54 15 @end 57 6001 54 5f 55 @on 56 end: 00";
+        let found = repeated(writes).unwrap();
+        assert!(found.first.is_empty());
+        assert!(found.states[0] == 0 && found.states[1] != 0, "{found:?}");
+        assert!(found.end.has_round(found.number) && found.end.may_return());
+    }
+
+    /// Two calls of one function are no loop, although the same jump is reached twice.
+    #[test]
+    fn functions_that_are_called_twice_are_no_loops() {
+        // f(slot 0); f(slot 1); with `if (x < 7) {}` in f
+        let twice = "@one 5f 54 @f 56 one: @two 6001 54 @f 56 two: 00 f: 6007 90 10 @g 57 g: 56";
+        let end = ways(twice, 3, &mut 1000).unwrap();
+        assert_eq!(count(&end), 4, "{end:?}");
+        assert!(matches!(end, End::Either(_)));
+    }
+
+    /// One loop is reached again and again, each time by a function that returns to another place. So each is a loop of
+    /// its own, inside of the one before.
+    #[test]
+    fn a_call_goes_through_a_limited_number_of_loops() {
+        // f() { while (slot 0 == 0) {} }, which returns to where the next call is
+        let calls = |number: usize| {
+            let calls: String = (0..number).map(|n| format!("@r{n} @f 56 r{n}: ")).collect();
+            format!("{calls} 00 f: 5f 54 @g 57 @f 56 g: 56")
+        };
+        for (number, has_end) in [
+            (1, true),
+            (2, true),
+            (MAX_ROUNDS, true),
+            (MAX_ROUNDS + 1, false),
+        ] {
+            // After the first loop the answer is known, unless it is asked about another slot.
+            let code = calls(number).replace("5f 54 @g", "5a 54 @g");
+            let end = ways(&code, MAX_FORKS, &mut 100_000);
+            assert_eq!(end.is_some(), has_end, "{number}");
+        }
+    }
+
+    #[test]
+    fn a_loop_that_cannot_be_followed_has_no_end() {
+        for (code, why) in [
+            (
+                "5f on: 80 54 @end 57 6001 01 80 80 52 @on 56 end: 00",
+                "memory without a known address",
+            ),
+            (
+                "6080 6040 52 on: 5f 54 @end 57 6040 51 6020 01 6040 52 @on 56 end: 00",
+                "the free memory moves",
+            ),
+            (
+                "5f on: 80 54 @end 57 6001 01 @on 56 end: ff",
+                "an end that is not followed",
+            ),
+            (
+                "5f on: 80 54 @end 57 6001 01 80 @on 56 end: 00",
+                "the stack grows",
+            ),
+        ] {
+            assert!(ways(code, 3, &mut 4000).is_none(), "{why}");
+        }
     }
 
     /// Both ways need the memory, so its copy is paid for.

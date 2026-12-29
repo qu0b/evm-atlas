@@ -238,7 +238,6 @@ const CONDITIONS: &[(&str, &[&str], usize)] = &[
 const LOOKALIKES: &[&str] = &[
     "hasGas()",
     "halfKnown(uint256)",
-    "counts(uint256)",
     "manyWays(uint256)",
     "sizeOf()",
     "unpadded(uint256)",
@@ -746,7 +745,7 @@ fn conditions_that_a_body_cannot_say_give_none() {
     let others = ["isOrigin()", "hasFunds(address)", "isLucky()"];
     let signatures = [
         LOOKALIKES,
-        &["padded(uint256)", "isFar()", "isOdd()"],
+        &["padded(uint256)", "isFar()", "isOdd()", "counts(uint256)"],
         &others,
     ]
     .concat();
@@ -764,6 +763,16 @@ fn conditions_that_a_body_cannot_say_give_none() {
         assert_eq!(has_funds, "return arg0.balance > 5;", "{compiler}");
         let is_known = is_lucky.contains("blockhash(block.number - 1)");
         assert!(is_known, "{compiler}: {is_lucky}");
+        // So can a loop, see `loops.rs`.
+        let (_, body) = function(&skeleton, &selector("counts(uint256)"));
+        let counts = "uint256 loop0 = 0; uint256 loop1 = 0; while (loop1 < arg0) { \
+                      if (mapping_slot_4[loop1] == 7) { loop0 = loop1; loop1 = loop1 + 1; continue; } \
+                      loop1 = loop1 + 1; } return loop0;";
+        let unchecked = format!("unchecked {{ {counts} }}");
+        assert!(
+            [counts, &unchecked].contains(&body.as_str()),
+            "{compiler}: {body}"
+        );
         // The optimizer looks at the lowest bit instead, which a body cannot say.
         let (_, body) = function(&skeleton, &selector("isOdd()"));
         assert!(
