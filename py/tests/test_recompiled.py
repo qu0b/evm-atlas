@@ -358,7 +358,7 @@ def test_cli(tmp_path, monkeypatch, capsys):
     assert code == 0 and json.loads(capsys.readouterr().out) == {"chosen": 3}
     [((from_db, to_db, [compiler], count), options)] = calls
     assert (from_db.name, to_db.name, compiler.version, count) == ("o.db", "n.db", (0, 8, 28), 3)
-    assert options == {"seed": 4, "jobs": 2, "rare": True, "metadata": False}
+    assert options == {"seed": 4, "jobs": 2, "rare": True, "metadata": False, "fetch": None}
 
 
 @pytest.mark.skipif(shutil.which("solc") is None, reason="needs solc")

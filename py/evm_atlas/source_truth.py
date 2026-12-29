@@ -30,7 +30,6 @@ from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from itertools import islice, product
 from pathlib import Path
 from typing import Any
@@ -38,6 +37,7 @@ from typing import Any
 import httpx
 
 from .code_truth import own_length
+from .compiler_inputs import source_addresses
 from .eval_loop import (
     OWN_INSTRUCTIONS_SQL,
     STORAGE_LAYOUT_SQL,
@@ -47,7 +47,7 @@ from .eval_loop import (
     evaluate_contract,
 )
 from .limits import LIMITS
-from .sourcify import fetch_sourcify_contract
+from .sourcify import lookups
 from .split import decompress_code, is_blind, keccak_hex, strip_trailing_zero_bits
 from .storage_truth import FIRST_HASHED_SLOT, declared_variables, recovered_slots
 
@@ -57,7 +57,6 @@ _WRONG = ("function", "embedded", "absent")
 _HASH_LEN = {"events": 66, "errors": 10}  # characters, with 0x
 _MAX_READINGS = 4096
 _MIN_CONSTANT = 6  # hex digits: with fewer, some other number would match by chance
-_MAX_ADDRESSES = 3
 _MAX_MEMBER = 256  # slots behind the start of a struct
 _MIN_STRUCT = 1 << 16  # a struct at a smaller number is not told from the variables there
 _MAX_MAPPING = 8  # slots between the start of a struct and a mapping in it that is not known
@@ -312,18 +311,7 @@ def evaluate_sources(
             f"b.analysis_json, b.bytecode_zstd, {OWN_INSTRUCTIONS_SQL}, {STORAGE_LAYOUT_SQL} "
             "FROM verified_ground_truth gt JOIN bytecodes b USING (codehash) ORDER BY gt.codehash"
         ).fetchall()
-        addresses: dict[str, list[str]] = {}
-        for codehash, address in conn.execute(
-            "SELECT codehash, address FROM addresses ORDER BY address"
-        ):
-            addresses.setdefault(codehash, []).append(address)
-        # Code from `recompile-catalog` is at no address. Its sources are those of another contract.
-        for codehash, address in conn.execute(
-            "SELECT codehash, json_extract(sources_json, '$.sourcesOf') FROM verified_ground_truth "
-            "WHERE json_valid(sources_json)"
-        ):
-            if address:
-                addresses[codehash] = [address]
+        addresses = source_addresses(conn)
     finally:
         conn.close()
 
@@ -356,7 +344,7 @@ def evaluate_sources(
 
     def judge(codehash: str, fetch: Callable[[str], Any]) -> Sources | str:
         outcome = "no_sources"
-        for address in addresses.get(codehash, [])[:_MAX_ADDRESSES]:
+        for address in addresses.get(codehash, ()):
             try:
                 files = _solidity_files(fetch(address))
             except httpx.HTTPError:
@@ -370,9 +358,7 @@ def evaluate_sources(
         httpx.Client(timeout=60.0, follow_redirects=True, **LIMITS) as http,
         ThreadPoolExecutor(jobs) as pool,
     ):
-        # Sourcify limits the rate, and a contract that is not fetched is not judged.
-        patient = partial(fetch_sourcify_contract, client=http, fields="sources", max_retries=7)
-        get = fetch or patient
+        get = fetch or lookups(http, len(open_items), "sources")
         judged = list(pool.map(lambda item: judge(item[0], get), open_items))
 
     wrong = []

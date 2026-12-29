@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from .called_activity import trace_activity
 from .code_truth import OPERATIONS
 from .compare import compare_engines, format_comparison
 from .compile_rate import measure_compile_rate
+from .compiler_inputs import fetch_sources, read_input
 from .cost import COMMANDS, DEFAULT_TIMEOUT_SECONDS, measure_costs
 from .created import DEFAULT_BLOCKS as CREATED_BLOCKS
 from .created import sample_created
@@ -400,6 +402,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_refine.add_argument("--jobs", type=int, default=4)
 
+    p_fetch = sub.add_parser(
+        "fetch-sources",
+        help="Keep the compiler inputs of a catalog's contracts in a file, from Sourcify's Parquet export",
+    )
+    p_fetch.add_argument("--db", type=Path, required=True)
+    p_fetch.add_argument(
+        "--to", type=Path, required=True, help="Of the same split. Adds what the file does not have"
+    )
+
+    for p_reader in (p_sources, p_mutability, p_recompile, p_refine):
+        p_reader.add_argument(
+            "--sources",
+            type=Path,
+            help="File of `fetch-sources`. Without it each contract is a lookup at Sourcify's API, "
+            "which refuses more than a few",
+        )
+
     p_suite = sub.add_parser(
         "generate-suite",
         help="Rewrite the generated contracts that `evm-eval known-errors` checks in CI",
@@ -607,6 +626,9 @@ def _run(argv: Sequence[str] | None) -> int:
         if args.max_cases < 1:
             parser.error("--max-cases must be >= 1")
 
+    if (sources := getattr(args, "sources", None)) and not sources.is_file():
+        parser.error(f"--sources: there is no file {sources}")
+
     if getattr(args, "fresh", False):
         with fresh_catalog(args.db, find_rust_cli()) as copy:
             args.db = copy
@@ -615,6 +637,9 @@ def _run(argv: Sequence[str] | None) -> int:
 
 
 def _dispatch(args: argparse.Namespace) -> int:
+    sources = getattr(args, "sources", None)
+    stored = partial(read_input, sources) if sources else None
+
     if args.cmd == "rpc-check":
         with ArchiveRpcClient(url=args.rpc) as rpc:
             chain_id = rpc.chain_id()
@@ -738,14 +763,26 @@ def _dispatch(args: argparse.Namespace) -> int:
             jobs=args.jobs,
             rare=args.rare_settings,
             metadata=not args.no_metadata,
+            fetch=stored,
         )
         print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.cmd == "fetch-sources":
+        report = fetch_sources(
+            args.db,
+            args.to,
+            SourcifyExport(),
+            progress=lambda line: print(line, file=sys.stderr, flush=True),
+        )
+        print(json.dumps(report, indent=2))
         return 0
 
     if args.cmd == "refine-layouts":
         paths = [*args.compilers, *args.vypers]
         compilers = [load_compiler(path, FIRST_WITH_TREE) for path in paths]
-        print(json.dumps(refine_layouts(args.db, compilers, jobs=args.jobs), indent=2))
+        report = refine_layouts(args.db, compilers, fetch=stored, jobs=args.jobs)
+        print(json.dumps(report, indent=2))
         return 0
 
     if args.cmd == "generate-suite":
@@ -850,12 +887,12 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "source-eval":
-        print(json.dumps(evaluate_sources(args.db), indent=2))
+        print(json.dumps(evaluate_sources(args.db, stored), indent=2))
         return 0
 
     if args.cmd == "mutability-eval":
         report = evaluate_mutability(
-            args.db, load_releases(args.solc), contracts=args.contracts, jobs=args.jobs
+            args.db, load_releases(args.solc), stored, contracts=args.contracts, jobs=args.jobs
         )
         print(json.dumps(report, indent=2))
         return 0

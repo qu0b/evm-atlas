@@ -31,6 +31,7 @@ from typing import Any, NamedTuple
 
 import httpx
 
+from .compiler_inputs import source_addresses
 from .generated import Compiler, Version, run_standard_json
 from .limits import LIMITS
 from .older_layouts import (
@@ -42,14 +43,13 @@ from .older_layouts import (
     layout_from_tree,
     modernize,
 )
-from .sourcify import compiler_input, fetch_sourcify_contract
+from .sourcify import compiler_input, lookups
 from .split import is_blind, keccak_hex
 from .storage_truth import KEYED, PLACED, UNUSED
 from .vyper_layouts import FIRST_PRINTED, refine_vyper_layout
 
 _WORD = 1 << 256
 _MAX_DEPTH = 32
-_MAX_ADDRESSES = 3
 _PROBE = "__structs.sol"
 _SUFFIX = ":placed"  # behind the name, because its beginning tells the kind of type
 _KEPT_SETTINGS = ("remappings", "evmVersion")
@@ -584,11 +584,7 @@ def refine_layouts(
             "SELECT codehash, sources_json, compiler, compiler_version FROM verified_ground_truth "
             "WHERE json_valid(sources_json) ORDER BY codehash"
         ).fetchall()
-        addresses: dict[str, list[str]] = {}
-        for codehash, address in conn.execute(
-            "SELECT codehash, address FROM addresses ORDER BY address"
-        ):
-            addresses.setdefault(codehash, []).append(address)
+        addresses = source_addresses(conn)
     finally:
         conn.close()
     items: list[tuple[str, dict[str, Any], str]] = []
@@ -614,13 +610,7 @@ def refine_layouts(
         httpx.Client(timeout=60.0, follow_redirects=True, **LIMITS) as http,
         ThreadPoolExecutor(jobs) as pool,
     ):
-        get = fetch or partial(
-            fetch_sourcify_contract,
-            client=http,
-            fields="stdJsonInput,compilation",
-            max_retries=7,  # Sourcify limits the rate
-            backoff_base=2.0,
-        )
+        get = fetch or lookups(http, len(items), "stdJsonInput,compilation")
 
         def run(
             item: tuple[str, dict[str, Any], str],
@@ -630,8 +620,7 @@ def refine_layouts(
             if name == "vyper":
                 refine, known = refine_vyper_layout, vypers
             outcome: tuple[dict[str, Any], Counter[str]] | str = "no_sources"
-            origin = sources.get("sourcesOf")
-            for address in [origin] if origin else addresses.get(codehash, [])[:_MAX_ADDRESSES]:
+            for address in addresses.get(codehash, ()):
                 try:
                     outcome = refine(get(address), sources.get("storageLayout"), known)
                 except httpx.HTTPError:

@@ -9,7 +9,7 @@ import httpx
 import pytest
 from test_flow_truth import catalog
 
-from evm_atlas import cli, source_truth
+from evm_atlas import cli, sourcify
 from evm_atlas.source_truth import Sources, evaluate_sources
 from evm_atlas.split import keccak_hex
 
@@ -221,12 +221,12 @@ def test_a_holdout_yields_totals_only(tmp_path, monkeypatch, capsys):
     db = verified(tmp_path, "holdout")
     seen = []
 
-    def fetch(address, client, *, fields, max_retries):
-        assert max_retries > 3
+    def fetch(address, client, *, fields, max_retries, backoff_base):
+        assert max_retries > 3 and backoff_base >= 1
         seen.append((address, fields))
         return payload("event Listed(uint);")
 
-    monkeypatch.setattr(source_truth, "fetch_sourcify_contract", fetch)
+    monkeypatch.setattr(sourcify, "fetch_sourcify_contract", fetch)
     assert cli.main(["source-eval", "--db", str(db)]) == 0
     printed = capsys.readouterr().out
     report = json.loads(printed)

@@ -18,7 +18,6 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -38,9 +37,9 @@ from .generated import (
 from .limits import LIMITS
 from .sourcify import (
     compiler_input,
-    fetch_sourcify_contract,
     find_rust_cli,
     ingest_verified_contracts,
+    lookups,
 )
 from .split import is_blind, keccak_hex, mark_split
 
@@ -227,13 +226,7 @@ def recompile_catalog(
         httpx.Client(timeout=60.0, follow_redirects=True, **LIMITS) as http,
         ThreadPoolExecutor(jobs) as pool,
     ):
-        get = fetch or partial(
-            fetch_sourcify_contract,
-            client=http,
-            fields="stdJsonInput,compilation",
-            max_retries=7,  # Sourcify limits the rate
-            backoff_base=2.0,
-        )
+        get = fetch or lookups(http, len(chosen), "stdJsonInput,compilation")
 
         def run(address: str) -> Recompiled | str:
             try:

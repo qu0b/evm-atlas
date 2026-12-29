@@ -12,7 +12,7 @@ import httpx
 import pytest
 from test_flow_truth import catalog
 
-from evm_atlas import cli, mutability_truth, split
+from evm_atlas import cli, mutability_truth, sourcify, split
 from evm_atlas.mutability_truth import (
     LABELS,
     NotJudged,
@@ -409,7 +409,7 @@ def test_releases_are_told_by_the_binaries(tmp_path):
 def test_cli(tmp_path, truth, monkeypatch, capsys):
     db = verified(tmp_path, REPORTED)
     path = fake_solc(tmp_path, "Version: 0.8.28+commit.7893614a")
-    monkeypatch.setattr(mutability_truth, "fetch_sourcify_contract", lambda *_, **__: given())
+    monkeypatch.setattr(sourcify, "fetch_sourcify_contract", lambda *_, **__: given())
     assert cli.main(["mutability-eval", "--db", str(db), "--solc", path, "--contracts", "1"]) == 0
     assert json.loads(capsys.readouterr().out)["functions"] == 3
     assert set(LABELS) == {"pure", "view", "nonpayable"} and Path(path).exists()

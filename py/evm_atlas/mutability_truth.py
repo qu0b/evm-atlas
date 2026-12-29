@@ -35,7 +35,7 @@ import httpx
 
 from .eval_loop import abi_signature, compiler_stratum, normalize_abi_mutability
 from .limits import LIMITS
-from .sourcify import compiler_input, fetch_sourcify_contract
+from .sourcify import compiler_input, lookups
 from .split import blind_strata, is_blind, keccak_hex
 
 LABELS = ("pure", "view", "nonpayable")  # from strict to loose
@@ -395,15 +395,7 @@ def evaluate_mutability(
         httpx.Client(timeout=60.0, follow_redirects=True, **LIMITS) as http,
         ThreadPoolExecutor(jobs) as pool,
     ):
-        get = fetch or (
-            lambda address: fetch_sourcify_contract(
-                address,
-                http,
-                max_retries=6,  # Sourcify answers about 240 requests a minute
-                backoff_base=2.0,
-                fields="stdJsonInput,compilation",
-            )
-        )
+        get = fetch or lookups(http, len(rows), "stdJsonInput,compilation")
         judged = list(pool.map(judge, rows))
 
     reasons: Counter[str] = Counter()

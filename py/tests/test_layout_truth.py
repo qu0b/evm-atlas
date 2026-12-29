@@ -502,4 +502,5 @@ def test_cli(tmp_path, monkeypatch, capsys):
     command = ["refine-layouts", "--db", "c.db", "--solc", str(solc), "--jobs", "2"]
     assert cli.main(command) == 0 and json.loads(capsys.readouterr().out) == {"layouts": 3}
     [((db, [compiler]), options)] = calls
-    assert (db.name, compiler.version, options) == ("c.db", (0, 8, 28), {"jobs": 2})
+    assert (db.name, compiler.version) == ("c.db", (0, 8, 28))
+    assert options == {"fetch": None, "jobs": 2}

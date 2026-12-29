@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,8 @@ from .rpc import ArchiveRpcClient
 SOURCIFY_V2_URL = "https://sourcify.dev/server/v2/contract/{chain_id}/{address}?fields={fields}"
 RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 MAX_RETRY_AFTER_SECONDS = 30.0
+# For more contracts the API answers 429, "not for bulk collection".
+MOST_LOOKUPS = 100
 _ADDRESS_RE = re.compile(r"0x[0-9a-f]{40}")
 _HEX_RE = re.compile(r"[0-9a-fA-F]+")
 
@@ -144,6 +147,18 @@ def fetch_sourcify_contract(
             delay = retry_after if retry_after is not None else backoff_base * (2**attempt)
             sleeper(max(0.0, delay))
     return None
+
+
+def lookups(client: httpx.Client, contracts: int, fields: str) -> Callable[[str], Any]:
+    """A function that asks the API for one address. It is for single lookups, so for a few `contracts` only."""
+    if contracts > MOST_LOOKUPS:
+        raise ValueError(
+            f"{contracts} contracts are too many for Sourcify's API. Read them from its export with "
+            "`evm-atlas-py fetch-sources`, and pass that file as `--sources`"
+        )
+    return partial(
+        fetch_sourcify_contract, client=client, fields=fields, max_retries=7, backoff_base=2.0
+    )
 
 
 def compiler_input(payload: Any) -> tuple[dict[str, Any], dict[str, Any]]:

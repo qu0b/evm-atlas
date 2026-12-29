@@ -106,7 +106,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   changes the catalog, so use a copy if others compare scores on it:
 
 ```bash
-uv run evm-atlas-py refine-layouts --db "$COPY" --solc /path/to/solc-0.4.1[2-9] /path/to/solc-0.4.2* /path/to/solc-0.[5-8].* \
+uv run evm-atlas-py refine-layouts --db "$COPY" --sources "$SOURCES" \
+  --solc /path/to/solc-0.4.1[2-9] /path/to/solc-0.4.2* /path/to/solc-0.[5-8].* \
   --vyper /path/to/vyper-0.2.16 /path/to/vyper-0.3.* /path/to/vyper-0.4.*
 uv run evm-atlas-py eval --fresh --db "$COPY"
 ```
@@ -419,8 +420,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     a proxy. A selector that only the storage knows, as in a diamond, is not overlooked.
   - Vyper chooses a list by the remainder of the selector, and jumping to a list that no unknown selector reached
     looks like a comparison. So 256 unknown selectors in a row are called too, which reach each of up to 256 lists.
-- `source-eval` looks for the events and errors that an ABI does not list in the contract's sources, which it
-  gets from Sourcify. ABIs omit some: solc lists events of libraries only since 0.8.20, and never an error that
+- `source-eval` looks for the events and errors that an ABI does not list in the contract's sources (`--sources`,
+  see [Sources of a catalog](#sources-of-a-catalog)). ABIs omit some: solc lists events of libraries only since 0.8.20, and never an error that
   is encoded by hand. So `eval` counts them as wrong although the authors wrote them down. **Judge the precision
   of errors by this score.** It covers Solidity only.
   - `slots` does the same for storage slots that solc's layout does not list, because assembly picks them:
@@ -438,12 +439,12 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   - `control` looks for the items that the ABI does list. As far as `declared` is below `listed` there, the
     parser misses declarations, and `absent` proves nothing. The ones that are `embedded` there show
     how often that rule hits an item that the ABI does list.
-  - `unjudged` items are in contracts whose sources Sourcify did not give (`no_sources`) or that could not be
-    asked for (`not_fetched`). Repeat the run if there are any of the latter.
+  - `unjudged` items are in contracts without sources (`no_sources`), or that could not be asked for at the API
+    (`not_fetched`). Repeat the run if there are any of the latter.
 - `mutability-eval` compares `view` and `pure` to the strictest labels that solc accepts. An ABI says what
   authors declared, and they often declare less than they could: the getter of a constant is always `view`.
-  So `eval` counts a label as wrong that is right. **Judge mutability by this score.** It gets the compiler
-  input from Sourcify, starts with `pure` everywhere, and loosens what solc's own check refuses. It needs
+  So `eval` counts a label as wrong that is right. **Judge mutability by this score.** It takes the compiler
+  input (`--sources`), starts with `pure` everywhere, and loosens what solc's own check refuses. It needs
   the releases that the contracts were built with (`--solc ~/.solc-select/artifacts/*/solc-*`), from 0.4.17 on.
   - `reported` is the analysis, `declared` is the ABI, both compared to the same truth.
   - `too_loose`: solc accepts a stricter label. Not always in the reach of an analysis: a call to a linked
@@ -486,13 +487,32 @@ have been looked at.
 
 `without_layout` in the output counts the contracts that no score of storage can judge until `refine-layouts` has made
 a layout. The shared catalogs did without this for 28 draws, so a third of them was in no such score, and no Vyper
-contract at all. **But that command asks Sourcify's API once for each contract,** and the API refuses this for many
-(429, "not for bulk collection", 2026-12-29). Use it for a few contracts. A whole draw has to wait until it can read
-the sources from the export.
+contract at all. Do it for each draw, with the sources of the next section.
 
 Contracts come from [Sourcify's Parquet export](https://docs.sourcify.dev/docs/repository/download-dataset/),
 read in place with DuckDB, and their bytecode from the archive RPC. Do not loop over the Sourcify
 API to collect contracts: it is for single lookups, and Sourcify asks bulk users to use the export.
+
+### Sources of a catalog
+
+```bash
+uv run --with duckdb evm-atlas-py fetch-sources --db "$DEV" --to "$SOURCES"
+```
+
+`refine-layouts`, `source-eval`, `mutability-eval`, and `recompile-catalog` need what the authors compiled. This
+command reads it from the export and keeps it in a file next to the catalog, each source once: 6,403 dev contracts
+took 3 minutes and 76 MB. Hand it to the others as `--sources`. After a new draw run it again, it adds what is missing.
+
+- Without `--sources` the four commands ask Sourcify's API once for each contract, and refuse to do that for more than
+  100. On 2026-12-29 the API itself refused after about a thousand ("not for bulk collection").
+- The inputs are those that the API gives: of 4,462 answers kept from earlier runs, 4,445 are the same in every source,
+  setting, and name. The others are contracts that were verified in several ways. Here the one counts whose name and
+  version the catalog has.
+- An input is kept only with all of its sources, each checked against its hash. `incomplete` and `not_in_export` count
+  the rest, and the next run looks for them again.
+- The file belongs to the split of its catalog. That of a holdout holds the sources of blind contracts, so do not open it.
+
+### Other catalogs
 
 Unique proxies are rare among random contracts, so measure them on their own catalogs, built with
 `sample-catalog --proxies`. Those contain no other contracts: take precision from the general
@@ -598,9 +618,10 @@ about a minute for 400 Solidity contracts on an idle machine. Vyper starts slowl
 ### Real contracts with other settings
 
 ```bash
-uv run evm-atlas-py recompile-catalog --origin "$DEV" --db "$RECOMPILED" --seed 1 --solc /path/to/solc-0.8.* /path/to/solar
+uv run evm-atlas-py recompile-catalog --origin "$DEV" --db "$RECOMPILED" --sources "$SOURCES" --seed 1 \
+  --solc /path/to/solc-0.8.* /path/to/solar
 uv run evm-atlas-py eval --fresh --db "$RECOMPILED"
-uv run evm-atlas-py source-eval --fresh --db "$RECOMPILED"
+uv run evm-atlas-py source-eval --fresh --db "$RECOMPILED" --sources "$SOURCES"
 ```
 
 `recompile-catalog` compiles the sources of a dev catalog again, with settings drawn as for generated contracts
@@ -614,7 +635,7 @@ and most of them use a few common settings. With Solar alone, 404 of 409 contrac
   unreachable, `roles[ROLE]` may be hashed in advance, and immutables have made-up values.
 - `--no-metadata` leaves out what names the compiler and changes nothing else. **Score both.** 30 of 32 real contracts of
   Solar have no metadata, and an analysis that asks it for the compiler finds almost no types there.
-- Sources come from Sourcify, about 240 contracts a minute. A blind holdout is refused.
+- `$SOURCES` is the file of the dev catalog. A blind holdout is refused.
 
 ### Known errors
 

@@ -9,13 +9,15 @@ from __future__ import annotations
 import json
 import random
 import sqlite3
+import tempfile
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 from .code_truth import count_instructions
+from .compiler_inputs import Compilation
 from .eval_loop import VIA_IR_SQL, compiler_stratum
 from .proxy_truth import find_proxies
 from .rpc import ArchiveRpcClient
@@ -33,6 +35,8 @@ from .storage_truth import declared_variables
 EXPORT_URL = "s3://sourcify-production-parquet-export/v2"
 # Candidates kept per compiler release and pipeline. The common ones have hundreds of thousands.
 MOST_CANDIDATES = 5000
+# Files of the export whose sources are in memory together, about 15 MB each and several times that unpacked.
+FILES_AT_ONCE = 40
 DEFAULT_QUOTAS: dict[str, int] = {
     "solidity 0.1": 8,
     "solidity 0.2": 8,
@@ -110,6 +114,9 @@ class SourcifyExport:
         # It would take most of the machine's memory to keep files that are read once.
         self._db.execute("SET enable_external_file_cache = false")
         self._db.execute("SET memory_limit = '3GB'")
+        # What does not fit goes to the current directory otherwise, so into a checkout, and stays if the run is killed.
+        self._spill = tempfile.TemporaryDirectory(prefix="evm-atlas-")
+        self._db.execute("SET temp_directory = " + "'" + self._spill.name.replace("'", "''") + "'")
         if self.url.startswith("s3://"):
             self._db.execute("INSTALL httpfs; LOAD httpfs")
             self._db.execute(
@@ -198,6 +205,80 @@ class SourcifyExport:
                 settings = settings if isinstance(settings, dict) else {}
                 result[compilation_id] = Details(name, abi, settings, layout, source_map)
         return result
+
+    def compilations(self, wanted: Mapping[str, tuple[str, str]]) -> dict[str, Compilation]:
+        """What was compiled for each mainnet address.
+
+        An address can have several verified compilations. `wanted` says which contract name and compiler
+        version the caller knows it by; that one comes first. Then its code counts, and then its metadata.
+        Some Vyper contracts are verified by their creation code only.
+        """
+        rows = self._db.execute(
+            """
+            WITH wanted AS (
+                SELECT unnest($addresses) AS address, unnest($names) AS name, unnest($versions) AS version
+            ), deployed AS (
+                SELECT d.id, w.* FROM read_parquet($deployed) d JOIN wanted w USING (address)
+                WHERE d.chain_id = 1
+            ), verified AS (
+                SELECT d.address, d.name, d.version, v.compilation_id AS id, v.runtime_match,
+                       coalesce(v.runtime_metadata_match, false) AS exact
+                FROM read_parquet($verified) v JOIN deployed d ON d.id = v.deployment_id
+            )
+            SELECT lower(hex(v.address)), c.id, c.compiler, c.version, c.language, c.name,
+                   c.fully_qualified_name, c.compiler_settings
+            FROM read_parquet($compiled) c JOIN verified v USING (id)
+            QUALIFY row_number() OVER (
+                PARTITION BY v.address
+                ORDER BY coalesce(c.name = v.name AND c.version = v.version, false) DESC,
+                         v.runtime_match DESC, v.exact DESC, c.id
+            ) = 1
+            """,
+            {
+                "addresses": [bytes.fromhex(address[2:]) for address in wanted],
+                "names": [name for name, _ in wanted.values()],
+                "versions": [version for _, version in wanted.values()],
+                "deployed": sorted(self._files("contract_deployments").values()),
+                "verified": sorted(self._files("verified_contracts").values()),
+                "compiled": sorted(self._files("compiled_contracts").values()),
+            },
+        ).fetchall()
+        return {
+            f"0x{address}": Compilation(*row, json.loads(settings or "null") or {})
+            for address, *row, settings in rows
+        }
+
+    def paths(self, compilations: Collection[str]) -> dict[str, dict[str, bytes]]:
+        """The sha256 of each source file, by compilation and path."""
+        rows = self._db.execute(
+            "SELECT compilation_id, path, source_hash FROM read_parquet($files) "
+            "WHERE compilation_id IN (SELECT unnest($ids))",
+            {
+                "files": sorted(self._files("compiled_contracts_sources").values()),
+                "ids": list(compilations),
+            },
+        ).fetchall()
+        result: dict[str, dict[str, bytes]] = {}
+        for compilation, path, source in rows:
+            result.setdefault(compilation, {})[path] = source
+        return result
+
+    def texts(self, hashes: Collection[bytes]) -> Iterator[list[tuple[bytes, str]]]:
+        """Read sources by their sha256, a few files of the export at a time."""
+        wanted = list(hashes)
+        # The texts are 10 GB overall, their hashes 0.3 GB. So look first which files have one of them.
+        rows = self._db.execute(
+            "SELECT DISTINCT filename FROM read_parquet($files, filename = true) "
+            "WHERE source_hash IN (SELECT unnest($wanted))",
+            {"files": sorted(self._files("sources").values()), "wanted": wanted},
+        ).fetchall()
+        files = sorted(file for (file,) in rows)
+        for start in range(0, len(files), FILES_AT_ONCE):
+            yield self._db.execute(
+                "SELECT source_hash, content FROM read_parquet($files) "
+                "WHERE source_hash IN (SELECT unnest($wanted))",
+                {"files": files[start : start + FILES_AT_ONCE], "wanted": wanted},
+            ).fetchall()
 
 
 def stratum_counts(db_path: Path) -> Counter[str]:
