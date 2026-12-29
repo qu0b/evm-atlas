@@ -24,6 +24,9 @@ use std::ops::Range;
 /// needs 236,381. A made-up one can have thousands of functions that all lead to all of its code.
 const MAX_STEPS: usize = 1_000_000;
 
+/// How many bytes of data that code copies cost as much as one instruction.
+const BYTES_PER_STEP: usize = 16;
+
 /// The code of a contract with a source, and the offsets of its functions.
 #[derive(Debug, Clone)]
 pub struct KnownCode {
@@ -89,7 +92,8 @@ pub struct SimilarContract {
     /// Functions with the same instructions, by their selectors in the contract that was searched for.
     /// Without those that a contract in front of this one has.
     pub same_functions: Vec<String>,
-    /// Functions with the same instructions but for numbers: constants, slots, and immutables.
+    /// Functions with the same instructions but for numbers: constants, slots, immutables, and data that they
+    /// copy.
     pub same_but_for_numbers: Vec<String>,
     /// How many functions it has that the other contract does not have.
     pub other_functions: usize,
@@ -119,6 +123,9 @@ enum Step<'a> {
     Instruction(u8),
     /// A push of a number, with the bytes only where they count.
     Number(Option<(u8, &'a [u8])>),
+    /// A push of the place of data that the code copies. The data counts and not where it is, because it is at
+    /// another place as soon as any function in front of it is longer.
+    Data(&'a [u8]),
     /// A push of a place that something later jumps to, as the number of its block.
     Place(usize),
     /// A jump to a block, or running into it. Of two functions with the same end, one has it and the other one
@@ -134,7 +141,7 @@ fn read_function(code: &Code, entry: usize, steps: &mut usize) -> Option<Functio
     let mut add = |step: Step| {
         step.hash(&mut exact);
         let without_number = match step {
-            Step::Number(_) => Step::Number(None),
+            Step::Number(_) | Step::Data(_) => Step::Number(None),
             other => other,
         };
         without_number.hash(&mut shape);
@@ -163,6 +170,9 @@ fn read_function(code: &Code, entry: usize, steps: &mut usize) -> Option<Functio
                     break;
                 }
                 add(Step::Place(block));
+            } else if let Some(data) = code.copied(at) {
+                *steps += data.len() / BYTES_PER_STEP;
+                add(Step::Data(data));
             } else if insn.opcode.is_push() {
                 add(Step::Number(Some((byte, &insn.immediate[..]))));
             } else {

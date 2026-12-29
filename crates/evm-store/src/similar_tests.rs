@@ -108,6 +108,39 @@ fn the_better_one_of_two_functions_counts() {
     }
 }
 
+/// Compilers put texts and constants behind the code, where a function copies them from. They are at another
+/// place as soon as any function is longer, and that is no other number.
+#[test]
+fn data_behind_the_code_counts_and_not_its_place() {
+    let with_data = |front: &'static str, data: &[u8]| {
+        let code = |place: usize| {
+            let copies = format!("61{:04x}61{place:04x}5f3960205ff3", data.len());
+            contract(
+                &[("11111111", "front"), ("22222222", "copies")],
+                &[
+                    ("front", vec![Hex(front)]),
+                    ("copies", vec![Hex(copies.leak())]),
+                ],
+            )
+        };
+        [code(code(0).len()), data.to_vec()].concat()
+    };
+    let target = with_data("60016002550000", b"exceeds allowance");
+    let front = || vec!["0x11111111".to_string()];
+    let copies = || vec!["0x22222222".to_string()];
+    let none = Vec::new;
+    let moved = with_data("6001600255346003550000", b"exceeds allowance");
+    assert_eq!(compared(&target, moved), (copies(), none(), 1));
+    let other = with_data("60016002550000", b"exceeds balance..");
+    assert_eq!(compared(&target, other), (front(), copies(), 0));
+    // The size is a number, and it is not the same.
+    let less = with_data("60016002550000", b"exceeds");
+    assert_eq!(compared(&target, less), (front(), copies(), 0));
+    // Too much to look at, so it is a number like any other.
+    let more = with_data("60016002550000", &[b'e'; 5_000]);
+    assert_eq!(compared(&target, more), (front(), copies(), 0));
+}
+
 /// `TSTORE` in place of `SSTORE`, in a block that two of the functions only get to by a jump.
 #[test]
 fn another_instruction_makes_another_function() {
@@ -290,6 +323,25 @@ fn code_that_is_made_to_be_slow_ends_the_reading_of_it() {
     let read = (0..24_000).map_while(|entry| read_function(&code, entry, &mut steps));
     assert!(read.count() < 100);
     assert!(steps <= MAX_STEPS + 2, "{steps}");
+}
+
+/// Each of 5,000 copies reads 4,096 bytes, so the instructions alone are not what it costs.
+#[test]
+fn what_code_copies_counts_as_reading() {
+    let copies = |count: usize| {
+        let copies = "61100060015f39".repeat(count) + "00";
+        let filler = "00".repeat(5_000);
+        contract(
+            &[("11111111", "copies")],
+            &[
+                ("copies", vec![Hex(copies.leak())]),
+                ("filler", vec![Hex(filler.leak())]),
+            ],
+        )
+    };
+    let read = |count| SimilarSearch::new(&copies(count));
+    assert!(!read(3_000).is_cut_off);
+    assert!(read(5_000).is_cut_off);
 }
 
 /// The first function is one of the target, the others are too many to read.

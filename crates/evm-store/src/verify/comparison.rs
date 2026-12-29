@@ -243,7 +243,7 @@ impl Code {
 
     /// What is copied from the code, if the instruction pushes where that starts. Compilers put long texts
     /// and constants behind the code, so their place is another one as soon as any function gets longer.
-    fn copied(&self, at: usize) -> Option<&[u8]> {
+    pub(crate) fn copied(&self, at: usize) -> Option<&[u8]> {
         let byte = |at: usize| self.insns.get(at).map_or(0, |insn| insn.opcode.byte);
         let number = |at: usize| {
             let insn = self.insns.get(at).filter(|insn| insn.opcode.is_push())?;
