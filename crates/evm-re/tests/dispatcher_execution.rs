@@ -680,7 +680,20 @@ fn check(
     let unmatched: Vec<Vec<Trace>> = (others.iter())
         .map(|selector| calls(code, &selector.to_be_bytes(), &pool, runs, seed))
         .collect();
-    let short = (0..4).flat_map(|len| calls(code, &[0; 4][..len], &pool, runs, seed));
+    // Calls that are too short for a selector: zeros, which read as no calldata does, and the first bytes of what the
+    // code compares with. Without a question for the size, some of those read as the selector of a function, and call it.
+    let is_function = |start: &[u8]| {
+        let mut selector = [0; 4];
+        selector[..start.len()].copy_from_slice(start);
+        let selector = format!("0x{}", hex::encode(selector));
+        report.functions.iter().any(|f| f.selector == selector)
+    };
+    let starts = constants.iter().chain([&0]).map(|c| c.to_be_bytes());
+    let starts = starts.flat_map(|c| (0..4).map(move |len| c[..len].to_vec()));
+    let starts: BTreeSet<Vec<u8>> = starts
+        .filter(|start| start.iter().all(|&byte| byte == 0) || !is_function(start))
+        .collect();
+    let short = (starts.iter()).flat_map(|start| calls(code, start, &pool, runs, seed));
     let accepts = (unmatched.iter().flatten()).any(|call| call.success)
         || short.into_iter().any(|call| call.success);
     if accepts && !report.has_fallback_or_receive {

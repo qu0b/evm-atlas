@@ -240,6 +240,19 @@ impl Solutions {
             .map_while(move |s| u32::try_from(s).ok().filter(|s| s <= range.end()))
     }
 
+    /// Those that calldata of `len` bytes can read as: all bits behind it are zero.
+    fn of_few_bytes(self, len: u8) -> Option<Self> {
+        let zeros = 32 - 8 * u32::from(len);
+        if self.common_bits < zeros {
+            let all = Self {
+                lowest: 0,
+                common_bits: zeros,
+            };
+            return (self.lowest == 0).then_some(all);
+        }
+        (self.lowest.trailing_zeros() >= zeros).then_some(self)
+    }
+
     /// The only one in `range`.
     fn only(self, range: RangeInclusive<u32>) -> Option<u32> {
         let mut found = self.within(range);
@@ -1145,7 +1158,7 @@ impl Machine {
             (Some(Value::Unknown), _) if insn.opcode.byte == 0x36 => {
                 self.pop();
                 self.push(match call {
-                    Call::Zeros(len) => Value::constant(Word::new(len.into())),
+                    Call::Zeros(len) | Call::Few(len, _) => Value::constant(Word::new(len.into())),
                     Call::Selector(_) | Call::Other(_) => Value::CallSize,
                 });
                 return;
@@ -1836,13 +1849,26 @@ pub(super) fn unmatched_calls(
     cfg: &ControlFlowGraph,
     functions: &BTreeSet<u32>,
 ) -> Option<UnmatchedCalls> {
+    // Only the selectors matter here.
+    let entry = Entry {
+        pc: 0,
+        value_rejected: false,
+        from_table: false,
+        in_source: false,
+        before: Effects::default(),
+        takes_value_elsewhere: false,
+    };
+    let entries = functions.iter().map(|s| (s.to_be_bytes(), entry));
     let walker = Walker {
         cfg,
         insns,
         code,
         queue: VecDeque::new(),
         late: VecDeque::new(),
-        found: Dispatcher::default(),
+        found: Dispatcher {
+            entries: entries.collect(),
+            ..Dispatcher::default()
+        },
         checked_steps: 0,
         candidates: BTreeSet::new(),
         ends: Vec::new(),
@@ -1862,13 +1888,19 @@ pub(super) fn unmatched_calls(
         let budget = &mut { MAX_CALL_INSTRUCTIONS };
         short.push(walker.follow_call(Call::Zeros(len), None, None, budget)?);
     }
+    // The code can ask what these bytes are.
+    let few = |len| {
+        let budget = &mut { MAX_CALL_INSTRUCTIONS };
+        walker.follow_call(Call::Few(len, None), None, None, budget)
+    };
+    let few: Vec<_> = (1..4).map(few).collect::<Option<_>>()?;
     let is_separate = !(short.iter()).any(|call| empty.blocks.is_subset(&call.blocks))
         || !(short.iter().chain([&data])).any(|call| call.accepts_value);
     // `receive` is always payable.
     let receive = empty.accepts_value && is_separate;
     let others = || {
         let empty = (!receive).then_some(&empty);
-        short.iter().chain([&data]).chain(empty)
+        short.iter().chain(&few).chain([&data]).chain(empty)
     };
     Some(UnmatchedCalls {
         receive,
@@ -1904,6 +1936,9 @@ enum Call {
     /// Less than four bytes, all of them zero. They read like empty calldata, so only `CALLDATASIZE` tells these
     /// calls apart.
     Zeros(u8),
+    /// One to three bytes, whatever they are. What is behind them reads as zero. Where the code only asks how large the
+    /// selector is that they read as, the answer is the one for this selector, or any.
+    Few(u8, Option<u32>),
     /// At least four bytes, starting with this selector.
     Selector(u32),
     /// At least four bytes, starting with any selector that is not run on its own. Where the code only asks how
@@ -1917,7 +1952,7 @@ impl Call {
         match self {
             Self::Zeros(_) => Some(0),
             Self::Selector(selector) => Some(selector),
-            Self::Other(_) => None,
+            Self::Few(..) | Self::Other(_) => None,
         }
     }
 }
@@ -2205,15 +2240,13 @@ impl Walker<'_> {
             return;
         };
         // The walk also saw what the candidates do. It never misses a success, but may invent one.
+        let mut asks_few_bytes = false;
         if self.found.accepts_unmatched_calls && !unmatched.succeeds {
             let succeeds = |call, budget: &mut usize| {
                 self.follow_call(call, None, None, budget)
                     .is_none_or(|call| call.succeeds)
             };
-            // Few contracts tell one to three bytes from none. Each of these calls has a budget of its own, so that
-            // they leave as much for the candidates as before.
-            let accepts_few_bytes = succeeds(Call::Zeros(0), &mut budget)
-                || (1..4).any(|len| succeeds(Call::Zeros(len), &mut { MAX_CALL_INSTRUCTIONS }));
+            let accepts_no_bytes = succeeds(Call::Zeros(0), &mut budget);
             // The code can also let selectors through that the walk could not name, as `keccak256(msg.sig) == X`
             // does. How large they are only matters if some could get through.
             let others = &mut { MAX_CALL_INSTRUCTIONS };
@@ -2221,7 +2254,8 @@ impl Walker<'_> {
                 && (parts.into_iter())
                     .filter_map(|mut part| part.find(is_unmatched))
                     .any(|like| succeeds(Call::Other(Some(like)), others));
-            self.found.accepts_unmatched_calls = accepts_few_bytes || accepts_others;
+            self.found.accepts_unmatched_calls = accepts_no_bytes || accepts_others;
+            asks_few_bytes = !self.found.accepts_unmatched_calls;
         }
         let mut decided = BTreeMap::new();
         for &selector in &candidates {
@@ -2276,6 +2310,26 @@ impl Walker<'_> {
                 entry.value_rejected = false;
             }
             self.found.entries.insert(selector.to_be_bytes(), entry);
+        }
+        // Few contracts tell one to three bytes from none, or one of them from another. They come last, because some read
+        // as the selector of a function. Each has a budget of its own, so that the candidates have as much as before.
+        if asks_few_bytes {
+            let parts = self.parts();
+            let succeeds = |len: u8| {
+                let budget = &mut { MAX_CALL_INSTRUCTIONS };
+                let mut succeeds = |like| {
+                    self.follow_call(Call::Few(len, like), None, None, budget)
+                        .is_none_or(|call| call.succeeds)
+                };
+                // The lowest number in each part that so many bytes can read as.
+                let step = 1u64 << (32 - 8 * u32::from(len));
+                let likes = parts.iter().filter_map(|part| {
+                    let like = u64::from(*part.start()).next_multiple_of(step);
+                    u32::try_from(like).ok().filter(|like| part.contains(like))
+                });
+                succeeds(None) && likes.map(Some).any(&mut succeeds)
+            };
+            self.found.accepts_unmatched_calls |= (1..4).any(succeeds);
         }
     }
 
@@ -2351,10 +2405,11 @@ impl Walker<'_> {
 
     /// Whether `predicate` holds in `call`, if its first four bytes decide that.
     fn holds(&self, predicate: &Predicate, call: Call) -> Option<bool> {
-        let like = match call {
+        let (like, few_bytes) = match call {
             Call::Zeros(_) => return predicate.holds_for(0),
             Call::Selector(selector) => return predicate.holds_for(selector),
-            Call::Other(like) => like,
+            Call::Few(len, like) => (like, Some(len)),
+            Call::Other(like) => (like, None),
         };
         if let Some(start) = predicate.upper_side() {
             // `like` stands for a part that ends at each comparison the walk saw. Where that stopped early, a later
@@ -2362,10 +2417,18 @@ impl Walker<'_> {
             let like = like.filter(|_| self.found.halves.contains(&start))?;
             return predicate.holds_for(like);
         }
+        // Code that does not ask for the size takes few bytes for the selector of a function that ends with zeros. The run of
+        // a candidate that is no function says nothing about them, because it had four bytes.
         let is_run = |s: u32| {
-            self.candidates.contains(&s) || self.found.entries.contains_key(&s.to_be_bytes())
+            few_bytes.is_none() && self.candidates.contains(&s)
+                || self.found.entries.contains_key(&s.to_be_bytes())
         };
-        let Some(solutions) = predicate.solutions()? else {
+        let solutions = predicate.solutions()?;
+        let solutions = solutions.and_then(|all| match few_bytes {
+            Some(len) => all.of_few_bytes(len),
+            None => Some(all),
+        });
+        let Some(solutions) = solutions else {
             return Some(false);
         };
         // The walk has run some of them, so they end soon if they are all known.
