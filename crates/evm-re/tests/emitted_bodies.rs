@@ -355,12 +355,15 @@ fn skeleton(code: &[u8], analysis: &ContractAnalysis, signatures: &[&str]) -> St
     emit_solidity_skeleton_with_code(code, analysis, &names, &BTreeMap::new())
 }
 
-/// Declaration and body of the function with `selector`.
+/// Declaration and body of the function with `selector`. A type that only an ERC knows is left out: it changes no body.
 fn function(skeleton: &str, selector: &str) -> (String, String) {
     let comment = format!("/* selector={selector} ");
     let line = skeleton.lines().find(|line| line.contains(&comment));
-    let (before, after) = line.expect(selector).split_once(" { /* ").unwrap();
-    let (_, body) = after.split_once(" */").unwrap();
+    let (mut before, after) = line.expect(selector).split_once(" { /* ").unwrap();
+    let (notes, body) = after.split_once(" */").unwrap();
+    if notes.contains(" returns=ERC-") {
+        before = before.split_once(" returns (").unwrap().0;
+    }
     let body = body.strip_suffix('}').unwrap().trim();
     (before.trim().to_string(), body.to_string())
 }

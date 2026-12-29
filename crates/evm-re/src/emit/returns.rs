@@ -1244,16 +1244,16 @@ fn always_says_yes_or_no(observed: &[Returned]) -> bool {
     observed.iter().all(is_answer) && observed.iter().any(|one| returns(one, Word::ONE))
 }
 
-/// The bits that constants use in each of the returned words. Whatever the type of a word is, it holds them.
-fn constant_bits(observed: &[Returned]) -> Vec<Word> {
+/// The bits that each of the returned words can have, as far as the code shows them: those of constants, and those that
+/// a mask or a shift leaves. Whatever the type of a word is, it holds them.
+fn possible_bits(observed: &[Returned]) -> Vec<Word> {
     let mut bits = Vec::new();
     for returned in observed {
         let Returned::Words(words) = returned else {
             continue;
         };
         bits.resize(words.len().max(bits.len()), Word::ZERO);
-        // The bits of a narrow value are those that it may use.
-        for (bits, word) in bits.iter_mut().zip(words).filter(|(_, word)| !word.narrow) {
+        for (bits, word) in bits.iter_mut().zip(words) {
             *bits = Word::apply(0x17, *bits, word.uncleaned).unwrap_or(*bits);
         }
     }
@@ -1653,8 +1653,8 @@ pub(super) const UNKNOWN: &str = "?";
 pub(super) struct Results {
     /// As [`return_types`] has them.
     pub(super) types: BTreeMap<String, Vec<String>>,
-    /// As in [`constant_bits`].
-    pub(super) constants: BTreeMap<String, Vec<Word>>,
+    /// As in [`possible_bits`].
+    pub(super) possible_bits: BTreeMap<String, Vec<Word>>,
     /// Selectors without types that were seen to return something, but not the same on every path.
     pub(super) contradictory: BTreeSet<String>,
 }
@@ -1715,8 +1715,8 @@ fn results_within(code: &[u8], analysis: &ContractAnalysis, budget: &mut usize) 
             {
                 found = vec!["bool".to_string()];
             }
-            let constants = constant_bits(&observed);
-            (results.constants).insert(function.selector.clone(), constants);
+            let bits = possible_bits(&observed);
+            (results.possible_bits).insert(function.selector.clone(), bits);
             results.types.insert(function.selector.clone(), found);
         } else if observed.iter().any(Returned::is_understood) {
             results.contradictory.insert(function.selector.clone());

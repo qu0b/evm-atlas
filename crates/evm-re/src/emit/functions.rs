@@ -185,11 +185,11 @@ fn standard_of(
         return None;
     }
     let types = returns.types.get(selector).map(Vec::as_slice);
-    let constants = returns
-        .constants
+    let bits = returns
+        .possible_bits
         .get(selector)
         .map_or(&[][..], Vec::as_slice);
-    standards::completed(&sig.canonical, types, constants, shown.is_vyper)
+    standards::completed(&sig.canonical, types, bits, shown.is_vyper)
 }
 
 pub(crate) fn write_functions(

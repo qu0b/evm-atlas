@@ -142,8 +142,8 @@ fn holds(name: &str, bits: Word) -> bool {
 }
 
 /// The ERC and what it says that the function with this signature returns, if the code leaves a type open and `shown`
-/// agrees with everything else. `shown` is `None` if the code of the function was not understood. `constants` are the bits
-/// that were seen in each word: a function that returns 1000 has no `uint8`.
+/// agrees with everything else. `shown` is `None` if the code of the function was not understood. `bits` are those that
+/// each word can have: a function that returns 1000 or `x & 0xfff` has no `uint8`.
 ///
 /// ERC-20 and ERC-721 have an `approve` each, and only one of them returns something. If it always fails, as in tokens
 /// that nobody can transfer, the code does not show which one it is.
@@ -153,7 +153,7 @@ fn holds(name: &str, bits: Word) -> bool {
 pub(super) fn completed(
     signature: &str,
     shown: Option<&[String]>,
-    constants: &[Word],
+    bits: &[Word],
     is_vyper: bool,
 ) -> Option<(&'static str, &'static [&'static str])> {
     let is_open = shown.is_none_or(|shown| shown.iter().any(|name| name == UNKNOWN));
@@ -163,7 +163,7 @@ pub(super) fn completed(
     // What is not known is the type of one word. Texts and lists have an offset, a length, and data.
     let is_a_word = |ty: &str| !matches!(ty, "string" | "bytes") && !ty.ends_with(']');
     let agrees = |(i, (shown, ty)): (usize, (&String, &&str))| {
-        let is_possible = || constants.get(i).is_none_or(|&bits| holds(ty, bits));
+        let is_possible = || bits.get(i).is_none_or(|&bits| holds(ty, bits));
         (shown == UNKNOWN && is_a_word(ty) && is_possible()) || as_shown(shown) == as_shown(ty)
     };
     let agree = |types: &[&str]| {

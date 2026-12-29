@@ -1,8 +1,9 @@
 //! Results whose type the code leaves open: what an ERC says about them, and a function that always returns a one.
 //!
 //! `fixtures/return_types/tokens.txt` holds runtimes compiled from `tokens.sol`, in the format of `matrix.txt` next to
-//! it: a token as ERC-20 wants it, and one from before its final text. `strange_tokens.txt` has two contracts with the
-//! same functions, which return something else in one of them.
+//! it: a token as ERC-20 wants it, and one from before its final text. `strange_tokens.txt` and `computed_tokens.txt`
+//! have two contracts with the same functions, which return something else in one of them: constants, or what a mask or
+//! a shift leaves of a word.
 
 use evm_re::analyze_bytecode;
 use evm_re::emit::{emit_solidity_skeleton_with_code, return_types};
@@ -120,8 +121,11 @@ fn a_standard_is_not_asked_about_values_that_its_type_cannot_hold() {
         ),
         ("transfer(address,uint256)", "bool", "uint256"),
     ];
-    let tokens = parse(include_str!("fixtures/return_types/strange_tokens.txt"));
-    assert_eq!(tokens.len(), 8);
+    let mut tokens = parse(include_str!("fixtures/return_types/strange_tokens.txt"));
+    tokens.extend(parse(include_str!(
+        "fixtures/return_types/computed_tokens.txt"
+    )));
+    assert_eq!(tokens.len(), 18);
     let (mut filled_in, mut open) = (0, 0);
     for token in &tokens {
         for (signature, usual, strange) in functions {

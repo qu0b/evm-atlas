@@ -615,7 +615,7 @@ fn results(
         let selector = &function.selector;
         if let Some(Shape::Words(words)) = &returned {
             let bits = words.iter().map(|origins| constant_bits(origins));
-            (results.constants).insert(selector.clone(), bits.collect());
+            (results.possible_bits).insert(selector.clone(), bits.collect());
         }
         let names = match returned {
             // Nothing else than success is left to tell if a function has effects and always returns 1.
