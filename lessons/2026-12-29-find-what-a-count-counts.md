@@ -20,5 +20,15 @@ Rules:
 - Compile the pattern in every release. The same source has no such store in legacy code up to solc 0.8.31, two from 0.8.32 on, and
   four with `--via-ir`. The share in real contracts grows with each new one, and no single build shows why.
 - Read the head of each loop before saying what it compares. "The slot is never compared" was true for one of the three loops.
-- A guess about real contracts is cheap to refute. That one store which can break the length of a list drags all its pushes along
-  was plausible, and true for 1 of 29 contracts.
+- Ask the source map, Sourcify has one for each contract. It turned 103 places in 15 contracts into statements of the source
+  in five seconds. In code of the IR pipeline, it names the whole contract for a helper function, and then the last
+  statement in front of it helps.
+- A small program that shows a gap does not show how often it matters. Lists in an ERC-7201 namespace have such stores in each
+  of six builds (`corpus/idioms/storage/list-in-a-namespace.toml`). To measure it, the namespaces in the code of 84 real
+  contracts were replaced by numbered slots: 4 had no such store any more, and 46 instead of 37 without the loops as well. Another
+  random namespace, as the control, changed none.
+- A guess about real contracts is cheap to refute. `list[list.length - 1]` stood at many of the places and looked like the cause.
+  In 31 small contracts with it and its relatives, up to nine builds each, only lists in a namespace have such a store, and
+  loops that end with `break` in code of the IR pipeline of 0.8.24 (none in 0.8.28 and 0.8.35).
+- That one store which can break the length of a list drags all its pushes along was plausible, too, and true for 1 of 29
+  contracts.

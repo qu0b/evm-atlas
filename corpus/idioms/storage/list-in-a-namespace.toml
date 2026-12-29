@@ -1,0 +1,53 @@
+# A list in an ERC-7201 namespace. Its length lies at a slot that looks like a hash, so any store behind a hash seems able to change it.
+id = "list-in-a-namespace"
+license = "MIT"
+compilers = ["solc"]
+
+mechanism = """
+`store.members.push(who)`, `.pop()`, and `store.members[at] = who` in a struct that assembly puts at an ERC-7201 slot:
+
+    PUSH32 ns  DUP1 SLOAD  PUSH1 01 DUP2 ADD DUP3 SSTORE       the length
+    PUSH0 SWAP2 DUP3 MSTORE PUSH1 20 SWAP1 SWAP2 KECCAK256 ADD  the element: keccak256(ns) + length
+
+The same list at a numbered slot differs in the constant only. The element is only known to be in the list if the length is no
+huge number, so an engine has to know every store that can change the length. A numbered slot is no hash, so no store to an
+element of a mapping or a list gets there. A namespace is a hash, and a constant does not show of what.
+"""
+
+rule = """
+An element of a list at a constant slot is at keccak256(slot) + index. Both numbers are known, so it is arithmetic whether it can
+be the slot of a length: only if that lies less than 2**128 behind the hash, which nobody can arrange. So no store to an element
+of this list changes its length, and a contract without mappings has nothing that does.
+
+An element of a mapping is another matter, because its key can be anything (see the counterexample). It counts if it may store a
+number that is larger than a length, unless the namespace is the hash of a known name such as `openzeppelin.storage.ERC20`: to find
+a key whose element lies exactly there is as hard as breaking the hash.
+"""
+
+counterexamples = [
+  "`mapping(uint256 => uint256) notes` at slot 0, and a list in the \"namespace\" keccak256(80 . 0), which ends with a zero byte like a real one: `note(80, 2**256 - 1)` sets the length of the list, and then `replace(at, who)` writes to any slot. Executed: it changes `owner` in slot 1, and with a length of 5 the same call reverts.",
+]
+
+# The merge of 2026-12-29 cannot place 3 stores of this contract in legacy code and 2 in code of the IR pipeline (0.8.20 to 0.8.35), and
+# none if the slot is below 2**192. It counts the counterexample in all builds, as it should. 84 contracts of solc 0.8 on dev have both a
+# namespace and stores without a place. With numbered slots instead, 4 of them have none. Without the stores in loops (see
+# `slot-moved-by-a-loop`) it is 37, and 46 with both.
+[reproduction]
+solc = "0.8.35"
+optimizer_runs = 200
+mappings = []
+values = ["0x5a37b760f41894ab12cf3e3ad89d88b38a1aea6c8e937685364c41672375fb00"]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.4 <0.10.0;
+contract Members {
+    /// @custom:storage-location erc7201:atlas.members
+    struct Store { address[] members; uint256 total; }
+    function _store() private pure returns (Store storage s) { assembly { s.slot := 0x5a37b760f41894ab12cf3e3ad89d88b38a1aea6c8e937685364c41672375fb00 } }
+    function add(address who) external { _store().members.push(who); }
+    function removeLast() external { _store().members.pop(); }
+    function replace(uint256 at, address who) external { _store().members[at] = who; }
+}
+"""
+runtime_legacy = "0x608060405234801561000f575f5ffd5b506004361061003f575f3560e01c80630a3b0a4f146100435780634b5e7c9b146100a6578063d092e186146100b9575b5f5ffd5b6100a4610051366004610191565b7f5a37b760f41894ab12cf3e3ad89d88b38a1aea6c8e937685364c41672375fb0080546001810182555f91825260209091200180546001600160a01b0319166001600160a01b0392909216919091179055565b005b6100a46100b43660046101b1565b6100c1565b6100a4610124565b807f5a37b760f41894ab12cf3e3ad89d88b38a1aea6c8e937685364c41672375fb008054849081106100f5576100f56101db565b905f5260205f20015f6101000a8154816001600160a01b0302191690836001600160a01b031602179055505050565b7f5a37b760f41894ab12cf3e3ad89d88b38a1aea6c8e937685364c41672375fb00805480610154576101546101ef565b5f8281526020902081015f1990810180546001600160a01b0319169055019055565b80356001600160a01b038116811461018c575f5ffd5b919050565b5f602082840312156101a1575f5ffd5b6101aa82610176565b9392505050565b5f5f604083850312156101c2575f5ffd5b823591506101d260208401610176565b90509250929050565b634e487b7160e01b5f52603260045260245ffd5b634e487b7160e01b5f52603160045260245ffdfea2646970667358221220422d311df27178cb17c23e9039d471011ad5f7488da29101a5a5fc9f537da3e364736f6c63430008230033"
+runtime_via_ir = "0x60806040526004361015610011575f80fd5b5f3560e01c80630a3b0a4f146101055780634b5e7c9b146100ac5763d092e1861461003a575f80fd5b346100a8575f3660031901126100a8575f5160206101c25f395f51905f52548015610094575f190161006b8161017d565b81546001600160a01b0360039290921b9190911b191690555f5160206101c25f395f51905f5255005b634e487b7160e01b5f52603160045260245ffd5b5f80fd5b346100a85760403660031901126100a8576024356001600160a01b03811681036100a857610103906100df60043561017d565b81546001600160a01b0393841660039290921b91821b9390911b1916919091179055565b005b346100a85760203660031901126100a8576004356001600160a01b03811681036100a8575f5160206101c25f395f51905f52549068010000000000000000821015610169576100df82600161010394015f5160206101c25f395f51905f525561017d565b634e487b7160e01b5f52604160045260245ffd5b5f5160206101c25f395f51905f52548110156101ad575f5160206101c25f395f51905f525f5260205f2001905f90565b634e487b7160e01b5f52603260045260245ffdfe5a37b760f41894ab12cf3e3ad89d88b38a1aea6c8e937685364c41672375fb00a26469706673582212206764076ac3e7f4a322351511caa403c9320817d1adcd434618e98f80bb6346c964736f6c63430008230033"
