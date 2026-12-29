@@ -16,3 +16,5 @@
 - Look at the engine of the last green run before you look for the merge that broke a test. Here it was the same one.
 - **A limit also has to leave room for the next feature.** `deep stack` takes 4.4 s of its 10 s on `main`, and 8.0 s with the pull request that writes function bodies. That one failed on a
   slow runner with 10.3 s. Time the programs with the open pull requests as well, and compare with the time of the fault (31 s here), not only with today's time.
+- **A green run can be close to its limit.** `source_selectors` took 4.1 of 5 s in a green run: two open pull requests gave it a quarter more to do, and the runner was 1.3 times as slow as usual. The logs of CI
+  have the time of each test program. Before many pull requests land, compare the slowest run with the limits.
