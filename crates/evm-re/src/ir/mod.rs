@@ -151,9 +151,10 @@ mod tests {
             let insns = disassemble(&calls_through_blocks(calls, blocks));
             symbolic_topics_and_limit(&insns, &ControlFlowGraph::build(&insns)).2
         };
-        assert!(is_cut_off(1_000, 100));
-        // This is above the limit of the first exploration, but the longer one behind it comes to an end.
-        assert!(!is_cut_off(300, 100));
+        // Each call takes a state for itself and one for each block. One exploration has 120,000 of them.
+        assert!(is_cut_off(1_300, 100));
+        // From the 48,000th on, functions share the states that are new. That is no end.
+        assert!(!is_cut_off(600, 100));
         assert!(!is_cut_off(3, 100));
     }
 }
