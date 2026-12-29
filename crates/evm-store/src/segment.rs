@@ -18,6 +18,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use zstd::stream::write::Encoder;
 
 pub(crate) type Codehash = [u8; 32];
 pub(crate) type Address = [u8; 20];
@@ -42,8 +43,20 @@ const FREE_EXPANSION_BYTES: u64 = FREE_BYTES;
 /// What counts is the content as [`promote_segment`] compresses it, see [`Origin`].
 const MIN_ROW_BYTES: u64 = 8;
 
-/// Level of the segments that we write.
-const LEVEL: i32 = 3;
+/// Compresses a segment as we publish it. Whoever writes one uses this, and so does whoever measures
+/// what it will take: the same rows must get the same bytes, because their hash is its name. Ready-made
+/// functions such as `zstd::stream::copy_encode` may change their settings with any version. Since 0.14
+/// that one announces the size of content below 128 KiB, which gives other bytes.
+fn encoder<W: Write>(writer: W) -> io::Result<Encoder<'static, W>> {
+    Encoder::new(writer, 3)
+}
+
+/// Compress all of `reader` with an [`encoder`].
+fn compress(mut reader: impl Read, writer: impl Write) -> io::Result<()> {
+    let mut encoder = encoder(writer)?;
+    io::copy(&mut reader, &mut encoder)?;
+    encoder.finish().map(drop)
+}
 
 /// How many compressed bytes the encoder may still owe us. It holds back up to one block, 128 KiB of
 /// content, and that is about 800 of the shortest rows, which have 160 bytes.
@@ -341,7 +354,7 @@ fn read_open_segment(
     );
 
     let mut compressed_again = (origin == Origin::Unverified)
-        .then(|| zstd::stream::write::Encoder::new(Length(0), LEVEL))
+        .then(|| encoder(Length(0)))
         .transpose()?;
 
     let mut hash = Sha256::new();
@@ -567,7 +580,7 @@ pub(crate) fn write_segment<T: Serialize>(
     let dir = if by_hash { path } else { parent_dir(path) };
     let (temp, mut file) = TempFile::create(dir)?;
     if compressed {
-        let mut encoder = zstd::stream::write::Encoder::new(&mut file, LEVEL)?;
+        let mut encoder = encoder(&mut file)?;
         write_rows(&mut encoder, rows)?;
         encoder.finish()?;
     } else {
@@ -645,7 +658,7 @@ pub(crate) fn promote_segment(
         error: None,
     };
     let (temp, mut copy) = TempFile::create(dest_dir)?;
-    zstd::stream::copy_encode(&mut source, &mut copy, LEVEL)
+    compress(&mut source, &mut copy)
         .with_context(|| format!("failed to copy {}", staged.display()))?;
     if let Some(err) = source.error {
         return refused(anyhow!(err).context(format!("failed to read {}", staged.display())));
