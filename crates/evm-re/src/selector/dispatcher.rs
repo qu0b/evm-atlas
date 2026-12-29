@@ -66,6 +66,9 @@ const STEPS_PER_INSTRUCTION: usize = 128;
 /// Instructions evaluated behind the first state change of an unmatched call. Here and in the next
 /// budget, entering a block costs extra for the state that must be compared with earlier visits.
 const MAX_LATE_INSTRUCTIONS: usize = 10_000;
+/// Instructions from one question about the selector to the next, in the dispatcher of a compiler. A path that has asked so
+/// recently is followed before any other.
+const MAX_DISPATCHER_GAP: usize = 32;
 /// Instructions evaluated per contract to run calls with a fixed selector.
 const MAX_CALL_INSTRUCTIONS: usize = 50_000;
 /// Instructions evaluated per contract to follow such calls on every way to the function they get to.
@@ -120,6 +123,8 @@ pub(super) struct Dispatcher {
     pub(super) source_blocks: BTreeSet<usize>,
     /// A call that matches no selector can do something other than revert.
     pub(super) accepts_unmatched_calls: bool,
+    /// The walk ended early, and a path that was left can still ask for the selector. So functions may be missing.
+    pub(super) is_cut: bool,
     /// Where a binary search splits the selectors in two: the lowest one on each upper side.
     halves: BTreeSet<u32>,
 }
@@ -1082,6 +1087,8 @@ struct Machine {
     effects: Effects,
     /// A call or creation may have left return data. Until the first one there is none (EIP-211).
     may_have_return_data: bool,
+    /// An instruction may have used memory. Until the first one, its size is zero.
+    may_have_used_memory: bool,
 }
 
 impl Machine {
@@ -1094,6 +1101,7 @@ impl Machine {
             matched: None,
             effects: Effects::default(),
             may_have_return_data: false,
+            may_have_used_memory: false,
         }
     }
 
@@ -1102,6 +1110,7 @@ impl Machine {
         Self {
             memory: Memory::unknown(),
             may_have_return_data: true,
+            may_have_used_memory: true,
             ..Self::at_call_start()
         }
     }
@@ -1113,6 +1122,7 @@ impl Machine {
             matched: self.matched,
             effects: self.effects,
             may_have_return_data: self.may_have_return_data,
+            may_have_used_memory: self.may_have_used_memory,
             ..Self::anywhere()
         }
     }
@@ -1245,6 +1255,8 @@ struct History {
     facts: Facts,
     /// The path has changed state or called out, so the compiler's dispatcher is behind it.
     late: bool,
+    /// Instructions since the path asked for the selector.
+    since_question: usize,
     backward_jumps: u32,
     /// An end of this path says nothing about a function: the call is too short for a selector, or what was known
     /// about it is in `Walker::ends` already.
@@ -1252,9 +1264,24 @@ struct History {
 }
 
 impl History {
+    fn is_asking(&self) -> bool {
+        self.since_question <= MAX_DISPATCHER_GAP
+    }
+
+    /// The path has just picked one of the places in a jump table. The code is the same for all of them, so that another
+    /// path has run it says nothing about the function at this place.
+    fn is_in_table(&self) -> bool {
+        let picks = |fact: &Fact| {
+            fact.holds && matches!(fact.predicate, Predicate::Selector { op: 0x14, .. })
+        };
+        self.is_asking() && self.facts.0.as_deref().is_some_and(picks)
+    }
+
+    /// The path has asked something about the selector, and goes on as if this were the answer.
     fn assuming(&self, predicate: Predicate, holds: bool) -> Self {
         Self {
             facts: self.facts.with(predicate, holds),
+            since_question: 0,
             ..*self
         }
     }
@@ -1276,6 +1303,9 @@ struct Walker<'a> {
     cfg: &'a ControlFlowGraph,
     insns: &'a [Instruction],
     code: &'a [u8],
+    /// Paths that are in the dispatcher. They come first: a fallback, which is next to the first comparison if the calldata
+    /// is too short for a selector, can have so many ways through it that nothing is left for the last functions.
+    asking: VecDeque<Path>,
     queue: VecDeque<Path>,
     /// Paths behind a state change. They wait, so they cannot use up the dispatcher's budget.
     late: VecDeque<Path>,
@@ -1474,6 +1504,7 @@ fn execute_in_body(machine: &mut Machine, insn: &Instruction) -> Step {
         0x37 | 0x39 | 0x3c | 0x3e | 0x51..=0x53 | 0x5e
     );
     if uses_memory || is_patched_immutable(insn) {
+        machine.may_have_used_memory |= uses_memory;
         for _ in 0..insn.opcode.inputs {
             machine.pop();
         }
@@ -1863,6 +1894,7 @@ pub(super) fn unmatched_calls(
         cfg,
         insns,
         code,
+        asking: VecDeque::new(),
         queue: VecDeque::new(),
         late: VecDeque::new(),
         found: Dispatcher {
@@ -1915,6 +1947,7 @@ pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -
         cfg,
         insns,
         code,
+        asking: VecDeque::new(),
         queue: VecDeque::new(),
         late: VecDeque::new(),
         found: Dispatcher::default(),
@@ -1923,7 +1956,11 @@ pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -
         ends: Vec::new(),
         elsewhere: BTreeMap::new(),
     };
-    walker.enter(0, Machine::at_call_start(), History::default());
+    let nothing_asked = History {
+        since_question: usize::MAX,
+        ..History::default()
+    };
+    walker.enter(0, Machine::at_call_start(), nothing_asked);
     walker.run();
     walker.decide_candidates();
     walker.look_in_front();
@@ -2061,11 +2098,14 @@ impl Walker<'_> {
     }
 
     fn enqueue(&mut self, path: Path) {
-        if path.history.late {
-            self.late.push_back(path);
+        let queue = if path.history.late {
+            &mut self.late
+        } else if path.history.is_asking() {
+            &mut self.asking
         } else {
-            self.queue.push_back(path);
-        }
+            &mut self.queue
+        };
+        queue.push_back(path);
     }
 
     fn run(&mut self) {
@@ -2074,7 +2114,9 @@ impl Walker<'_> {
         let mut instructions = 0usize;
         let mut late_instructions = 0usize;
         let mut blocks = 0usize;
-        while let Some(mut path) = self.queue.pop_front().or_else(|| self.late.pop_front()) {
+        // Blocks that some path has run to their end.
+        let mut done: HashSet<usize> = HashSet::new();
+        while let Some(mut path) = self.next_path() {
             let block = &self.cfg.blocks[&path.block_pc];
             if path.insn == block.insn_start {
                 blocks += 1;
@@ -2098,7 +2140,7 @@ impl Walker<'_> {
                 }
             }
             if blocks > MAX_BLOCK_VISITS {
-                self.stop_early(path);
+                self.stop_early(path, &done);
                 return;
             }
             let (spent, limit) = if path.history.late {
@@ -2111,7 +2153,7 @@ impl Walker<'_> {
             while matches!(step, Step::Next) && path.insn < block.insn_end {
                 *spent += 1;
                 if *spent > limit {
-                    self.stop_early(path);
+                    self.stop_early(path, &done);
                     return;
                 }
                 let insn = &self.insns[path.insn];
@@ -2122,6 +2164,7 @@ impl Walker<'_> {
                     path.machine.push(Value::AnyCallSize);
                 }
                 path.insn += 1;
+                path.history.since_question = path.history.since_question.saturating_add(1);
                 if let Some(Value::Condition(condition)) = path.machine.peek(0) {
                     let predicate = &condition.predicate;
                     self.candidates.extend(only_selector(
@@ -2142,15 +2185,25 @@ impl Walker<'_> {
                 let size = 1 + path.machine.stack.len() / 16;
                 *spent = spent.saturating_add(*bound as usize * size);
             }
+            if path.insn == block.insn_end {
+                done.insert(path.block_pc);
+            }
             self.follow(path, step, block.end_pc);
             let checked = std::mem::take(&mut self.checked_steps) / STEPS_PER_INSTRUCTION;
             instructions = instructions.saturating_add(checked);
         }
     }
 
+    fn next_path(&mut self) -> Option<Path> {
+        let queues = [&mut self.asking, &mut self.queue, &mut self.late];
+        queues.into_iter().find_map(VecDeque::pop_front)
+    }
+
     /// The walk ends, although `path` and the queued ones do not. Each function that one of them may still
     /// get to, by the edges in the code and the addresses that it writes, gets what happens on the way.
-    fn stop_early(&mut self, path: Path) {
+    ///
+    /// `done` are the blocks that some path has run to their end.
+    fn stop_early(&mut self, path: Path, done: &HashSet<usize>) {
         let (insns, cfg) = (self.insns, self.cfg);
         let entries: BTreeSet<usize> = self.found.entries.values().map(|e| e.pc).collect();
         // A number on the stack can be anything. Compilers push a return address at the width of an address,
@@ -2166,11 +2219,9 @@ impl Walker<'_> {
         let mut open = BTreeSet::new();
         let mut returning: Option<Effects> = None;
         let mut before = Before::default();
-        let (queue, late) = (
-            std::mem::take(&mut self.queue),
-            std::mem::take(&mut self.late),
-        );
-        for mut path in [path].into_iter().chain(queue).chain(late) {
+        let in_table = (self.asking.iter().chain([&path])).any(|path| path.history.is_in_table());
+        let left = [&mut self.asking, &mut self.queue, &mut self.late].map(std::mem::take);
+        for mut path in [path].into_iter().chain(left.into_iter().flatten()) {
             let words = path.machine.stack.iter().filter_map(Value::as_word);
             open.extend(
                 (words.filter_map(|word| word.as_usize())).filter(|pc| returns.contains(pc)),
@@ -2207,6 +2258,10 @@ impl Walker<'_> {
             }
         }
         let before = before.known;
+        let mut not_run = (before.keys().filter(|pc| !done.contains(pc)))
+            .filter_map(|pc| cfg.blocks.get(pc))
+            .map(|block| &insns[block.insn_start..block.insn_end]);
+        self.found.is_cut = in_table || not_run.any(may_ask_for_selector);
         for entry in self.found.entries.values_mut() {
             let assumed = before.get(&entry.pc).copied().unwrap_or_default();
             entry.before = entry.before.or(assumed);
@@ -2840,9 +2895,35 @@ impl Walker<'_> {
     }
 }
 
+/// Whether a block that was not run may look for a function: it reads the start of the calldata, or compares something with
+/// a number of four bytes and branches on the result. Such a number is also in front of a call, where it is shifted and
+/// stored.
+fn may_ask_for_selector(block: &[Instruction]) -> bool {
+    let is = |insn: &Instruction, ops: &[u8]| ops.contains(&insn.opcode.byte);
+    let is_zero = |insn: &Instruction| {
+        is(insn, &[0x3d, 0x59]) || insn.opcode.is_push() && insn.immediate.iter().all(|&b| b == 0)
+    };
+    let reads = (block.windows(2)).any(|pair| is_zero(&pair[0]) && is(&pair[1], &[0x35]));
+    let number = block.iter().position(|insn| is(insn, &[0x63]));
+    let compares = number.is_some_and(|at| {
+        let any = |ops| block[at..].iter().any(|insn| is(insn, ops));
+        block.last().is_some_and(|last| is(last, &[0x57]))
+            && any(&[0x03, 0x10, 0x11, 0x14, 0x18])
+            && !any(&[0x1b, 0x52])
+    });
+    reads || compares
+}
+
+/// Whether an instruction can make memory larger, which has no bytes at first. Its size is that of what was used, also by
+/// a read, and nothing makes it smaller.
+fn uses_memory(op: u8) -> bool {
+    matches!(op, 0x20 | 0x37 | 0x39 | 0x3c | 0x3e | 0x51..=0x53 | 0x5e | 0xa0..=0xa4 | 0xf0..=0xf5 | 0xfa)
+}
+
 /// Execute one instruction. `code` backs `CODECOPY`.
 fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
     let op = insn.opcode.byte;
+    m.may_have_used_memory |= uses_memory(op);
     match op {
         0x5f..=0x7f => m.push(
             insn.imm_as_word32()
@@ -2882,12 +2963,9 @@ fn execute(code: &[u8], m: &mut Machine, insn: &Instruction) -> Step {
         } else {
             Value::call_value()
         }),
-        // Solar and code written by hand use it as a zero that costs less than `PUSH1 0`.
-        0x3d => m.push(if m.may_have_return_data {
-            Value::Unknown
-        } else {
-            Value::ZERO
-        }),
+        // Solar and code written by hand use these as a zero that costs less than `PUSH1 0`.
+        0x3d if !m.may_have_return_data => m.push(Value::ZERO),
+        0x59 if !m.may_have_used_memory => m.push(Value::ZERO),
         0x35 => {
             let offset = m.pop();
             m.push(if offset.as_word() == Some(Word::ZERO) {
