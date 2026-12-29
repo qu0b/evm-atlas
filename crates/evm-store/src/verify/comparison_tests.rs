@@ -862,3 +862,152 @@ fn hostile_code_has_no_cost_that_is_not_counted() {
 
 /// Much more than either of these takes in a debug build, and much less than it took before.
 pub(crate) const TIME_LIMIT: Duration = Duration::from_secs(10);
+
+/// Code that copies `data`, which is behind it, in one of the ways that solc writes. `front` runs before that.
+fn copies(form: usize, front: &str, data: &[u8]) -> Vec<u8> {
+    let size = data.len() as u8;
+    let code = |start: u8| {
+        let copy = match form {
+            // A constant: how much, from where, and to where, which is on the stack.
+            0 => format!("60{size:02x}60{start:02x}8339"),
+            // The same with a place in memory that is known.
+            1 => format!("60{size:02x}60{start:02x}5f39"),
+            // A contract to create, whose size is needed again.
+            2 => format!("60{size:02x}8060{start:02x}8339"),
+            // A long text.
+            _ => format!("60{start:02x}60{size:02x}9139"),
+        };
+        hex::decode(format!("{front}{copy}00fe")).unwrap()
+    };
+    let start = code(0).len() as u8;
+    [&code(start)[..], data].concat()
+}
+
+const TEXT: &[u8] = b"ERC20: transfer amount exceeds allowance";
+
+/// As soon as something in front gets longer, all data behind the code is at another place. Of 696 random
+/// contracts, 307 copy some, and their comparisons began with differences that are none.
+#[test]
+fn data_behind_the_code_can_be_anywhere() {
+    for form in 0..4 {
+        let (target, code) = (copies(form, "3434", TEXT), copies(form, "34", TEXT));
+        let result = compare(&target, &code);
+        assert_eq!(result.differences.len(), 1, "{form}: {result:?}");
+        assert_eq!(result.differences[0].target, ["CALLVALUE"], "{form}");
+        assert_eq!(result.differences[0].compiled, [""; 0], "{form}");
+    }
+}
+
+/// Another text of the same size at the same place was the same before, and the author searched in vain.
+#[test]
+fn other_data_is_a_difference_wherever_it_is() {
+    let other = b"ERC20: transfer amount exceeds balance..";
+    assert_eq!(other.len(), TEXT.len());
+    for form in 0..4 {
+        for front in ["34", "3434"] {
+            let result = compare(&copies(form, front, TEXT), &copies(form, "34", other));
+            let shown = |code: &[String]| code.iter().find(|insn| insn.contains('<')).cloned();
+            let mut texts = result.differences.iter();
+            let texts = texts.find_map(|d| Some((shown(&d.target)?, shown(&d.compiled)?)));
+            let (target, compiled) = texts.unwrap_or_else(|| panic!("{form} {front}: {result:?}"));
+            assert!(target.ends_with(" <\"ERC20: transfer amount exceeds allowance\">"));
+            assert!(compiled.ends_with(" <\"ERC20: transfer amount exceeds balance..\">"));
+        }
+        // Less of the same text.
+        let result = compare(&copies(form, "34", TEXT), &copies(form, "34", &TEXT[..30]));
+        assert!(!result.differences.is_empty(), "{form}");
+    }
+}
+
+/// A number stays one, also if the code has the same bytes at both places.
+#[test]
+fn a_number_is_no_place_of_data() {
+    let zeros = [0; 40];
+    let codes = |copy: &str| {
+        let code = |start: u8| {
+            let code = hex::decode(copy.replace("##", &format!("{start:02x}"))).unwrap();
+            [&code[..], &zeros].concat()
+        };
+        compare(&code(12), &code(13)).differences.len()
+    };
+    // The control: from both places, 16 zeros are copied.
+    assert_eq!(codes("601060##833900fe"), 0);
+    assert_eq!(codes("60##6010913900fe"), 0);
+    // From the arguments of a call, from the code of another contract, and to these places.
+    assert_eq!(codes("601060##833700fe"), 1);
+    assert_eq!(codes("601060##5f303c00fe"), 1);
+    assert_eq!(codes("6010600c60##3900fe"), 1);
+    assert_eq!(codes("601060##6020903900fe"), 1);
+    // The place is not the number itself, or nobody knows how much is copied.
+    assert_eq!(codes("601060##513900fe"), 1);
+    assert_eq!(codes("3460##833900fe"), 1);
+    assert_eq!(codes("60##34913900fe"), 1);
+    assert_eq!(codes("60##833900fe"), 1);
+    assert_eq!(codes("8060##833900fe"), 1);
+    // More than there is.
+    assert_eq!(codes("60ff60##833900fe"), 1);
+    assert_eq!(
+        codes("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff60##833900fe"),
+        1
+    );
+}
+
+/// A contract that creates another one has its code, with a digest of the source.
+#[test]
+fn the_digest_of_a_contract_in_another_one_is_left_out() {
+    let child = |digest: u8, number: u8| {
+        let mut child = vec![0x60, number, 0x00, 0xfe];
+        let start = child.len();
+        child.extend(hex::decode("a2646970667358221220").unwrap());
+        child.extend([digest; 32]);
+        child.extend(hex::decode("64736f6c634300081c0033").unwrap());
+        let metadata = evm_re::metadata::find_all_metadata(&child);
+        assert_eq!(metadata[0].offset, start);
+        child
+    };
+    // Something has to be behind it, or it is the metadata of the code itself.
+    let code = |digest, number| [copies(2, "34", &child(digest, number)), vec![0; 8]].concat();
+    assert_eq!(compare(&code(7, 1), &code(7, 1)).differences, []);
+    assert_eq!(compare(&code(7, 1), &code(9, 1)).differences, []);
+    assert_eq!(compare(&code(7, 1), &code(9, 2)).differences.len(), 1);
+}
+
+#[test]
+fn data_is_shown_as_a_text_if_it_is_one() {
+    assert_eq!(in_words(b"a \"b\"\n"), "<\"a \\\"b\\\"\\n\">");
+    assert_eq!(in_words(&[0x1b, b'a']), "<0x1b61>");
+    assert_eq!(in_words("é".as_bytes()), "<0xc3a9>");
+    assert_eq!(in_words(&[]), "<\"\">");
+    // At most so many characters, also if a few bytes get longer when they are escaped.
+    let fits = [b'x'; MAX_WORDS - 2];
+    assert_eq!(
+        in_words(&fits),
+        format!("<\"{}\">", "x".repeat(MAX_WORDS - 2))
+    );
+    let shown = format!("\"{}\\", "\\n".repeat(MAX_WORDS / 2 - 1));
+    assert_eq!(shown.len(), MAX_WORDS);
+    assert_eq!(
+        in_words(&[b'\n'; MAX_WORDS]),
+        format!("<{shown}..., {MAX_WORDS} bytes>")
+    );
+}
+
+/// The target can be any code. What is copied is compared only up to a limit, or each instruction could
+/// cost as much as all of the code.
+#[test]
+fn large_data_is_compared_by_its_place() {
+    let code = |front: &str, len: usize| {
+        let start = hex::decode(front).unwrap().len() + 9;
+        let copy = format!("{front}61{len:04x}61{start:04x}833900");
+        [hex::decode(copy).unwrap(), vec![1; len]].concat()
+    };
+    let differences = |len| {
+        compare(&code("34", len), &code("3434", len))
+            .differences
+            .len()
+    };
+    assert_eq!(differences(MAX_COPIED), 1);
+    assert_eq!(differences(MAX_COPIED + 1), 2);
+    let same = code("34", MAX_COPIED + 1);
+    assert_eq!(compare(&same, &same).differences, []);
+}

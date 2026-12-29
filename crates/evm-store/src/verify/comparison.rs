@@ -5,7 +5,7 @@
 //! here both codes are read side by side, from the start of each function. What both push at the same
 //! step is the same constant, or the place of the same block in each of them, and these two places are
 //! compared next. No jump has to be resolved for that, and it does not matter in which order a compiler
-//! writes the functions.
+//! writes the functions. It can also be the place of data behind the code, and then the data counts.
 //!
 //! This explains a result and decides none: nothing is accepted because of it.
 
@@ -23,6 +23,9 @@ const MAX_DIFFERENCES: usize = 100;
 /// Most instructions that a [`Difference`] shows of each code.
 const MAX_SHOWN: usize = 24;
 
+/// Most characters of what code copies that a [`Difference`] shows.
+const MAX_WORDS: usize = 160;
+
 /// How many instructions in front of a difference it shows, which are the same in both.
 const SHOWN_BEFORE: usize = 4;
 
@@ -36,6 +39,10 @@ const MAX_STEPS: usize = 5_000_000;
 
 /// What a piece of code or a difference costs in steps, because it is kept until the end.
 const STEPS_TO_KEEP: usize = 20;
+
+/// Most bytes that are compared where code copies a part of itself. A text or a constant is shorter, the
+/// code of another contract is not, but the digest in it is another one with each change of the source.
+const MAX_COPIED: usize = 4096;
 
 /// Two functions with different selectors belong together if at least this share of their instructions is
 /// the same, in percent.
@@ -154,6 +161,8 @@ pub(crate) fn ends(insn: &Instruction) -> bool {
 
 pub(crate) struct Code {
     pub(crate) insns: Vec<Instruction>,
+    /// All of it, but for the metadata of other contracts in it.
+    bytes: Vec<u8>,
     /// For each instruction, the position behind the next one that never runs on to the one behind it.
     end: Vec<usize>,
     /// Positions of the instructions that a jump can go to, by offset.
@@ -167,7 +176,13 @@ pub(crate) struct Code {
 
 impl Code {
     pub(crate) fn new(runtime: &[u8], open: impl Iterator<Item = usize>) -> Self {
-        let insns = disassemble(evm_re::split_executable(runtime).0);
+        let mut bytes = evm_re::split_executable(runtime).0.to_vec();
+        let insns = disassemble(&bytes);
+        for metadata in evm_re::metadata::find_all_metadata(&bytes) {
+            // That of a contract inside of this one. It has a digest, which changes with every comment.
+            let end = metadata.offset + metadata.tail_len;
+            bytes[metadata.offset..end].fill(0);
+        }
         let places = insns.iter().enumerate();
         let places = places.filter(|(_, insn)| insn.opcode.byte == 0x5b);
         let places = places.map(|(at, insn)| (insn.pc, at)).collect();
@@ -186,6 +201,7 @@ impl Code {
         }
         Self {
             insns,
+            bytes,
             end,
             places,
             widths,
@@ -203,6 +219,30 @@ impl Code {
             .then_some(*place)
     }
 
+    /// What is copied from the code, if the instruction pushes where that starts. Compilers put long texts
+    /// and constants behind the code, so their place is another one as soon as any function gets longer.
+    fn copied(&self, at: usize) -> Option<&[u8]> {
+        let byte = |at: usize| self.insns.get(at).map_or(0, |insn| insn.opcode.byte);
+        let number = |at: usize| {
+            let insn = self.insns.get(at).filter(|insn| insn.opcode.is_push())?;
+            usize::try_from(insn.imm_as_u64()?).ok()
+        };
+        // CODECOPY takes where to, where from, and how much, so these are pushed from the last one on.
+        let size = match (byte(at + 1), byte(at + 2), byte(at + 3)) {
+            // A push or DUP says where to. A contract to create has its size twice.
+            (0x5f..=0x8f, 0x39, _) => {
+                let before = at.checked_sub(1)?;
+                before - usize::from(before > 0 && byte(before) == 0x80)
+            }
+            // For a text, SWAP2 puts them into this order.
+            (_, 0x91, 0x39) => at + 1,
+            _ => return None,
+        };
+        let (start, len) = (number(at)?, number(size)?);
+        let bytes = self.bytes.get(start..start.checked_add(len)?)?;
+        (len <= MAX_COPIED).then_some(bytes)
+    }
+
     pub(crate) fn at_offset(&self, pc: usize) -> Option<usize> {
         self.insns.binary_search_by_key(&pc, |insn| insn.pc).ok()
     }
@@ -216,15 +256,19 @@ impl Code {
 
     fn show(&self, range: Range<usize>) -> Vec<String> {
         let left_out = range.len().saturating_sub(MAX_SHOWN);
-        let shown = self.insns[range].iter().take(MAX_SHOWN);
-        let mut shown: Vec<String> = shown
-            .map(|insn| {
+        let mut shown: Vec<String> = range
+            .take(MAX_SHOWN)
+            .map(|at| {
+                let insn = &self.insns[at];
                 let text = insn.to_string();
                 let text = text.split_once(": ").map_or(&text[..], |(_, text)| text);
                 match (self.open.contains(&(insn.pc + 1)), insn.immediate.len()) {
                     (true, 32) => format!("{} <immutable>", insn.opcode.name),
                     (true, _) => format!("{} <library>", insn.opcode.name),
-                    (false, _) => text.to_string(),
+                    (false, _) => match self.copied(at) {
+                        Some(bytes) => format!("{text} {}", in_words(bytes)),
+                        None => text.to_string(),
+                    },
                 }
             })
             .collect();
@@ -232,6 +276,20 @@ impl Code {
             shown.push(format!("{left_out} more instructions"));
         }
         shown
+    }
+}
+
+/// Bytes that code copies, as a text if they are one. Anything can be in a target.
+fn in_words(bytes: &[u8]) -> String {
+    let is_text = |b: &u8| *b == b' ' || b.is_ascii_graphic() || b.is_ascii_whitespace();
+    let words = if bytes.iter().all(is_text) {
+        format!("\"{}\"", bytes.escape_ascii())
+    } else {
+        format!("0x{}", hex::encode(bytes))
+    };
+    match words.len().checked_sub(MAX_WORDS) {
+        None | Some(0) => format!("<{words}>"),
+        Some(_) => format!("<{}..., {} bytes>", &words[..MAX_WORDS], bytes.len()),
     }
 }
 
@@ -270,6 +328,11 @@ impl Comparer {
         let (a, b) = (&self.target.insns[target], &self.compiled.insns[compiled]);
         let same_text = a.opcode.byte == b.opcode.byte
             && (a.immediate == b.immediate || self.compiled.open.contains(&(b.pc + 1)));
+        // Another place can have the same text, and the same place another one.
+        let copied = self.target.copied(target);
+        if let Some((a, b)) = copied.zip(self.compiled.copied(compiled)) {
+            return a == b;
+        }
         same_text || self.target.place(target).is_some() && self.compiled.place(compiled).is_some()
     }
 
