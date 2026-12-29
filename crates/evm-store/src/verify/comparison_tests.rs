@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::verify::ImmutableRange;
+use std::time::{Duration, Instant};
 
 /// A piece of code: bytes as hex, or the place of the block with this name.
 enum Part {
@@ -720,3 +721,89 @@ fn hostile_code_ends_the_comparison_early() {
     }
     assert_eq!(compare(&[], &[]), CodeComparison::default());
 }
+
+/// The end of a piece is found once for all instructions, and has to be what a search from each of them finds.
+#[test]
+fn a_piece_goes_on_to_the_next_instruction_that_ends_it() {
+    let honest = contract(&FUNCTIONS, &blocks("6005", "6000"));
+    // Also code that breaks off, code that nothing ends, and every instruction with one behind it.
+    let cut_off = (0..=honest.len()).map(|end| honest[..end].to_vec());
+    let mut checked = 0;
+    for code in cut_off.chain([
+        vec![0x5b; 9],
+        vec![0xfe; 9],
+        (0..=255).chain([0x50, 0x50]).collect(),
+    ]) {
+        let code = Code::new(&code, std::iter::empty());
+        assert_eq!(code.end.len(), code.insns.len());
+        for (at, &end) in code.end.iter().enumerate() {
+            let runs_on = |insn: &Instruction| {
+                let name = insn.opcode.name;
+                !matches!(
+                    name,
+                    "STOP" | "JUMP" | "RETURN" | "REVERT" | "INVALID" | "SELFDESTRUCT"
+                )
+            };
+            assert!(at < end && end <= code.insns.len());
+            assert!(code.insns[at..end - 1].iter().all(runs_on));
+            assert!(end == code.insns.len() || !runs_on(&code.insns[end - 1]));
+            checked += 1;
+        }
+    }
+    assert!(checked > 1_000, "{checked}");
+}
+
+/// The result of `run`, and the CPU time that it took, because others use the machine as well. Where the system
+/// does not tell that, all of the time that passed.
+fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
+    let used = || {
+        let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        stat.split_whitespace().next()?.parse().ok()
+    };
+    let (start, before) = (Instant::now(), used());
+    let result = run();
+    let spent = before.zip(used()).map(|(a, b): (u64, u64)| b - a);
+    (
+        result,
+        spent.map_or_else(|| start.elapsed(), Duration::from_nanos),
+    )
+}
+
+/// The limit for steps ends only what is counted in steps. Nothing else may grow faster than the code.
+#[test]
+fn hostile_code_has_no_cost_that_is_not_counted() {
+    // Each block of a run starts a piece of its own, and all of these end at the same place.
+    let mut run = vec![0x5b; (1 << 16) - 1];
+    run.push(0x00);
+    let (result, spent) = timed(|| {
+        let same = compiled(run.clone(), Vec::new());
+        compare_functions(&run, &same, Default::default(), MAX_STEPS)
+    });
+    assert_eq!(result.same_instructions, run.len());
+    assert!(!result.is_cut_off);
+    assert!(spent < TIME_LIMIT, "{spent:?} for a run of blocks");
+
+    // 10,000 functions, and each of them gets to the same 80 differences.
+    let chain = |number: u8| -> Vec<u8> {
+        let numbers = [0x60, number, 0x50].repeat(40);
+        let block = |n: u16| {
+            let next = (n + 1) * 125;
+            [&[0x5b][..], &numbers, &[0x61], &next.to_be_bytes(), &[0x56]].concat()
+        };
+        (0..2).flat_map(block).chain([0x5b, 0x00]).collect()
+    };
+    let functions = || -> Functions { (0..10_000).map(|n| (format!("{n:#010x}"), 0)).collect() };
+    let (result, spent) = timed(|| {
+        let other = compiled(chain(2), Vec::new());
+        compare_functions(&chain(1), &other, (functions(), functions()), MAX_STEPS)
+    });
+    assert!(!result.is_cut_off);
+    assert_eq!(result.differences.len(), 80);
+    let all: Vec<String> = functions().into_keys().collect();
+    assert_eq!(result.different_functions, all);
+    assert!(result.differences.iter().all(|one| one.functions == all));
+    assert!(spent < TIME_LIMIT, "{spent:?} for shared differences");
+}
+
+/// Much more than either of these takes in a debug build, and much less than it took before.
+const TIME_LIMIT: Duration = Duration::from_secs(10);
