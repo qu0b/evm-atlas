@@ -3,7 +3,9 @@
 import json
 import sqlite3
 import stat
+import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -329,6 +331,39 @@ def test_labels_of_a_few_blind_contracts_are_not_counted(tmp_path):
         assert report["mutability"].get("by_compiler") == (enough if contracts == enough else None)
         assert (f", {enough} of them judged by the compiler" in text) == (contracts == enough)
         assert ("and 0 are stricter than anything proves" in text) == (contracts == enough)
+
+
+def test_engines_and_catalogs_are_analyzed_side_by_side(tmp_path):
+    """A whole catalog takes each engine minutes, on a single core."""
+    dev, _ = catalog(tmp_path / "dev.db", "dev", range(2))
+    holdout, _ = catalog(tmp_path / "holdout.db", "holdout", range(10, 12))
+    # Each of the four runs says that it is there, and waits for the other three.
+    meet = (
+        f"import pathlib, time, uuid\nroom = pathlib.Path({str(tmp_path / 'room')!r})\n"
+        "room.mkdir(exist_ok=True)\n(room / uuid.uuid4().hex).touch()\n"
+        "until = time.monotonic() + 60\nwhile len(list(room.iterdir())) < 4:\n"
+        "    assert time.monotonic() < until\n    time.sleep(0.01)"
+    )
+    engines = [engine(tmp_path / name, {}, extra=meet) for name in ("before", "after")]
+    report = compare_engines(*engines, [dev, holdout])
+    assert [(name, c["contracts"]) for name, c in report["catalogs"].items()] == [
+        ("dev: dev.db", 2),
+        ("blind: holdout.db", 2),
+    ]
+
+
+@pytest.mark.parametrize("failing", ["before", "after"])
+def test_an_engine_that_fails_leaves_no_copy_behind(tmp_path, monkeypatch, failing):
+    db, _ = catalog(tmp_path / "dev.db", "dev", range(2))
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(copies))
+    extra = {name: "import time\ntime.sleep(0.3)" for name in ("before", "after")}
+    extra[failing] = "sys.exit(3)"
+    engines = [engine(tmp_path / name, {}, extra=text) for name, text in extra.items()]
+    with pytest.raises(subprocess.CalledProcessError, match="exit status 3"):
+        compare_engines(*engines, [db])
+    assert not list(copies.iterdir())
 
 
 def test_both_engines_see_the_contracts_of_the_start(tmp_path):

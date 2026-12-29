@@ -15,6 +15,8 @@ import sqlite3
 import tempfile
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from math import exp, lgamma, log
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -26,6 +28,7 @@ from .storage_truth import KINDS
 ALL = "all"
 # A gain on dev does not transfer if chance alone would rarely leave so few of it for the holdout.
 UNLIKELY = 0.05
+_CATALOGS_AT_ONCE = 2  # with two engines each
 _LISTED_CONTRACTS = 10
 _LISTED = ("selectors", "events", "errors", "fallback", "compiler", "version")
 
@@ -180,8 +183,18 @@ def _judged_by_abi(
     return report
 
 
+@contextmanager
+def _analyzed(frozen: Path, engines: Sequence[Path]) -> Iterator[list[Path]]:
+    """A copy of the catalog for each engine. They work side by side, because each keeps one core busy."""
+    with ExitStack() as copies:
+        with ThreadPoolExecutor(len(engines)) as pool:
+            made = [pool.submit(copies.enter_context, fresh_catalog(frozen, e)) for e in engines]
+        # All have ended here, also if one has failed, so no copy is left behind.
+        yield [copy.result() for copy in made]
+
+
 def _compare_catalog(frozen: Path, engines: Sequence[Path]) -> dict[str, Any]:
-    with fresh_catalog(frozen, engines[0]) as one, fresh_catalog(frozen, engines[1]) as other:
+    with _analyzed(frozen, engines) as (one, other):
         reports = _changed_reports(one, other)
         (blind, before), (_, after) = score_store(one), score_store(other)
     groups: dict[str, dict[str, list[tuple[Facts, Facts]]]] = {}
@@ -279,8 +292,9 @@ def compare_engines(before: Path, after: Path, catalogs: Sequence[Path]) -> dict
                 dst.close()
                 src.close()
             compared[f"{split}: {Path(source).name}"] = {}
-        for name, copy in zip(compared, frozen, strict=True):
-            compared[name] = _compare_catalog(copy, (before, after))
+        with ThreadPoolExecutor(_CATALOGS_AT_ONCE) as pool:
+            results = pool.map(lambda copy: _compare_catalog(copy, (before, after)), frozen)
+            compared = dict(zip(compared, results, strict=True))
     findings = [loss for name, catalog in compared.items() for loss in _losses(name, catalog)]
     findings += _untransferred(compared.values())
     engines = {"before": digests[0][:16], "after": digests[1][:16]}
