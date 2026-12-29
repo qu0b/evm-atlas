@@ -188,6 +188,28 @@ def test_facts_are_counted_and_a_loss_is_not_hidden_by_a_gain(tmp_path):
     assert f"  - {swapped[:14]} Token, {lost}" in text
 
 
+def test_what_cannot_be_judged_is_named(tmp_path):
+    """Two of three contracts have no layout, as those of Vyper. Their reports lose a variable, and no score sees it."""
+    db, hashes = catalog(tmp_path / "dev.db", "dev", range(3))
+    conn = sqlite3.connect(db)
+    for codehash in hashes[:2]:
+        conn.execute(
+            "UPDATE verified_ground_truth SET sources_json = '{}' WHERE codehash = ?", (codehash,)
+        )
+    conn.commit()
+    conn.close()
+    before = engine(tmp_path / "before", {})
+    after = engine(tmp_path / "after", {h: [functions(*NAMES), [0]] for h in hashes[:2]})
+    report = compare_engines(before, after, [db])
+    result = report["catalogs"]["dev: dev.db"]
+    assert not report["findings"] and result["metrics"]["values"]["judged"] == 1
+    assert result["metrics"]["selectors"]["judged"] == 3
+    text = format_comparison(report)
+    assert "NOT JUDGED: storage of 2 contracts" in text
+    assert "NOT JUDGED: operations of 3 contracts" in text
+    assert "`symbolic.storage_slots` 2" in text and "worse in what is judged" in text
+
+
 def test_labels_are_compared_by_function(tmp_path):
     db, (first, second) = catalog(tmp_path / "dev.db", "dev", range(2))
     wrong = functions("alpha", label="nonpayable") + functions("beta", "gamma")
@@ -284,7 +306,7 @@ def test_a_gain_that_the_holdout_lacks_is_a_finding(tmp_path, capsys, gained, tr
     assert (
         "NO TRANSFER of selectors: 5 dev contracts are better and 0 blind ones" in printed
     ) != transfers
-    assert ("No contract got worse." in printed) == transfers
+    assert ("No contract got worse in what is judged." in printed) == transfers
 
 
 def test_a_blind_catalog_shows_only_sums(tmp_path, capsys):

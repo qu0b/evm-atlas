@@ -30,6 +30,9 @@ It prints Markdown tables for the description of a PR (`--json`: everything) and
 - **`NO TRANSFER`: dev contracts got better, and fewer of the holdout than chance explains** (exact binomial test, 5 %).
   With catalogs of the same size, 5 better dev contracts and no blind one are a finding, 4 are not. So a silent test
   says nothing about a rare form, and such a rule needs its reason from the compiler's code generator all the more.
+- **`NOT JUDGED`: how many contracts have no truth for a part of the report.** A catalog has no storage layout for Vyper and
+  for solc before 0.5.13 until `refine-layouts` has made one. A lost variable of such a contract is in no count, only in the
+  field `symbolic.storage_slots`.
 - Fields that differ are listed with the number of reports. No score reads all of them, so look at those that
   the change should not touch.
 - A finding is a question, not a verdict. Example: two functions of a token from solc 0.3 refuse ether, an engine that

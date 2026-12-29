@@ -144,6 +144,7 @@ def _summarize(pairs: Sequence[tuple[Facts, Facts]]) -> dict[str, Any]:
     )
     changes = Counter(verdict(*pair) for pair in pairs)
     return {
+        "judged": len(pairs),
         "right": right,
         "wrong": wrong,
         "total": total,
@@ -291,6 +292,11 @@ def format_comparison(report: dict[str, Any]) -> str:
             for metric, s in metrics.items():
                 if any(s["total"] + s["wrong"]):  # no namespaces in a real catalog, for example
                     lines.append(_row(f"{stratum}: {metric}" if stratum else metric, s))
+        # Nobody misses a row that is not there, so say what the findings do not cover.
+        for metric, name in (("values", "storage"), ("operations", "operations")):
+            judged = catalog["metrics"].get(metric, {"judged": 0})["judged"]
+            if missing := catalog["contracts"] - judged:
+                lines += ["", f"NOT JUDGED: {name} of {missing:,} contracts"]
         if reports["fields"]:
             fields = ", ".join(f"`{field}` {count:,}" for field, count in reports["fields"].items())
             lines += ["", f"Fields that differ, with the number of reports: {fields}"]
@@ -315,4 +321,6 @@ def format_comparison(report: dict[str, Any]) -> str:
             lines.append(f"  - {c['codehash'][:14]} {c['contract_name']}{counts}: {facts}")
         if len(worse) > _LISTED_CONTRACTS:
             lines.append(f"  - and {len(worse) - _LISTED_CONTRACTS} more, see `--json`")
-    return "\n".join(lines if report["findings"] else [*lines, "- No contract got worse."])
+    return "\n".join(
+        lines if report["findings"] else [*lines, "- No contract got worse in what is judged."]
+    )
