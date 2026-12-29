@@ -55,6 +55,7 @@ const PUSH0: u8 = 0x5f;
 const PUSH1: u8 = 0x60;
 const PUSH2: u8 = 0x61;
 const PUSH4: u8 = 0x63;
+const PUSH8: u8 = 0x67;
 const PUSH20: u8 = 0x73;
 const PUSH32: u8 = 0x7f;
 const DUP1: u8 = 0x80;
@@ -65,6 +66,16 @@ const CALL: u8 = 0xf1;
 const STATICCALL: u8 = 0xfa;
 const REVERT: u8 = 0xfd;
 const INVALID: u8 = 0xfe;
+
+/// Lengths, limits, and members of an enum are all compared with small numbers, or with 2^64.
+const SOLC_LIMITS: &[(&str, &str)] = &[
+    ("filled(uint256)", "uint256"),
+    ("atLeast(uint256)", "uint256"),
+    ("above(uint256,address)", "uint256 address"),
+    ("narrow(uint256)", "uint256"),
+    ("choose(uint8)", "uint8"),
+    ("chooseFor(uint8,address)", "uint8 address"),
+];
 
 /// The functions of the probes and what is known about them. `bytes32` cannot be told from `uint256`,
 /// nor `string` from `bytes`, and a struct without offsets is a list of words.
@@ -417,6 +428,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "StoredProbe" => SOLC_STORED,
             "UnreadProbe" => SOLC_UNREAD,
             "OldProbe" => SOLC_OLD,
+            "LimitProbe" => SOLC_LIMITS,
             "SolarProbe" => SOLAR_VALUES,
             "VyperListProbe" => VYPER_LISTS,
             "DecimalProbe" => VYPER_DECIMALS,
@@ -439,7 +451,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 205);
+    assert_eq!(rows, 212);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -1353,9 +1365,14 @@ fn distances_that_leave_the_number_range_are_unknown() {
 
 /// `if (parameter > last) fail`, or `if (!(parameter < count)) fail`, then `storage[0] = parameter`.
 fn member_check(start: u8, limit: u8, is_last: bool, fail: &[u8]) -> Vec<u8> {
+    limit_check(start, limit, is_last, false, fail)
+}
+
+/// The same with `is_minimum`, or else it fails for the numbers that pass there.
+fn limit_check(start: u8, limit: u8, is_last: bool, is_minimum: bool, fail: &[u8]) -> Vec<u8> {
     let op = if is_last { GT } else { LT };
     let mut body = [&first_parameter()[..], &[PUSH1, limit, DUP1 + 1, op]].concat();
-    if is_last {
+    if is_last != is_minimum {
         body.push(ISZERO);
     }
     let end = start + 16 + body.len() as u8 + 3 + fail.len() as u8;
@@ -1391,6 +1408,114 @@ fn an_enum_is_told_by_what_happens_to_other_numbers() {
     assert_eq!(with(2, true, &panic_with([0xaa; 4], 0x21)), "uint256");
     // One member is no choice, and none has more than 256.
     assert_eq!(with(0, true, &panic_with(PANIC, 0x21)), "uint256");
+}
+
+#[test]
+fn an_enum_rejects_all_other_numbers_and_a_length_the_first_few() {
+    // `x[1]` before solc 0.8, where `x` has as many elements as the parameter says: 1 < length, or INVALID.
+    let with = |is_minimum, fail: &[u8]| types(&solc(&limit_check(5, 1, true, is_minimum, fail)));
+    assert_eq!(with(true, &[INVALID]), "uint256");
+    assert_eq!(with(false, &[INVALID]), "uint8");
+    assert_eq!(with(true, &panic_with(PANIC, 0x21)), "uint256");
+    assert_eq!(with(false, &panic_with(PANIC, 0x21)), "uint8");
+    // `require(x > 2)` behind a decoder, and `require(x <= 2)`, which can be an enum that is never used.
+    let behind_decoder = |is_last, is_minimum, fail: &[u8]| {
+        let mut body = decoder(5);
+        body.extend(limit_check(
+            5 + body.len() as u8,
+            2,
+            is_last,
+            is_minimum,
+            fail,
+        ));
+        types(&solc(&body))
+    };
+    let reject = [PUSH0, DUP1, REVERT];
+    for is_last in [true, false] {
+        assert_eq!(behind_decoder(is_last, true, &reject), "uint256 address");
+        assert_eq!(behind_decoder(is_last, false, &reject), "? address");
+    }
+    // No decoder reverts with data, and neither does it with an unknown amount of it.
+    assert_eq!(
+        behind_decoder(true, false, &[GAS, PUSH0, REVERT]),
+        "uint256 address"
+    );
+}
+
+/// `if (x > 2**64 - 1) revert`, as solc does with each offset and with the length of a new array. Leaves `x`.
+fn below_2_to_the_64(start: u8) -> Vec<u8> {
+    let mut body = [
+        &first_parameter()[..],
+        &[PUSH8],
+        &[0xff; 8],
+        &[DUP1 + 1, GT, ISZERO],
+    ]
+    .concat();
+    let end = start + 16 + body.len() as u8 + 6;
+    body.extend([PUSH1, end, JUMPI, PUSH0, DUP1, REVERT, JUMPDEST]);
+    body
+}
+
+#[test]
+fn a_number_with_the_limit_of_offsets_is_one_only_if_it_leads_to_calldata() {
+    // A decoder goes on with the room for what is there: if (calldatasize - (x + 4) < 64) stop.
+    let room = [PUSH1, 64, PUSH1, 4, DUP1 + 2, ADD, CALLDATASIZE, SUB, SLT];
+    let program = |has_decoder, has_room, end: &[u8]| {
+        let mut body = if has_decoder { decoder(5) } else { Vec::new() };
+        body.extend(below_2_to_the_64(5 + body.len() as u8));
+        if has_room {
+            body.extend(stop_if(5 + body.len() as u8, &room));
+        }
+        body.extend(end);
+        types(&solc(&body))
+    };
+    // storage[0] = x, or storage[0] = 32 * x, as the size of an array.
+    for end in [&KEEP[..], &[PUSH1, 5, SHL, PUSH0, SSTORE]] {
+        assert_eq!(program(true, false, end), "uint256 address");
+        assert_eq!(program(true, true, end), "? address");
+        assert_eq!(program(false, false, end), "uint256");
+        assert_eq!(program(false, true, end), "?");
+    }
+    // Nothing uses it, but the run has seen that no data follows.
+    assert_eq!(program(true, false, &[POP]), "uint256 address");
+    assert_eq!(program(true, true, &[POP]), "? address");
+    // The run ends before it could see that. What the source calculates with is a number all the same.
+    let long = |use_it: &[u8]| program(true, false, &[use_it, &[JUMPDEST; 21_000]].concat());
+    assert_eq!(long(&[]), "? address");
+    let add_to_a_variable = [DUP1, PUSH0, SLOAD, ADD, PUSH0, SSTORE];
+    assert_eq!(long(&add_to_a_variable), "uint256 address");
+    // The code can load the offset again before it asks for the room.
+    let again = [&[POP][..], &first_parameter()].concat();
+    let mut body = decoder(5);
+    body.extend(below_2_to_the_64(5 + body.len() as u8));
+    body.extend(again);
+    body.extend(stop_if(5 + body.len() as u8, &room));
+    assert_eq!(types(&solc(&body)), "? address");
+}
+
+#[test]
+fn a_loop_that_ends_early_only_hides_what_happens_to_other_numbers() {
+    // for (i = 1; i != 20; i++) if (x > 2) stop, or the other way around: if (x <= 2) stop.
+    let program = |goes_on_with_others: bool| {
+        let mut body = decoder(5);
+        body.push(PUSH0);
+        let begin = 21 + body.len() as u8;
+        let end = begin + if goes_on_with_others { 24 } else { 23 };
+        body.extend([
+            JUMPDEST, PUSH1, 1, ADD, DUP1, PUSH1, 20, EQ, PUSH1, end, JUMPI,
+        ]);
+        body.extend([&[PUSH1, 2][..], &first_parameter(), &[GT]].concat());
+        if goes_on_with_others {
+            body.push(ISZERO);
+        }
+        body.extend([PUSH1, end, JUMPI, PUSH1, begin, JUMP, JUMPDEST]);
+        assert_eq!(21 + body.len() as u8, end + 1);
+        types(&solc(&body))
+    };
+    // The walk leaves the loop after some rounds. All of them were for x <= 2, and others have stopped at once.
+    assert_eq!(program(false), "uint256 address");
+    // Nobody knows what would have happened to them behind the loop.
+    assert_eq!(program(true), "? address");
 }
 
 /// `if (calldatasize - 4 < 32 * words) stop`, with the signed comparison of ABI coder v2, which rejects values.

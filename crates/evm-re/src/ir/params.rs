@@ -153,9 +153,8 @@ enum Value {
     Raw(WordId),
     Cleaned(WordId, Cleanup),
     IsZero(WordId),
-    /// Whether a word of the calldata is one of the first few numbers, or whether it is not, and their count.
-    /// `true` if it was compared with the last of them, as solc does with an enum, and not with their count.
-    Member(WordId, u16, bool),
+    /// Whether a word of the calldata is one of the first few numbers, or whether it is not.
+    Member(WordId, Few),
     /// Whether a word of the calldata is above the largest number of this type, which has more than one byte.
     Above(WordId, Cleanup),
     /// A word of the calldata without its lowest bits.
@@ -176,6 +175,23 @@ enum Value {
         at: i64,
         repeated: bool,
     },
+}
+
+/// The first few numbers, which a word of the calldata was compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Few {
+    count: u16,
+    /// Compared with the last of them, as solc does with an enum, and not with their count.
+    is_last: bool,
+    /// The word is none of them.
+    is_other: bool,
+}
+
+impl Few {
+    fn inverted(self) -> Self {
+        let is_other = !self.is_other;
+        Self { is_other, ..self }
+    }
 }
 
 /// A place in memory. solc puts each array behind the one before, so that all but the first are at an
@@ -420,7 +436,14 @@ impl Evidence {
         out.is_flag |= other.is_flag;
         out.is_offset |= other.is_offset;
         out.is_bounded |= other.is_bounded;
+        out.room = self.room.or(other.room);
         out
+    }
+
+    /// Whether the code asks for calldata behind it, as a decoder does with each offset next. A run that ended early may
+    /// not have got there, unless it has seen the source calculate with the word.
+    fn can_be_offset(&self) -> bool {
+        self.room.is_some() || self.is_open && !self.is_number
     }
 
     /// An element of a list that solc copies to memory or to storage as a whole. A decoder can go over the addresses as
@@ -498,8 +521,8 @@ impl Evidence {
             Some(checked) if compiler.checks => Some(checked),
             // An enum, or a limit in the source. Without its optimizer, Solar writes both in the same way.
             _ if self.is_member && self.is_rejected && compiler.has_separate_checks => None,
-            // An offset to data that is never read.
-            _ if self.is_bounded && compiler.is_solc => None,
+            // An offset to data that is never read. The length of a new array has the same limit.
+            _ if self.is_bounded && compiler.is_solc && self.can_be_offset() => None,
             // An enum, which the ABI calls `uint8`. The source can also convert a `uint256` to one, which no
             // decoder rejects.
             _ if self.is_enum && compiler.is_solc && (self.is_rejected || !checks) => {
@@ -1198,6 +1221,7 @@ impl Calldata {
         }
     }
 
+    /// `word < count`, or `word > count - 1` if `is_last`.
     /// An enum has 2 to 256 members, and its value is checked before it is used.
     fn compare_member(&mut self, word: WordId, count: Option<usize>, is_last: bool) -> Value {
         let evidence = self.evidence(word);
@@ -1205,7 +1229,12 @@ impl Calldata {
         evidence.is_member |= !evidence.uses.is_used() && count.is_some();
         self.record(word, |uses| uses.used = true);
         count.map_or(Value::Unknown, |count| {
-            Value::Member(word, count as u16, is_last)
+            let few = Few {
+                count: count as u16,
+                is_last,
+                is_other: is_last,
+            };
+            Value::Member(word, few)
         })
     }
 
@@ -1341,8 +1370,9 @@ impl Calldata {
                                 has_check = true;
                             }
                             // Of an enum, or of a type with one byte.
-                            Value::Member(word, count, _) => {
-                                limits.push((word, Cleanup::Uint(if count == 2 { 1 } else { 8 })));
+                            Value::Member(word, few) => {
+                                let bits = if few.count == 2 { 1 } else { 8 };
+                                limits.push((word, Cleanup::Uint(bits)));
                             }
                             Value::Above(word, limit) => limits.push((word, limit)),
                             // That the calldata is too short, or a check that was looked at before.
@@ -1363,7 +1393,7 @@ impl Calldata {
             }
             Value::Raw(word) | Value::Cleaned(word, Cleanup::Bool) => Value::IsZero(word),
             Value::IsZero(word) => Value::Cleaned(word, Cleanup::Bool),
-            Value::Member(..) => value,
+            Value::Member(word, few) => Value::Member(word, few.inverted()),
             Value::High(word, bits) => {
                 let is_inverted = self.evidence(word).is_inverted;
                 self.begin_check(word, is_inverted);
@@ -1832,8 +1862,8 @@ struct Machine {
     progress: Progress,
     /// The round that this path is in, of each loop over an array of the calldata.
     rounds: Vec<(WordId, usize)>,
-    /// The comparison that the last branch depends on, as in [`Value::Member`].
-    decided_by: Option<(WordId, bool)>,
+    /// What this side of the last branch knows about the word that it depends on, as in [`Value::Member`].
+    decided_by: Option<(WordId, Few)>,
 }
 
 impl Machine {
@@ -1971,7 +2001,8 @@ impl Machine {
 
     /// What the code does with a number that is not among those it was compared with. `op` halts.
     fn halt(&self, op: u8, calldata: &mut Calldata) {
-        let Some((word, is_last)) = self.decided_by else {
+        // An index has to be below the length of its array, so `x[1]` rejects lengths among the first few numbers.
+        let Some((word, few @ Few { is_other: true, .. })) = self.decided_by else {
             return;
         };
         let evidence = calldata.evidence(word);
@@ -1981,9 +2012,9 @@ impl Machine {
                 let is_panic = starts_with(0, &PANIC) && self.load(PANIC.len()) == number(0x21);
                 evidence.is_enum |= is_panic;
             }
-            (0xfd, _) => evidence.is_rejected = true,
+            (0xfd, Some(&ZERO)) => evidence.is_rejected = true,
             // Before 0.8.0. An index into an array is compared with the length.
-            (0xfe, _) => evidence.is_enum |= is_last,
+            (0xfe, _) => evidence.is_enum |= few.is_last,
             _ => {}
         }
     }
@@ -2164,7 +2195,7 @@ impl<'a> Runner<'a> {
                     let count = visits.entry(key).or_default();
                     if *count >= pending.max_visits {
                         // What this path would have shown.
-                        if let Some((word, _)) = machine.decided_by {
+                        if let Some((word, Few { is_other: true, .. })) = machine.decided_by {
                             calldata.evidence(word).is_open = true;
                         }
                         pending.postpone(machine);
@@ -2185,6 +2216,8 @@ impl<'a> Runner<'a> {
                     steps = steps.saturating_sub(machine.cost());
                     let mut other = machine.clone();
                     other.pc = pc;
+                    other.decided_by =
+                        (machine.decided_by).map(|(word, few)| (word, few.inverted()));
                     pending.push((pc, other.context(&self.targets)), other, &visits);
                 }
             }
@@ -2318,8 +2351,9 @@ impl<'a> Runner<'a> {
                 let target = machine.stack.pop()?;
                 let condition = machine.stack.pop()?;
                 calldata.is_zero(condition);
+                // Without a jump, the condition is not met.
                 machine.decided_by = match condition {
-                    Value::Member(word, _, is_last) => Some((word, is_last)),
+                    Value::Member(word, few) => Some((word, few.inverted())),
                     _ => None,
                 };
                 let is_taken = match condition {
