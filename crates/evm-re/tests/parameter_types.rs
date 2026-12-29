@@ -2349,6 +2349,20 @@ fn a_function_in_front_of_its_jump_does_not_show_a_flag() {
             "{selector}"
         );
     }
+    // Up to 0.8.1 the function stays behind its jump, and the code shows which one it is.
+    let number = "6080604052348015600f57600080fd5b506004361060285760003560e01c8063b3de648b14602d575b600080fd5b604760048036036020811015604157600080fd5b5035605b565b604080519115158252519081900360200190f35b15159056fea264697066735822122070c9856cb754ab51f2ee3fd239ffa1a4432d36fad454af2f166c0a8c1620b1eb64736f6c63430008010033";
+    let flag = "6080604052348015600f57600080fd5b506004361060285760003560e01c806398c3a6c114602d575b600080fd5b604960048036036020811015604157600080fd5b50351515605d565b604080519115158252519081900360200190f35b9056fea2646970667358221220847e8ffc2482ce6f68fac20ecc9626e420b532046420626309028afe47dd792d64736f6c63430008010033";
+    for (code, selector, expected) in [
+        (number, "0xb3de648b", "uint256"),
+        (flag, "0x98c3a6c1", "bool"),
+    ] {
+        let code = hex::decode(code).expect("hex");
+        assert_eq!(
+            types_of(&code, &[selector.to_string()]),
+            [expected],
+            "{selector}"
+        );
+    }
 }
 
 #[test]

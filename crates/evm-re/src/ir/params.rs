@@ -2735,7 +2735,8 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
     let mut runner = Runner::new(code);
     let compiler = (analysis.metadata.as_ref()).and_then(|m| m.compiler.as_deref());
     // Without a version, the name is only a guess for metadata that names no compiler, such as that of Solar.
-    let has_version = (analysis.metadata.as_ref()).is_some_and(|m| m.compiler_version.is_some());
+    let version = (analysis.metadata.as_ref()).and_then(|m| m.compiler_version.as_deref());
+    let has_version = version.is_some();
     let is_solc = match compiler {
         Some("solc") => has_version || runner.sets_free_pointer,
         Some(_) => false,
@@ -2781,7 +2782,9 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
         },
         cleans,
         cleans_at_once: is_solc && cleans && !has_coder_v2,
-        inlines: is_solc && has_checking_default(analysis),
+        inlines: is_solc
+            && has_checking_default(analysis)
+            && !matches!(version, Some("0.8.0" | "0.8.1")),
         compares,
         asks_for_heads: false,
         is_solar,
