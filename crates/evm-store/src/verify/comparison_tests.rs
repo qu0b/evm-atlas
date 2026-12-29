@@ -356,6 +356,8 @@ fn a_function_with_another_name_is_compared_all_the_same() {
     }
     let result = compare_code(&target, &code);
     assert_eq!(result.other_names[0].signature.as_deref(), Some("mine()"));
+    let mine = ("0x44444444".to_string(), "mine()".to_string());
+    assert_eq!(result.extra_names, BTreeMap::from([mine]));
 
     let mut wrong = blocks("6005", "6000");
     wrong[1].1[0] = Hex("6008");

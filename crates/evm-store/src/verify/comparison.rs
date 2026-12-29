@@ -63,6 +63,9 @@ pub struct CodeComparison {
     pub missing_functions: Vec<String>,
     /// Selectors that only the compiled code has.
     pub extra_functions: Vec<String>,
+    /// What these are called in the source, such as `setFee(uint256)`, by selector, if the compiler says so.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_names: BTreeMap<String, String>,
     /// Functions of these two lists that belong together, because their code is alike. Each one has a
     /// partner until one of the lists is used up, so some of them can be [guesses](OtherName::is_guess).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -638,6 +641,9 @@ fn compare_functions(
         extra_functions: only(&in_compiled, &in_target),
         ..CodeComparison::default()
     };
+    let extra = result.extra_functions.iter();
+    let names = extra.filter_map(|selector| compiled.signatures.get_key_value(selector));
+    result.extra_names = names.map(|(a, b)| (a.clone(), b.clone())).collect();
     let open = compiled.open_ranges.iter().map(|range| range.offset);
     let mut comparer = Comparer {
         target: Code::new(target_runtime, std::iter::empty()),

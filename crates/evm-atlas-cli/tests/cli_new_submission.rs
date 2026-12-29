@@ -368,7 +368,7 @@ fn an_author_learns_where_the_code_is_another_one() {
     );
     for line in [
         "functions, only in the contract: 0x18160ddd 0x313ce567",
-        &format!("functions, only in your code: 0x{supply} 0x11111111"),
+        &format!("functions, only in your code: 0x{supply}=supply() 0x11111111"),
         "0x18160ddd has the same instructions as your supply(), only the name is another one",
         "0x313ce567 is compared with your 0x11111111, because they are alike",
         "at 0x0026, in your code at 0x0026, in 0x313ce567",
@@ -386,6 +386,10 @@ fn an_author_learns_where_the_code_is_another_one() {
         json!(["0x18160ddd", "0x313ce567"])
     );
     let supply = format!("0x{supply}");
+    assert_eq!(
+        json["comparison"]["extra_names"],
+        json!({&supply: "supply()"})
+    );
     assert_eq!(
         json["comparison"]["other_names"],
         json!([

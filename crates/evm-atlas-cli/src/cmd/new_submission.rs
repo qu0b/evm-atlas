@@ -288,6 +288,7 @@ fn explain(submission: &SubmissionBundle, comparison: &CodeComparison) -> String
         metadata,
         missing_functions,
         extra_functions,
+        extra_names,
         other_names,
         same_functions,
         different_functions,
@@ -316,6 +317,12 @@ fn explain(submission: &SubmissionBundle, comparison: &CodeComparison) -> String
             how_to_get(target, compiled)
         );
     }
+    // Nobody knows a function of their own by its selector.
+    let named = |selector: &String| match extra_names.get(selector) {
+        Some(name) => format!("{selector}={name}"),
+        None => selector.clone(),
+    };
+    let extra_functions = &extra_functions.iter().map(named).collect();
     let lists = [
         ("only in the contract", missing_functions),
         ("only in your code", extra_functions),
