@@ -1011,6 +1011,35 @@ fn zeros_behind_a_text_survive_what_is_written_around_them() {
     }
 }
 
+/// A number that leads to another word may be the offset of a text from storage, whose length is not known. Then the
+/// paths for longer texts return more, so all of them have to be seen.
+#[test]
+fn a_number_that_leads_to_another_word_is_a_result_if_all_paths_have_the_same_size() {
+    let three = encode_words(&["5f54 15 15", "6040", "6001 54"]);
+    let four = encode_words(&["5f54 15 15", "6040", "6001 54", "6002 54"]);
+    let plain = encode_words(&["5f54 15 15", "6002 54", "6001 54"]);
+    let paths = |first: &str, second: &str| {
+        let one = returned(&format!("6024 35 @g 57 {first} g: {second}"));
+        let other = returned(&format!("6024 35 @g 57 {second} g: {first}"));
+        assert_eq!(one, other, "{second}");
+        one
+    };
+    let numbers = Some("bool,?,uint256".to_string());
+    assert_eq!(returned(&three), numbers);
+    assert_eq!(paths(&three, &three), numbers);
+    // A failure returns nothing of this type.
+    assert_eq!(paths(&three, "5f 5f fd"), numbers);
+    // The same words with one more, as for a text of up to 31 bytes.
+    assert_eq!(paths(&three, &four), None);
+    // The size depends on a variable, or the path goes on where nobody knows.
+    assert_eq!(paths(&three, "5f54 6040 51 f3"), None);
+    assert_eq!(paths(&three, "5f54 56"), None);
+    // Without such a number, a path that is not understood changes nothing.
+    let values = Some("bool,uint256,uint256".to_string());
+    assert_eq!(paths(&plain, "5f54 6040 51 f3"), values);
+    assert_eq!(paths(&plain, "5f54 56"), values);
+}
+
 /// One path returns `(true, text)` with ten bytes, the other one looks like it but ends in a stored word. Both have
 /// the same type, so it is no text on either.
 #[test]
@@ -1036,6 +1065,37 @@ fn a_text_has_to_be_one_on_every_path() {
         assert_eq!(paths(&letters, last).as_deref(), expected, "{last}");
         assert_eq!(paths(last, &letters).as_deref(), expected, "{last}");
     }
+}
+
+/// `between.sol` in builds of solc 0.4.6 to 0.8.28: a text or a list from storage next to other values, and functions
+/// that always return the same number of words, one of them 64 or 128.
+#[test]
+fn a_text_from_storage_next_to_values_is_no_number() {
+    let builds = parse(include_str!("fixtures/return_types/between.txt"));
+    assert_eq!(builds.len(), 9);
+    for row in builds {
+        let types = found(&row.runtime);
+        for function in &row.functions {
+            let label = format!("{} ({})", function.name, row.compiler);
+            let types = types.get(&function.selector);
+            if ["five", "fiveOnTwoPaths", "three"].contains(&function.name.as_str()) {
+                let types = types.unwrap_or_else(|| panic!("{label} has no types"));
+                assert_eq!(same_words(types, &function.returns), Ok(()), "{label}");
+            } else if let Some(types) = types {
+                assert_eq!(*types, function.returns, "{label}");
+            }
+        }
+    }
+}
+
+/// Whether both lists have as many words, and each that is known is the declared one.
+fn same_words(types: &str, declared: &str) -> Result<(), String> {
+    let (found, expected): (Vec<_>, Vec<_>) =
+        (types.split(',').collect(), declared.split(',').collect());
+    let agrees = found.len() == expected.len()
+        && (found.iter().zip(&expected))
+            .all(|(found, expected)| *found == "?" || found == expected);
+    agrees.then_some(()).ok_or_else(|| types.to_string())
 }
 
 /// An element that the encoder loads from memory may not have been cleaned, and a value that it compares

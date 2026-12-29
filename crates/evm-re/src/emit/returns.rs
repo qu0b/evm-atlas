@@ -769,6 +769,9 @@ struct Machine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Returned {
     Words(Vec<Evidence>),
+    /// As many words, or fewer of them and a text from storage: one is a constant that leads to another one, which may
+    /// be the length of the text. Then other paths return more.
+    WordsOrText(Vec<Evidence>),
     /// As many words, one of which could also be the offset of something that is not understood.
     Ambiguous(Vec<Evidence>),
     /// The same, but it is known to be no text: more than the zeros that fill its last word follows behind the
@@ -853,8 +856,10 @@ impl Machine {
     /// Read the result that `RETURN(from, len)` hands to the caller.
     fn returned(&self, from: Value, len: Value, is_measured: bool) -> Returned {
         let mut returned = self.encoded(from, len);
-        if let Returned::Words(words) | Returned::Ambiguous(words) | Returned::NoText(words) =
-            &mut returned
+        if let Returned::Words(words)
+        | Returned::WordsOrText(words)
+        | Returned::Ambiguous(words)
+        | Returned::NoText(words) = &mut returned
             && let Some((region, start, _)) = from.address()
         {
             for (i, word) in words.iter_mut().enumerate() {
@@ -1014,7 +1019,15 @@ fn returned_words(words: &[Option<Value>], is_end: impl Fn(usize) -> bool) -> Re
     });
     let types: Vec<_> = words.iter().copied().map(evidence_of).collect();
     let Some(results) = results else {
-        return Returned::Words(types);
+        let may_be_offset = |i: usize| {
+            let at = number(i).filter(|n| n % 32 == 0).map(|n| n / 32);
+            at.is_some_and(|at| at > i && at < words.len() && number(at).is_none())
+        };
+        return if (0..words.len()).any(may_be_offset) {
+            Returned::WordsOrText(types)
+        } else {
+            Returned::Words(types)
+        };
     };
     with_texts(words, is_end, types, results)
 }
@@ -1165,6 +1178,15 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
         Returned::Words(found) => found.iter().any(|w| w.cleanup == Some(Cleanup::Text)),
         _ => false,
     };
+    // The size of a text from storage depends on its length, and values always have the same one. A path that is not
+    // understood may be the one with the longer text.
+    let size = |returned: &Returned| match returned {
+        Returned::Words(found) | Returned::WordsOrText(found) => Some(found.len()),
+        _ => None,
+    };
+    let has_one_size = observed
+        .windows(2)
+        .all(|two| size(&two[0]) == size(&two[1]));
     // What one path returns as a text cannot be anything else on another one.
     let is_denied = |returned: &Returned| matches!(returned, Returned::NoText(_));
     if observed.iter().any(is_text) && observed.iter().any(is_denied) {
@@ -1174,10 +1196,11 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
         match returned {
             Returned::Unclear => {}
             Returned::Ambiguous(words) | Returned::NoText(words) => doubts.push(words),
+            Returned::WordsOrText(words) if !has_one_size => doubts.push(words),
             Returned::Nested => return None,
             Returned::Text => texts = true,
             Returned::Array { element, words } => arrays.push((*element, *words)),
-            Returned::Words(found) => match &mut words {
+            Returned::Words(found) | Returned::WordsOrText(found) => match &mut words {
                 Some(known) if known.len() == found.len() => {
                     for (known, found) in known.iter_mut().zip(found) {
                         *known = known.join(*found);
@@ -1267,8 +1290,11 @@ impl Program<'_> {
     }
 
     /// Everything a call with `selector` was seen to return. `exact_visits` as [`MAX_EXACT_VISITS`].
+    ///
+    /// If the end of some path was not seen, [`Returned::Unclear`] is among it.
     fn run(&self, selector: u32, exact_visits: usize, budget: &mut usize) -> Vec<Returned> {
         let mut observed = Vec::new();
+        let mut has_lost_a_path = false;
         let key = Seeded::default();
         let mut visits: HashMap<Place, Visits, Seeded> = HashMap::default();
         let mut work = vec![(0, Machine::default())];
@@ -1328,11 +1354,12 @@ impl Program<'_> {
                 match step {
                     Step::Next => {}
                     Step::Return(returned) => {
-                        if machine.selected
-                            && observed.len() < MAX_OBSERVED
-                            && !observed.contains(&returned)
-                        {
-                            observed.push(returned);
+                        if machine.selected && !observed.contains(&returned) {
+                            if observed.len() < MAX_OBSERVED {
+                                observed.push(returned);
+                            } else {
+                                has_lost_a_path = true;
+                            }
                         }
                         next.clear();
                         break;
@@ -1346,6 +1373,7 @@ impl Program<'_> {
                             next.clear();
                         }
                         if condition.is_nonzero(&self.filled) != Some(false) {
+                            has_lost_a_path |= target.word().is_none();
                             let target = target.word().and_then(small);
                             next.extend(target.filter(|pc| self.cfg.valid_jumpdests.contains(pc)));
                         }
@@ -1359,6 +1387,10 @@ impl Program<'_> {
             work.extend(last.map(|pc| (pc, machine)));
         }
         *budget -= limit - left;
+        has_lost_a_path |= left == 0;
+        if has_lost_a_path && !observed.is_empty() && !observed.contains(&Returned::Unclear) {
+            observed.push(Returned::Unclear);
+        }
         observed
     }
 
