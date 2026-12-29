@@ -306,9 +306,18 @@ fn a_size_behind_two_checks_is_found() {
         ))
     };
     assert_eq!(checked("05dc"), "");
-    // Without the second check, every size does the same.
+    // Without the second check, every size does the same. Nobody looks behind the first one, so there is no body either.
     let plain = format!("{CALL} 50 6103e8 3d 11 @large 57 00 large: 00");
-    assert_eq!(alone(&plain), r#"(bool sent0, ) = msg.sender.call("");"#);
+    assert_eq!(alone(&plain), "");
+    // A check that is the same for every size is none.
+    for check in [
+        "6103e8 3d 10 15 50",
+        "3d 610100 01 3d 10 @large 57 00 large:",
+        "63ffffffff 3d 11 @large 57 00 large:",
+    ] {
+        let body = alone(&format!("{CALL} 50 {check} 00"));
+        assert_eq!(body, r#"(bool sent0, ) = msg.sender.call("");"#, "{check}");
+    }
 }
 
 /// Code that is cut off anywhere, or has another byte somewhere, is still only followed.

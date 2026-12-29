@@ -934,17 +934,18 @@ impl<'a> Bodies<'a> {
     /// arguments. It gets both, and returns what the call decides, if that ends as it should.
     ///
     /// Texts of up to `most` bytes are looked at word by word. The words of longer ones are copied in loops, whose
-    /// numbers have to grow evenly.
+    /// numbers have to grow evenly. If something is computed from the rest that a length leaves, the code may do
+    /// something else for each rest, so each has three lengths of its own.
     fn is_same_for_all_texts(
         most: usize,
         run: &mut dyn FnMut(usize, usize) -> Option<Decided>,
     ) -> Option<()> {
         let least = most + 1;
         let long = least.next_multiple_of(32) + 64;
-        let mut longer = Self::run_word(long, run)?;
+        let (mut longer, is_even) = Self::run_word(long, run)?;
         let mut others = BTreeSet::from([least]);
-        for sizes in SIZES {
-            let lengths = sizes.map(|size| long - 32 + size);
+        for rest in (0..32).filter(|rest| !is_even || matches!(rest, 0 | 1 | 31)) {
+            let lengths = [0, 32, 64].map(|more| long + more + rest);
             let [a, b, c] = lengths.map(|length| run(length, SOME_TAIL));
             let three = [a?, b?, c?];
             let [a, b, c] = &three;
@@ -957,7 +958,7 @@ impl<'a> Bodies<'a> {
 
         let mut shorter = vec![run(0, SOME_TAIL)?];
         for word in (0..most).step_by(32) {
-            shorter.extend(Self::run_word(word, run)?);
+            shorter.extend(Self::run_word(word, run)?.0);
             if word + 32 <= most {
                 shorter.push(run(word + 32, SOME_TAIL)?);
             }
@@ -985,20 +986,21 @@ impl<'a> Bodies<'a> {
     }
 
     /// Runs texts with so many whole words and a part of another one. All of these lengths are tried only if something
-    /// is computed from the rest.
+    /// is computed from the rest, and `false` is returned as well then.
     fn run_word(
         word: usize,
         run: &mut dyn FnMut(usize, usize) -> Option<Decided>,
-    ) -> Option<Vec<Decided>> {
+    ) -> Option<(Vec<Decided>, bool)> {
         let lengths = [word + 1, word + 16, word + 31];
         let [a, b, c] = lengths.map(|length| run(length, SOME_TAIL));
         let mut logs = vec![a?, b?, c?];
-        if !is_same_inside_a_word(lengths, [&logs[0], &logs[1], &logs[2]]) {
+        let is_even = is_same_inside_a_word(lengths, [&logs[0], &logs[1], &logs[2]]);
+        if !is_even {
             for length in (word + 2..word + 31).filter(|&length| length != word + 16) {
                 logs.push(run(length, SOME_TAIL)?);
             }
         }
-        Some(logs)
+        Some((logs, is_even))
     }
 
     fn follow_call(&mut self, call: &Call<'_>, sources: &mut Sources, forks: usize) -> Option<End> {
