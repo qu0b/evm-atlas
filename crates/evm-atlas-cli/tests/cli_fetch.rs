@@ -1934,6 +1934,22 @@ fn one_failure_does_not_end_the_list() {
     );
 }
 
+/// The first chain ends at the limit, so it says nothing about what is behind the proxies in it.
+#[test]
+fn a_proxy_within_a_long_chain_is_followed_on_its_own() {
+    let chain: Vec<String> = (0..8).map(|n| pad_address(&format!("c4a1{n}"))).collect();
+    let mut state = MockState::new().with_code(&chain[7], STANDARD_CODE);
+    for pair in chain.windows(2) {
+        state = state.with_code(&pair[0], &clone_bytecode(&pair[1]));
+    }
+    let mock = MockRpc::start(state);
+    let dir = TempDir::new("long-chain");
+    let args = ["--follow-proxy", &chain[0], &chain[4]];
+    let output = run_fetch(mock.url(), &dir.db(), &args);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(address_count(&dir.db()), 8);
+}
+
 /// Clones of one contract often lie next to each other in a list, and the node answers for each of them.
 #[test]
 fn clones_of_an_implementation_that_fails_do_not_end_the_list() {

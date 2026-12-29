@@ -424,31 +424,29 @@ impl Fetcher<'_> {
         Ok(proxy_impl)
     }
 
-    /// Fetch what `addr` forwards to, after it was fetched itself. It only stays visited if nothing behind it
-    /// failed, so that the next one in the list that needs it tries again.
+    /// Fetch what `addr` forwards to, after it was fetched itself, and what that forwards to. They only count
+    /// as visited if the chain came to its end: what failed, or is too far away, is tried again for the next
+    /// one in the list that needs it.
     fn follow_proxy(
         &mut self,
         addr: &str,
-        impl_addr: Option<String>,
+        mut next: Option<String>,
         visited: &mut HashSet<String>,
-        depth: usize,
     ) -> Result<()> {
-        // Before it is followed, because proxies can form a circle.
-        visited.insert(addr.to_string());
-        if !self.follow_proxy || depth >= MAX_PROXY_FOLLOW_DEPTH {
-            return Ok(());
+        let mut chain = vec![addr.to_string()];
+        next = next.filter(|_| self.follow_proxy);
+        // Proxies can form a circle.
+        while let Some(impl_addr) = next.filter(|a| !visited.contains(a) && !chain.contains(a)) {
+            if chain.len() > MAX_PROXY_FOLLOW_DEPTH {
+                return Ok(());
+            }
+            next = self
+                .fetch_one(&impl_addr)
+                .with_context(|| format!("implementation {impl_addr}"))?;
+            chain.push(impl_addr);
         }
-        let Some(impl_addr) = impl_addr.filter(|next| !visited.contains(next)) else {
-            return Ok(());
-        };
-        let followed = self
-            .fetch_one(&impl_addr)
-            .with_context(|| format!("implementation {impl_addr}"))
-            .and_then(|next| self.follow_proxy(&impl_addr, next, visited, depth + 1));
-        if followed.is_err() {
-            visited.remove(addr);
-        }
-        followed
+        visited.extend(chain);
+        Ok(())
     }
 }
 
@@ -483,7 +481,7 @@ pub fn run(args: Args) -> Result<()> {
         let fetched = fetcher.fetch_one(addr).and_then(|impl_addr| {
             // The node answers. An implementation that fails for each of its clones says nothing else.
             in_a_row = 0;
-            fetcher.follow_proxy(addr, impl_addr, &mut visited, 0)
+            fetcher.follow_proxy(addr, impl_addr, &mut visited)
         });
         if let Err(err) = fetched {
             print_err(format_args!(
