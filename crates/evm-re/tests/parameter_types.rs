@@ -32,6 +32,7 @@ const NOT: u8 = 0x19;
 const BYTE: u8 = 0x1a;
 const SHL: u8 = 0x1b;
 const SHR: u8 = 0x1c;
+const SHA3: u8 = 0x20;
 const CALLER: u8 = 0x33;
 const CALLVALUE: u8 = 0x34;
 const CALLDATALOAD: u8 = 0x35;
@@ -62,7 +63,10 @@ const DUP1: u8 = 0x80;
 const DUP2: u8 = 0x81;
 const SWAP1: u8 = 0x90;
 const LOG1: u8 = 0xa1;
+const LOG4: u8 = 0xa4;
 const CALL: u8 = 0xf1;
+const RETURN: u8 = 0xf3;
+const DELEGATECALL: u8 = 0xf4;
 const STATICCALL: u8 = 0xfa;
 const REVERT: u8 = 0xfd;
 const INVALID: u8 = 0xfe;
@@ -296,6 +300,65 @@ const SOLC_OLD: &[(&str, &str)] = &[
     ("add(uint256)", "uint256"),
     ("keep(uint256)", "uint256"),
 ];
+const SOLC_SHARED: &[(&str, &str)] = &[
+    ("setOwner(address)", "address"),
+    (
+        "setAll(address,bool,uint64,uint64,uint128)",
+        "address bool uint64 uint64 uint128",
+    ),
+    ("setWords(bytes4,bytes20)", "bytes4 bytes20"),
+    ("setBalance(int64)", "int64"),
+    ("setKind(uint8)", "uint8"),
+    ("reset(address)", "address"),
+    ("restart(uint64)", "uint64"),
+    ("convert(uint256)", "uint256"),
+    ("convertAndKeep(uint256)", "uint256"),
+    ("convertAndCount(uint256)", "uint256"),
+    ("convertAndAdd(uint256)", "uint256"),
+    ("keepAndCount(uint64)", "uint64"),
+    ("add(uint256)", "uint256"),
+    ("take(uint256)", "uint256"),
+    ("scale(uint256,uint256)", "uint256 uint256"),
+    ("limit(uint256,uint256)", "uint256 uint256"),
+    ("next(uint256)", "uint256"),
+    ("twice(uint256)", "uint256"),
+    ("between(uint256,uint256)", "uint256 uint256"),
+    ("price(uint256)", "uint256"),
+    ("log(uint256)", "uint256"),
+    ("sumOf(uint256[])", "uint256[]"),
+    ("valueAt(uint256,uint256)", "uint256 uint256"),
+    (
+        "elementAt(uint256[],uint256,uint256)",
+        "uint256[] uint256 uint256",
+    ),
+    (
+        "copyOf(uint256[],uint256,uint256)",
+        "uint256[] uint256 uint256",
+    ),
+    ("weigh(uint8)", "uint8"),
+    ("addPart(uint64)", "uint64"),
+    ("addParts(uint64,uint64)", "uint64 uint64"),
+    ("addToPart(uint64)", "uint64"),
+    ("limitPart(uint64)", "uint64"),
+    ("twiceOfPart(uint64)", "uint64"),
+    ("logPart(uint64)", "uint64"),
+    ("sumOfParts(uint64[])", "uint64[]"),
+    ("firstByte(int8[])", "int8[]"),
+    ("partAt(uint64,uint64)", "uint64 uint64"),
+    ("hashOfPart(uint64)", "uint64"),
+];
+const SOLC_SUMS: &[(&str, &str)] = &[
+    ("sum(uint256[])", "uint256[]"),
+    ("sumOfParts(uint64[])", "uint64[]"),
+    ("sumInPart(uint64[])", "uint64[]"),
+    ("least(uint256[])", "uint256[]"),
+    ("leastPart(uint64[])", "uint64[]"),
+    ("twice(uint256[])", "uint256[]"),
+    ("twiceOfPart(uint64[])", "uint64[]"),
+    ("log(uint256[],uint256)", "uint256[] uint256"),
+    ("count(uint256[],uint256)", "uint256[] uint256"),
+    ("weigh(uint8[])", "uint8[]"),
+];
 const SOLAR_VALUES: &[(&str, &str)] = &[
     ("credit(address,uint64)", "address uint64"),
     ("mark(bytes32,bool)", "uint256 bool"),
@@ -448,15 +511,48 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
             Some("address")
         }
         // The code leaves the unused bits in the argument, and only the result is cleaned, or nothing.
-        ("balanceOf(address)" | "count(uint64)" | "next(uint8)" | "add(uint256)", "OldProbe")
-            if is_uncleaned =>
-        {
+        ("balanceOf(address)" | "count(uint64)" | "next(uint8)", "OldProbe") if is_uncleaned => {
             Some("?")
         }
+        // WRONG: neither conversion leaves a trace, from a number to an address and from an enum to a number.
+        ("convert(uint256)", "SharedProbe") if is_uncleaned => Some("address"),
+        ("weigh(uint8)", "SharedProbe") if is_uncleaned => Some("uint256"),
+        // The bits that the code clears can be those of several variables, and a number can have a sign.
+        ("setAll(address,bool,uint64,uint64,uint128)", _) if is_uncleaned => {
+            Some("address ? ? ? ?")
+        }
+        ("reset(address)", _) if (minor, patch) < (4, 4) && mode == "optimized" => Some("?"),
+        (
+            "restart(uint64)" | "setBalance(int64)" | "setKind(uint8)" | "convertAndCount(uint256)",
+            "SharedProbe",
+        ) if is_uncleaned => Some("?"),
+        ("setWords(bytes4,bytes20)", "SharedProbe") if is_uncleaned => Some("? ?"),
+        // Only the sum is cleaned, which can also be a conversion, or its upper bits are shifted out.
+        (
+            "addToPart(uint64)"
+            | "limitPart(uint64)"
+            | "twiceOfPart(uint64)"
+            | "logPart(uint64)"
+            | "hashOfPart(uint64)",
+            "SharedProbe",
+        ) if is_uncleaned => Some("?"),
+        ("addParts(uint64,uint64)" | "partAt(uint64,uint64)", "SharedProbe") if is_uncleaned => {
+            Some("? ?")
+        }
+        ("firstByte(int8[])", _) => Some("?[]"),
+        ("sumInPart(uint64[])" | "leastPart(uint64[])" | "twiceOfPart(uint64[])", _)
+            if minor < 8 =>
+        {
+            Some("?[]")
+        }
+        // Behind a list of unknown size, the walk does not know where in memory the result is encoded.
+        ("twice(uint256[])", _) if minor < 8 => Some("?[]"),
+        ("log(uint256[],uint256)", _) if minor < 8 => Some("?[] uint256"),
         ("isLast(bytes4)" | "report(bytes15)", "OldProbe") if minor < 3 => Some("?"),
         // WRONG: without a check of the size, a word that only assembly reads looks like a parameter.
         ("rely(address)", "NoteProbe") if minor < 5 => Some("address uint256"),
         // The decoder checks neither the offset nor the length, and the source reads a single element.
+        ("elementAt(uint256[],uint256,uint256)", _) => Some("? uint256 uint256"),
         ("convertFirst(uint256[])" | "storeFirst(uint8[])", "EnumProbe") if minor < 5 => Some("?"),
         // The loop rejects other numbers as a decoder does, and nothing else shows that it is an enum.
         ("setChoices(uint8[])", _) if mode.starts_with("via-ir") || (minor, patch) >= (8, 32) => {
@@ -497,6 +593,8 @@ fn compiled_functions_have_the_types_of_their_source() {
             "StoredProbe" => SOLC_STORED,
             "UnreadProbe" => SOLC_UNREAD,
             "OldProbe" => SOLC_OLD,
+            "SharedProbe" => SOLC_SHARED,
+            "SumProbe" => SOLC_SUMS,
             "LimitProbe" => SOLC_LIMITS,
             "SolarProbe" => SOLAR_VALUES,
             "VyperListProbe" => VYPER_LISTS,
@@ -523,7 +621,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 232);
+    assert_eq!(rows, 250);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -989,6 +1087,168 @@ fn old_solc_cleans_an_argument_only_where_it_matters() {
     assert_eq!(used(&[&cut[..], &moved].concat()), "uint8");
 }
 
+/// `~(2^bits - 1 << shift)`
+fn hole(bits: usize, shift: usize) -> Vec<u8> {
+    let mask = (0..32).rev().map(|byte| {
+        let is_cleared = (shift / 8..(shift + bits) / 8).contains(&byte);
+        if is_cleared { 0 } else { 0xff }
+    });
+    [vec![PUSH32], mask.collect()].concat()
+}
+
+/// `2^bits`
+fn power(bits: u8) -> Vec<u8> {
+    vec![PUSH1, bits, PUSH1, 2, EXP]
+}
+
+/// `x * 2^bits`
+fn moved(bits: u8) -> Vec<u8> {
+    [&power(bits)[..], &[MUL]].concat()
+}
+
+/// `x * 2^bits / 2^by`
+fn cut(bits: u8, by: u8) -> Vec<u8> {
+    [&moved(bits)[..], &power(by), &[SWAP1, DIV]].concat()
+}
+
+/// `storage[0] = storage[0] & mask | top of the stack`
+fn keep_next_to_others(mask: &[u8]) -> Vec<u8> {
+    [&[PUSH1, 0, SLOAD][..], mask, &[AND, OR, PUSH1, 0, SSTORE]].concat()
+}
+
+/// Up to 0.4.3, solc stores the unused bits of a value over those next to it, but it has cleared just the bits of the type.
+#[test]
+fn old_solc_shows_an_address_by_the_bits_that_it_clears_in_a_slot() {
+    let load = first_parameter();
+    let types = |rest: &[u8]| types(&old_solc(&[&load[..], rest].concat()));
+    let stored = |mask: &[u8]| keep_next_to_others(mask);
+    let owner = stored(&hole(160, 0));
+    assert_eq!(types(&owner), "address");
+    assert_eq!(
+        types(&[moved(8), stored(&hole(160, 8))].concat()),
+        "address"
+    );
+    // Since 0.4.4, the value is cleaned.
+    assert_eq!(types(&[cut(96, 96), owner.clone()].concat()), "address");
+
+    // The value goes to another place than the cleared bits.
+    assert_eq!(types(&[moved(16), stored(&hole(160, 8))].concat()), "?");
+    assert_eq!(types(&[moved(8), owner.clone()].concat()), "?");
+    assert_eq!(types(&stored(&hole(160, 8))), "?");
+    // The bits of several variables that are cleared at once can add up to those of any number. An address and a flag:
+    for bits in [152, 168, 128, 64, 8] {
+        assert_eq!(types(&stored(&hole(bits, 0))), "?", "{bits}");
+    }
+    let mut gap = hole(160, 0);
+    gap[20] = 1;
+    assert_eq!(types(&stored(&gap)), "?");
+    // A number can have a sign, and is moved without being cleaned if the powers are not the same.
+    assert_eq!(types(&[cut(192, 192), stored(&hole(64, 0))].concat()), "?");
+    assert_eq!(types(&[cut(96, 95), owner.clone()].concat()), "?");
+
+    // The source converts a number, which has all bits where it is stored as a whole or is the key of a mapping.
+    let keep = [DUP1, PUSH1, 1, SSTORE];
+    let as_key = [
+        PUSH1, 0, MSTORE, PUSH1, 1, PUSH1, 32, MSTORE, PUSH1, 64, PUSH1, 0, SHA3, POP,
+    ];
+    let hashed = [&[DUP1][..], &as_key].concat();
+    let cleaned = [&[DUP1][..], &address_mask(), &[AND], &as_key].concat();
+    for (first, expected) in [
+        (&keep[..], "uint256"),
+        (&hashed, "uint256"),
+        (&cleaned, "address"),
+    ] {
+        assert_eq!(types(&[first, &owner].concat()), expected);
+        assert_eq!(types(&[first, &cut(96, 96), &owner].concat()), expected);
+    }
+    // A getter does not clean the key, so that alone shows nothing.
+    assert_eq!(types(&as_key), "?");
+    // A newer compiler has cleaned the value before.
+    let newer = [&owner[..], &[PUSH1, 0, PUSH1, 0, REVERT]].concat();
+    assert_eq!(types(&newer), "uint256");
+}
+
+/// solc cleans no operand of a sum before 0.4.7. It cleans the sum of narrower numbers, but only where it needs that.
+#[test]
+fn a_sum_that_old_solc_does_not_clean_has_all_bits() {
+    let both = [PUSH1, 4, CALLDATALOAD, PUSH1, 36, CALLDATALOAD];
+    let types = |rest: &[&[u8]]| types(&old_solc(&[&both[..], &rest.concat()].concat()));
+    let to_memory = [PUSH1, 0, MSTORE];
+    let store = [PUSH1, 0, SSTORE];
+    // A log and a call with the first word in memory, and what is returned.
+    let hashed = [&to_memory[..], &[PUSH1, 32, PUSH1, 0, SHA3, POP]].concat();
+    let logged = [&to_memory[..], &[PUSH1, 1, PUSH1, 32, PUSH1, 0, LOG1]].concat();
+    let topic = [PUSH1, 0, PUSH1, 0, LOG1];
+    let returned = [&to_memory[..], &[PUSH1, 32, PUSH1, 0, RETURN]].concat();
+    let call = |to: u8| {
+        let arguments = [
+            PUSH1, 0, PUSH1, 0, PUSH1, 32, PUSH1, 0, PUSH1, 0, PUSH1, to, GAS, CALL, POP,
+        ];
+        [&to_memory[..], &arguments].concat()
+    };
+    let library = [
+        &to_memory[..],
+        &[
+            PUSH1,
+            0,
+            PUSH1,
+            0,
+            PUSH1,
+            32,
+            PUSH1,
+            0,
+            PUSH1,
+            9,
+            GAS,
+            DELEGATECALL,
+            POP,
+        ],
+    ]
+    .concat();
+    let (compared, divided) = ([PUSH1, 9, LT, POP], [PUSH1, 3, SWAP1, DIV, POP]);
+    let uses: [&[u8]; 10] = [
+        &store,
+        &hashed,
+        &logged,
+        &topic,
+        &returned,
+        &call(9),
+        &library,
+        &compared,
+        &divided,
+        &[ISZERO, POP],
+    ];
+    let sums: [&[u8]; 6] = [
+        &[ADD],
+        &[SUB],
+        &[MUL],
+        // With a number from somewhere else, and with constants.
+        &[ADD, PUSH1, 0, SLOAD, ADD],
+        &[ADD, PUSH1, 10, MUL, PUSH1, 1, ADD],
+        &[MUL, PUSH8, 1, 0, 0, 0, 0, 0, 0, 0, PUSH1, 3, ADD, MUL],
+    ];
+    for used in uses {
+        for sum in sums {
+            assert_eq!(types(&[sum, used]), "uint256 uint256", "{sum:x?} {used:x?}");
+            let part = [&[PUSH8][..], &[0xff; 8], &[AND]].concat();
+            assert_eq!(types(&[sum, &part, used]), "? ?", "{sum:x?} {used:x?}");
+        }
+    }
+    // Upper bits are shifted out, or come from another number next to it.
+    assert_eq!(types(&[&[ADD], &moved(192), &hashed]), "? ?");
+    assert_eq!(types(&[&[ADD], &keep_next_to_others(&hole(64, 0))]), "? ?");
+    // A list in memory keeps the bits of its elements, and a call of the identity precompile copies it.
+    assert_eq!(types(&[&[ADD], &to_memory]), "? ?");
+    assert_eq!(types(&[&[ADD], &call(4)]), "? ?");
+    // What is next to it is encoded.
+    let behind = [
+        &[ADD, PUSH1, 32, MSTORE][..],
+        &[PUSH1, 32, PUSH1, 0, RETURN],
+    ]
+    .concat();
+    assert_eq!(types(&[&behind]), "? ?");
+}
+
 #[test]
 fn what_a_call_returns_is_not_what_was_stored_there() {
     // mstore(0, x), call(gas, 1, 0, 0, 32, out, 32), storage[0] = address(mload(0))
@@ -1159,6 +1419,11 @@ fn a_list_that_something_is_written_over_shows_nothing_more() {
         assert_eq!(program(&elsewhere), "address[]", "{name}");
     }
     assert_eq!(program(&call(0)), "address[]");
+    // memory[p + a + b] = gas()
+    let sum = [PUSH1, 36, CALLDATALOAD, PUSH1, 68, CALLDATALOAD, ADD];
+    let at_a_sum = [&[DUP1][..], &sum, &[ADD, GAS, SWAP1, MSTORE]].concat();
+    let found = program(&at_a_sum);
+    assert_eq!(found.split(' ').next(), Some(&unread[..]), "{found}");
 }
 
 #[test]
@@ -1262,8 +1527,23 @@ fn an_element_in_memory_has_not_been_cleaned() {
         "address[]"
     );
     assert_eq!(with(&KEEP), "uint256[]");
-    // A sum is cleaned after it is calculated, a quotient cannot be.
-    assert_eq!(with(&[&[PUSH1, 3, ADD][..], &KEEP].concat()), "?[]");
+    // A sum is cleaned after it is calculated, a quotient cannot be. This one needed no cleaning, and the others are
+    // cleaned, or go where that does not matter.
+    let sum = [PUSH1, 3, ADD];
+    assert_eq!(with(&[&sum[..], &KEEP].concat()), "uint256[]");
+    let cleaned = [&sum[..], &address_mask(), &[AND], &KEEP].concat();
+    let shifted = [&sum[..], &moved(248), &KEEP].concat();
+    let moved_back = [&cut(248, 248)[..], &KEEP].concat();
+    let in_a_list = [&sum[..], &[PUSH1, 0, MSTORE]].concat();
+    for unclear in [
+        cleaned,
+        shifted,
+        moved_back,
+        in_a_list,
+        [&sum[..], &[POP]].concat(),
+    ] {
+        assert_eq!(with(&unclear), "?[]", "{unclear:x?}");
+    }
     assert_eq!(
         with(&[&[PUSH1, 3, SWAP1, DIV][..], &KEEP].concat()),
         "uint256[]"
@@ -1291,7 +1571,9 @@ fn a_decoder_that_checks_does_not_look_at_a_list_in_memory() {
     // `address[] calldata` that is passed on as `address[] memory`, and the same with other types.
     assert_eq!(with(&[&FIRST_ELEMENT, &cleaned]), "address[]");
     assert_eq!(with(&[&FIRST_ELEMENT]), "uint256[]");
-    assert_eq!(with(&[&FIRST_ELEMENT, &[PUSH1, 3, ADD]]), "?[]");
+    let sum = [&FIRST_ELEMENT[..], &[PUSH1, 3, ADD]].concat();
+    assert_eq!(with(&[&sum]), "uint256[]");
+    assert_eq!(with(&[&sum, &cleaned]), "?[]");
     // The decoder would have checked an `address` that is read from the calldata, so this is a conversion.
     let from_calldata = [&first_parameter()[..], &[PUSH1, 36, ADD, CALLDATALOAD]].concat();
     assert_eq!(with(&[&from_calldata, &cleaned]), "uint256[]");
@@ -2049,13 +2331,15 @@ fn a_copied_array_of_constant_size_is_not_cleaned() {
     let program = |target: &[u8], op: u8| {
         let copy = [&[PUSH1, 64, PUSH1, 4][..], target, &[CALLDATACOPY]].concat();
         let sum = [PUSH1, LIST, MLOAD, PUSH1, LIST + 32, MLOAD, op];
-        types(&solc(&[&copy[..], &sum, &KEEP].concat()))
+        let with = |rest: &[u8]| types(&solc(&[&copy[..], &sum, rest, &KEEP].concat()));
+        [with(&[]), with(&[&address_mask()[..], &[AND]].concat())]
     };
-    // solc cleans the sum. A quotient needs clean operands.
-    assert_eq!(program(&[PUSH1, LIST], ADD), "? ?");
-    assert_eq!(program(&[PUSH1, LIST], DIV), "uint256 uint256");
-    // It is a parameter wherever it is copied to.
-    assert_eq!(program(&[CALLER], ADD), "? ?");
+    // solc cleans the sum of narrower numbers. A quotient needs clean operands.
+    let all_bits = "uint256 uint256";
+    assert_eq!(program(&[PUSH1, LIST], ADD), [all_bits, "? ?"]);
+    assert_eq!(program(&[PUSH1, LIST], DIV), [all_bits, all_bits]);
+    // It is a parameter wherever it is copied to, but the walk only finds it again at a known place.
+    assert_eq!(program(&[CALLER], ADD), ["? ?", "? ?"]);
 }
 
 /// Runs `body` as a function of a compiler that is not solc, from byte 16 of the program.
@@ -2719,6 +3003,19 @@ fn expensive_steps_are_bounded() {
             fill(
                 &[JUMPDEST, PUSH1, 4],
                 &[PUSH1, 32, 0x01, DUP1, CALLDATALOAD, POP],
+            ),
+        ),
+        // Each looks for sums in the memory.
+        (
+            "logs",
+            fill(
+                &[JUMPDEST, PUSH1, 4, CALLDATALOAD, PUSH0, SLOAD, ADD],
+                &[
+                    &[DUP1; 8][..],
+                    &[PUSH2, 0xff, 0xff, PUSH0, LOG4],
+                    &[DUP1, PUSH0, MSTORE],
+                ]
+                .concat(),
             ),
         ),
         // The same for elements in memory, whose stores are compared with each other too.

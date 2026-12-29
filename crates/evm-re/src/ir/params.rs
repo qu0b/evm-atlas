@@ -9,11 +9,14 @@
 //!   `require(x == uint160(x))`, and it needs all bits. Coder v1 loads each value once and first, so what assembly does
 //!   with the same word of the calldata later says nothing either. It cleans a value before it jumps to the function, so
 //!   what is cleaned behind that jump is converted in the source, as in `uint64(x)`, and uses all bits.
-//! - solc before 0.4.7 clears them only where they matter, which is not in arithmetic.
+//! - solc before 0.4.7 clears them only where they matter: in a number that it makes wider, compares, divides, encodes, or
+//!   takes for a key, but not in arithmetic. If a sum gets there and no bit was cleared, its operands use all bits. Up to
+//!   0.4.3, solc forgets to clean a value that it stores next to others in a slot. The bits that it clears there for an
+//!   address show one.
 //!
 //! Some lists are copied to memory as they are: all of them by ABI coder v1, and without via-IR also those that an
 //! external function passes on to an internal one. solc does not clean what it loads from there. Then the element is
-//! followed to where it is used. Arithmetic, and a copy of the whole list, say nothing.
+//! followed to where it is used, like a parameter of solc before 0.4.7. A copy of the whole list says nothing.
 //! Up to 0.8.31 and without via-IR, solc clears the unused bits in a list that it copies to storage, but checks none of
 //! the elements.
 //!
@@ -75,10 +78,13 @@ const MAX_WORDS: usize = 512;
 /// solc cannot compile a function with more parameters than fit on the stack; structs and arrays of
 /// constant size can take more words.
 const MAX_PARAMETER_WORDS: usize = 64;
+/// Words of an encoded list that are looked at when a function returns it, logs it, or calls with it.
+const MAX_ENCODED: usize = 8;
 /// Offsets inside of others that are followed, as in `bytes[][]`.
 const MAX_DEPTH: usize = 6;
 /// Of the selector in front of the parameters.
 const SELECTOR_LEN: i64 = 4;
+const ADDRESS_BITS: u16 = 160;
 
 /// How the code cuts a word down to its type, or checks that this changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -168,6 +174,10 @@ enum Value {
     Joined(u16),
     /// A word of the calldata, times the second plus the third.
     Linear(WordId, u32, i64),
+    /// Calculated from two words of the calldata, or from one if they are the same. None of its bits were cleared since.
+    Sum(WordId, WordId),
+    /// An unknown word in which the code has cleared the bits of an address, from this one on.
+    Cleared(u16),
     /// The place in the calldata that the word is an offset to, plus a distance. The distance counts from
     /// where the word that holds the offset to the *surrounding* data points, or from the first parameter.
     /// `repeated` if an unknown number of elements lies in between.
@@ -295,6 +305,9 @@ struct Uses {
     /// The code jumps before it has cleaned the value. ABI coder v1 cleans it where it loads it, so what follows is a
     /// conversion in the source.
     is_passed_on: bool,
+    /// Code that can be of old solc hashes it as it is, like the key of a mapping. A number that is narrower than a word is
+    /// cleaned for that, but not in a getter.
+    is_key: bool,
 }
 
 impl Uses {
@@ -312,6 +325,7 @@ impl Uses {
         self.used_loosely |= other.used_loosely;
         self.is_shifted |= other.is_shifted;
         self.is_passed_on |= other.is_passed_on;
+        self.is_key |= other.is_key;
         self
     }
 
@@ -322,6 +336,7 @@ impl Uses {
     /// What the uses say to someone who knows how the compiler cleans.
     fn read(mut self, compiler: Compiler) -> Self {
         self.used |= self.used_loosely && compiler.cleans;
+        self.used |= self.is_key && matches!(self.cleaned, Some(Cleanup::Uint(16..)));
         self.used |= self.is_passed_on && compiler.cleans_at_once;
         self.ambiguous |= self.is_shifted && compiler.cleans;
         self
@@ -678,6 +693,8 @@ struct Calldata {
     /// that, or never before 0.5, so this is the source: `require(msg.data.length >= 68)`. There can be more parameters.
     least_size: i64,
     is_solc: bool,
+    /// There is no metadata, so this can be code of solc before 0.4.7, which does not clean what it loads.
+    may_be_old: bool,
     /// Where the other room among the parameters begins and ends that the code asks for. ABI coder v2 does so for each
     /// struct and array of constant size that stays in the calldata, and leaves the members to the code that uses them.
     rooms: BTreeSet<(i64, i64)>,
@@ -853,7 +870,103 @@ impl Calldata {
             if let Value::Raw(word) = machine.load(at) {
                 let evidence = self.evidence(word);
                 evidence.kept_at = evidence.kept_at.filter(|&kept| kept != at);
+                if self.may_be_old {
+                    self.record(word, |uses| uses.is_key = true);
+                }
             }
+        }
+        self.use_sums(machine, Some(start), Some(len));
+    }
+
+    /// The words of the calldata that a number was calculated from, if no bit of it was cleared. All releases of solc add up
+    /// what they load from a list in memory without cleaning it.
+    fn summands(&self, value: Value) -> Option<(WordId, WordId)> {
+        let in_memory = |word: WordId| {
+            self.words[usize::from(self.first(word))]
+                .evidence
+                .is_in_memory
+        };
+        match value {
+            Value::Sum(a, b) => Some((a, b)),
+            Value::Raw(word) if self.may_be_old || self.is_solc && in_memory(word) => {
+                Some((word, word))
+            }
+            Value::Linear(word, ..)
+            | Value::Pointer {
+                word,
+                repeated: true,
+                ..
+            } if self.may_be_old => Some((word, word)),
+            _ => None,
+        }
+    }
+
+    /// The result of `ADD`, `SUB`, or `MUL`, of which nothing else is known. A factor such as `2^192` moves a value to another
+    /// place in a word, and shifts out the bits that it does not have.
+    fn sum(&self, op: u8, a: Value, b: Value) -> Value {
+        let is_place = |value| matches!(value, Value::Const(word) if log2(&word).is_some_and(|bits| bits >= 8));
+        let is_moved = op == 0x02 && (is_place(a) || is_place(b));
+        if is_moved || !matches!(op, 0x01..=0x03) {
+            return Value::Unknown;
+        }
+        match (self.summands(a), self.summands(b)) {
+            (Some((first, _)), Some((second, _))) => Value::Sum(first, second),
+            (Some((first, second)), None) | (None, Some((first, second))) => {
+                Value::Sum(first, second)
+            }
+            (None, None) => Value::Unknown,
+        }
+    }
+
+    /// The value goes where solc cleans a number that is narrower than a word. If it was calculated from words of the
+    /// calldata, they have all of its bits.
+    fn use_sum(&mut self, value: Value) {
+        if !matches!(value, Value::Raw(_))
+            && let Some((first, second)) = self.summands(value)
+        {
+            for word in [first, second] {
+                self.record(word, |uses| uses.used = true);
+            }
+        }
+    }
+
+    /// The same for what is in the memory there.
+    fn use_sums(&mut self, machine: &Machine, start: Option<usize>, len: Option<usize>) {
+        if let (true, Some(start), Some(len)) = (self.is_solc, start, len) {
+            for (_, stored) in machine.overlapping(start, len.min(32 * MAX_ENCODED)) {
+                self.use_sum(stored.value);
+            }
+        }
+    }
+
+    /// How solc before 0.4.7 stores an address next to other variables: `old & ~(2^160 - 1) | x`, and since 0.4.4
+    /// `old & ~(2^160 - 1) | x * 2^96 / 2^96`. A number is not told by its width. The optimizer clears several variables at
+    /// once, so a `uint64` can go to 128 bits, and a number with a sign is cleaned in the second way as well.
+    fn old_storage(&mut self, op: u8, a: Value, b: Value) -> Option<Value> {
+        let address = Cleanup::Uint(ADDRESS_BITS);
+        match (op, a, b) {
+            (0x16, Value::Const(mask), Value::Unknown)
+            | (0x16, Value::Unknown, Value::Const(mask)) => {
+                cleared_address(&mask).map(Value::Cleared)
+            }
+            (0x17, Value::Cleared(at), value) | (0x17, value, Value::Cleared(at)) => {
+                let word = match value {
+                    Value::Raw(word) if at == 0 => word,
+                    Value::Low(word, by) if by == at => word,
+                    _ => return None,
+                };
+                // A newer compiler would have cleaned it before.
+                self.use_operand(op, Value::Raw(word));
+                self.record(word, |uses| uses.clean(address));
+                Some(Value::Unknown)
+            }
+            (0x04, Value::Low(word, by), Value::Const(factor))
+                if by == 256 - ADDRESS_BITS && log2(&factor) == Some(by) =>
+            {
+                self.record(word, |uses| uses.clean(address));
+                Some(Value::Cleaned(word, address))
+            }
+            _ => None,
         }
     }
 
@@ -1032,7 +1145,7 @@ impl Calldata {
                 let more = match b {
                     Value::Index(_, more) => more,
                     Value::Linear(word, _, more) if self.array_of(word).is_none() => more,
-                    Value::Unknown => 0,
+                    Value::Unknown | Value::Sum(..) | Value::Cleared(_) => 0,
                     _ => return Value::Unknown,
                 };
                 return Value::Memory(Place {
@@ -1076,6 +1189,8 @@ impl Calldata {
                     };
                 }
                 Value::Unknown
+                | Value::Sum(..)
+                | Value::Cleared(_)
                 | Value::End(_)
                 | Value::IsZero(_)
                 | Value::Member(..)
@@ -1466,6 +1581,15 @@ impl Calldata {
             || matches!(op, 0x02 | 0x16) && (is_parameter(a) || is_parameter(b));
         let is_shift = matches!(op, 0x1b | 0x1c) && matches!(a, Value::Const(_)) && is_parameter(b);
         self.is_reordered |= is_shift && !self.progress.is_behind_push;
+        if self.may_be_old
+            && let Some(result) = self.old_storage(op, a, b)
+        {
+            return result;
+        }
+        if matches!(op, 0x04..=0x07 | 0x10..=0x14) {
+            self.use_sum(a);
+            self.use_sum(b);
+        }
         if matches!(op, 0x03 | 0x14 | 0x18) && self.check(a, b) {
             // Solar joins it with others.
             return self.join(PASSED_CHECK.0, PASSED_CHECK.1);
@@ -1497,7 +1621,7 @@ impl Calldata {
         // the high bits of the operands, so it cleans the result, if at all.
         let is_mask = op == 0x16 && constant.is_some();
         if is_modular(op) && !is_mask && (self.is_in_memory(a) || self.is_in_memory(b)) {
-            return Value::Unknown;
+            return self.sum(op, a, b);
         }
         let amount = |word: Word| offset(&word).filter(|n| *n < 256).map(|n| n as u16);
         match (op, constant, other) {
@@ -1562,7 +1686,15 @@ impl Calldata {
                 self.use_operand(op, a);
                 self.use_operand(op, b);
                 let other = if op == 0x1b { b } else { other };
-                return factor.map_or(Value::Unknown, |factor| self.times(other, &factor));
+                let product = factor.map_or(Value::Unknown, |factor| self.times(other, &factor));
+                return match product {
+                    Value::Unknown => self.sum(op, a, b),
+                    // Not the size of an element.
+                    Value::Index(unit, _) if unit % 32 != 0 && matches!(other, Value::Sum(..)) => {
+                        self.sum(op, a, b)
+                    }
+                    product => product,
+                };
             }
             (0x1d, Some(by), Value::Raw(word)) if a == Value::Const(by) => {
                 if let Some(bits) = amount(by) {
@@ -1598,12 +1730,18 @@ impl Calldata {
             (0x01, ..) => {
                 self.use_operand(op, a);
                 self.use_operand(op, b);
-                return self.add(a, b);
+                return match self.add(a, b) {
+                    Value::Unknown => self.sum(op, a, b),
+                    place => place,
+                };
             }
             (0x03, ..) => {
                 self.use_operand(op, a);
                 self.use_operand(op, b);
-                return self.subtract(a, b);
+                return match self.subtract(a, b) {
+                    Value::Unknown => self.sum(op, a, b),
+                    place => place,
+                };
             }
             // `x | 0` and `x ^ 0`. The zero can also be a check of the size, which matters to conditions.
             (0x17 | 0x18, Some(word), _)
@@ -1634,7 +1772,7 @@ impl Calldata {
         }
         self.use_operand(op, a);
         self.use_operand(op, b);
-        Value::Unknown
+        self.sum(op, a, b)
     }
 
     /// Where the data starts that the word is an offset to, counted as in [`Value::Pointer`].
@@ -1844,6 +1982,17 @@ fn is_modular(op: u8) -> bool {
 /// `bytes4`, takes a byte out of one, or logs a topic. A number that is compared is cleaned in all of them.
 fn is_loose(op: u8) -> bool {
     is_modular(op) || matches!(op, 0x14 | 0x1a | 0x52 | 0xa0..=0xa4)
+}
+
+/// The first bit of an address, if the mask clears just the bits of one.
+fn cleared_address(mask: &Word) -> Option<u16> {
+    let cleared = fold_unary(0x19, mask)?;
+    let first = cleared.iter().rev().position(|&byte| byte != 0)?;
+    let len = usize::from(ADDRESS_BITS / 8);
+    let is_address = |at: usize| (first..first + len).contains(&at);
+    let mut bytes = cleared.iter().rev().enumerate();
+    (bytes.all(|(at, &byte)| byte == if is_address(at) { 0xff } else { 0 }))
+        .then_some(8 * first as u16)
 }
 
 /// `DIV` by a power of two, which [`fold_binary`] leaves out for wide numbers.
@@ -2178,11 +2327,12 @@ impl<'a> Runner<'a> {
 
     /// solc loads all parameters first. Others can load one where the source uses it, as Vyper before 0.3.0 does. That can
     /// be behind many loops.
-    fn run(&mut self, selector: [u8; 4], is_solc: bool) -> Calldata {
+    fn run(&mut self, selector: [u8; 4], is_solc: bool, may_be_old: bool) -> Calldata {
         let mut head = [0; 32];
         head[..4].copy_from_slice(&selector);
         let mut calldata = Calldata {
             is_solc,
+            may_be_old,
             ..Calldata::default()
         };
         let seed = Seeded::default();
@@ -2414,7 +2564,10 @@ impl<'a> Runner<'a> {
             }
             0x15 | 0x19 => match machine.stack.pop()? {
                 Value::Const(word) => fold_unary(op, &word).map_or(Value::Unknown, Value::Const),
-                value if op == 0x15 => calldata.is_zero(value),
+                value if op == 0x15 => {
+                    calldata.use_sum(value);
+                    calldata.is_zero(value)
+                }
                 value => {
                     // `~x` is `x ^ -1`.
                     calldata.use_operand(0x18, value);
@@ -2616,6 +2769,11 @@ impl<'a> Runner<'a> {
             }
             0x00 | 0xf3 | 0xfd | 0xfe | 0xff => {
                 machine.halt(op, calldata);
+                if op == 0xf3 {
+                    let mut range = machine.stack.iter().rev().map(|&value| known(value));
+                    let (start, len) = (range.next().flatten(), range.next().flatten());
+                    calldata.use_sums(machine, start, len);
+                }
                 return None;
             }
             _ => {
@@ -2630,6 +2788,19 @@ impl<'a> Runner<'a> {
                 };
                 let mut operands = machine.stack.split_off(rest);
                 operands.reverse();
+                // `SSTORE` stores a whole slot. A log and a call read the memory.
+                match op {
+                    0x55 => calldata.use_sum(operands[1]),
+                    0xa0..=0xa4 => {
+                        calldata.use_sums(machine, known(operands[0]), known(operands[1]));
+                        (operands[2..].iter()).for_each(|&topic| calldata.use_sum(topic));
+                    }
+                    0xf1 | 0xf2 if known(operands[1]) != Some(IDENTITY) => {
+                        calldata.use_sums(machine, known(operands[3]), known(operands[4]));
+                    }
+                    0xf4 => calldata.use_sums(machine, known(operands[2]), known(operands[3])),
+                    _ => {}
+                }
                 for (i, &value) in operands.iter().enumerate() {
                     if address == Some(i) {
                         calldata.use_address(value);
@@ -2793,12 +2964,17 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
         Some(_) => false,
         None => runner.sets_free_pointer,
     };
+    // solc writes metadata since 0.4.7, the first release that cleans parameters where it loads them.
+    let may_be_old = is_solc && analysis.metadata.is_none();
     let is_solar = !is_solc && compiler != Some("vyper") && runner.has_short_labels();
     let functions: Vec<_> = (analysis.dispatch.functions.iter())
         .filter_map(|function| {
             let digits = function.selector.strip_prefix("0x")?;
             let selector = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
-            Some((function.selector.clone(), runner.run(selector, is_solc)))
+            Some((
+                function.selector.clone(),
+                runner.run(selector, is_solc, may_be_old),
+            ))
         })
         .collect();
     let count = |test: fn(&Evidence) -> bool| {

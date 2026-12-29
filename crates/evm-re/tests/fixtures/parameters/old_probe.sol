@@ -40,7 +40,7 @@ contract OldProbe {
         balanceOf[to] += amount;
     }
 
-    /// The same for a sum: this number could have unused bits.
+    /// The same for a sum. A narrower number would have been cleaned before.
     function add(uint256 n) {
         total += n;
     }
