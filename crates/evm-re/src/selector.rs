@@ -84,10 +84,11 @@ pub fn analyze_dispatch_and_events(
     let functions = describe_functions(&code, insns, cfg, &cfa, &dispatcher);
 
     // RC-CFA follows topics across blocks. If it ran out of states, the rest is read block by block.
+    // With another number of topics, it is another event: ERC-404 tokens log both forms of `Transfer`.
     let mut seen_topics = BTreeSet::new();
     let mut events = Vec::new();
     for ev in &cfa.resolved_log_topics {
-        if seen_topics.insert(ev.topic0.clone()) {
+        if seen_topics.insert((ev.topic0.clone(), ev.log_arity)) {
             events.push(EventTopic {
                 topic0: ev.topic0.clone(),
                 log_arity: ev.log_arity,
@@ -96,7 +97,7 @@ pub fn analyze_dispatch_and_events(
         }
     }
     for ev in events::topics_within_blocks(insns, cfg, &runnable) {
-        if seen_topics.insert(ev.topic0.clone()) {
+        if seen_topics.insert((ev.topic0.clone(), ev.log_arity)) {
             events.push(ev);
         }
     }
