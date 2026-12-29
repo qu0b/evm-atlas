@@ -34,7 +34,9 @@ impl Pass for SymbolicPass {
                 log_arity,
                 pc,
             } = topic;
-            if (dispatch.events.iter()).any(|known| known.topic0 == topic0) {
+            // With another number of topics it is another event: ERC-404 tokens log `Transfer` as ERC-20 and as ERC-721.
+            let mut known = dispatch.events.iter();
+            if known.any(|known| known.topic0 == topic0 && known.log_arity == log_arity) {
                 continue;
             }
             let is_of_this_contract = entered_at == 0 || {
