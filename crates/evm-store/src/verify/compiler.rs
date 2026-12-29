@@ -3,6 +3,7 @@
 use super::{ImmutableRange, SubmissionBundle};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -93,6 +94,8 @@ pub struct CompiledRuntime {
     pub maybe_unused: Vec<String>,
     /// Whether the compiler says which files the contract uses.
     pub names_used_files: bool,
+    /// Functions by selector, such as `setFee(uint256)`, if the compiler says how they are called.
+    pub signatures: BTreeMap<String, String>,
 }
 
 /// The same submission with white space at the end of each file. This changes the digests of the

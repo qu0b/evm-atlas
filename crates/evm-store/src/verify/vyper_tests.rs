@@ -201,6 +201,7 @@ fn a_constant_that_looks_like_a_source_digest_must_match() {
         without_digest: true,
         maybe_unused: vec![],
         names_used_files: false,
+        signatures: BTreeMap::new(),
     };
     let report = verify_recompiled(&with_constant(0xbb), &compiled);
     assert!(!is_bytecode_match(&report), "{}", report.reason);

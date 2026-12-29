@@ -251,15 +251,25 @@ fn an_author_learns_where_the_code_is_another_one() {
              5b60{supply:02x}5f5260205ff35b60{decimals:02x}5f5260205ff3"
         )
     };
-    let names_token = |code: &str| solc_output(code, &[TOKEN.0]);
-    let start = |tag: &str, compiled: &str| {
-        let dir = TempDir::new(tag, &names_token(compiled), &names_token(compiled));
+    let start = |tag: &str, compiled: &str, via_ir: bool| {
+        let mut output = solc_output(compiled, &[TOKEN.0]);
+        // The compiler says how the functions are called in the source, one of them with a wrong type here.
+        let metadata = &mut output["contracts"]["src/Token.sol"]["Token"]["metadata"];
+        let mut with_abi: Value = serde_json::from_str(metadata.as_str().unwrap()).unwrap();
+        with_abi["output"]["abi"] = json!([
+            {"type": "function", "name": "supply", "inputs": []},
+            {"type": "function", "name": "digits", "inputs": [{"type": "uint8 storage"}]},
+        ]);
+        *metadata = with_abi.to_string().into();
+        let dir = TempDir::new(tag, &output, &output);
         let address = "0x2222222222222222222222222222222222222222";
         let row = json!({"address": address, "bytecode": code(1, 18)});
         dir.write("rows.jsonl", &row.to_string());
         let done = dir.run(&["ingest-jsonl", "rows.jsonl", "--db", "atlas.db"]);
         assert!(done.status.success(), "{done:?}");
-        dir.write("input.json", &input(&[TOKEN]).to_string());
+        let mut input = input(&[TOKEN]);
+        input["settings"]["viaIR"] = via_ir.into();
+        dir.write("input.json", &input.to_string());
         move |more: &[&str]| {
             let args = [
                 "new-submission",
@@ -284,7 +294,7 @@ fn an_author_learns_where_the_code_is_another_one() {
     };
 
     // Accepted as a candidate, with one function that is not right yet.
-    let run = start("compared", &code(1, 6));
+    let run = start("compared", &code(1, 6), false);
     let (status, shown, _) = run(&[]);
     assert_eq!(status, Some(0), "{shown}");
     for line in [
@@ -311,11 +321,13 @@ fn an_author_learns_where_the_code_is_another_one() {
     );
 
     // Refused, because no selector is right. Then the author needs it most.
+    let supply = &evm_store::verify::keccak256_hex(b"supply()")[2..10];
     let run = start(
         "compared-refused",
-        &code(1, 18)
+        &code(1, 6)
             .replace("313ce567", "11111111")
-            .replace("18160ddd", "22222222"),
+            .replace("18160ddd", supply),
+        false,
     );
     let (status, shown, error) = run(&[]);
     assert_eq!(status, Some(1));
@@ -325,8 +337,11 @@ fn an_author_learns_where_the_code_is_another_one() {
     );
     for line in [
         "functions, only in the contract: 0x18160ddd 0x313ce567",
-        "functions, only in your code: 0x11111111 0x22222222",
-        "evm-atlas mine-name SELECTOR 'NAME(TYPES)'",
+        &format!("functions, only in your code: 0x{supply} 0x11111111"),
+        "0x18160ddd has the same instructions as your supply(), only the name is another one",
+        "0x313ce567 is compared with your 0x11111111, because they are alike",
+        "at 0x0026, in your code at 0x0026, in 0x313ce567",
+        "If nobody knows the name of one: evm-atlas mine-name 0x18160ddd 'supply()'",
     ] {
         assert!(shown.contains(line), "{line:?} is not in {shown}");
     }
@@ -339,9 +354,41 @@ fn an_author_learns_where_the_code_is_another_one() {
         json["comparison"]["missing_functions"],
         json!(["0x18160ddd", "0x313ce567"])
     );
+    let supply = format!("0x{supply}");
+    assert_eq!(
+        json["comparison"]["other_names"],
+        json!([
+            {"target": "0x18160ddd", "compiled": supply, "signature": "supply()", "is_same": true},
+            {"target": "0x313ce567", "compiled": "0x11111111", "is_same": false},
+        ])
+    );
+
+    // The names matter more there.
+    assert!(!shown.contains("viaIR"), "{shown}");
+    let run = start(
+        "compared-ir",
+        &code(1, 18).replace("18160ddd", &supply[2..]),
+        true,
+    );
+    let (_, shown, _) = run(&[]);
+    assert!(shown.contains("With viaIR, a wrong name alone"), "{shown}");
+
+    // As long as no function is ready for its name, there is no finished command.
+    let run = start(
+        "compared-early",
+        &code(2, 6).replace("18160ddd", &supply[2..]),
+        false,
+    );
+    let (_, shown, _) = run(&[]);
+    for line in [
+        "0x18160ddd is compared with your supply(), because they are alike",
+        "evm-atlas mine-name SELECTOR 'NAME(TYPES)'",
+    ] {
+        assert!(shown.contains(line), "{line:?} is not in {shown}");
+    }
 
     // The same code: nothing to compare.
-    let run = start("compared-same", &code(1, 18));
+    let run = start("compared-same", &code(1, 18), false);
     let (status, shown, _) = run(&[]);
     assert_eq!(status, Some(0));
     assert!(!shown.contains("compared with"), "{shown}");

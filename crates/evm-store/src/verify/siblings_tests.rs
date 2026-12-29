@@ -42,6 +42,7 @@ fn compiled() -> CompiledRuntime {
         without_digest: false,
         maybe_unused: vec![],
         names_used_files: true,
+        signatures: Default::default(),
     }
 }
 

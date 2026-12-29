@@ -10,7 +10,11 @@ use super::compiler::{
     with_other_white_space,
 };
 use super::solc_before_json::is_before;
-use super::{ImmutableRange, SubmissionBundle, matches_bytecode, solc_before_json, used_settings};
+use super::{
+    ImmutableRange, SubmissionBundle, keccak256_hex, matches_bytecode, solc_before_json,
+    used_settings,
+};
+use crate::sigs::is_canonical_signature;
 use anyhow::{Context, Result, bail};
 use evm_re::metadata::{ContractMetadata, find_all_metadata, parse_metadata};
 use serde_json::{Map, Value, json};
@@ -326,6 +330,31 @@ pub(super) fn with_digests(
     compiled
 }
 
+/// The functions in an ABI by selector. A library can have some that take storage pointers. No signature
+/// in an ABI has these, so they are left out.
+fn signatures(abi: &Value) -> BTreeMap<String, String> {
+    fn types(params: &Value) -> Option<String> {
+        let types = params.as_array()?.iter().map(|param| {
+            let name = param["type"].as_str()?;
+            match name.strip_prefix("tuple") {
+                Some(array) => Some(types(&param["components"])? + array),
+                None => Some(name.to_string()),
+            }
+        });
+        Some(format!(
+            "({})",
+            types.collect::<Option<Vec<_>>>()?.join(",")
+        ))
+    }
+    let functions = abi.as_array().into_iter().flatten();
+    functions
+        .filter(|item| item["type"] == "function")
+        .filter_map(|item| Some(item["name"].as_str()?.to_string() + &types(&item["inputs"])?))
+        .filter(|signature| is_canonical_signature(signature))
+        .map(|signature| (keccak256_hex(signature.as_bytes())[..10].into(), signature))
+        .collect()
+}
+
 pub(super) fn read_solc_output(
     submission: &SubmissionBundle,
     output: &Value,
@@ -426,6 +455,7 @@ pub(super) fn read_solc_output(
                     .get("metadata")
                     .is_some_and(|m| m["appendCBOR"] == false)
             }),
+        signatures: signatures(&metadata["output"]["abi"]),
     })
 }
 

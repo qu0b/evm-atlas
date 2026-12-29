@@ -37,6 +37,10 @@ const MAX_STEPS: usize = 5_000_000;
 /// What a piece of code or a difference costs in steps, because it is kept until the end.
 const STEPS_TO_KEEP: usize = 20;
 
+/// Two functions with different selectors belong together if at least this share of their instructions is
+/// the same, in percent.
+const ALIKE: usize = 75;
+
 /// How compiled code differs from the target, function by function.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CodeComparison {
@@ -44,6 +48,9 @@ pub struct CodeComparison {
     pub missing_functions: Vec<String>,
     /// Selectors that only the compiled code has.
     pub extra_functions: Vec<String>,
+    /// Functions of these two lists that belong together, because their code is alike.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_names: Vec<OtherName>,
     /// Functions with the same instructions in both, wherever these are.
     pub same_functions: Vec<String>,
     /// Functions with at least one difference.
@@ -64,6 +71,22 @@ pub struct CodeComparison {
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
+}
+
+/// A function that is called something else in the source, so it has another selector there. Often nobody
+/// knows its name, and the author can only see if the rest is right when it is compared all the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OtherName {
+    /// Its selector in the target.
+    pub target: String,
+    /// Its selector in the compiled code.
+    pub compiled: String,
+    /// What it is called in the source, such as `setFee(uint256)`, if the compiler says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Whether all instructions are the same, so only the name is another one. If not, `differences` has
+    /// what is not, under the selector of the target.
+    pub is_same: bool,
 }
 
 /// One place where the instructions are not the same.
@@ -230,6 +253,15 @@ impl Comparer {
             piece.same += 1;
             piece.compared += 1;
         }
+        if let Some(next) = self.jumps_or_runs_into(at) {
+            piece.next.push(next);
+            if next.0 != at.0 {
+                // The jump of the target.
+                piece.compared += 2;
+                piece.same += 2;
+            }
+            return piece;
+        }
         piece.compared = ends.0 - start.0;
         if at == ends {
             return piece;
@@ -254,6 +286,27 @@ impl Comparer {
             last = (same.0 + 1, same.1 + 1);
         }
         piece
+    }
+
+    /// Where both go on if one of them jumps to a block and the other one runs into a block. That is the same
+    /// if the blocks are: of two functions that end with the same code, one has it and the other one jumps
+    /// there, and which one depends on the order of their selectors.
+    fn jumps_or_runs_into(&self, (target, compiled): Pair) -> Option<Pair> {
+        let runs = |code: &Code, at: usize| {
+            let insn = code.insns.get(at);
+            insn.is_some_and(|insn| insn.opcode.byte == 0x5b)
+        };
+        let jumps = |code: &Code, at: usize| {
+            let jump = code.insns.get(at + 1)?.opcode.byte == 0x56;
+            code.place(at).filter(|_| jump)
+        };
+        if runs(&self.compiled, compiled) {
+            Some((jumps(&self.target, target)?, compiled))
+        } else if runs(&self.target, target) {
+            Some((target, jumps(&self.compiled, compiled)?))
+        } else {
+            None
+        }
     }
 
     /// If both instructions push a place, what is there has to be the same as well.
@@ -323,23 +376,82 @@ impl Comparer {
         same
     }
 
-    /// All differences from a pair of instructions on, or none if there is too much to compare.
-    fn walk(&mut self, start: Pair) -> Option<BTreeSet<Pair>> {
-        let (mut found, mut seen) = (BTreeSet::new(), HashSet::from([start]));
+    /// The pieces that follow a pair of instructions, and whether these are all. There can be too much to
+    /// compare.
+    fn walk(&mut self, start: Pair) -> (HashSet<Pair>, bool) {
+        let mut seen = HashSet::from([start]);
         let mut open = vec![start];
         while let Some(pair) = open.pop() {
             self.steps += 1;
             if self.steps > self.max_steps {
-                return None;
+                return (seen, false);
             }
             let piece = self.piece(pair);
-            found.extend(&piece.differences);
             let next = piece.next.iter().copied();
             open.extend(next.filter(|&pair| seen.insert(pair)));
             let more = piece.next.len() + piece.differences.len();
             self.steps += more;
         }
-        Some(found)
+        (seen, true)
+    }
+
+    /// Where the pieces are not the same.
+    fn differences(&self, pieces: &HashSet<Pair>) -> BTreeSet<Pair> {
+        let pieces = pieces.iter().filter_map(|pair| self.pieces.get(pair));
+        pieces
+            .flat_map(|piece| &piece.differences)
+            .copied()
+            .collect()
+    }
+
+    /// Note that a function has these differences.
+    fn name_gaps(&mut self, differences: &BTreeSet<Pair>, function: Option<usize>) {
+        for at in differences {
+            if let Some(gap) = self.gaps.get_mut(at) {
+                gap.functions.extend(function);
+                gap.functions.sort_unstable();
+            }
+        }
+    }
+
+    /// Which functions of two lists are the same ones under other names, as positions in these lists. The
+    /// two that are most alike belong together, then the most alike of the others, and so on. None if there
+    /// is too much to compare.
+    fn alike(&mut self, target: &[Option<usize>], compiled: &[Option<usize>]) -> Option<Vec<Pair>> {
+        let (mut names, mut taken) = (BTreeMap::new(), HashSet::new());
+        let mut found = Vec::new();
+        for (a, &in_target) in target.iter().enumerate() {
+            for (b, &in_compiled) in compiled.iter().enumerate() {
+                let Some(start) = in_target.zip(in_compiled).filter(|_| !taken.contains(&b)) else {
+                    continue;
+                };
+                let (pieces, is_all) = self.walk(start);
+                if !is_all {
+                    return None;
+                }
+                let gaps = self.differences(&pieces);
+                if gaps.is_empty() {
+                    // Nothing can be more alike.
+                    names.insert(a, b);
+                    taken.insert(b);
+                    break;
+                }
+                let same: usize = pieces.iter().map(|pair| self.pieces[pair].same).sum();
+                let gaps = gaps.iter().map(|at| &self.gaps[at]);
+                let other: usize = gaps.map(|gap| gap.target.len() + gap.compiled.len()).sum();
+                // Each instruction that is the same is one of both.
+                if 2 * same * (100 - ALIKE) >= other * ALIKE {
+                    found.push((other, (a, b)));
+                }
+            }
+        }
+        found.sort_unstable();
+        for (_, (a, b)) in found {
+            if !names.contains_key(&a) && taken.insert(b) {
+                names.insert(a, b);
+            }
+        }
+        Some(names.into_iter().collect())
     }
 }
 
@@ -382,41 +494,72 @@ fn compare_functions(
         max_steps,
     };
 
-    let mut found: BTreeSet<Pair> = BTreeSet::new();
     let selectors: Vec<&String> = in_target.keys().collect();
-    for (number, (selector, &target_pc)) in in_target.iter().enumerate() {
+    let number = |selector: &String| selectors.binary_search(&selector).ok();
+    // What is counted and shown. Functions that turn out to have nothing in common are not.
+    let mut counted: HashSet<Pair> = HashSet::new();
+    let mut found: BTreeSet<Pair> = BTreeSet::new();
+    for (selector, &target_pc) in &in_target {
         let Some(&compiled_pc) = in_compiled.get(selector) else {
             continue;
         };
         let entry = comparer.target.at_offset(target_pc);
         let entry = entry.zip(comparer.compiled.at_offset(compiled_pc));
-        let list = match entry.and_then(|entry| comparer.walk(entry)) {
-            None => {
-                result.is_cut_off = true;
-                continue;
-            }
-            Some(differences) if differences.is_empty() => &mut result.same_functions,
-            Some(differences) => {
-                for at in &differences {
-                    if let Some(gap) = comparer.gaps.get_mut(at) {
-                        gap.functions.push(number);
-                    }
-                }
-                found.extend(differences);
-                &mut result.different_functions
-            }
+        let Some((pieces, true)) = entry.map(|entry| comparer.walk(entry)) else {
+            result.is_cut_off = true;
+            continue;
+        };
+        let differences = comparer.differences(&pieces);
+        let list = if differences.is_empty() {
+            &mut result.same_functions
+        } else {
+            &mut result.different_functions
         };
         list.push(selector.clone());
+        comparer.name_gaps(&differences, number(selector));
+        found.extend(differences);
+        counted.extend(pieces);
     }
     // What runs first. It lists the functions, so it cannot be the same if they are not.
     let has_code = !comparer.target.insns.is_empty() && !comparer.compiled.insns.is_empty();
     if has_code && result.missing_functions.is_empty() && result.extra_functions.is_empty() {
-        match comparer.walk((0, 0)) {
-            Some(differences) => found.extend(differences),
-            None => result.is_cut_off = true,
+        let (pieces, is_all) = comparer.walk((0, 0));
+        result.is_cut_off |= !is_all;
+        if is_all {
+            found.extend(comparer.differences(&pieces));
+            counted.extend(pieces);
         }
     }
-    for piece in comparer.pieces.values() {
+    let entries = |code: &Code, functions: &Functions, selectors: &[String]| -> Vec<_> {
+        let entries = selectors.iter().map(|selector| functions[selector]);
+        entries.map(|pc| code.at_offset(pc)).collect()
+    };
+    let missing = entries(&comparer.target, &in_target, &result.missing_functions);
+    let extra = entries(&comparer.compiled, &in_compiled, &result.extra_functions);
+    let alike = comparer.alike(&missing, &extra);
+    result.is_cut_off |= alike.is_none();
+    for (a, b) in alike.unwrap_or_default() {
+        let Some(start) = missing[a].zip(extra[b]) else {
+            continue;
+        };
+        let (pieces, is_all) = comparer.walk(start);
+        if !is_all {
+            result.is_cut_off = true;
+            break;
+        }
+        let differences = comparer.differences(&pieces);
+        let (target, compiled_as) = (&result.missing_functions[a], &result.extra_functions[b]);
+        result.other_names.push(OtherName {
+            target: target.clone(),
+            compiled: compiled_as.clone(),
+            signature: compiled.signatures.get(compiled_as).cloned(),
+            is_same: differences.is_empty(),
+        });
+        comparer.name_gaps(&differences, number(target));
+        found.extend(differences);
+        counted.extend(pieces);
+    }
+    for piece in counted.iter().filter_map(|pair| comparer.pieces.get(pair)) {
         result.compared_instructions += piece.compared;
         result.same_instructions += piece.same;
     }

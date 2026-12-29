@@ -580,6 +580,7 @@ pub(super) fn read_vyper_output(
         embedded_digests: Vec::new(),
         compiler_version: compiler_version.to_string(),
         without_digest: true,
+        signatures: BTreeMap::new(),
     })
 }
 

@@ -5,7 +5,7 @@ use super::*;
 use crate::verify::{
     HostFault, NotChecked, VerificationTier, check_declared_ranges, verify_recompiled,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 const FIXTURES: &[&str] = &[
@@ -60,6 +60,64 @@ fn compiled(fixture: &Value, contract: &str) -> CompiledRuntime {
 
 fn runtime(hex: &Value) -> Vec<u8> {
     hex::decode(hex.as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn one_of_two_fields_says_that_the_code_comes_from_yul() {
+    let fixture = fixtures().next().unwrap();
+    let with = |settings: Option<Value>, via_ir| SubmissionBundle {
+        compiler_settings: settings.map(|settings| settings.as_object().unwrap().clone()),
+        via_ir,
+        ..bundle(&fixture, "Vault")
+    };
+    assert!(with(None, true).is_via_ir() && with(Some(json!({"viaIR": true})), false).is_via_ir());
+    for settings in [None, Some(json!({})), Some(json!({"viaIR": false}))] {
+        assert!(!with(settings, false).is_via_ir());
+    }
+}
+
+/// What the metadata says about the functions, next to what the code has.
+#[test]
+fn the_compiler_says_how_the_functions_are_called() {
+    for fixture in fixtures() {
+        let compiled = compiled(&fixture, "Vault");
+        let (analysis, _, _) = evm_re::analyze_bytecode(&compiled.runtime);
+        let mut selectors: Vec<String> = analysis
+            .dispatch
+            .functions
+            .into_iter()
+            .map(|function| function.selector)
+            .collect();
+        selectors.sort();
+        assert!(!selectors.is_empty());
+        let named: Vec<&String> = compiled.signatures.keys().collect();
+        assert_eq!(named, selectors.iter().collect::<Vec<_>>());
+    }
+    let input = |kind: &str| json!({"type": kind, "name": "x"});
+    let pair = json!({"type": "tuple", "components": [input("uint256"), input("bool")]});
+    let nested = json!({"type": "tuple[2][]", "components": [pair, input("bytes")]});
+    let abi = json!([
+        {"type": "constructor", "inputs": [input("uint256")]},
+        {"type": "event", "name": "Paid", "inputs": [input("address")]},
+        {"type": "function", "name": "f", "inputs": [input("address"), nested, input("uint8[3]")]},
+        {"type": "function", "name": "none", "inputs": []},
+        // Of a library, which hashes a text that no ABI has.
+        {"type": "function", "name": "add", "inputs": [input("Set.Data storage")]},
+        {"type": "function", "inputs": []},
+        {"type": "function", "name": "g", "inputs": [{"type": "tuple"}]},
+        {"type": "function", "name": "h"},
+        7,
+    ]);
+    let signatures = signatures(&abi);
+    let names: BTreeSet<&str> = signatures.values().map(String::as_str).collect();
+    let expected = ["f(address,((uint256,bool),bytes)[2][],uint8[3])", "none()"];
+    assert_eq!(names, BTreeSet::from(expected));
+    for (selector, signature) in &signatures {
+        assert_eq!(selector[..], keccak256_hex(signature.as_bytes())[..10]);
+    }
+    for nothing in [json!(null), json!({}), json!("f()"), json!([])] {
+        assert!(super::signatures(&nothing).is_empty());
+    }
 }
 
 /// `compiled` with the digests that code compiled from other white space confirms.

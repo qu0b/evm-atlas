@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
 use evm_store::dataset::{read_bundle_json, write_atomic};
 use evm_store::verify::{
-    CodeComparison, Compilers, SubmissionBundle, VerificationReport, VerificationTier,
+    CodeComparison, Compilers, OtherName, SubmissionBundle, VerificationReport, VerificationTier,
     compare_submission, compile_submission_with_solc, is_source_path, verify_project,
 };
 use serde::{Deserialize, Serialize};
@@ -240,10 +240,11 @@ const SAME_WITH_RIGHT_SETTINGS: usize = 85;
 const DIFFERENCES_SHOWN: usize = 10;
 
 /// Where the code is not the same, for whoever wants to change the source.
-fn explain(comparison: &CodeComparison) -> String {
+fn explain(submission: &SubmissionBundle, comparison: &CodeComparison) -> String {
     let CodeComparison {
         missing_functions,
         extra_functions,
+        other_names,
         same_functions,
         different_functions,
         is_cut_off,
@@ -269,8 +270,36 @@ fn explain(comparison: &CodeComparison) -> String {
             out += &format!("  functions, {what}: {}\n", functions.join(" "));
         }
     }
+    for OtherName {
+        target,
+        compiled,
+        signature,
+        is_same,
+    } in other_names
+    {
+        let yours = signature.as_ref().unwrap_or(compiled);
+        out += &if *is_same {
+            format!(
+                "  {target} has the same instructions as your {yours}, only the name is another one\n"
+            )
+        } else {
+            format!("  {target} is compared with your {yours}, because they are alike\n")
+        };
+    }
     if !missing_functions.is_empty() {
-        out += "  If nobody knows the name of one: evm-atlas mine-name SELECTOR 'NAME(TYPES)'\n";
+        // The first one that is ready for it. A search takes minutes, so the code should be right by then.
+        let ready = other_names.iter().filter(|other| other.is_same);
+        let mut ready = ready.filter_map(|other| Some((&other.target, other.signature.as_ref()?)));
+        let (selector, signature) = ready
+            .next()
+            .map_or(("SELECTOR", "NAME(TYPES)"), |(a, b)| (a, b));
+        out += &format!(
+            "  If nobody knows the name of one: evm-atlas mine-name {selector} '{signature}'\n"
+        );
+        if submission.is_via_ir() {
+            out += "  With viaIR, a wrong name alone can make the code of other functions different, so find the \
+                    names first\n";
+        }
     }
     for difference in differences.iter().take(DIFFERENCES_SHOWN) {
         let functions = match &difference.functions[..] {
@@ -380,7 +409,7 @@ pub fn run(args: Args) -> Result<()> {
             if args.json {
                 as_json(&report, comparison.as_ref())?;
             } else if let Some(comparison) = &comparison {
-                print(&explain(comparison))?;
+                print(&explain(&used, comparison))?;
             }
             bail!("it would be rejected: {}", report.reason.trim());
         }
@@ -416,6 +445,8 @@ pub fn run(args: Args) -> Result<()> {
     for part in &report.not_checked {
         out += &format!("  not checked: {}\n", part.explain());
     }
-    out += &comparison.as_ref().map_or_else(String::new, explain);
+    if let Some(comparison) = &comparison {
+        out += &explain(&submission, comparison);
+    }
     print(&printable(&out))
 }

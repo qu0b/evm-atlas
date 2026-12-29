@@ -80,6 +80,7 @@ fn compiled(runtime: Vec<u8>, open_ranges: Vec<ImmutableRange>) -> CompiledRunti
         without_digest: false,
         maybe_unused: Vec::new(),
         names_used_files: false,
+        signatures: BTreeMap::new(),
     }
 }
 
@@ -182,6 +183,66 @@ fn a_block_that_the_code_runs_into_is_compared() {
     );
 }
 
+/// Of two functions that end with the same block, one runs into it and the other one jumps there. Which one
+/// depends on the order of the functions, so on their selectors, and a wrong name changes that.
+#[test]
+fn it_does_not_matter_which_function_has_the_block_that_two_share() {
+    let layout = |first: &'static str, second: &'static str, shared: &'static str| {
+        let start = |name| {
+            vec![
+                Hex(if name == "set" { "6005" } else { "6007" }),
+                Place("end"),
+            ]
+        };
+        let jump = [Place("store"), Hex("56")];
+        let blocks = [
+            ("alone", vec![Hex("60015f5500")]),
+            (first, start(first).into_iter().chain(jump).collect()),
+            (second, start(second)),
+            ("store", vec![Hex("90"), Hex(shared), Hex("5556")]),
+            ("end", vec![Hex("00")]),
+        ];
+        contract(&FUNCTIONS, &blocks)
+    };
+    let target = layout("set", "other", "6000");
+    for (code, instructions) in [
+        (&target, 5 + 3 + 5 + 2 + 5),
+        (&layout("other", "set", "6000"), 5 + 3 + 5 + 2 + 5),
+    ] {
+        let result = compare(&target, code);
+        assert_eq!(result.same_functions.len(), 3);
+        assert_eq!(result.differences, []);
+        let in_front = 4 + 3 * 5 + 3;
+        assert_eq!(result.compared_instructions, instructions + in_front);
+        assert_eq!(result.same_instructions, result.compared_instructions);
+    }
+    // What follows still has to be the same,
+    let result = compare(&target, &layout("other", "set", "6001"));
+    assert_eq!(result.different_functions, ["0x11111111", "0x22222222"]);
+    let both = "0x11111111 0x22222222";
+    assert_eq!(shown(&result), [text(both, "PUSH1 0x00", "PUSH1 0x01")]);
+    // also if it is another block: this one jumps to `alone` where the target runs into `store`.
+    let mut wrong = layout("other", "set", "6000");
+    let alone = wrong
+        .windows(3)
+        .position(|w| w == [0x5b, 0x60, 0x01])
+        .unwrap();
+    let jumps: Vec<usize> = (0..wrong.len() - 4)
+        .filter(|&at| wrong[at] == 0x61 && wrong[at + 3] == 0x56)
+        .collect();
+    let [jump] = jumps[..] else {
+        panic!("{jumps:?}")
+    };
+    wrong[jump + 2] = u8::try_from(alone).unwrap();
+    let result = compare(&target, &wrong);
+    assert_eq!(result.different_functions, ["0x22222222"]);
+    // or if it only goes there under a condition.
+    let mut conditional = layout("other", "set", "6000");
+    conditional[jump + 3] = 0x57;
+    let result = compare(&target, &conditional);
+    assert_eq!(result.different_functions, ["0x22222222"]);
+}
+
 /// The twin of the test about moved code: the same blocks at the same places, but a jump leads to another one.
 #[test]
 fn a_jump_to_another_block_is_a_difference() {
@@ -203,6 +264,207 @@ fn functions_of_only_one_code_are_named() {
     assert_eq!(result.same_functions, ["0x11111111", "0x33333333"]);
     // That the dispatcher has another selector is no news.
     assert_eq!(result.differences, []);
+}
+
+fn other_name(target: &str, compiled: &str, is_same: bool) -> OtherName {
+    OtherName {
+        target: target.into(),
+        compiled: compiled.into(),
+        signature: None,
+        is_same,
+    }
+}
+
+/// Half of all contracts have a function whose name nobody knows. Its author wants to know if the rest is
+/// right before looking for a name with the same selector.
+#[test]
+fn a_function_with_another_name_is_compared_all_the_same() {
+    let target = contract(&FUNCTIONS, &blocks("6005", "6000"));
+    let others = [FUNCTIONS[0], ("44444444", "other"), FUNCTIONS[2]];
+    let mut code = compiled(contract(&others, &blocks("6005", "6000")), Vec::new());
+    let result = compare_code(&target, &code);
+    assert_eq!(
+        result.other_names,
+        [other_name("0x22222222", "0x44444444", true)]
+    );
+    assert_eq!(result.differences, []);
+    assert_eq!(result.same_functions, ["0x11111111", "0x33333333"]);
+    // All functions but nothing in front of them.
+    assert_eq!(result.compared_instructions, 5 + 5 + 5 + 2 + 5);
+    assert_eq!(result.same_instructions, result.compared_instructions);
+
+    // The compiler knows what it is called in the source.
+    for (selector, name) in [("0x44444444", "mine()"), ("0x22222222", "theirs()")] {
+        code.signatures.insert(selector.into(), name.into());
+    }
+    let result = compare_code(&target, &code);
+    assert_eq!(result.other_names[0].signature.as_deref(), Some("mine()"));
+
+    let mut wrong = blocks("6005", "6000");
+    wrong[1].1[0] = Hex("6008");
+    let result = compare(&target, &contract(&others, &wrong));
+    assert_eq!(
+        result.other_names,
+        [other_name("0x22222222", "0x44444444", false)]
+    );
+    assert_eq!(
+        shown(&result),
+        [text("0x22222222", "PUSH1 0x07", "PUSH1 0x08")]
+    );
+    // It has the same name in no code, so it is in none of the lists of functions that do.
+    assert_eq!(result.same_functions, ["0x11111111", "0x33333333"]);
+    assert!(result.different_functions.is_empty());
+
+    // What it shares with others is shown once, and its place in the list is that of its selector.
+    let others = [("44444444", "set"), FUNCTIONS[1], FUNCTIONS[2]];
+    let result = compare(&target, &contract(&others, &blocks("6005", "6001")));
+    assert_eq!(
+        result.other_names,
+        [other_name("0x11111111", "0x44444444", false)]
+    );
+    let both = "0x11111111 0x22222222";
+    assert_eq!(shown(&result), [text(both, "PUSH1 0x00", "PUSH1 0x01")]);
+}
+
+/// Getters differ in one number, so each is like all others.
+#[test]
+fn the_functions_that_are_most_alike_belong_together() {
+    let getter = |number| vec![Hex(number), Hex("545f5260205ff3")];
+    let target = contract(
+        &[
+            ("10000000", "a"),
+            ("20000000", "b"),
+            ("30000000", "c"),
+            ("40000000", "d"),
+        ],
+        &[
+            ("a", getter("6001")),
+            ("b", getter("6002")),
+            ("c", getter("6003")),
+            ("d", vec![Hex("5f5ffd")]),
+        ],
+    );
+    // In another order, and nothing reads slot 3.
+    let code = contract(
+        &[
+            ("50000000", "e"),
+            ("60000000", "f"),
+            ("70000000", "g"),
+            ("80000000", "h"),
+        ],
+        &[
+            ("e", getter("6009")),
+            ("f", getter("6002")),
+            ("g", getter("6001")),
+            ("h", vec![Hex("5f35600455505050505000")]),
+        ],
+    );
+    let result = compare(&target, &code);
+    let expected = [
+        other_name("0x10000000", "0x70000000", true),
+        other_name("0x20000000", "0x60000000", true),
+        other_name("0x30000000", "0x50000000", false),
+    ];
+    assert_eq!(result.other_names, expected);
+    assert_eq!(
+        shown(&result),
+        [text("0x30000000", "PUSH1 0x03", "PUSH1 0x09")]
+    );
+    // The functions that have nothing in common count for nothing, and neither do the attempts.
+    assert_eq!(
+        (result.compared_instructions, result.same_instructions),
+        (3 * 8, 3 * 8 - 1)
+    );
+    assert_eq!(
+        (result.missing_functions.len(), result.extra_functions.len()),
+        (4, 4)
+    );
+    // The other way around, the same functions belong together.
+    let result = compare(&code, &target);
+    let expected = [
+        other_name("0x50000000", "0x30000000", false),
+        other_name("0x60000000", "0x20000000", true),
+        other_name("0x70000000", "0x10000000", true),
+    ];
+    assert_eq!(result.other_names, expected);
+}
+
+/// The first function is like both others and the same as the second one, whichever comes first.
+#[test]
+fn a_function_that_is_the_same_wins_over_one_that_is_like_it() {
+    let getter = |number| vec![Hex(number), Hex("545f5260205ff3")];
+    let target = contract(&[("10000000", "a")], &[("a", getter("6001"))]);
+    for (first, second) in [("6001", "6002"), ("6002", "6001")] {
+        let functions = [("20000000", "b"), ("30000000", "c")];
+        let code = contract(&functions, &[("b", getter(first)), ("c", getter(second))]);
+        let right = if first == "6001" {
+            "0x20000000"
+        } else {
+            "0x30000000"
+        };
+        let result = compare(&target, &code);
+        assert_eq!(result.other_names, [other_name("0x10000000", right, true)]);
+        // And if two functions want the same one, it goes to the one that it is the same as.
+        let result = compare(&code, &target);
+        assert_eq!(result.other_names, [other_name(right, "0x10000000", true)]);
+    }
+}
+
+/// None is the same: two numbers of the first one are others, and one number of the second one.
+#[test]
+fn of_two_functions_that_are_like_one_the_nearer_one_belongs_to_it() {
+    let function = |numbers| vec![Hex(numbers)];
+    let target = contract(
+        &[("10000000", "a")],
+        &[("a", function("600160026003600460056006600760085000"))],
+    );
+    let code = contract(
+        &[("20000000", "b"), ("30000000", "c")],
+        &[
+            ("b", function("60ff60026003600460056006600760fe5000")),
+            ("c", function("600160026003600460056006600760fe5000")),
+        ],
+    );
+    let result = compare(&target, &code);
+    let expected = [other_name("0x10000000", "0x30000000", false)];
+    assert_eq!(result.other_names, expected);
+    assert_eq!(result.differences.len(), 1);
+    // And of two that want the same one, the nearer one gets it.
+    let result = compare(&code, &target);
+    let expected = [other_name("0x30000000", "0x10000000", false)];
+    assert_eq!(result.other_names, expected);
+}
+
+/// One function of the source stands for one of the contract, also if two of them have the same code.
+#[test]
+fn no_function_belongs_to_two_others() {
+    let getter = || vec![Hex("6001545f5260205ff3")];
+    let functions = [("10000000", "a"), ("20000000", "b")];
+    let target = contract(&functions, &[("a", getter()), ("b", getter())]);
+    let code = contract(&[("30000000", "c")], &[("c", getter())]);
+    let result = compare(&target, &code);
+    let expected = [other_name("0x10000000", "0x30000000", true)];
+    assert_eq!(result.other_names, expected);
+    let result = compare(&code, &target);
+    let expected = [other_name("0x30000000", "0x10000000", true)];
+    assert_eq!(result.other_names, expected);
+}
+
+/// `ALIKE` counts the instructions of both: here 6 of 8 are the same, and then 6 of 9.
+#[test]
+fn functions_with_too_little_in_common_do_not_belong_together() {
+    let function = |parts: &'static str| contract(&[("10000000", "a")], &[("a", vec![Hex(parts)])]);
+    let other = |parts: &'static str| contract(&[("20000000", "b")], &[("b", vec![Hex(parts)])]);
+    let result = compare(&function("5f015f00"), &other("5f025000"));
+    assert_eq!(result.other_names, []);
+    let result = compare(&function("5f015000"), &other("5f0200"));
+    assert_eq!(result.other_names, []);
+    let result = compare(&function("5f015000"), &other("5f00"));
+    assert_eq!(
+        result.other_names,
+        [other_name("0x10000000", "0x20000000", false)]
+    );
+    assert_eq!(shown(&result), [text("0x10000000", "ADD POP", "")]);
 }
 
 #[test]
@@ -382,14 +644,46 @@ fn a_comparison_that_is_cut_off_says_so() {
         (result.same_functions.len(), result.differences.len()),
         (0, 0)
     );
-    // Also if it is no function.
+    // Also if it is no function, or has another name.
     let result = compare_functions(&target, &code, Default::default(), limit);
     assert!(result.is_cut_off);
+    let other = || BTreeMap::from([("0x22222222".to_string(), 0)]);
+    let result = compare_functions(&target, &code, (entries(), other()), limit);
+    assert!(result.is_cut_off);
+    assert_eq!((result.other_names.len(), result.differences.len()), (0, 0));
     // A ring with itself is done after one round.
     let same = compiled(ring(2000), Vec::new());
     let result = compare_functions(&target, &same, (entries(), entries()), limit);
     assert!(!result.is_cut_off);
     assert_eq!(result.same_functions, ["0x11111111"]);
+}
+
+/// A function with another name is followed twice: to find it, and to say what is different. This one is
+/// different in its last block, so if only the first time gets that far, nobody may call it the same.
+#[test]
+fn a_function_with_another_name_is_not_called_the_same_after_a_part_of_it() {
+    let blocks = 1000;
+    let chain = |last: u8| -> Vec<u8> {
+        let place = |n: usize| u16::try_from(n * 5).unwrap().to_be_bytes();
+        let block = |n: usize| [&[0x5b, 0x61][..], &place(n + 1), &[0x56]].concat();
+        let chain = (0..blocks).flat_map(block);
+        chain.chain([0x5b, 0x60, last, 0x50, 0x00]).collect()
+    };
+    let (target, code) = (chain(1), compiled(chain(2), Vec::new()));
+    let entry = |selector: &str| BTreeMap::from([(selector.to_string(), 0)]);
+    // The second time takes 2 steps for each block, so some of these limits are in between.
+    let results = (1..40).map(|limit| {
+        let functions = (entry("0x11111111"), entry("0x22222222"));
+        let result = compare_functions(&target, &code, functions, limit * 1_000);
+        assert_eq!(result.is_cut_off, result.other_names.is_empty(), "{limit}");
+        assert!(
+            result.other_names.iter().all(|other| !other.is_same),
+            "{limit}"
+        );
+        result.is_cut_off
+    });
+    let cut_off = results.filter(|is_cut_off| *is_cut_off).count();
+    assert!((5..35).contains(&cut_off), "{cut_off}");
 }
 
 /// The target can be any code. Nothing here ends in a panic or takes long, whatever is in it.

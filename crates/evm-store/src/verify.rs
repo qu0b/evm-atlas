@@ -42,7 +42,7 @@ mod solc;
 mod solc_before_json;
 mod vyper;
 
-pub use comparison::{CodeComparison, Difference, compare_code, compare_submission};
+pub use comparison::{CodeComparison, Difference, OtherName, compare_code, compare_submission};
 pub use compiler::{CompiledRuntime, is_source_path};
 pub(crate) use compiler::{HostFault, shorten};
 pub use creation::{CreationReport, verify_submission_with_creation};
@@ -251,6 +251,13 @@ pub struct SubmissionBundle {
 }
 
 impl SubmissionBundle {
+    /// Whether solc makes the code from its intermediate language. One of two fields says so.
+    pub fn is_via_ir(&self) -> bool {
+        let settings = self.compiler_settings.as_ref();
+        let setting = settings.and_then(|settings| settings.get("viaIR"));
+        self.via_ir || setting == Some(&serde_json::Value::Bool(true))
+    }
+
     /// The same submission without some of its files.
     pub fn without(&self, files: &[String]) -> Self {
         let mut smaller = self.clone();

@@ -17,10 +17,21 @@
 - Trap: the first comparison said that 55 of 58 sources get other code with another name. The pattern that hides the hash
   in the metadata was wrong, so a source with one more comment would have been "different", too. Two controls belong to
   each such comparison: a comment must change nothing, and a name with another selector must change something.
+- Yield: until then nobody could see if the rest of such a function is right, because a function was compared only with
+  the one of the same name, and the search comes first. `new-submission` pairs the functions that only the contract has
+  with those that only the source has now, the most alike first, and compares them. In 42 real contracts with up to four
+  functions renamed, and a number or operator changed in most copies, all 269 functions got the right partner, and with
+  every selector changed in 60 more, all 1,990 did.
+- Trap: with a wrong name, the functions are in another order. Of two that end with the same block, one has it and the
+  other one jumps there, and which one depends on the order. So a wrong name alone made differences in the code of
+  functions with the right name. A jump to a block is the same as running into it now. In 11 contracts of the older
+  pipeline that is all, selectors in calls aside. But in 4 of 6 via-IR contracts a wrong name also changed the order of
+  values on the stack, in other functions too. There the names come first, and the output says so.
 - Trap: a Keccak of my own with 2, 4, or 8 names side by side was slower than `tiny-keccak` with one (1.0 to 1.7 against
   2.0 million names a second and core), because the compiler did not turn it into vector instructions.
 - Retry of: no
 - Killed by: -
 - Worth retrying: yes. `emit` could write an event without a name as an anonymous one, and faster hashing would need
   vector instructions by hand.
-- Evidence: `crates/evm-store/src/sigs/made_up.rs`, `crates/evm-atlas-cli/tests/cli_mine_name.rs`.
+- Evidence: `crates/evm-store/src/sigs/made_up.rs`, `crates/evm-atlas-cli/tests/cli_mine_name.rs`,
+  `the_functions_that_are_most_alike_belong_together` in `crates/evm-store/src/verify/comparison_tests.rs`.
