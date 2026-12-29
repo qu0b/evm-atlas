@@ -1,7 +1,8 @@
 //! The versioned envelope around a report: what `analyze_bytecode` writes and `from_json` reads.
 
 use evm_re::analysis::{ANALYSIS_VERSION, DiagnosticKind, SchemaError};
-use evm_re::{ContractAnalysis, analyze_bytecode, decode_hex_bytecode};
+use evm_re::cfg::BasicBlock;
+use evm_re::{ContractAnalysis, analyze_bytecode, decode_hex_bytecode, runnable_cfg};
 use serde_json::{Value, json};
 
 /// Dispatches `totalSupply()`, which returns a storage slot.
@@ -34,9 +35,19 @@ fn every_truncation_and_changed_byte_gives_a_report_that_reads_back() {
         })
     });
     for code in truncated.chain(changed) {
-        let written = report(&code);
+        let (analysis, insns, cfg) = analyze_bytecode(&code);
+        let written = serde_json::to_value(analysis).unwrap();
         assert_eq!(written["analysis_version"], ANALYSIS_VERSION);
-        assert_eq!(written.get("diagnostics"), None, "{}", hex::encode(&code));
+        // No pass fails. The only thing to note is an opcode that is not defined.
+        let is_undefined = |block: &BasicBlock| insns[block.insn_end - 1].opcode.is_unknown();
+        let expected = (runnable_cfg(&insns, &cfg).blocks.values())
+            .any(is_undefined)
+            .then_some("undefined_opcode");
+        let kinds = written.get("diagnostics").map(|all| {
+            assert_eq!(all.as_array().unwrap().len(), 1, "{all}");
+            all[0]["kind"].as_str().unwrap()
+        });
+        assert_eq!(kinds, expected, "{}", hex::encode(&code));
         let read = ContractAnalysis::from_json(&written.to_string()).unwrap();
         assert_eq!(serde_json::to_value(read).unwrap(), written);
     }
@@ -85,11 +96,29 @@ fn diagnostic_kinds_keep_their_names() {
         (DiagnosticKind::ExplorationCap, "exploration_cap"),
         (DiagnosticKind::Panic, "panic"),
         (DiagnosticKind::SkippedDependency, "skipped_dependency"),
+        (DiagnosticKind::UndefinedOpcode, "undefined_opcode"),
     ] {
-        assert_eq!(serde_json::to_value(kind).unwrap(), name);
+        assert_eq!(serde_json::to_value(&kind).unwrap(), name);
         assert_eq!(
             serde_json::from_value::<DiagnosticKind>(json!(name)).unwrap(),
             kind
         );
+    }
+}
+
+/// A note must not make the rest of a report unreadable for an engine that is older than the note.
+#[test]
+fn a_kind_of_a_later_engine_keeps_its_name() {
+    let mut later = report(&decode_hex_bytecode(DISPATCHER).unwrap());
+    let of_kind = |kind: Value| json!([{"pass": "dispatch", "kind": kind, "message": "a note"}]);
+    later["diagnostics"] = of_kind(json!("not_known_yet"));
+    let read = ContractAnalysis::from_json(&later.to_string()).unwrap();
+    let kind = DiagnosticKind::Other("not_known_yet".into());
+    assert_eq!(read.diagnostics[0].kind, kind);
+    assert_eq!(serde_json::to_value(read).unwrap(), later);
+    for no_name in [json!(null), json!(7), json!(["panic"]), json!({"a": 1})] {
+        later["diagnostics"] = of_kind(no_name.clone());
+        let error = ContractAnalysis::from_json(&later.to_string());
+        assert!(matches!(error, Err(SchemaError::Invalid(_))), "{no_name}");
     }
 }

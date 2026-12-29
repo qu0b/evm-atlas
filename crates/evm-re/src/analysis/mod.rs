@@ -74,7 +74,8 @@ pub struct Diagnostic {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A new kind needs no new [`ANALYSIS_VERSION`], because the rest of the report means the same with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticKind {
     /// The pass returned an error; its changes were rolled back.
@@ -85,6 +86,11 @@ pub enum DiagnosticKind {
     Panic,
     /// The pass did not run because a pass it requires failed or was skipped.
     SkippedDependency,
+    /// A call may run into an opcode that the engine does not know. The report is right for a fork without this opcode.
+    UndefinedOpcode,
+    /// The name of a kind that this engine does not know, in a report of a later one. No pass writes it.
+    #[serde(untagged)]
+    Other(String),
 }
 
 #[derive(Debug)]
@@ -164,6 +170,50 @@ mod tests {
         assert_eq!(out.remove("engine"), Some(serde_json::Value::Null));
         let v1: serde_json::Value = serde_json::from_str(V1).unwrap();
         assert_eq!(&serde_json::Value::Object(out.clone()), &v1);
+    }
+
+    /// The engine wrote it for a small contract. `static_target`, `targets_incomplete`, `swarm_hex`, the section, and the
+    /// diagnostic are added by hand, so that each field of version 2 has a value that a reader could lose.
+    const V2: &str = include_str!("testdata/analysis_v2.json");
+
+    #[test]
+    fn v2_sample_keeps_every_field() {
+        let stored: serde_json::Value = serde_json::from_str(V2).unwrap();
+        let read = ContractAnalysis::from_json(V2).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), stored);
+    }
+
+    #[test]
+    fn v2_kinds_keep_their_names() {
+        let kinds_of_proxies = [
+            "none",
+            "eip1167_minimal_proxy",
+            "eip7702_delegation",
+            "eip1967_transparent_or_uups",
+            "eip1967_beacon_proxy",
+            "eip1822_uups",
+            "zeppelin_os_legacy_proxy",
+            "eip2535_diamond",
+            "custom_delegatecall_proxy",
+        ];
+        for (field, names) in [
+            ("/proxy/kind", &kinds_of_proxies[..]),
+            (
+                "/dispatch/functions/0/mutability",
+                &["pure", "view", "nonpayable", "payable"],
+            ),
+            (
+                "/symbolic/storage_slots/0/access",
+                &["read", "write", "read_write"],
+            ),
+        ] {
+            let mut stored: serde_json::Value = serde_json::from_str(V2).unwrap();
+            for name in names {
+                *stored.pointer_mut(field).unwrap() = (*name).into();
+                let read = ContractAnalysis::from_json(&stored.to_string()).unwrap();
+                assert_eq!(serde_json::to_value(read).unwrap(), stored, "{name}");
+            }
+        }
     }
 
     #[test]
