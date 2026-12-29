@@ -389,6 +389,21 @@ const SOLAR_VALUES: &[(&str, &str)] = &[
     ("low(uint256)", "uint256"),
     ("either(uint256,uint256)", "uint256 uint256"),
 ];
+/// Three of 26 functions. No jump leads to the first 256 bytes of this contract, so its labels do not tell who has built it.
+const SOLAR_MANY: &[(&str, &str)] = &[
+    (
+        "f0(uint8,address,bool,uint256)",
+        "uint8 address bool uint256",
+    ),
+    (
+        "f12(uint8,address,bool,uint256)",
+        "uint8 address bool uint256",
+    ),
+    (
+        "f25(uint8,address,bool,uint256)",
+        "uint8 address bool uint256",
+    ),
+];
 const VYPER_VALUES: &[(&str, &str)] = &[
     ("nothing()", ""),
     ("numbers(uint256,int128)", "uint256 int128"),
@@ -634,6 +649,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "SumProbe" => SOLC_SUMS,
             "LimitProbe" => SOLC_LIMITS,
             "SolarProbe" => SOLAR_VALUES,
+            "ManyProbe" => SOLAR_MANY,
             "VyperListProbe" => VYPER_LISTS,
             "DecimalProbe" => VYPER_DECIMALS,
             "ConvertProbe" => VYPER_CONVERTED,
@@ -659,7 +675,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 265);
+    assert_eq!(rows, 267);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 

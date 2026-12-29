@@ -2996,7 +2996,10 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
     };
     // solc writes metadata since 0.4.7, the first release that cleans parameters where it loads them.
     let may_be_old = is_solc && analysis.metadata.is_none();
-    let is_solar = !is_solc && compiler != Some("vyper") && runner.has_short_labels();
+    // The metadata can name Solar. The labels show nothing if no jump leads to the first 256 bytes, which a long dispatcher
+    // fills.
+    let is_solar = compiler == Some("solar")
+        || !is_solc && compiler != Some("vyper") && runner.has_short_labels();
     let functions: Vec<_> = (analysis.dispatch.functions.iter())
         .filter_map(|function| {
             let digits = function.selector.strip_prefix("0x")?;
