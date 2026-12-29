@@ -1041,6 +1041,17 @@ fn a_number_that_leads_to_another_word_is_a_result_if_all_paths_have_the_same_si
     assert_eq!(paths(&three, &empty), numbers);
     let four_numbers = Some("bool,?,uint256,uint256".to_string());
     assert_eq!(paths(&four, &ten), four_numbers);
+    // Code that writes a short text and its length at once stores no whole word where the number leads to.
+    let store = |word: &str, at: u8| format!("{word} 81 60{at:02x} 01 52");
+    let end = |last: &str| {
+        format!(
+            "6040 51 {} {} {last} 6060 90 f3",
+            store("5f54 15 15", 0),
+            store("6040", 32)
+        )
+    };
+    assert_eq!(returned(&end(&store("6001 54", 64))), numbers);
+    assert_eq!(returned(&end(&store("6001 54", 71))), None);
     // A text from storage has a path for no bytes and one for up to 31.
     assert_eq!(paths(&empty, &four), None);
     assert_eq!(paths(&three, &ten), None);

@@ -1019,14 +1019,18 @@ fn returned_words(words: &[Option<Value>], is_end: impl Fn(usize) -> bool) -> Re
     });
     let types: Vec<_> = words.iter().copied().map(evidence_of).collect();
     let Some(results) = results else {
-        let may_be_offset = |i: usize| {
-            let at = number(i).filter(|n| n % 32 == 0).map(|n| n / 32);
-            at.is_some_and(|at| at > i && at < words.len() && number(at).is_none())
+        let leads_to = |i: usize| {
+            let at = number(i).filter(|n| n % 32 == 0).map(|n| n / 32)?;
+            (at > i && at < words.len() && number(at).is_none()).then_some(at)
         };
-        return if (0..words.len()).any(may_be_offset) {
-            Returned::WordsOrText(types)
-        } else {
+        let mut lengths = (0..words.len()).filter_map(leads_to).peekable();
+        return if lengths.peek().is_none() {
             Returned::Words(types)
+        } else if lengths.any(|at| words[at].is_none()) {
+            // Nobody stored a whole word there, as code does that writes a short text and its length at once.
+            Returned::Ambiguous(types)
+        } else {
+            Returned::WordsOrText(types)
         };
     };
     with_texts(words, is_end, types, results)
