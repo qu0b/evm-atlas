@@ -645,6 +645,13 @@ impl AbsVal {
         }
     }
 
+    /// Whether this is less than `end`, with `or_equal` also if it may be equal. No limit that is only assumed shows that.
+    pub(super) fn is_known_below(self, end: Self, or_equal: bool) -> bool {
+        let is_proven = !matches!(self, AbsVal::Range(r) if r.trusts != ValueId::TOP);
+        let ranges = self.range().zip(end.range()).filter(|_| is_proven);
+        ranges.is_some_and(|((_, high), (low, _))| high < low || or_equal && high == low)
+    }
+
     /// Whether this is a constant that a compiler may have numbered a variable with. A variable behind
     /// a huge array, as in Vyper's gauges, does not fit into 64 bits.
     fn is_declared_slot(&self) -> bool {
@@ -737,19 +744,22 @@ impl AbsVal {
     }
 
     /// The variable of a loop when it is known not to exceed `last` on any turn. It counts from where it began, and the
-    /// loop goes on until it gets to its end, so this is the index of an array and not one of a few constants.
-    pub(super) fn counted_to(self, last: u128) -> Self {
+    /// loop goes on until it gets to its end, so this is the index of an array and not one of a few constants. `trusts` is
+    /// what `last` trusts.
+    pub(super) fn counted_to(self, (last, trusts): (u128, ValueId)) -> Self {
         match self {
             AbsVal::Range(r) if r.low.0 <= last => {
-                let high = if last < r.high.0 {
-                    Limit::exact(last)
+                let (high, trusts) = if last < r.high.0 {
+                    (Limit::exact(last), trusts)
+                } else if trusts == ValueId::TOP {
+                    (r.limit(), r.trusts_below(last))
                 } else {
-                    r.limit()
+                    (r.limit(), r.trusts)
                 };
                 AbsVal::Range(Range {
                     high: Number(high.number()),
                     origin: Origin::Checked,
-                    trusts: r.trusts_below(last),
+                    trusts,
                     ..r
                 })
             }
@@ -1233,9 +1243,9 @@ impl AbsState {
     }
 
     fn is_below(&self, below: Below, values: &Values) -> bool {
-        let range = |place| values.get(self.word_at(place)).range();
-        let ranges = || range(below.number).zip(range(Place::Stack(below.end)));
-        self.below == Some(below) || ranges().is_some_and(|((_, high), (low, _))| high < low)
+        let word = |place| values.get(self.word_at(place));
+        self.below == Some(below)
+            || word(below.number).is_known_below(word(Place::Stack(below.end)), false)
     }
 
     /// Widen `self` to cover `other` as well; returns whether anything was lost. In a loop, `other` comes back from a turn.
@@ -1244,9 +1254,10 @@ impl AbsState {
         let below = below.filter(|&b| self.is_below(b, values) && other.is_below(b, values));
         // The variable of a loop is below the end on every turn, so that limits it, however many turns follow.
         let last = below.and_then(|below| {
-            let end = |state: &Self| values.get(state.word_at(Place::Stack(below.end))).range();
-            let last = end(self)?.1.max(end(other)?.1).checked_sub(1)?;
-            Some((below.number, last))
+            let end = |state: &Self| values.get(state.word_at(Place::Stack(below.end)));
+            let (mine, theirs) = (end(self), end(other));
+            let last = mine.range()?.1.max(theirs.range()?.1).checked_sub(1)?;
+            Some((below.number, (last, both(mine.trusts(), theirs.trusts()))))
         });
         let mut join = |place: Place, mine: ValueId, theirs: ValueId| {
             let joined = values.join(mine, theirs, is_loop);

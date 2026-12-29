@@ -363,26 +363,28 @@ impl Turn {
         let Some(&number) = places.last() else {
             return true;
         };
-        let range = |place| values.get(state.word_at(place)).range();
-        let (next, ends_at) = (range(number), range(Place::Stack(end)));
+        let word = |place| values.get(state.word_at(place));
+        let (next, ends_at) = (word(number), word(Place::Stack(end)));
         let entry = |name: usize| name.checked_sub(test.len);
         let was_below = exit.before.is_some_and(|before| {
             let number = entry(self.before).map(Place::Stack);
             number == Some(before.number) && entry(self.end) == Some(before.end)
         });
-        let is_at_most = |((_, high), (low, _)): ((u128, u128), (u128, u128))| high <= low;
-        if !was_below && !next.zip(ends_at).is_some_and(is_at_most) {
+        if !was_below && !next.is_known_below(ends_at, true) {
             return true;
         }
-        if let Some((_, high)) = ends_at {
+        if let Some((_, high)) = ends_at.range() {
+            let trusts = ends_at.trusts();
+            // A way that only an assumption excludes is not gone.
+            let is_proven = trusts == ValueId::TOP;
             let Some(last) = high.checked_sub(1) else {
-                return false;
+                return !is_proven;
             };
-            if next.is_some_and(|(low, _)| low > last) {
+            if is_proven && next.range().is_some_and(|(low, _)| low > last) {
                 return false;
             }
             for place in places {
-                let value = values.get(state.word_at(place)).counted_to(last);
+                let value = values.get(state.word_at(place)).counted_to((last, trusts));
                 let value = values.id(value);
                 state.narrow(place, value);
             }

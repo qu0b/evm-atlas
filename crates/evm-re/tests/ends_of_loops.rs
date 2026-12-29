@@ -159,6 +159,37 @@ fn a_loop_that_may_begin_behind_its_end_has_none() {
     }
 }
 
+/// The end is a part of a number that was compared with the word at slot 0, like the length of a list. If a caller can store any
+/// number there, the comparison says nothing about the end, and the variable at slot 74 is within reach.
+#[test]
+fn an_end_below_a_stored_number_is_only_small_if_that_is() {
+    const SHR: u8 = 0x1c;
+    let report = |can_store: bool| {
+        let code = |store: u8, exit: u8| {
+            let mut code = vec![PUSH1, 74, SLOAD, POP];
+            if can_store {
+                code.extend([PUSH1, 0x24, CALLDATALOAD, PUSH1, store, JUMPI]);
+            }
+            code.extend([PUSH1, 4, CALLDATALOAD, PUSH1, 0, SLOAD, DUP2, GT]);
+            code.extend([PUSH1, exit, JUMPI, PUSH1, 90, SHR]);
+            code.extend([DUP1, ISZERO, PUSH1, exit, JUMPI, PUSH1, 0]);
+            let head = code.len() as u8;
+            code.extend([JUMPDEST, PUSH1, 7, DUP2, PUSH1, 4, ADD, SSTORE]);
+            code.extend([PUSH1, 1, ADD, DUP2, DUP2, XOR, PUSH1, head, JUMPI]);
+            code
+        };
+        let exit = code(0, 0).len() as u8;
+        let mut code = code(exit + 2, exit);
+        code.extend([JUMPDEST, 0x00]);
+        code.extend([JUMPDEST, PUSH1, 4, CALLDATALOAD, PUSH1, 0, SSTORE, 0x00]);
+        let summary = symbolic(&code);
+        let behind = access(&summary, "0x4a").expect("it is read");
+        (behind, summary.unresolved_storage_writes)
+    };
+    assert_eq!(report(false), (StorageAccessKind::Read, 0));
+    assert_eq!(report(true).1, 1);
+}
+
 #[test]
 fn cut_off_contracts_do_not_panic() {
     for row in MATRIX.lines().filter(|row| !row.starts_with('#')) {
