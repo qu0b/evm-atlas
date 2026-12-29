@@ -18,10 +18,10 @@
     immutables, so each has another hash, and one source proves them all. In this index, only 71 of 3,196 codes are the
     same program as one with a source, and the other 3,125 are 2,976 programs. That answered another question, on an
     index that is too small: repeats need two contracts of one program in it, so their share grows with its size. Of
-    1,000 random mainnet codes, 12 % are a program that is counted already, of 10,000 23 %, and of 40,702 29 %. There,
+    1,000 random mainnet codes, 8 % are a program that is counted already, of 10,000 15 %, and of 40,702 21 %. There,
     786 codes are one program without a source. They were 786 lines at the end of the list, and are its first line now.
   - **Not every operand of 32 bytes is an immutable.** solc pushes short strings of the source like that as well. The
-    first version took them for the same program: 59 of 1,964 groups, most of them traps that each hide another address
+    first version took them for the same program: 47 of 1,858 groups, most of them traps that each hide another address
     in eight strings, and tokens with other names. One source proves none of the others. No test and no comparison had
     shown it, because all of them had the same rule. Writing a source for the eleventh entry of the list did. An operand
     that is a text counts now, and so does one with zeros behind it: 4 more groups, 61 codes, differ in the selector
