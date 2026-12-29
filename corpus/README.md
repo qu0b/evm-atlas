@@ -5,7 +5,7 @@
 | Golden | `corpus/golden/` (in git, CI gate) | everyone |
 | Dev | off-git catalog | everyone: diagnose failures here |
 | Blind holdout | off-git catalog marked `holdout` | nobody: aggregate scores only |
-| Generated | made on demand by `generate-catalog`, and 45 contracts in `corpus/generated/` (in git, CI gate) | everyone |
+| Generated | made on demand by `generate-catalog`, and 50 contracts in `corpus/generated/` (in git, CI gate) | everyone |
 
 An engine change generalizes when dev **and** holdout improve. If golden or dev improves while the
 holdout stays flat or loses precision, treat the change as overfit.
@@ -584,7 +584,7 @@ and most of them use a few common settings. With Solar alone, 404 of 409 contrac
 
 ### Known errors
 
-`corpus/generated/` holds 45 of these contracts, with their sources, for CI: `cargo test` compares what the
+`corpus/generated/` holds 50 of these contracts, with their sources, for CI: `cargo test` compares what the
 engine reports about them with `known-errors.json`, which lists every error that it still makes. Any other
 error fails, whatever else improves. See the list, or shorten it after an improvement, from the root:
 
@@ -624,7 +624,7 @@ uv run evm-atlas-py generate-suite --seed 20261225 --solc /path/to/solc-0.4.26 .
   values that nothing compares after they were computed: `-x`, `convert(block.timestamp, int128)`, and
   `unsafe_add(x, y)`. An engine that reads types off checks takes them for `uint256`. It was changed twice after the
   first draw: a function that always fails tests nothing, and the sources had too few of these values.
-- The last five are the first draw of seed 20261229, with Vyper 0.2.4, 0.2.16, 0.3.10, 0.4.0, and 0.4.3. Each stores
+- Five more are the first draw of seed 20261229, with Vyper 0.2.4, 0.2.16, 0.3.10, 0.4.0, and 0.4.3. Each stores
   every kind of narrow value in a public variable of its own: a loop counter, one word as it is and converted, a number
   for two addresses (`a ^ b`), and an entry whose key is a default argument. Vyper 0.2.4 returns a hash that was
   converted to an `address` as it is, so the engine is right about four words of that contract that count as wrong.
@@ -634,6 +634,10 @@ uv run evm-atlas-py generate-suite --seed 20261225 --solc /path/to/solc-0.4.26 .
   that reads a word behind its arguments (`slice(msg.data, 36, 32)`). The generator writes the first into every
   contract with structs now, and the second into every one for Vyper 0.3.3 and later. The two of solc 0.7.6 are left
   out: they drew the older ABI coder, which knows no structs.
+- The last five are from the first draw of seed 20261231 with solc 0.4.26, 0.6.12, 0.8.4, and 0.8.28 (twice), and Solar
+  0.3.1. `type-eval` had shown on dev that 23 of 175 functions with a struct as their only result, and a list or a text
+  in that struct, are reported as returning the list alone. No contract here had such a function; each one with structs
+  has two or more now. The one of solc 0.6.12 is left out: it drew the older ABI coder.
 
 Totals weight strata by quota, not by mainnet frequency; compare strata, or the same catalog across
 engine versions.

@@ -90,6 +90,17 @@ _KEY_TYPES = ("address", "address", "uint256", "bytes32", "bool", "uint8", "stri
 _RECORD = "struct Record { uint256 count; address owner; bool open; }"
 _NOTE = "struct Note { int24 level; string text; bytes32[] tags; }"
 _PHASE = "enum Phase { Idle, Open, Closed }"
+# Structs that are the only result of a function, and how to fill them. The text or the list of each is in another
+# place: behind the values, in front of them, between them, or in a struct of its own.
+_RESULT_STRUCTS = {
+    "Label": ("uint64 level; string text;", "r.level = uint64(n); r.text = text;"),
+    "Basket": ("bytes32[] items; uint256 total;", "r.items = new bytes32[](n % 8); r.total = n;"),
+    "Sheet": (
+        "uint128 level; Record[] records; bool full;",
+        "r.level = uint128(n); r.records = new Record[](n % 8); r.full = n > 5;",
+    ),
+    "Cover": ("Note note; uint256 pages;", "r.note.text = text; r.pages = n;"),
+}
 _SET, _LEDGER = "Sets.Set", "Ledgers.Ledger"
 # Storage is passed to these by reference, so one piece of code serves several variables.
 _LIBRARIES = """library Sets {
@@ -615,6 +626,10 @@ class _Generator:
         member = self.rng.choice((f"bytes({element}.text)", f"{element}.tags"))
         return self.convert(f"{member}.length", "uint256", wanted)
 
+    def filled(self, kind: str) -> str:
+        """Return a struct of `_RESULT_STRUCTS`."""
+        return f"filled{kind}({self.expression('uint256', 1)}, {self.expression('string')})"
+
     def whole(self, variable: _Variable) -> str | None:
         """Return the type of `variable` or of an element, if a function can return all of it."""
         kind = variable.value + variable.array
@@ -914,7 +929,7 @@ class _Generator:
         if result:
             others = [
                 self.composite() if rng.random() < 0.4 else rng.choice(_INTERFACE_TYPES)
-                for _ in range(rng.choice((0, 0, 0, 1, 1, 2)))
+                for _ in range(0 if whole in _RESULT_STRUCTS else rng.choice((0, 0, 0, 1, 1, 2)))
             ]
             main = rng.randint(0, len(others))
             kinds = [*others[:main], whole or rng.choice(_INTERFACE_TYPES), *others[main:]]
@@ -1099,6 +1114,15 @@ class _Generator:
         for location in ("memory", "calldata") if self.structured else ():
             if location == "memory" or self.version >= _FIRST_CALLDATA_EVERYWHERE:
                 self.function("pure", None, partial(self.behind_two_offsets, location))
+        # A list or a text among the results looks much like one that is the only result.
+        for kind in rng.sample(sorted(_RESULT_STRUCTS), 2) if self.structured else ():
+            members, fill = _RESULT_STRUCTS[kind]
+            declarations.append(f"struct {kind} {{ {members} }}")
+            self.function("pure", None, self.filled, kind)
+            self.functions.append(
+                f"function filled{kind}(uint256 n, string memory text) internal pure "
+                f"returns ({kind} memory r) {{ {fill} }}"
+            )
         for kind, name in self.constants:
             declarations.append(f"{kind} constant {name} = {self.literal(kind)};")
         for kind, name in self.immutables:

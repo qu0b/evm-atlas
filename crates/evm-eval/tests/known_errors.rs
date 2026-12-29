@@ -62,7 +62,7 @@ fn the_engine_makes_only_known_errors() {
 #[test]
 fn every_contract_has_a_source_and_judges_more_than_the_abi() {
     let names: Vec<_> = read_known(&suite_dir()).into_keys().collect();
-    assert_eq!(names.len(), 45);
+    assert_eq!(names.len(), 50);
     let mut with_storage = 0;
     let (mut taken, mut returned, mut stored) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     for name in names {
@@ -94,6 +94,15 @@ fn every_contract_has_a_source_and_judges_more_than_the_abi() {
     assert!(taken.len() >= 20, "few types of parameters: {taken:?}");
     // Its members are behind two offsets, like those of each call in a batch.
     assert!(taken.contains("(int24,bytes,uint256[])[]"));
+    // The lists and texts in these are easily taken for the only result.
+    for of_a_struct in [
+        "(uint64,bytes)",
+        "(uint256[],uint256)",
+        "(uint128,(uint256,address,bool)[],bool)",
+        "((int24,bytes,uint256[]),uint256)",
+    ] {
+        assert!(returned.contains(of_a_struct), "none returns {of_a_struct}");
+    }
     let kinds: BTreeSet<_> = stored.iter().map(|(_, name)| name).collect();
     assert!(stored.len() >= 500, "only {} stored values", stored.len());
     assert!(kinds.len() >= 10, "few types of variables: {kinds:?}");

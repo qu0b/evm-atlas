@@ -808,3 +808,22 @@ def test_each_contract_with_structs_reads_behind_two_offsets(version):
         assert (newest in found) == bool(found) == has_structs
         places |= found
     assert places == {"memory", newest} and members == {"text", "tags"}
+
+
+@pytest.mark.parametrize("version", [(0, 5, 17), (0, 8, 28)])
+def test_each_contract_with_structs_returns_two_that_look_like_a_list_or_a_text(version):
+    """An engine that takes the first member for a length reads them as a list, and no random function has one alone."""
+    seen = set()
+    for seed in range(40):
+        text = source(seed, version)
+        header = r"^function function\d+_\w+\(.*?\) public pure returns \((\w+) memory\) \{"
+        alone = [k for k in re.findall(header, text, re.M) if k in generated._RESULT_STRUCTS]
+        has_structs = "ABIEncoderV2" in text or (version >= (0, 8, 0) and "abicoder v1" not in text)
+        contracts = [
+            name for name in re.findall(r"^contract (\w+)", text, re.M) if name != generated._PROBE
+        ]
+        assert len(alone) == 2 * has_structs * len(contracts)
+        for kind in alone:
+            assert f"struct {kind} {{" in text and f"function filled{kind}(" in text
+        seen |= set(alone)
+    assert seen == set(generated._RESULT_STRUCTS)
