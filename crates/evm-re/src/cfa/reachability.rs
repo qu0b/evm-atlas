@@ -674,6 +674,7 @@ fn explore(
                         }
                         frontier.push(block_pc, target_pc, state);
                     } else if let Some(AbsVal::TableEntry(entry)) = exit.target {
+                        facts.hash_order.has_table = true;
                         for target_pc in program.numbers(entry) {
                             effort.add_successor();
                             if is_jumpdest(&target_pc) {
