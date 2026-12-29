@@ -13,11 +13,13 @@
 //! }
 //! ```
 
-use evm_eval::known_errors::{Fixture, SuiteErrors};
+use evm_eval::function_selector;
+use evm_eval::known_errors::{Fixture, find_type_errors};
 use evm_eval::types::{
     DeclaredContract, Difference, Problem, TypeCounts, TypeReport, Words, score_lines, score_types,
 };
-use evm_eval::{AbiItem, function_selector};
+use evm_re::emit::return_types;
+use evm_re::ir::parameter_types;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -182,57 +184,76 @@ fn functions_that_the_engine_does_not_find_are_left_out() {
     assert_eq!(report.parameters, TypeCounts::default());
 }
 
-/// Both commands judge with the same rules, so they find the same words in the generated contracts.
+/// Both commands judge with the same rules, so they find the same errors in the generated contracts.
+///
+/// The list of known errors says nothing here: an engine that makes fewer of them is no reason to fail.
 #[test]
-fn the_counts_agree_with_the_list_of_known_errors() {
-    let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/generated");
-    let known = fs::read_to_string(suite.join("known-errors.json")).unwrap();
-    let known: SuiteErrors = serde_json::from_str(&known).unwrap();
-    let mut listed = [0; 3];
+fn both_commands_find_the_same_errors() {
+    let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/generated/contracts");
+    let mut compared = [0; 4];
     // One each of solc, Vyper, and Solar.
     for name in [
         "11-solc-0.8.28-f2bc8287",
         "15-vyper-0.2.16-6ea74626",
         "22-solar-0.8.39-dcf52a2d",
     ] {
-        let path = suite.join(format!("contracts/{name}.json"));
-        let fixture: Fixture = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        let is_function = |item: &&AbiItem| item.item_type == "function";
-        let functions = fixture.abi.iter().filter(is_function);
+        let text = fs::read_to_string(contracts.join(format!("{name}.json"))).unwrap();
+        let Fixture {
+            mut abi, bytecode, ..
+        } = serde_json::from_str(&text).unwrap();
+        abi.retain(|item| item.item_type == "function");
+        // Each function gets the results of the next one, so there are errors, whatever the engine knows.
+        let mut results: Vec<_> = abi.iter().map(|item| item.outputs.clone()).collect();
+        results.rotate_left(1);
+        for (function, outputs) in abi.iter_mut().zip(results) {
+            function.outputs = outputs;
+        }
+        let code = evm_re::decode_hex_bytecode(&bytecode).unwrap();
+        let (analysis, _, _) = evm_re::analyze_bytecode(&code);
+        let functions = abi.iter().map(|f| (function_selector(f), f.clone()));
         let contract = DeclaredContract {
             codehash: name.into(),
-            bytecode: fixture.bytecode.clone(),
-            functions: functions
-                .map(|item| (function_selector(item), item.clone()))
-                .collect(),
+            bytecode,
+            functions: functions.collect(),
         };
         let report = score_types(&contract).unwrap();
-        for (words, counts) in [
-            ("parameter ", &report.parameters),
-            ("result ", &report.results),
+        for (words, inferred, counts) in [
+            (
+                Words::Parameters,
+                parameter_types(&code, &analysis),
+                &report.parameters,
+            ),
+            (
+                Words::Results,
+                return_types(&code, &analysis),
+                &report.results,
+            ),
         ] {
-            let items = known[name]
-                .iter()
-                .filter(|(item, _)| item.starts_with(words));
-            let (missed, wrong): (Vec<_>, Vec<_>) =
-                items.partition(|(_, problem)| problem.starts_with("missed"));
-            let is_number = |item: &str| item.starts_with(&format!("{words}of "));
-            let numbers = wrong.iter().filter(|(item, _)| is_number(item)).count();
-            assert_eq!(counts.words_unknown, missed.len(), "{name}: {words}");
-            assert_eq!(counts.words_wrong, wrong.len() - numbers, "{name}: {words}");
-            let words = counts.words_unknown + counts.words_wrong;
-            assert!(
-                counts.wrong >= numbers && counts.right <= counts.declared,
-                "{name}"
-            );
-            listed[0] += words;
-            listed[1] += numbers;
-            listed[2] += counts.right;
+            let errors = find_type_errors(&abi, words, &inferred);
+            let is_number = |item: &str| item.split(' ').nth(1) == Some("of");
+            let numbers = errors.keys().filter(|item| is_number(item)).count();
+            let missed = errors
+                .values()
+                .filter(|problem| problem.starts_with("missed"));
+            let missed = missed.count();
+            assert_eq!(counts.words_unknown, missed, "{name}: {words:?}");
+            let wrong = errors.len() - numbers - missed;
+            assert_eq!(counts.words_wrong, wrong, "{name}: {words:?}");
+            let of_words = report.differences.iter().filter(|d| d.words == words);
+            let listed = of_words
+                .filter(|d| matches!(d.problem, Problem::MissingAtTheEnd | Problem::WrongNumber));
+            assert_eq!(listed.count(), numbers, "{name}: {words:?}");
+            for (sum, n) in compared
+                .iter_mut()
+                .zip([missed, wrong, numbers, counts.right])
+            {
+                *sum += n;
+            }
         }
     }
     assert!(
-        listed.iter().all(|&n| n > 0),
-        "nothing was compared: {listed:?}"
+        compared[1..].iter().all(|&n| n > 0),
+        "nothing was compared: {compared:?}"
     );
 }
 
