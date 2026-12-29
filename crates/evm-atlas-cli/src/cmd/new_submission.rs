@@ -1,14 +1,14 @@
 //! Turns what a build tool has into a submission that `dataset promote` accepts.
 
 use crate::util::{print, printable};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
 use evm_store::dataset::{read_bundle_json, write_atomic};
 use evm_store::verify::{
-    Compilers, SubmissionBundle, VerificationReport, VerificationTier,
-    compile_submission_with_solc, is_source_path, verify_project,
+    CodeComparison, Compilers, SubmissionBundle, VerificationReport, VerificationTier,
+    compare_submission, compile_submission_with_solc, is_source_path, verify_project,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -64,7 +64,8 @@ pub struct Args {
     /// The model that made the source, if it is a decompilation.
     #[arg(long)]
     pub model: Option<String>,
-    /// Where to write the submission. Nothing is written if it would not be accepted.
+    /// Where to write the submission. Nothing is written if it would not be accepted. Unless the code is
+    /// the same, the output says which functions are not, and where they start to differ.
     #[arg(long)]
     pub out: PathBuf,
     /// Print the verification report as JSON instead of a summary.
@@ -221,6 +222,88 @@ fn verify(
     check(submission)
 }
 
+/// The report, and what is different if the code is not the same.
+#[derive(Serialize)]
+struct Verified<'a> {
+    #[serde(flatten)]
+    report: &'a VerificationReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comparison: Option<&'a CodeComparison>,
+}
+
+/// If fewer instructions than this are the same, in percent, the settings may be wrong. Another number or
+/// operator in the source of a real contract leaves at least 97, and the optimizer, turned on or off, at
+/// most 80: instructions such as `POP` are everywhere.
+const SAME_WITH_RIGHT_SETTINGS: usize = 85;
+
+/// How many differences the text shows. The first ones are often the reason for the others.
+const DIFFERENCES_SHOWN: usize = 10;
+
+/// Where the code is not the same, for whoever wants to change the source.
+fn explain(comparison: &CodeComparison) -> String {
+    let CodeComparison {
+        missing_functions,
+        extra_functions,
+        same_functions,
+        different_functions,
+        is_cut_off,
+        compared_instructions: compared,
+        same_instructions: same,
+        differences,
+        more_differences,
+    } = comparison;
+    let mut out =
+        format!("compared with the contract, {same} of {compared} instructions are the same\n");
+    if same * 100 < compared * SAME_WITH_RIGHT_SETTINGS {
+        out += "  So few that the version or the settings of the compiler may be wrong: optimizer, runs, \
+                viaIR, EVM version\n";
+    }
+    let lists = [
+        ("only in the contract", missing_functions),
+        ("only in your code", extra_functions),
+        ("same instructions", same_functions),
+        ("different", different_functions),
+    ];
+    for (what, functions) in lists {
+        if !functions.is_empty() {
+            out += &format!("  functions, {what}: {}\n", functions.join(" "));
+        }
+    }
+    for difference in differences.iter().take(DIFFERENCES_SHOWN) {
+        let functions = match &difference.functions[..] {
+            [] => "in front of the functions".to_string(),
+            some => format!("in {}", some.join(" ")),
+        };
+        out += &format!(
+            "  at {:#06x}, in your code at {:#06x}, {functions}\n",
+            difference.target_offset, difference.compiled_offset
+        );
+        let instructions = [
+            ("both:    ", &difference.before),
+            ("contract:", &difference.target),
+            ("yours:   ", &difference.compiled),
+        ];
+        for (whose, instructions) in instructions {
+            let instructions = match &instructions[..] {
+                [] => "-".to_string(),
+                some => some.join("; "),
+            };
+            out += &format!("    {whose} {instructions}\n");
+        }
+    }
+    let more = differences.len().saturating_sub(DIFFERENCES_SHOWN) + more_differences;
+    if more > 0 {
+        out += &format!("  {more} more differences, see --json\n");
+    }
+    if *is_cut_off {
+        out += "  This is not all: there was too much code to compare\n";
+    } else if differences.is_empty() && missing_functions.is_empty() && extra_functions.is_empty() {
+        out += "  Every function has the same instructions. They are in another order, or there is something else \
+                in the code that no function gets to\n";
+    }
+    out
+}
+
 pub fn run(args: Args) -> Result<()> {
     let input = read_input(&args.input)?;
     let contract_name = match &args.contract {
@@ -278,13 +361,26 @@ pub fn run(args: Args) -> Result<()> {
         vyper: args.vyper,
     };
     let mut left_out = leave_out_local_paths(&mut submission);
+    let compare = |submission: &SubmissionBundle, report: &VerificationReport| {
+        let is_same = report.tier >= Some(VerificationTier::BytecodeExecMatch);
+        let compared = (!is_same).then(|| compare_submission(submission, &target, &compilers));
+        compared.transpose()
+    };
+    let as_json = |report: &VerificationReport, comparison: Option<&CodeComparison>| {
+        let json = serde_json::to_string_pretty(&Verified { report, comparison })?;
+        print(&format!("{json}\n"))
+    };
     let (submission, report) = loop {
         let (used, report) = verify(&submission, &target, &compilers)?;
-        ensure!(
-            report.accepted,
-            "it would be rejected: {}",
-            report.reason.trim()
-        );
+        if !report.accepted {
+            let comparison = compare(&used, &report)?;
+            if args.json {
+                as_json(&report, comparison.as_ref())?;
+            } else if let Some(comparison) = &comparison {
+                print(&explain(comparison))?;
+            }
+            bail!("it would be rejected: {}", report.reason.trim());
+        }
         submission = used;
         // A path can have been there only for a file that is gone now. The digest behind the code can
         // cover it, so the result without it is another one.
@@ -298,8 +394,9 @@ pub fn run(args: Args) -> Result<()> {
     let json = read_bundle_json(&submission.published()?[..])?;
     write_atomic(&args.out, &json)?;
 
+    let comparison = compare(&submission, &report)?;
     if args.json {
-        return print(&format!("{}\n", serde_json::to_string_pretty(&report)?));
+        return as_json(&report, comparison.as_ref());
     }
     let mut out = format!(
         "wrote {}\n  {}\n  files: {} of {given}\n",
@@ -316,5 +413,6 @@ pub fn run(args: Args) -> Result<()> {
     for part in &report.not_checked {
         out += &format!("  not checked: {}\n", part.explain());
     }
+    out += &comparison.as_ref().map_or_else(String::new, explain);
     print(&printable(&out))
 }

@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tiny_keccak::{Hasher, Keccak};
 
+mod comparison;
 mod compiler;
 mod creation;
 mod json_values;
@@ -41,6 +42,7 @@ mod solc;
 mod solc_before_json;
 mod vyper;
 
+pub use comparison::{CodeComparison, Difference, compare_code, compare_submission};
 pub use compiler::{CompiledRuntime, is_source_path};
 pub(crate) use compiler::{HostFault, shorten};
 pub use creation::{CreationReport, verify_submission_with_creation};

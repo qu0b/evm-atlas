@@ -240,6 +240,113 @@ fn a_candidate_has_no_other_files_either() {
     assert_eq!(names(&submission), [TOKEN.0]);
 }
 
+/// Whoever writes a source for a contract that nobody has one for needs many attempts. The report only had
+/// the first byte that differs, which is mostly a selector or the place of a jump.
+#[test]
+fn an_author_learns_where_the_code_is_another_one() {
+    // Two functions that return a number: `totalSupply()` and `decimals()`.
+    let code = |supply: u8, decimals: u8| {
+        format!(
+            "5f3560e01c806318160ddd14601c578063313ce567146025575f5ffd\
+             5b60{supply:02x}5f5260205ff35b60{decimals:02x}5f5260205ff3"
+        )
+    };
+    let names_token = |code: &str| solc_output(code, &[TOKEN.0]);
+    let start = |tag: &str, compiled: &str| {
+        let dir = TempDir::new(tag, &names_token(compiled), &names_token(compiled));
+        let address = "0x2222222222222222222222222222222222222222";
+        let row = json!({"address": address, "bytecode": code(1, 18)});
+        dir.write("rows.jsonl", &row.to_string());
+        let done = dir.run(&["ingest-jsonl", "rows.jsonl", "--db", "atlas.db"]);
+        assert!(done.status.success(), "{done:?}");
+        dir.write("input.json", &input(&[TOKEN]).to_string());
+        move |more: &[&str]| {
+            let args = [
+                "new-submission",
+                "input.json",
+                "--db",
+                "atlas.db",
+                "--address",
+            ];
+            let who = [
+                "--submitter",
+                "alice",
+                "--license",
+                "MIT",
+                "--out",
+                "out.json",
+            ];
+            let how = ["--compiler-version", "0.8.28", "--solc", "./compiler"];
+            let done = dir.run(&[&args[..], &[address], &who, &how, more].concat());
+            let text = |bytes| String::from_utf8(bytes).unwrap();
+            (done.status.code(), text(done.stdout), text(done.stderr))
+        }
+    };
+
+    // Accepted as a candidate, with one function that is not right yet.
+    let run = start("compared", &code(1, 6));
+    let (status, shown, _) = run(&[]);
+    assert_eq!(status, Some(0), "{shown}");
+    for line in [
+        "compared with the contract, 30 of 31 instructions are the same",
+        "functions, same instructions: 0x18160ddd",
+        "functions, different: 0x313ce567",
+        "at 0x0026, in your code at 0x0026, in 0x313ce567",
+        "contract: PUSH1 0x12",
+        "yours:    PUSH1 0x06",
+    ] {
+        assert!(shown.contains(line), "{line:?} is not in {shown}");
+    }
+    assert!(!shown.contains("settings of the compiler"), "{shown}");
+    let (_, json, _) = run(&["--json"]);
+    let json: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["tier"], "candidate_compiled");
+    let comparison = &json["comparison"];
+    assert_eq!(comparison["same_functions"], json!(["0x18160ddd"]));
+    assert_eq!(comparison["different_functions"], json!(["0x313ce567"]));
+    assert_eq!(
+        comparison["differences"][0]["target"],
+        json!(["PUSH1 0x12"])
+    );
+
+    // Refused, because no selector is right. Then the author needs it most.
+    let run = start(
+        "compared-refused",
+        &code(1, 18)
+            .replace("313ce567", "11111111")
+            .replace("18160ddd", "22222222"),
+    );
+    let (status, shown, error) = run(&[]);
+    assert_eq!(status, Some(1));
+    assert!(
+        error.contains("it would be rejected: bytecode mismatch"),
+        "{error}"
+    );
+    for line in [
+        "functions, only in the contract: 0x18160ddd 0x313ce567",
+        "functions, only in your code: 0x11111111 0x22222222",
+    ] {
+        assert!(shown.contains(line), "{line:?} is not in {shown}");
+    }
+    let (status, json, error) = run(&["--json"]);
+    assert_eq!(status, Some(1));
+    assert!(error.contains("it would be rejected"), "{error}");
+    let json: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["accepted"], false);
+    assert_eq!(
+        json["comparison"]["missing_functions"],
+        json!(["0x18160ddd", "0x313ce567"])
+    );
+
+    // The same code: nothing to compare.
+    let run = start("compared-same", &code(1, 18));
+    let (status, shown, _) = run(&[]);
+    assert_eq!(status, Some(0));
+    assert!(!shown.contains("compared with"), "{shown}");
+    let (_, json, _) = run(&["--json"]);
+    assert!(!json.contains("comparison"), "{json}");
+}
+
 /// The settings of a build can name directories of the machine that it ran on.
 #[test]
 fn no_directory_of_the_machine_is_published() {
