@@ -377,6 +377,43 @@ fn wide_signatures_pick_the_least_invasive_abi_coder() {
     assert_has(&ir, "// Compile with `solc --via-ir`");
 }
 
+/// solc 0.9 refuses `^0.8.0`, and nothing else in these skeletons but `pragma abicoder v1`, which it has no longer.
+#[test]
+fn a_skeleton_allows_the_compiler_of_its_contract() {
+    let pragma = |version: &[u8], width: usize, errors: usize| {
+        // `{"solc": version}`, and the length of that.
+        let metadata = [&[0x00, 0xa1, 0x64], &b"solc"[..], version].concat();
+        let len = metadata.len() as u16 - 1;
+        let mut skeleton = Skeleton::new().function(&format!("f({})", params("uint256", width)));
+        for id in 0..errors {
+            skeleton = skeleton.error(&format!("0xcccccc{id:02x}"), &["No()"]);
+        }
+        skeleton.analysis.metadata =
+            analyze_bytecode(&[metadata, len.to_be_bytes().to_vec()].concat())
+                .0
+                .metadata;
+        assert!(skeleton.analysis.metadata.is_some());
+        let out = skeleton.emit();
+        let line = out.lines().find(|line| line.starts_with("pragma solidity"));
+        line.unwrap().to_string()
+    };
+    let release = |minor, patch| [0x43, 0, minor, patch];
+    assert_eq!(pragma(&release(9, 0), 1, 0), "pragma solidity >=0.8.0;");
+    assert_eq!(pragma(&release(9, 0), 1, 1), "pragma solidity >=0.8.4;");
+    assert_eq!(pragma(&release(10, 2), 1, 0), "pragma solidity >=0.8.0;");
+    let nightly = [&[0x71], &b"0.9.0-nightly.202"[..]].concat();
+    assert_eq!(pragma(&nightly, 1, 0), "pragma solidity >=0.8.0;");
+    for (version, width) in [
+        (release(9, 0), 12),
+        (release(8, 39), 1),
+        (release(8, 0), 1),
+        (release(4, 26), 1),
+    ] {
+        assert_eq!(pragma(&version, width, 0), "pragma solidity ^0.8.0;");
+    }
+    assert_eq!(pragma(&[0x60], 1, 0), "pragma solidity ^0.8.0;");
+}
+
 #[test]
 fn abicoder_v1_is_not_used_when_any_declaration_needs_v2() {
     let wide = format!("wide({})", params("uint256", 12));

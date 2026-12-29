@@ -169,7 +169,10 @@ fn emit(
     let _ = writeln!(out, "// SPDX-License-Identifier: UNLICENSED");
     // `error` declarations were added in 0.8.4.
     let min_patch = if error_sigs.count() > 0 { 4 } else { 0 };
-    let _ = writeln!(out, "pragma solidity ^0.8.{min_patch};");
+    // 0.9 compiles all of it, except for the older coder.
+    let is_newer = coder != AbiCoder::V1 && returns::is_from_solc_since(analysis, [0, 9, 0]);
+    let range = if is_newer { ">=" } else { "^" };
+    let _ = writeln!(out, "pragma solidity {range}0.8.{min_patch};");
     match coder {
         AbiCoder::V2 => {}
         AbiCoder::V1 => {

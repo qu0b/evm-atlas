@@ -1150,6 +1150,14 @@ fn compiler_name(analysis: &ContractAnalysis) -> Option<&str> {
     analysis.metadata.as_ref()?.compiler.as_deref()
 }
 
+/// Whether the metadata names this version of solc or a later one.
+pub(super) fn is_from_solc_since(analysis: &ContractAnalysis, since: [u32; 3]) -> bool {
+    let metadata = analysis.metadata.as_ref();
+    let metadata = metadata.filter(|m| m.keys.iter().any(|key| key == "solc"));
+    let version = metadata.and_then(|m| version_number(m.compiler_version.as_deref()?));
+    version.is_some_and(|(number, _)| number >= since)
+}
+
 /// The number in a version of solc, and whether it is the release with that number and not a build from
 /// before it. Those write their version as text: `0.8.28-nightly.2024.10.8+commit.fde19a5b`.
 fn version_number(version: &str) -> Option<([u32; 3], bool)> {
