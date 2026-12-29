@@ -24,7 +24,12 @@
     first version took them for the same program: 59 of 1,964 groups, most of them traps that each hide another address
     in eight strings, and tokens with other names. One source proves none of the others. No test and no comparison had
     shown it, because all of them had the same rule. Writing a source for the eleventh entry of the list did. An operand
-    that is a text with zeros behind it counts now.
+    that is a text counts now, and so does one with zeros behind it: 4 more groups, 61 codes, differ in the selector
+    of a function that they call, or of an error, such as OpenZeppelin's `FailedInnerCall()` and `FailedCall()`.
+  - **What stays open: a hash in the source and an immutable hash look the same.** In 107 groups such a value differs.
+    25 of them have a source on Sourcify that I found, with the list of immutables that solc made. If something else
+    differs as well, such as an address, the hashes are immutables in 12 of 14 groups. If nothing else does, they are
+    constants in 7 of 11, such as the keys of a verifier. So `source_of` is a hint, and the list says "most likely".
   - Without a catalog, the first version wrote `"clones": 0`, which says that there are none. The field is absent now.
 - Retry of: no
 - Killed by: -

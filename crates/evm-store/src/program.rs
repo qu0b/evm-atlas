@@ -11,12 +11,14 @@ const PUSH32: u8 = 0x7f;
 const ADDRESS_LEN: usize = 20;
 /// What follows the `PUSH20` of its own address at the start of a library: `ADDRESS EQ`.
 const IS_CALLED_DIRECTLY: [u8; 2] = [0x30, 0x14];
+/// Only one hash in four billion ends with this many zeros.
+const ZEROS_BEHIND_A_CONSTANT: usize = 4;
 
 /// The digest of a code without what its source does not decide: the metadata at the end, the operands that can
 /// be immutables, and the own address of a library. None if there is no code to run.
 ///
 /// Two contracts with the same digest most likely have the same source, but only a compilation tells for sure:
-/// a constant of 32 bytes looks like an immutable, unless it is a text.
+/// a hash in the source looks like an immutable.
 pub(crate) fn program_digest(runtime: &[u8]) -> Option<Codehash> {
     let (code, metadata) = evm_re::split_executable(runtime);
     let has_immutables = metadata.is_none_or(|metadata| can_have_immutables(&metadata));
@@ -33,7 +35,7 @@ pub(crate) fn program_digest(runtime: &[u8]) -> Option<Codehash> {
         // The last operand can be cut off.
         let end = code.len().min(at + 1 + usize::from(opcode.immediate_len));
         let operand = &mut code[at + 1..end];
-        if opcode.byte == PUSH32 && !is_text(operand) {
+        if opcode.byte == PUSH32 && !is_constant(operand) {
             operand.fill(0);
         }
         at = end;
@@ -42,15 +44,17 @@ pub(crate) fn program_digest(runtime: &[u8]) -> Option<Codehash> {
     parse_codehash(&digest).ok()
 }
 
-/// Whether an operand is a text with zeros behind it, as solc pushes a string of the source. An address and
-/// most numbers start with zeros. An immutable `bytes32` can be a text, but few are.
-fn is_text(operand: &[u8]) -> bool {
-    let len = operand
-        .iter()
-        .rposition(|&byte| byte != 0)
-        .map_or(0, |last| last + 1);
-    let text = std::str::from_utf8(&operand[..len]);
-    text.is_ok_and(|text| !text.is_empty() && !text.contains(char::is_control))
+/// Whether the operand of a `PUSH32` is a constant of the source and no immutable. solc writes a constant with
+/// as few bytes as it needs, so one that takes all 32 starts at the left end: a text, or a selector or another
+/// `bytesN` with zeros behind it. A hash does as well, but immutables often are hashes. An immutable that is a
+/// `bytes4` or a text would be taken for a constant, and few are.
+fn is_constant(operand: &[u8]) -> bool {
+    let zeros = operand.iter().rev().take_while(|&&byte| byte == 0).count();
+    let value = &operand[..operand.len() - zeros];
+    let is_text = std::str::from_utf8(value)
+        .is_ok_and(|text| !text.contains(|c: char| c.is_control() && !c.is_whitespace()));
+    let starts_at_the_left = value.first().is_some_and(|&byte| byte != 0);
+    starts_at_the_left && (is_text || zeros >= ZEROS_BEHIND_A_CONSTANT)
 }
 
 /// Whether the operand of a `PUSH32` can be an immutable in code with this metadata. solc names its release

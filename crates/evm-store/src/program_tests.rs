@@ -109,40 +109,66 @@ fn a_compiler_without_immutables_only_writes_constants() {
     assert_eq!(program_digest(&swarm("44")), program_digest(&swarm("ab")));
 }
 
-/// Many copies of a trap differ in pieces of a hidden address only, and tokens in their name. One source with one
-/// of these texts proves none of the others.
+/// The digest of code that pushes and stores this number, with zeros behind it.
+fn push(operand: &[u8]) -> Option<Codehash> {
+    let mut code = vec![0; 36];
+    (code[0], code[33], code[34]) = (PUSH32, 0x5f, 0x55);
+    code[1..=operand.len()].copy_from_slice(operand);
+    program_digest(&code)
+}
+
+/// Many copies of a trap differ in pieces of a hidden address only, and tokens in their name. Others call another
+/// function or revert with another error, whose selectors solc pushes like texts. One source with one of these
+/// proves none of the others.
 #[test]
-fn a_text_is_a_constant() {
-    let push = |operand: &[u8]| {
-        let mut code = vec![0; 36];
-        (code[0], code[33], code[34]) = (PUSH32, 0x5f, 0x55);
-        code[1..=operand.len()].copy_from_slice(operand);
-        program_digest(&code)
-    };
+fn texts_and_selectors_are_constants() {
     let zero = push(&[]);
-    let max = "a revert reason with 32 letters.";
-    let texts = ["0x82b", "0590", "A", "USD\u{3a4}", "two words", max];
-    for (i, text) in texts.iter().enumerate() {
-        assert_ne!(push(text.as_bytes()), zero, "{text}");
-        for other in &texts[..i] {
-            assert_ne!(
-                push(text.as_bytes()),
-                push(other.as_bytes()),
-                "{text} {other}"
-            );
+    let constants: [&[u8]; 11] = [
+        b"0x82b",
+        b"0590",
+        b"A",
+        "USD\u{3a4}".as_bytes(),
+        b"two words",
+        b"a revert reason with 32 letters.",
+        b"</text>\n\t<text class=\"a\">\r\n  .",
+        // `implementation()`, `masterCopy()`, and OpenZeppelin's `FailedCall()`.
+        &[0x5c, 0x60, 0xda, 0x1b],
+        &[0xa6, 0x19, 0x48, 0x6e],
+        &[0xd6, 0xbd, 0xa2, 0x75],
+        // The largest `bytes28`.
+        &[0xff; 28],
+    ];
+    for (i, constant) in constants.iter().enumerate() {
+        assert_ne!(push(constant), zero, "{constant:x?}");
+        for other in &constants[..i] {
+            assert_ne!(push(constant), push(other), "{constant:x?} {other:x?}");
         }
     }
-    // An address, a small number, the largest one, a hash, and bytes that only start like a text.
+}
+
+#[test]
+fn a_number_that_can_be_an_immutable_does_not_count() {
+    let zero = push(&[]);
     let address = [&[0; 12][..], &[0x41; 20]].concat();
     let small = [&[0; 31][..], &[0x41]].concat();
+    let round = [&[0; 16][..], &[0x41], &[0; 15]].concat();
     let hash: Vec<u8> = (0..32u8).map(|i| 0x41 ^ i.wrapping_mul(37)).collect();
+    // OpenZeppelin has the name of a token in an immutable, with its length in the last byte.
+    let mut name = [0; 32];
+    name[..5].copy_from_slice(b"Token");
+    name[31] = 5;
+    // -10^18.
+    let mut negative = [0xff; 32];
+    negative[24..].copy_from_slice(&(-(10_i64.pow(18))).to_be_bytes());
     for number in [
         &address[..],
         &small,
+        &round,
         &[0xff; 32],
         &hash,
-        b"text\x01",
-        b"text\0more",
+        &hash[..29],
+        &name,
+        &negative,
     ] {
         assert_eq!(push(number), zero, "{number:x?}");
     }
