@@ -1312,7 +1312,10 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
     // The size of a text from storage depends on its length, and values always have the same one. A path that is not
     // understood may be the one with the longer text.
     let size = |returned: &Returned| match returned {
-        Returned::Words(found) | Returned::WordsOrText(found) => Some(found.len()),
+        Returned::Words(found)
+        | Returned::WordsOrText(found)
+        | Returned::Ambiguous(found)
+        | Returned::NoText(found) => Some(found.len()),
         _ => None,
     };
     let one_size = observed.first().and_then(size);

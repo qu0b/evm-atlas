@@ -1038,6 +1038,17 @@ fn a_number_that_leads_to_another_word_is_a_result_if_all_paths_have_the_same_si
     let values = Some("bool,uint256,uint256".to_string());
     assert_eq!(paths(&plain, "5f54 6040 51 f3"), values);
     assert_eq!(paths(&plain, "5f54 56"), values);
+
+    // The number leads to a zero, as for an empty text, or to a length with more than a text behind it. Neither is
+    // understood, but both have a known size.
+    let empty = encode_words(&["5f54 15 15", "6040", "5f"]);
+    let ten = encode_words(&["5f54 15 15", "6040", "600a", "6002 54"]);
+    assert_eq!(paths(&three, &empty), numbers);
+    let four_numbers = Some("bool,?,uint256,uint256".to_string());
+    assert_eq!(paths(&four, &ten), four_numbers);
+    // A text from storage has a path for no bytes and one for up to 31.
+    assert_eq!(paths(&empty, &four), None);
+    assert_eq!(paths(&three, &ten), None);
 }
 
 /// One path returns `(true, text)` with ten bytes, the other one looks like it but ends in a stored word. Both have
