@@ -24,14 +24,14 @@ use super::immutables::Filled;
 use super::solar;
 use super::vyper;
 use crate::ContractAnalysis;
+use crate::cfa::hash::Seeded;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
 use crate::selector::Mutability;
 use crate::selector::word::Word;
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasher;
 
 /// Instructions evaluated per function and per contract. Entering a block costs extra for its state, and
 /// so does an instruction that looks at the whole stack.
@@ -1274,10 +1274,14 @@ struct Program<'a> {
     filled: RefCell<Filled>,
 }
 
-/// States seen at one block and set of return addresses.
+/// A block, and the return addresses on the stack, each with its depth.
+type Place = (usize, Vec<(usize, usize)>);
+
+/// States seen at one [`Place`].
 #[derive(Default)]
 struct Visits {
-    exact: HashSet<u64>,
+    /// Their digests, with a key that nobody knows. A contract could otherwise hold two states that look the same.
+    exact: Vec<u64>,
     merged: Option<Machine>,
 }
 
@@ -1300,7 +1304,8 @@ impl Program<'_> {
     /// Everything a call with `selector` was seen to return. `exact_visits` as [`MAX_EXACT_VISITS`].
     fn run(&self, selector: u32, exact_visits: usize, budget: &mut usize) -> Vec<Returned> {
         let mut observed = Vec::new();
-        let mut visits: HashMap<(usize, Vec<(usize, usize)>), Visits> = HashMap::new();
+        let key = Seeded::default();
+        let mut visits: HashMap<Place, Visits, Seeded> = HashMap::default();
         let mut work = vec![(0, Machine::default())];
         let mut left = MAX_FUNCTION_WORK.min(*budget);
         let limit = left;
@@ -1325,11 +1330,11 @@ impl Program<'_> {
             (machine.read_at, machine.has_stored) = (None, false);
             let seen = visits.entry((pc, addresses)).or_default();
             if seen.exact.len() < exact_visits {
-                let mut hasher = DefaultHasher::new();
-                machine.hash(&mut hasher);
-                if !seen.exact.insert(hasher.finish()) {
+                let digest = key.hash_one(&machine);
+                if seen.exact.contains(&digest) {
                     continue;
                 }
+                seen.exact.push(digest);
             } else if let Some(merged) = &mut seen.merged {
                 let before = merged.clone();
                 merged.join(&machine);
