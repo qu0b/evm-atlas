@@ -30,5 +30,10 @@ Rules:
 - A guess about real contracts is cheap to refute. `list[list.length - 1]` stood at many of the places and looked like the cause.
   In 31 small contracts with it and its relatives, up to nine builds each, only lists in a namespace have such a store, and
   loops that end with `break` in code of the IR pipeline of 0.8.24 (none in 0.8.28 and 0.8.35).
+- Follow the odd build. One release of the last form had a store without a place, and that led to the largest exact cause so far:
+  the optimizer writes the start of a list as a literal, and a loop over the list is then not recognized. To measure it, each
+  such literal in the code of 397 real contracts was replaced by code of the same length that computes it. 34 of 283
+  contracts of the IR pipeline have no such store then, 32 have fewer, and none of the 252 contracts without the literal changes.
+  An exchange that keeps the meaning of the code is worth more than taking stores out: it shows what a repair would bring.
 - That one store which can break the length of a list drags all its pushes along was plausible, too, and true for 1 of 29
   contracts.

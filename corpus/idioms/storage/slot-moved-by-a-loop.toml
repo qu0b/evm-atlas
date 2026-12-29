@@ -42,6 +42,12 @@ counterexamples = [
 # The merge of 2026-12-29 cannot place 4 of these stores in code of the IR pipeline (0.8.19 to 0.8.35): the three loops and the last
 # word. In legacy code from 0.8.32 on it cannot place 2, both loops of the list. Up to 0.8.31 it places all of them. It counts the
 # three counterexamples in all builds, as it should.
+#
+# In code of the IR pipeline, a loop of the source has the same gap: `for (uint256 i = 0; i < n; i++) list[i] = msg.sender;`. The
+# optimizer writes keccak256(slot) as a literal there (`PUSH32 first DUP2 ADD`), and the counter of a loop next to a literal was not
+# taken for an index. With code that computes the hash in place of the literal, the same loop has its place, in 26 of 26 builds
+# (0.8.20 to 0.8.28). Of 283 contracts of that pipeline on dev with stores without a place, 129 have such a literal, and with it
+# replaced 34 have none any more.
 [reproduction]
 solc = "0.8.35"
 optimizer_runs = 200
