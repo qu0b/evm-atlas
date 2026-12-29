@@ -40,6 +40,7 @@ fn known(codehash: &str, runtime: Vec<u8>) -> KnownCode {
         codehash: codehash.into(),
         entries: functions.iter().map(|function| function.entry_pc).collect(),
         runtime,
+        has_immutables: false,
     }
 }
 
@@ -247,6 +248,36 @@ fn functions_that_nobody_has_are_named() {
     assert_eq!(nobody.unknown_functions.len(), 3);
 }
 
+/// The last function stores a number of 32 bytes. Only a compiler with immutables can have made both codes
+/// from one source.
+#[test]
+fn a_contract_with_the_same_code_is_named() {
+    const ONES: &str = "7f01010101010101010101010101010101010101010101010101010101010101015f5500";
+    const TWOS: &str = "7f02020202020202020202020202020202020202020202020202020202020202025f5500";
+    let code = |store| contract(&[("11111111", "f")], &[("f", vec![Hex(store)])]);
+    let mut search = SimilarSearch::new(&code(ONES));
+    for (codehash, store, has_immutables, expected) in [
+        ("0x4", TWOS, false, false),
+        ("0x3", TWOS, true, true),
+        ("0x2", ONES, false, true),
+        ("0x5", ONES, true, true),
+    ] {
+        let other = KnownCode {
+            has_immutables,
+            ..known(codehash, code(store))
+        };
+        assert_eq!(search.is_same_code(&other), expected, "{codehash}");
+        if expected {
+            search.add_same_code(other.codehash);
+        }
+    }
+    let same = search.best(5).same_code.unwrap();
+    assert_eq!(same.codehash, "0x2");
+    // No code is not the same code.
+    let empty = SimilarSearch::new(&[]);
+    assert!(!empty.is_same_code(&known("0x1", Vec::new())));
+}
+
 /// Each of 24,000 blocks runs into the next one, and there is a function for each of them.
 #[test]
 fn code_that_is_made_to_be_slow_ends_the_reading_of_it() {
@@ -267,6 +298,7 @@ fn what_was_read_of_a_contract_that_is_too_large_counts() {
         codehash: "0x1".into(),
         runtime,
         entries: vec![0, 6, 7],
+        has_immutables: false,
     };
     let shared = SimilarSearch::new(&target).compare(&large.functions());
     assert_eq!(shared, Some((vec![(0, true)], 0)));
@@ -286,6 +318,7 @@ fn code_that_breaks_off_is_no_error() {
         codehash: "0x1".into(),
         entries: vec![1, 7, usize::MAX],
         runtime: whole.clone(),
+        has_immutables: false,
     };
     assert_eq!(SimilarSearch::new(&whole).compare(&odd.functions()), None);
 }

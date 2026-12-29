@@ -46,7 +46,8 @@ enum Command {
     /// Query stored contracts implementing a 4-byte selector (e.g. 0xa9059cbb).
     QuerySelector(cmd::query_selector::Args),
     /// Find the contracts with a source that have the most of a contract's code, function by function.
-    /// A new source for it can start with theirs.
+    /// A new source for it can start with theirs. With --all, list the contracts that need no new one,
+    /// because another contract with the same code has a source.
     Similar(cmd::similar::Args),
     /// Turn a compiler input, a build of Foundry or Hardhat, or a source file into a submission for a
     /// stored contract. It is verified first, as by verify-submission.

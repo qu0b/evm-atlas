@@ -74,6 +74,27 @@ fn a_contract_is_named_by_address_codehash_or_bytecode() {
 }
 
 #[test]
+fn a_catalog_can_be_searched_as_a_whole() {
+    let dir = TempDir::new("all");
+    let done = dir.run(&["similar", "--all", "--db", "atlas.db"]);
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(
+        text(&done.stdout),
+        "1 contract without a source, and 0 of them the code of one that has a source, but for immutables and \
+         metadata\n"
+    );
+    let done = dir.run(&["similar", "--all", "--db", "atlas.db", "--json"]);
+    let json: Value = serde_json::from_slice(&done.stdout).unwrap();
+    let expected = json!({"without_source": 1, "have_one": 0, "sources": [], "more_sources": 0});
+    assert_eq!(json, expected);
+    let done = dir.run(&["similar", "--all", "--address", ADDRESS, "--db", "atlas.db"]);
+    assert!(
+        text(&done.stderr).contains("cannot be used with"),
+        "{done:?}"
+    );
+}
+
+#[test]
 fn a_search_without_a_contract_or_a_catalog_is_an_error() {
     let dir = TempDir::new("errors");
     let other = "0x2222222222222222222222222222222222222222";

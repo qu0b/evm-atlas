@@ -8,7 +8,9 @@
 //!
 //! This is a hint for whoever writes a source, and nothing is accepted because of it.
 
+use crate::same_code::code_digest;
 use crate::verify::comparison::{Code, ends};
+use crate::verify::has_immutables;
 use crate::{AtlasStore, checked_bytecode};
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
@@ -28,6 +30,8 @@ pub struct KnownCode {
     pub codehash: String,
     pub runtime: Vec<u8>,
     pub entries: Vec<usize>,
+    /// Whether operands of `PUSH32` in it can be immutables.
+    pub has_immutables: bool,
 }
 
 /// Digests of the functions of a contract. They can be compared with any number of others.
@@ -61,6 +65,10 @@ pub struct SimilarContracts {
     pub functions: usize,
     /// Instructions that the functions lead to.
     pub instructions: usize,
+    /// The first contract with all of the code, but for metadata and immutables. Its source most likely is the
+    /// source of this one as well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub same_code: Option<KnownContract>,
     /// The first one has the most code. Each one after it adds functions that those in front of it do not
     /// have, so ten versions of the same contract are listed once.
     pub contracts: Vec<SimilarContract>,
@@ -187,6 +195,9 @@ pub struct SimilarSearch {
     /// Numbers of the functions with a shape. A contract can have the same code twice.
     by_shape: HashMap<u64, Vec<usize>>,
     is_cut_off: bool,
+    /// Of the whole code, without and with immutables.
+    digests: [Option<String>; 2],
+    same_code: Option<String>,
     /// For each set of functions that a contract has, the contract with the fewest others. Most sets are
     /// those of many contracts.
     found: BTreeMap<Shared, (usize, String)>,
@@ -201,6 +212,8 @@ impl SimilarSearch {
             functions: Vec::new(),
             by_shape: HashMap::new(),
             is_cut_off: false,
+            digests: [false, true].map(|has_immutables| code_digest(runtime, has_immutables)),
+            same_code: None,
             found: BTreeMap::new(),
         };
         let mut steps = 0;
@@ -217,6 +230,18 @@ impl SimilarSearch {
             search.functions.push(read);
         }
         search
+    }
+
+    /// Whether another contract has all of the code, but for metadata and immutables.
+    pub fn is_same_code(&self, other: &KnownCode) -> bool {
+        let digest = code_digest(&other.runtime, other.has_immutables);
+        digest.is_some() && digest == self.digests[usize::from(other.has_immutables)]
+    }
+
+    /// Keep a contract for which [`Self::is_same_code`] is true. The first codehash counts.
+    pub fn add_same_code(&mut self, codehash: String) {
+        let first = self.same_code.take().into_iter().chain([codehash]).min();
+        self.same_code = first;
     }
 
     /// Which functions another contract has, and how many others. None if it has none of them.
@@ -255,6 +280,10 @@ impl SimilarSearch {
         let mut result = SimilarContracts {
             functions: self.functions.len(),
             instructions: self.instructions(&all),
+            same_code: self.same_code.clone().map(|codehash| KnownContract {
+                codehash,
+                ..KnownContract::default()
+            }),
             contracts: Vec::new(),
             unknown_functions: selectors(&mut all.difference(&anywhere).copied()),
             is_cut_off: self.is_cut_off,
@@ -313,7 +342,8 @@ impl AtlasStore {
     /// Contracts with a source in the order of their codehashes, from the one behind `after` on.
     pub fn known_codes(&self, after: &str, limit: usize) -> Result<Vec<KnownCode>> {
         let mut codes = self.conn.prepare_cached(
-            "SELECT v.codehash, b.bytecode_zstd FROM verified_ground_truth v \
+            "SELECT v.codehash, b.bytecode_zstd, v.compiler, v.compiler_version \
+             FROM verified_ground_truth v \
              JOIN bytecodes b ON b.codehash = v.codehash \
              WHERE v.codehash > ?1 ORDER BY v.codehash LIMIT ?2",
         )?;
@@ -326,7 +356,9 @@ impl AtlasStore {
             let codehash: String = row.get(0)?;
             let runtime = checked_bytecode(&codehash, &row.get::<_, Vec<u8>>(1)?)?;
             let entries = entries.query_map([&codehash], |row| row.get::<_, usize>(0))?;
+            let (compiler, version): (Option<String>, Option<String>) = (row.get(2)?, row.get(3)?);
             known.push(KnownCode {
+                has_immutables: has_immutables(compiler.as_deref(), version.as_deref()),
                 entries: entries.collect::<rusqlite::Result<_>>()?,
                 codehash,
                 runtime,

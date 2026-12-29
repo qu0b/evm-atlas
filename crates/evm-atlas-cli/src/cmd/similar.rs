@@ -3,12 +3,13 @@
 use crate::util::{load_bytecode_arg, print, print_err, printable};
 use anyhow::{Context, Result};
 use evm_store::AtlasStore;
-use evm_store::similar::{SimilarContract, SimilarContracts, SimilarSearch};
+use evm_store::same_code::{SameCode, SourceOfMany};
+use evm_store::similar::{KnownContract, SimilarContract, SimilarContracts, SimilarSearch};
 use rayon::prelude::*;
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
-#[command(group(clap::ArgGroup::new("contract").required(true).args(["address", "codehash", "bytecode"])))]
+#[command(group(clap::ArgGroup::new("contract").required(true).args(["address", "codehash", "bytecode", "all"])))]
 pub struct Args {
     /// Address of the contract in --db
     #[arg(long)]
@@ -19,10 +20,14 @@ pub struct Args {
     /// Runtime bytecode as hex, for a contract that is not in --db: the bytecode itself, `@FILE`, or `-`
     #[arg(long)]
     pub bytecode: Option<String>,
+    /// Instead of one contract, look at all of --db without a source, and list those with the same code as
+    /// one that has a source, but for immutables and metadata
+    #[arg(long, default_value_t = false)]
+    pub all: bool,
     /// The catalog with the contracts that have a source
     #[arg(long, default_value = "data/atlas.db")]
     pub db: PathBuf,
-    /// List at most this many contracts
+    /// List at most this many contracts with a source
     #[arg(long, default_value_t = 5)]
     pub limit: usize,
     /// Print the result as JSON
@@ -35,6 +40,13 @@ const BATCH: usize = 1024;
 
 pub fn run(args: Args) -> Result<()> {
     let store = AtlasStore::open_existing(&args.db)?;
+    if args.all {
+        let same = store.same_code(args.limit)?;
+        if args.json {
+            return print(&format!("{}\n", serde_json::to_string_pretty(&same)?));
+        }
+        return print(&printable(&describe_all(&same)));
+    }
     let runtime = if let Some(bytecode) = &args.bytecode {
         load_bytecode_arg(bytecode)?
     } else {
@@ -62,23 +74,30 @@ pub fn run(args: Args) -> Result<()> {
         after.clone_from(&last.codehash);
         let shared: Vec<_> = batch
             .par_iter()
-            .map(|code| search.compare(&code.functions()))
+            .map(|code| (search.compare(&code.functions()), search.is_same_code(code)))
             .collect();
-        for (code, shared) in batch.into_iter().zip(shared) {
+        for (code, (shared, is_same_code)) in batch.into_iter().zip(shared) {
             if code.codehash == codehash {
                 print_err("note: the catalog has a source for this contract itself");
                 continue;
             }
             searched += 1;
+            if is_same_code {
+                search.add_same_code(code.codehash.clone());
+            }
             if let Some(shared) = shared {
                 search.add(code.codehash, shared);
             }
         }
     }
     let mut result = search.best(args.limit);
-    for similar in &mut result.contracts {
-        if let Some(contract) = store.known_contract(&similar.contract.codehash)? {
-            similar.contract = contract;
+    let listed = result
+        .contracts
+        .iter_mut()
+        .map(|similar| &mut similar.contract);
+    for contract in listed.chain(&mut result.same_code) {
+        if let Some(known) = store.known_contract(&contract.codehash)? {
+            *contract = known;
         }
     }
     if args.json {
@@ -87,14 +106,62 @@ pub fn run(args: Args) -> Result<()> {
     print(&printable(&describe(&result, searched)))
 }
 
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Address, name, and compiler of a contract with a source.
+fn name(contract: &KnownContract) -> String {
+    let field = |field: &Option<String>| field.clone().unwrap_or_else(|| "?".into());
+    format!(
+        "{} {} ({} {})",
+        field(&contract.address),
+        field(&contract.contract_name),
+        field(&contract.compiler),
+        field(&contract.compiler_version)
+    )
+}
+
+fn describe_all(same: &SameCode) -> String {
+    let mut out = format!(
+        "{} without a source, and {} of them the code of one that has a source, but for immutables and metadata\n",
+        count(same.without_source, "contract"),
+        same.have_one
+    );
+    for SourceOfMany { known, contracts } in &same.sources {
+        out += &format!(
+            "{}\n  codehash {}\n  has the code of {} without a source, such as {}\n",
+            name(known),
+            known.codehash,
+            count(contracts.len(), "contract"),
+            contracts.first().map_or("", |contract| &contract.codehash)
+        );
+    }
+    if same.more_sources > 0 {
+        let more = count(same.more_sources, "more contract");
+        out += &format!("{more} with a source, see --limit\n");
+    }
+    if same.have_one > 0 {
+        out += "--json lists all of them. With the source of a contract above, `evm-atlas new-submission` checks \
+                one of them and writes its submission, and `verify-submission --siblings-out` those of the others.\n";
+    }
+    out
+}
+
 fn describe(result: &SimilarContracts, searched: usize) -> String {
-    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let functions = count(result.functions, "function");
     let mut out = format!(
         "{functions} with {}, compared with {} that have a source\n",
         count(result.instructions, "instruction"),
         count(searched, "contract")
     );
+    if let Some(contract) = &result.same_code {
+        out += &format!(
+            "the same code, but for immutables and metadata, has {}\n  codehash {}\n",
+            name(contract),
+            contract.codehash
+        );
+    }
     for (i, similar) in result.contracts.iter().enumerate() {
         let SimilarContract {
             contract,
@@ -103,7 +170,6 @@ fn describe(result: &SimilarContracts, searched: usize) -> String {
             other_functions,
             known_instructions,
         } = similar;
-        let field = |field: &Option<String>| field.clone().unwrap_or_else(|| "?".into());
         // Rounded down, so that 100 % means all.
         let percent = known_instructions * 100 / result.instructions.max(1);
         let shared = count(
@@ -111,11 +177,8 @@ fn describe(result: &SimilarContracts, searched: usize) -> String {
             "function",
         );
         out += &format!(
-            "{} {} ({} {})\n  codehash {}\n  {} {shared}, {percent} % of the code{}; {} of its own\n",
-            field(&contract.address),
-            field(&contract.contract_name),
-            field(&contract.compiler),
-            field(&contract.compiler_version),
+            "{}\n  codehash {}\n  {} {shared}, {percent} % of the code{}; {} of its own\n",
+            name(contract),
             contract.codehash,
             if i == 0 { "has" } else { "adds" },
             if i == 0 { "" } else { " with those above" },
@@ -146,7 +209,10 @@ fn describe(result: &SimilarContracts, searched: usize) -> String {
     if result.is_cut_off {
         out += "This is not all: there was too much code to read\n";
     }
-    if !result.contracts.is_empty() {
+    if result.same_code.is_some() {
+        out += "The source of the contract with the same code most likely is the source of this one as well. \
+                `evm-atlas new-submission` checks that.\n";
+    } else if !result.contracts.is_empty() {
         out += "Start with the source of the first one, if its license allows it. `evm-atlas new-submission` \
                 shows what is still different.\n";
     }
@@ -164,6 +230,7 @@ mod tests {
         let result = SimilarContracts {
             functions: 6,
             instructions: 200,
+            same_code: None,
             contracts: vec![
                 SimilarContract {
                     contract: KnownContract {
@@ -205,6 +272,31 @@ mod tests {
              in no contract with a source: 0x44444444\n\
              Start with the source of the first one, if its license allows it. `evm-atlas new-submission` \
              shows what is still different.\n"
+        );
+    }
+
+    #[test]
+    fn a_text_starts_with_the_contract_that_has_the_same_code() {
+        let known = KnownContract {
+            codehash: "0xaa".into(),
+            address: Some("0x01".into()),
+            contract_name: Some("Pool".into()),
+            compiler: Some("solc".into()),
+            compiler_version: Some("0.7.6".into()),
+        };
+        let result = SimilarContracts {
+            functions: 1,
+            instructions: 9,
+            same_code: Some(known),
+            ..SimilarContracts::default()
+        };
+        assert_eq!(
+            describe(&result, 1),
+            "1 function with 9 instructions, compared with 1 contract that have a source\n\
+             the same code, but for immutables and metadata, has 0x01 Pool (solc 0.7.6)\n  codehash 0xaa\n\
+             1 more function in other contracts with a source, see --limit\n\
+             The source of the contract with the same code most likely is the source of this one as well. \
+             `evm-atlas new-submission` checks that.\n"
         );
     }
 }

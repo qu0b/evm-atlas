@@ -1,6 +1,7 @@
 pub mod dataset;
 pub mod progress;
 mod read_only;
+pub mod same_code;
 mod segment;
 mod sha256;
 pub mod sigs;
