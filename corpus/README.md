@@ -192,6 +192,10 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   scores drop together. `trace-flow` records the jumps, in seconds for 60 blocks.
   - `claimed_complete_wrongly` counts functions for which the analysis reports no unknown jump although
     a block that ran is missing. It must be 0: mutability relies on that claim.
+  - `not_judged` counts entered functions that no other number is about. A report says how many blocks a function
+    reaches, not which ones, so they are explored again here. If that finds another number, a missing block would say
+    nothing about the report. That happens to 68 of 3,488 entered functions of the active dev catalog, and to 51 of
+    the 4,447 in 160 random dev contracts.
   - `misses` holds the points where a path is lost, not everything behind them. `unknown_target` is a
     jump whose target was not derived, `out_of_states` a block that a larger budget reaches, and
     `not_decoded` an address without a block. `excluded_branch` is a branch whose condition is constant

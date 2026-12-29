@@ -30,7 +30,7 @@ assert sys.argv[1:] == ["flow", "--jobs", "2"]
 for line in sys.stdin:
     c = json.loads(line)
     n = len(c["calls"])
-    counts = dict(functions=n, entered=n, covered=n - 1, claimed_complete=1,
+    counts = dict(functions=n + 1, entered=n + 1, not_judged=1, covered=n - 1, claimed_complete=1,
                   claimed_complete_wrongly=0, blocks=10, blocks_reached=9, computed_jumps=4,
                   computed_jumps_resolved=3, out_of_states=0)
     miss = dict(selector=c["calls"][0]["selector"], kind="unknown_target", from_block=1,
@@ -145,7 +145,9 @@ def traced(path, count, split=None):
 
 def test_report(tmp_path, scorer):
     report = evaluate_flow(traced(tmp_path / "dev.db", 3), scorer, 2)
-    assert (report["contracts"], report["functions"], report["covered"]) == (3, 6, 3)
+    # One function of each contract is not judged, and no rate counts it.
+    assert (report["contracts"], report["functions"], report["covered"]) == (3, 9, 3)
+    assert report["not_judged"] == 3
     assert report["function_coverage"] == 0.5
     assert report["block_recall"] == 0.9
     assert report["computed_jump_recall"] == 0.75

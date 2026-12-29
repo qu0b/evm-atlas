@@ -27,6 +27,7 @@ _WORKERS = 12
 _COUNTS = (
     "functions",
     "entered",
+    "not_judged",
     "covered",
     "claimed_complete",
     "claimed_complete_wrongly",
@@ -159,7 +160,7 @@ def _summarize(counts: Counter[str], kinds: Counter[str]) -> dict[str, Any]:
     return {
         "contracts": counts["contracts"],
         **{name: counts[name] for name in _COUNTS},
-        "function_coverage": _ratio(counts["covered"], counts["entered"]),
+        "function_coverage": _ratio(counts["covered"], counts["entered"] - counts["not_judged"]),
         "block_recall": _ratio(counts["blocks_reached"], counts["blocks"]),
         "computed_jump_recall": _ratio(counts["computed_jumps_resolved"], counts["computed_jumps"]),
         "misses": dict(sorted(kinds.items())),

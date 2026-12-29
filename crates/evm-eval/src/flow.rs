@@ -16,10 +16,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const JUMP: u8 = 0x56;
 const JUMPI: u8 = 0x57;
-/// States that `evm-re` spends on one function: at least this many, and at most the larger number.
-const MIN_FUNCTION_STATES: usize = 2_048;
+/// States that `evm-re` spends on a function whose paths it cannot follow one by one, and on all of these together.
 const MAX_FUNCTION_STATES: usize = 16_384;
-const MAX_CONTRACT_STATES: usize = 1 << 20;
+const MAX_CONTRACT_STATES: usize = 1 << 19;
 /// Factor on that budget which tells code that is out of reach from code that comes too late.
 const LARGER_BUDGET: usize = 8;
 
@@ -73,6 +72,9 @@ pub struct FlowCounts {
     pub functions: usize,
     /// Those whose reported entry was executed by a call that selected them.
     pub entered: usize,
+    /// Entered functions of which nobody knows here what the report is about: the exploration finds more or fewer
+    /// blocks than it counts. The numbers below leave them out.
+    pub not_judged: usize,
     /// Entered functions of which every executed block is reached.
     pub covered: usize,
     /// Entered functions without a reported unknown jump, and those of them that are not covered.
@@ -211,27 +213,21 @@ fn score_computed_jumps(
     report.counts.out_of_states = usize::from(cfa.hit_state_cap);
 }
 
-/// Explore a function with the budget that `evm-re` used. How that depends on the number of functions
-/// is private to it, but the size of the result is reported.
+/// The blocks that the report of `evm-re` is about, and the budget that finds them. The report only counts them. Mostly
+/// they come from a walk of its own that follows every path, which can find others than this exploration.
 fn reached_blocks(
     code: &Code<'_>,
     function: &FunctionEntry,
     functions: usize,
-) -> (BTreeSet<usize>, usize) {
-    let shared = MAX_CONTRACT_STATES / functions.max(1);
-    let shared = shared.clamp(MIN_FUNCTION_STATES, MAX_FUNCTION_STATES);
-    let explore = |budget| {
-        let entry = function.entry_pc;
-        CfaResult::reachable_from_context_sensitive(code.insns, code.cfg, entry, budget).0
-    };
-    let reached = explore(shared);
-    if reached.len() != function.reachable_blocks && shared != MIN_FUNCTION_STATES {
-        let fewer = explore(MIN_FUNCTION_STATES);
-        if fewer.len() == function.reachable_blocks {
-            return (fewer, MIN_FUNCTION_STATES);
-        }
-    }
-    (reached, shared)
+) -> Option<(BTreeSet<usize>, usize)> {
+    // The report does not say how many functions share the budget of the contract.
+    let least = (MAX_CONTRACT_STATES / functions.max(1)).min(MAX_FUNCTION_STATES);
+    let budgets = BTreeSet::from([least, MAX_FUNCTION_STATES]);
+    budgets.into_iter().rev().find_map(|budget| {
+        let (insns, cfg, entry) = (code.insns, code.cfg, function.entry_pc);
+        let (blocks, _) = CfaResult::reachable_from_context_sensitive(insns, cfg, entry, budget);
+        (blocks.len() == function.reachable_blocks).then_some((blocks, budget))
+    })
 }
 
 fn score_function(
@@ -257,13 +253,16 @@ fn score_function(
         return;
     }
 
-    let (reached, budget) = reached_blocks(code, function, functions);
+    let counts = &mut report.counts;
+    counts.entered += 1;
+    let Some((reached, budget)) = reached_blocks(code, function, functions) else {
+        counts.not_judged += 1;
+        return;
+    };
     let mut executed: BTreeSet<usize> = steps.iter().map(|step| step.to).collect();
     executed.insert(entry);
-    let counts = &mut report.counts;
     let claimed_complete = !function.has_dynamic_jumps;
     let missed = executed.difference(&reached).count();
-    counts.entered += 1;
     counts.blocks += executed.len();
     counts.blocks_reached += executed.len() - missed;
     counts.covered += usize::from(missed == 0);
@@ -329,4 +328,94 @@ pub fn score_lines(input: &str, jobs: usize) -> Result<Vec<FlowReport>, String> 
     let mut reports = reports?;
     reports.sort_by(|a, b| a.codehash.cmp(&b.codehash));
     Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The function at 0x14 calls a helper at 0x1c, which returns to 0x1a.
+    const CODE: &str = "60003560e01c8063aabbccdd14601457600080fd5b601a601c565b005b56";
+
+    #[test]
+    fn a_function_is_judged_by_the_blocks_of_its_report_only() {
+        let raw = evm_re::decode_hex_bytecode(CODE).unwrap();
+        let (analysis, insns, cfg) = analyze_bytecode(&raw);
+        let (insns, cfg) = (&insns[..], &cfg);
+        let code = Code { insns, cfg };
+        let selector = "0xaabbccdd".to_string();
+        let jumps = "15:20 25:28 29:26".to_string();
+        let calls = [code.steps(&TracedCall { selector, jumps }).unwrap()];
+        let judge = |function: &FunctionEntry| {
+            let mut report = FlowReport {
+                codehash: String::new(),
+                counts: FlowCounts::default(),
+                misses: Vec::new(),
+                unresolved_jumps: Vec::new(),
+                not_entered: Vec::new(),
+            };
+            score_function(&code, function, 1, &calls, &mut report);
+            assert!(report.misses.is_empty() && report.not_entered.is_empty());
+            report.counts
+        };
+        let [function] = &analysis.dispatch.functions[..] else {
+            panic!("{:?}", analysis.dispatch.functions);
+        };
+        let entered = FlowCounts {
+            functions: 1,
+            entered: 1,
+            ..FlowCounts::default()
+        };
+        let judged = FlowCounts {
+            covered: 1,
+            claimed_complete: 1,
+            blocks: 3,
+            blocks_reached: 3,
+            ..entered.clone()
+        };
+        assert_eq!(judge(function), judged);
+        // Another walk found more or fewer blocks, so nothing is known about those that ran.
+        for reachable_blocks in [function.reachable_blocks - 1, function.reachable_blocks + 1] {
+            let other = FunctionEntry {
+                reachable_blocks,
+                ..function.clone()
+            };
+            let not_judged = FlowCounts {
+                not_judged: 1,
+                ..entered.clone()
+            };
+            assert_eq!(judge(&other), not_judged);
+        }
+    }
+
+    #[test]
+    fn a_smaller_budget_is_tried_if_many_functions_share_it() {
+        // Each of these blocks is a state of its own.
+        let long = "5b".repeat(9_000) + "00";
+        let raw = evm_re::decode_hex_bytecode(&long).unwrap();
+        let (_, insns, cfg) = analyze_bytecode(&raw);
+        let (insns, cfg) = (&insns[..], &cfg);
+        let explore = |budget| {
+            CfaResult::reachable_from_context_sensitive(insns, cfg, 0, budget)
+                .0
+                .len()
+        };
+        let (all, some) = (explore(MAX_FUNCTION_STATES), explore(4_096));
+        assert!(all > some, "{all} {some}");
+        let function = |reachable_blocks| FunctionEntry {
+            selector: "0xaabbccdd".into(),
+            entry_pc: 0,
+            mutability: evm_re::selector::Mutability::Pure,
+            has_nonpayable_guard: true,
+            reachable_blocks,
+            has_dynamic_jumps: false,
+        };
+        let budget = |reachable_blocks, functions| {
+            let code = Code { insns, cfg };
+            reached_blocks(&code, &function(reachable_blocks), functions).map(|(_, budget)| budget)
+        };
+        assert_eq!(budget(all, 128), Some(MAX_FUNCTION_STATES));
+        assert_eq!(budget(some, 128), Some(4_096));
+        assert_eq!(budget(some, 1), None);
+    }
 }
