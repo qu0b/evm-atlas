@@ -227,6 +227,19 @@ const SOLC_ENUMS: &[(&str, &str)] = &[
     ("convertFirst(uint256[])", "uint256[]"),
     ("storeFirst(uint8[])", "uint8[]"),
 ];
+/// The source compares the size of the calldata with a number of words that is not always that of the parameters.
+const SOLC_SIZES: &[(&str, &str)] = &[
+    ("moves(address,address,uint256)", "address address uint256"),
+    ("pays(address,uint256)", "address uint256"),
+    ("claims(address,uint256)", "address uint256"),
+    ("plain(address,uint256)", "address uint256"),
+    ("noted(bytes,uint256,address)", "bytes uint256 address"),
+    ("pairs(uint256,uint256[2])", "uint256 uint256 uint256"),
+    (
+        "ignores(address,uint256,uint256)",
+        "address uint256 uint256",
+    ),
+];
 const SOLC_CALLS: &[(&str, &str)] = &[
     ("multicall((address,bytes)[])", "(address,bytes)[]"),
     (
@@ -374,6 +387,13 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("chooseAll(uint8[],address)", _) if mode.starts_with("via-ir") => Some("?[] address"),
         // The inner lists are read through a different offset each, and none is read far enough.
         ("nested(address[][],bool)", _) if mode != "venom" => Some("?[] bool"),
+        // The source asks for a third word before solc 0.5, whose decoder asks for none, and nothing uses it.
+        ("claims(address,uint256)", "SizeProbe") if minor < 5 => Some("address uint256 ?"),
+        // ABI coder v1 cleans no element of an array in memory, and the source only calculates with them.
+        ("pairs(uint256,uint256[2])", "SizeProbe") if minor < 8 => Some("uint256 ? ?"),
+        ("ignores(address,uint256,uint256)", _) if mode == "via-ir-optimized" => {
+            Some("address uint256 ?")
+        }
         // Only the length of the data is read.
         ("steps((address,uint256,bytes)[],uint256)", _) => Some("(address,uint256,?)[] uint256"),
         // WRONG: with an `address`, the code would be the same. The experimental pipeline of 0.5 writes a comparison.
@@ -450,6 +470,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "AgainProbe" => VYPER_AGAIN,
             "BehindProbe" => VYPER_BEHIND,
             "CallProbe" => SOLC_CALLS,
+            "SizeProbe" => SOLC_SIZES,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -465,7 +486,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 218);
+    assert_eq!(rows, 223);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -558,6 +579,69 @@ fn the_size_of_the_calldata_counts_parameters_that_are_not_read() {
         types(&solc(&[check(start, 0x34), read].concat())),
         "uint256"
     );
+}
+
+/// `if (calldatasize < size) stop`, compared by `op`: `LT`, or `SLT` as in ABI coder v2.
+fn least_size(start: u8, op: u8, size: u8) -> Vec<u8> {
+    let check = [PUSH1, size, CALLDATASIZE, op, ISZERO, PUSH1, start + 9];
+    [&check[..], &[JUMPI, STOP, JUMPDEST]].concat()
+}
+
+/// Two parameters are loaded, and then the size is compared with each of these.
+fn sized_after_loading(sizes: &[u8]) -> String {
+    let mut body = vec![PUSH1, 4, CALLDATALOAD, PUSH1, 0x24, CALLDATALOAD];
+    for &size in sizes {
+        body.extend(least_size(21 + body.len() as u8, LT, size));
+    }
+    body.extend([PUSH0, SSTORE, PUSH1, 1, SSTORE]);
+    types(&solc(&body))
+}
+
+#[test]
+fn a_size_that_is_compared_behind_a_parameter_is_a_least_one() {
+    // A decoder compares it first. That of solc before 0.5 never does, so this is a check in the source.
+    assert_eq!(sized_after_loading(&[0x24]), "uint256 uint256");
+    assert_eq!(sized_after_loading(&[0x44]), "uint256 uint256");
+    // It also shows words that the code does not load, and the largest size counts.
+    assert_eq!(sized_after_loading(&[0x64]), "uint256 uint256 ?");
+    assert_eq!(sized_after_loading(&[0x24, 0x64]), "uint256 uint256 ?");
+    assert_eq!(sized_after_loading(&[0x64, 0x24]), "uint256 uint256 ?");
+    // What lies behind the size that a decoder asks for is no parameter, whatever the source does with it.
+    let load_two = [
+        [PUSH1, 4, CALLDATALOAD, PUSH0, SSTORE, STOP],
+        [PUSH1, 0x24, CALLDATALOAD, PUSH1, 1, SSTORE],
+    ];
+    let decoder = [&least_size(21, LT, 0x24)[..], &load_two[1], &load_two[0]].concat();
+    assert_eq!(types(&solc(&decoder)), "uint256");
+    // The decoder of Solar loads a parameter first, and compares the size in one condition with it.
+    let load_second = |start: &[u8]| {
+        let mut code = limited(start, false, &[PUSH1, 0x24, CALLDATASIZE, LT, OR]);
+        assert_eq!(code.pop(), Some(STOP));
+        types(&[&code[..], &load_two[1], &[STOP]].concat())
+    };
+    assert_eq!(load_second(&[]), "uint8");
+    let pointer = [PUSH1, 0x80, PUSH1, 0x40, MSTORE];
+    assert_eq!(load_second(&pointer), "uint256 uint256");
+}
+
+#[test]
+fn a_parameter_that_another_path_loads_does_not_make_a_size_the_sources() {
+    // if (caller) { storage[1] = calldata[36]; stop } and then a decoder that asks for one word.
+    let other = [PUSH1, 0x24, CALLDATALOAD, PUSH1, 1, SSTORE, STOP];
+    let front = [&[CALLER, PUSH1, 32, JUMPI][..], &other, &[JUMPDEST]].concat();
+    let decoder = least_size(21 + front.len() as u8, LT, 0x24);
+    let body = [front, decoder, first_parameter(), KEEP.to_vec()].concat();
+    assert_eq!(types(&solc(&body)), "uint256");
+}
+
+#[test]
+fn only_the_decoder_shows_abi_coder_v2_by_a_signed_size() {
+    // Coder v2 rejects an address with more bits, so one that is only cleaned is converted in the source.
+    let clean = [&address_mask()[..], &[AND], &KEEP].concat();
+    let decoder = [&least_size(21, SLT, 0x24)[..], &first_parameter(), &clean].concat();
+    assert_eq!(types(&solc(&decoder)), "uint256");
+    let source = [&first_parameter()[..], &least_size(24, SLT, 0x24), &clean].concat();
+    assert_eq!(types(&solc(&source)), "address");
 }
 
 /// `if (value >> 127 != 0) revert`, with or without `if (value < 0) value = ~value` in front.

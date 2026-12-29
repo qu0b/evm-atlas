@@ -640,6 +640,8 @@ struct Progress {
     last_checked: Option<i64>,
     /// The instruction before was a `PUSH`, or `RETURNDATASIZE` in place of one.
     is_behind_push: bool,
+    /// It has loaded a parameter.
+    has_loaded: bool,
 }
 
 /// The calldata as one function reads it.
@@ -666,8 +668,12 @@ struct Calldata {
     is_entered: bool,
     is_lost: bool,
     words: Vec<Loaded>,
-    /// Size of the parameters that the code asks for.
+    /// Size of the parameters that the decoder asks for.
     size: Option<i64>,
+    /// The largest one that a path in code of solc asks for after it has loaded a parameter. The decoder does so before
+    /// that, or never before 0.5, so this is the source: `require(msg.data.length >= 68)`. There can be more parameters.
+    least_size: i64,
+    is_solc: bool,
     /// Where the other room among the parameters begins and ends that the code asks for. ABI coder v2 does so for each
     /// struct and array of constant size that stays in the calldata, and leaves the members to the code that uses them.
     rooms: BTreeSet<(i64, i64)>,
@@ -941,6 +947,8 @@ impl Calldata {
         };
         if let Some(word) = parent {
             self.evidence(word).is_offset = true;
+        } else {
+            self.progress.has_loaded = true;
         }
         let value = self.load(parent, at, repeated);
         if let Value::Raw(word) = value
@@ -1294,7 +1302,9 @@ impl Calldata {
         if end <= 0 || end % 32 != 0 {
             return;
         }
-        if self.size.is_none() {
+        if self.size.is_none() && self.is_solc && self.progress.has_loaded {
+            self.least_size = self.least_size.max(end);
+        } else if self.size.is_none() {
             self.size = Some(end);
         } else if self.rooms.len() < MAX_PARAMETER_WORDS {
             self.rooms.insert((start, end));
@@ -1754,7 +1764,8 @@ impl Calldata {
     }
 
     fn types(&self, compiler: Compiler) -> Vec<String> {
-        let mut count = (self.size.unwrap_or(self.end()) / 32) as usize;
+        let size = self.size.unwrap_or(self.end().max(self.least_size));
+        let mut count = (size / 32) as usize;
         if !compiler.is_solc && self.size.is_some() {
             let Some(heads) = self.heads(count, compiler) else {
                 return vec![UNKNOWN_TYPE.to_string()];
@@ -2159,12 +2170,15 @@ impl<'a> Runner<'a> {
         false
     }
 
-    /// `loads_late` if the compiler loads a parameter where the source uses it, as Vyper before 0.3.0 does. That can be
-    /// behind many loops. solc loads all of them first.
-    fn run(&mut self, selector: [u8; 4], loads_late: bool) -> Calldata {
+    /// solc loads all parameters first. Others can load one where the source uses it, as Vyper before 0.3.0 does. That can
+    /// be behind many loops.
+    fn run(&mut self, selector: [u8; 4], is_solc: bool) -> Calldata {
         let mut head = [0; 32];
         head[..4].copy_from_slice(&selector);
-        let mut calldata = Calldata::default();
+        let mut calldata = Calldata {
+            is_solc,
+            ..Calldata::default()
+        };
         let seed = Seeded::default();
         let mut visits: HashMap<Visit, usize, Seeded> = HashMap::default();
         let mut seen: HashSet<u64, Seeded> = HashSet::default();
@@ -2187,7 +2201,7 @@ impl<'a> Runner<'a> {
         loop {
             let Some(mut machine) = pending.pop(&visits) else {
                 // The size of the parameters shows how many there are.
-                let is_done = !loads_late || calldata.size.is_some() || pending.late.is_empty();
+                let is_done = is_solc || calldata.size.is_some() || pending.late.is_empty();
                 if is_done || steps == 0 {
                     break;
                 }
@@ -2778,7 +2792,7 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
         .filter_map(|function| {
             let digits = function.selector.strip_prefix("0x")?;
             let selector = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
-            Some((function.selector.clone(), runner.run(selector, !is_solc)))
+            Some((function.selector.clone(), runner.run(selector, is_solc)))
         })
         .collect();
     let count = |test: fn(&Evidence) -> bool| {

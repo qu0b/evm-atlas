@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// For solc 0.4.22 to 0.7.6, whose ABI coder v1 clears unused bits and rejects no value.
+// For solc 0.4.22 to 0.7.6, whose ABI coder v1 clears unused bits and rejects no value. Before 0.5.0, remove the word
+// `calldata` twice: solc does not know it yet, and the lists of external functions are always there.
 pragma solidity >=0.4.22;
 
 /// The source converts numbers to an enum. That is checked in the same way as an enum that the decoder has loaded, but
