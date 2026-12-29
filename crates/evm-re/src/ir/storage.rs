@@ -26,6 +26,9 @@ pub struct StorageSlotSummary {
     /// hashes a constant of its own there: `0x87a211a2` for the balances of Solady's tokens.
     pub slot: String,
     pub is_mapping: bool,
+    /// What the code does with this variable. `Read` means that no write to it was found, and that is no proof for a slot
+    /// whose number looks like a hash: its author can have chosen the hash of an element of a mapping that the contract
+    /// writes, for a key that nobody else knows.
     pub access: StorageAccessKind,
 }
 
