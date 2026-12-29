@@ -4,9 +4,11 @@
 //! them. Trying some lengths does not show that: a check such as `data.length == 65` is only noticed with 65.
 //! So a call [writes down](super::follow::Log) every decision that may depend on a length. Between lengths
 //! that leave the same rest divided by 32, all numbers that compilers compute from them grow evenly. Three
-//! such lengths tell at which one a decision turns, and [`turning_points`] returns those around it. If they
-//! lead to the same end, no length leads to another one. If the code computes something from the rest, all
-//! rests are tried.
+//! such lengths tell at which one a decision turns, and [`turning_points`] returns those around it. If the code
+//! computes something from the rest, all rests are tried.
+//!
+//! For arguments and for answers of other contracts, this is a second check next to their [marks](super::layout). For a
+//! text in storage it is the only one, so [`turning_points_of_text`] is strict.
 
 use super::follow::{Byte, Decision, Sources, ZERO, literal};
 use super::types::{AbiType, TypeBase};
@@ -20,6 +22,8 @@ const MAX_CALLDATA: usize = 1 << 13;
 const MAX_LENGTH: i128 = 1 << 25;
 /// Numbers from here on have nothing to do with lengths.
 const HUGE: u128 = 1 << 100;
+/// Places in memory where something starts or ends. Each is compared with all others, and compilers need a few dozen.
+const MAX_PLACES: usize = 1024;
 
 /// The number of bytes of a value of an elementary type, and whether it is filled with its sign. `bytes4`
 /// and its like are filled with zeros at the other end.
@@ -209,28 +213,82 @@ type Decided = [(usize, Decision)];
 type Log = Vec<(usize, Decision)>;
 type Lengths = [usize; 3];
 
-/// Where a decision that three calls with these lengths make turns: the last length for which its first number is not
-/// beyond the second one. `Some(None)` if it never does, and `None` if that cannot be told. `is_one_word` if the
-/// lengths are the ends and the middle of one word, and not some with the same rest.
-fn turn(lengths: [usize; 3], [a, b, c]: [Decision; 3], is_one_word: bool) -> Option<Option<i128>> {
+/// Three calls with some length, and which lengths they stand for.
+#[derive(Clone, Copy)]
+struct Samples {
+    lengths: Lengths,
+    /// The first and the last length that there is.
+    ends: [i128; 2],
+    /// Whether they are the ends and the middle of one word and stand for all lengths between them, and not only for
+    /// those that leave the same rest.
+    are_one_word: bool,
+    /// How far these lengths are apart: a word, or one byte or element.
+    step: i128,
+}
+
+impl Samples {
+    /// Lengths with the same rest, for all from `least` on.
+    fn from(least: usize, lengths: Lengths) -> Self {
+        let [a, b, c] = lengths;
+        let are_words = [b - a, c - b].iter().all(|more| more.is_multiple_of(32));
+        Self {
+            lengths,
+            ends: [least as i128, MAX_LENGTH],
+            are_one_word: false,
+            step: if are_words { 32 } else { 1 },
+        }
+    }
+
+    fn inside_a_word(lengths: Lengths) -> Self {
+        Self {
+            lengths,
+            ends: [lengths[0] as i128, lengths[2] as i128],
+            are_one_word: true,
+            step: 1,
+        }
+    }
+
+    /// By how much a number grows from one length to the next, if it is the same each time. It may wrap.
+    fn growth(self, numbers: [Word; 3]) -> Option<i128> {
+        let [x, y, z] = self.lengths.map(|length| length as i128);
+        let [a, b, c] = numbers;
+        let (first, second) = (difference(b, a)?, difference(c, b)?);
+        let (steps, more) = ((y - x) / self.step, (z - y) / self.step);
+        let growth = first / steps;
+        (growth * steps == first && growth * more == second).then_some(growth)
+    }
+}
+
+/// `a - b`, if that is no large number.
+fn difference(a: Word, b: Word) -> Option<i128> {
+    let small = |a: Word, b: Word| {
+        let difference = Word::apply(0x03, a, b)?.as_u128();
+        difference.filter(|&n| n < HUGE).map(|n| n as i128)
+    };
+    small(a, b).or_else(|| Some(-small(b, a)?))
+}
+
+/// Where a decision that three calls make turns: the last length for which its first number is not beyond the second
+/// one. `Some(None)` if it never does, and `None` if that cannot be told.
+fn turn(samples: Samples, [a, b, c]: [Decision; 3]) -> Option<Option<i128>> {
     if a == b && b == c {
         return Some(None);
     }
     match (a, b, c) {
         (Decision::Between(op, a, x), Decision::Between(p, b, y), Decision::Between(q, c, z))
         | (Decision::Mixed(op, a, x), Decision::Mixed(p, b, y), Decision::Mixed(q, c, z)) => {
-            let first = Line::new(lengths, [a, b, c])?;
-            let second = Line::new(lengths, [x, y, z])?;
+            let first = Line::new(samples, [a, b, c])?;
+            let second = Line::new(samples, [x, y, z])?;
             (op == p && op == q).then(|| first.minus(second).zero())
         }
         (Decision::Uneven(op, a, x), Decision::Uneven(p, b, y), Decision::Uneven(q, c, z)) => {
-            let is_even = is_even(op, [a, b, c], [x, y, z], is_one_word);
+            let is_even = is_even(samples, op, [a, b, c], [x, y, z]);
             (op == p && op == q && is_even).then_some(None)
         }
         (Decision::Memory(a, x), Decision::Memory(b, y), Decision::Memory(c, z)) => {
             // What else is there is a question for all of them together, see `Regions`.
-            Line::new(lengths, [a, b, c])?;
-            Line::new(lengths, [x, y, z])?;
+            Line::new(samples, [a, b, c])?;
+            Line::new(samples, [x, y, z])?;
             Some(None)
         }
         _ => None,
@@ -243,23 +301,23 @@ fn can_change(op: u8, low: i128, high: i128) -> bool {
         // `LT`, and a difference that wraps.
         0x01 | 0x03 | 0x10 | 0x12 => low < 0 && high >= 0,
         0x11 | 0x13 => low <= 0 && high > 0,
+        // Whether it is zero, but as a number it is another one each time.
+        0x18 => low < high,
         _ => low < high && low <= 0 && high >= 0,
     }
 }
 
-/// Adds the lengths to try because of one decision to `found`.
+/// Gives `add` the length at which a decision turns, if there is one.
 fn add_turns(
-    found: &mut Vec<usize>,
-    lengths: [usize; 3],
-    rounds: bool,
-    least: usize,
+    add: &mut dyn FnMut(Option<i128>) -> Option<()>,
+    samples: Samples,
     decisions: [Decision; 3],
 ) -> Option<()> {
     let [first, second, third] = decisions;
     if first == second && second == third {
         return Some(());
     }
-    let at = turn(lengths, decisions, false)?;
+    let at = turn(samples, decisions)?;
     if let [
         Decision::Mixed(op, a, x),
         Decision::Mixed(_, b, y),
@@ -267,13 +325,13 @@ fn add_turns(
     ] = decisions
     {
         // Trying the lengths around it does not show what it does together with the others.
-        let line = Line::new(lengths, [a, b, c])?.minus(Line::new(lengths, [x, y, z])?);
-        let [first, last] = [line.at(least as i128)?, line.at(MAX_LENGTH)?];
+        let line = Line::new(samples, [a, b, c])?.minus(Line::new(samples, [x, y, z])?);
+        let [first, last] = samples.ends.map(|length| line.at(length));
+        let (first, last) = (first?, last?);
         let changes = can_change(op, first.min(last), first.max(last));
         return (!changes).then_some(());
     }
-    add_lengths_around(found, at, rounds, least);
-    Some(())
+    add(at)
 }
 
 /// Adds the lengths around the one at which something turns, if there is one from `least` on.
@@ -289,6 +347,26 @@ fn add_lengths_around(found: &mut Vec<usize>, at: Option<i128>, rounds: bool, le
         found.extend([around.saturating_sub(1), *around, around + 1]);
     }
     found.retain(|&length| length >= least);
+}
+
+/// Adds all lengths from `least` on up to the one behind that at which something turns. The `samples` show what the
+/// longer ones do. `None` if it turns at the first of them or later.
+fn add_shorter(
+    found: &mut Vec<usize>,
+    at: Option<i128>,
+    samples: Samples,
+    least: usize,
+) -> Option<()> {
+    let [first, last] = samples.ends;
+    let Some(at) = at.filter(|at| (first..=last).contains(at)) else {
+        return Some(());
+    };
+    let at = usize::try_from(at).ok()?;
+    if at >= samples.lengths[0] {
+        return None;
+    }
+    found.extend(least..=at + 1);
+    Some(())
 }
 
 /// Where the memory starts and ends that instructions read or write, as lines for the same three lengths.
@@ -317,20 +395,20 @@ impl Regions {
         }
         self.starts.insert(Line::through(lengths, starts)?);
         self.ends.insert(Line::through(lengths, ends)?);
-        Some(())
+        (self.starts.len() + self.ends.len() <= MAX_PLACES).then_some(())
     }
 
-    /// The last lengths before one of them reaches another one, or stops to do so. What is there from then on was not
-    /// seen with lengths on the other side.
+    /// The last lengths before one of them reaches another one, covers all of it, or stops to do so. What is there from
+    /// then on was not seen with lengths on the other side.
     fn meetings(&self) -> impl Iterator<Item = i128> {
-        let pairs =
-            (self.ends.iter()).flat_map(|end| self.starts.iter().map(|start| (*end, *start)));
-        pairs.filter_map(|(end, start)| end.minus(start).zero())
+        let others = |end: &Line| self.starts.iter().chain(self.ends.range(*end..));
+        let pairs = (self.ends.iter()).flat_map(move |end| others(end).map(|other| (*end, *other)));
+        pairs.filter_map(|(end, other)| end.minus(other).zero())
     }
 }
 
 /// Lengths from `least` on to try, for one that three calls had with these decisions. `None` if some other length may
-/// lead to another end that cannot be found. `rounds` if something is computed from the rest that a length leaves.
+/// lead to another end that cannot be found.
 pub(super) fn turning_points(
     lengths: [usize; 3],
     rounds: bool,
@@ -342,16 +420,21 @@ pub(super) fn turning_points(
         return None;
     }
     let mut found = Vec::new();
+    let mut add = |at| {
+        add_lengths_around(&mut found, at, rounds, least);
+        Some(())
+    };
+    let samples = Samples::from(least, lengths);
     let mut regions = Regions::default();
     for ((a, b), c) in first.iter().zip(second).zip(third) {
         if a.0 != b.0 || a.0 != c.0 {
             return None;
         }
-        add_turns(&mut found, lengths, rounds, least, [a.1, b.1, c.1])?;
+        add_turns(&mut add, samples, [a.1, b.1, c.1])?;
         regions.add(lengths, [a.1, b.1, c.1], [a.1, b.1, c.1])?;
     }
     for at in regions.meetings() {
-        add_lengths_around(&mut found, Some(at), rounds, least);
+        add(Some(at))?;
     }
     found.sort_unstable();
     found.dedup();
@@ -360,6 +443,10 @@ pub(super) fn turning_points(
 
 /// Like [`turning_points`] for a text in storage, of which each word is copied in a loop. The loop runs more often for
 /// longer texts, so decisions are compared by their place in the code.
+///
+/// What the code does behind a turning point was not seen, and trying the lengths around it does not show it: behind
+/// `length > 1000`, it can ask for `length > 2000`. Arguments and answers have [marks](super::layout) for that. Here,
+/// nothing may turn at the first of the `lengths` or later. If it does before, all shorter lengths are to be tried.
 pub(super) fn turning_points_of_text(
     lengths: [usize; 3],
     least: usize,
@@ -370,13 +457,16 @@ pub(super) fn turning_points_of_text(
         return None;
     }
     let mut found = Vec::new();
+    // The shortest one that leaves the same rest.
+    let samples = Samples::from(least + (lengths[0] - least) % 32, lengths);
+    let mut add = |at| add_shorter(&mut found, at, samples, least);
     let mut regions = Regions::default();
     for (place, a) in &first {
         let runs = [a, &second[place], &third[place]];
         let [a, b, c] = runs;
         if a.len() == b.len() && a.len() == c.len() {
             for ((a, b), c) in a.iter().zip(b).zip(c) {
-                add_turns(&mut found, lengths, true, least, [*a, *b, *c])?;
+                add_turns(&mut add, samples, [*a, *b, *c])?;
                 regions.add(lengths, [*a, *b, *c], [*a, *b, *c])?;
             }
         } else if repeats_evenly([a, b, c]) {
@@ -390,7 +480,7 @@ pub(super) fn turning_points_of_text(
         }
     }
     for at in regions.meetings() {
-        add_lengths_around(&mut found, Some(at), true, least);
+        add(Some(at))?;
     }
     found.sort_unstable();
     found.dedup();
@@ -506,7 +596,7 @@ pub(super) fn is_same_inside_a_word(lengths: [usize; 3], logs: [&Decided; 3]) ->
     let mut is_same = |at: usize| {
         let [a, b, c] = logs.map(|log| log[at]);
         let three = [a.1, b.1, c.1];
-        let turn = turn(lengths, three, true);
+        let turn = turn(Samples::inside_a_word(lengths), three);
         a.0 == b.0
             && a.0 == c.0
             && turn.is_some_and(|at| at.is_none_or(is_outside))
@@ -596,7 +686,7 @@ pub(super) fn turns_in_front(lengths: [usize; 3], [first, second, third]: [&Deci
     first.len() != second.len()
         || first.len() != third.len()
         || logs.into_iter().any(|((a, b), c)| {
-            let at = turn(lengths, [a.1, b.1, c.1], false);
+            let at = turn(Samples::from(0, lengths), [a.1, b.1, c.1]);
             at.flatten().is_some_and(|at| at <= 0)
         })
 }
@@ -617,17 +707,24 @@ struct Line {
 }
 
 impl Line {
-    /// The line through `values` at `lengths`, if there is one.
-    fn new(lengths: [usize; 3], values: [Word; 3]) -> Option<Self> {
+    /// The line through `values`, if there is one. All constants from [`HUGE`] on count as that number, so what grows has
+    /// to stay below it for every length: beyond, it could still be smaller than the constant. Below zero, the word is a
+    /// large number.
+    fn new(samples: Samples, values: [Word; 3]) -> Option<Self> {
         let is_constant = values[0] == values[1] && values[1] == values[2];
         let value = |word: Word| match word.as_u128().filter(|&value| value < HUGE) {
             Some(value) => Some(value as i128),
             None => is_constant.then_some(HUGE as i128),
         };
-        Self::through(
-            lengths,
-            [value(values[0])?, value(values[1])?, value(values[2])?],
-        )
+        let values = [value(values[0])?, value(values[1])?, value(values[2])?];
+        let line = Self::through(samples.lengths, values)?;
+        (is_constant || line.stays_below(samples, HUGE)).then_some(line)
+    }
+
+    /// Whether it is a number below `limit` for each of the lengths.
+    fn stays_below(self, samples: Samples, limit: u128) -> bool {
+        let is_below = |at: i128| u128::try_from(at).is_ok_and(|at| at < limit);
+        (samples.ends.into_iter()).all(|length| self.at(length).is_some_and(is_below))
     }
 
     fn through(lengths: [usize; 3], [a, b, c]: [i128; 3]) -> Option<Self> {
@@ -660,19 +757,34 @@ impl Line {
     }
 }
 
-/// Whether the result of `op` grows evenly with its operands, for lengths with the same rest.
-fn is_even(op: u8, a: [Word; 3], b: [Word; 3], is_one_word: bool) -> bool {
+/// Whether the result of `op` grows evenly with its operands.
+fn is_even(samples: Samples, op: u8, a: [Word; 3], b: [Word; 3]) -> bool {
     let is_constant = |x: [Word; 3]| x[0] == x[1] && x[1] == x[2];
-    let grows_by_words = |x: [Word; 3]| {
-        let rest = |word: Word| word.to_be_bytes()[31] % 32;
-        is_one_word || rest(x[0]) == rest(x[1]) && rest(x[1]) == rest(x[2])
+    // Whether all of these numbers leave the same rest if they are divided by `2**bits`, or the same quotient. The samples
+    // are not enough for that: a half of the length leaves 16 for 32, 96, and 160, and not for 64. The rest is the same for
+    // a number that has wrapped below zero, as in `-length & 31`.
+    let divides = |x: [Word; 3], bits: u32| {
+        let quotient = |word: Word| Word::apply(0x1c, Word::new(bits.into()), word);
+        samples.growth(x).is_some_and(|by| by % (1 << bits) == 0)
+            || samples.are_one_word && quotient(x[0]) == quotient(x[2])
     };
+    let is_in_range = |x: [Word; 3]| Line::new(samples, x).is_some();
     let is_mask = |mask: Word, grown: [Word; 3]| {
         let rest = Word::new(31);
-        let cuts_nothing = is_low_mask(mask) && mask >= Word::new(u32::MAX.into());
+        let cuts_nothing = is_low_mask(mask)
+            && mask >= Word::new(u32::MAX.into())
+            && Line::new(samples, grown).is_some_and(|line| {
+                let limit = mask.as_u128().map_or(HUGE, |mask| mask.min(HUGE));
+                line.stays_below(samples, limit)
+            });
+        // The rest for a smaller power of two, as in `(2 * length + 1) & 1` for a text in storage.
+        let bits =
+            (mask.as_u128().filter(|_| mask <= rest && is_low_mask(mask))).map(u128::count_ones);
         // Of numbers with the same rest, all of its bits are the same.
-        let is_rest = mask == rest || mask < rest && !is_one_word;
-        cuts_nothing || grows_by_words(grown) && (is_rest || inverted(mask) == rest)
+        let is_part = mask < rest && !samples.are_one_word;
+        cuts_nothing
+            || bits.is_some_and(|bits| divides(grown, bits))
+            || divides(grown, 5) && (is_part || inverted(mask) == rest)
     };
     let is_small = |(a, b): (Word, Word)| {
         let product = a.as_u128().zip(b.as_u128());
@@ -682,13 +794,20 @@ fn is_even(op: u8, a: [Word; 3], b: [Word; 3], is_one_word: bool) -> bool {
         // Larger products wrap for some lengths.
         0x02 => (is_constant(a) || is_constant(b)) && a.into_iter().zip(b).all(is_small),
         0x04 | 0x06 => {
-            let divisor = b[0].as_u128().unwrap_or(0);
-            is_constant(b) && divisor.is_power_of_two() && divisor <= 32 && grows_by_words(a)
+            let divisor = b[0]
+                .as_u128()
+                .filter(|&by| by.is_power_of_two() && by <= 32);
+            is_constant(b)
+                && divisor.is_some_and(|by| divides(a, by.trailing_zeros()))
+                && (op == 0x06 || is_in_range(a))
         }
         0x16 if is_constant(b) => is_mask(b[0], a),
         0x16 if is_constant(a) => is_mask(a[0], b),
         0x1b => is_constant(a) && a[0] <= Word::new(16),
-        0x1c => is_constant(a) && a[0] <= Word::new(5) && grows_by_words(b),
+        0x1c => {
+            let bits = a[0].as_u128().filter(|&bits| bits <= 5);
+            is_constant(a) && bits.is_some_and(|bits| divides(b, bits as u32)) && is_in_range(b)
+        }
         _ => false,
     }
 }
@@ -733,8 +852,10 @@ mod tests {
             between(|length| 4 * length + 2, 100),
             Some(vec![23, 24, 25])
         );
+        // It is below zero for longer ones, where the word is a large number.
+        assert_eq!(between(|length| 1000 - length, 100), None);
         assert_eq!(
-            between(|length| 1000 - length, 100),
+            between(|length| (1 << 26) - length, (1 << 26) - 900),
             Some(vec![899, 900, 901])
         );
         // Always larger, the same for each length, and only for lengths that no call has.
@@ -744,6 +865,144 @@ mod tests {
         // This does not grow evenly.
         assert_eq!(between(|length| length * length, 65), None);
         assert_eq!(between(|length| length % 100, 65), None);
+    }
+
+    /// All constants from 2^100 on count as the same, so a number that gets there is not compared with one.
+    #[test]
+    fn a_number_that_reaches_the_largest_ones_is_not_followed() {
+        let far = |start: u128, to: u128| {
+            let number = move |length: usize| Word::new(start + length as u128);
+            turns(move |length| Decision::Between(0x14, number(length), Word::new(to)))
+        };
+        assert_eq!(far(0, HUGE + 0x100), Some(vec![]));
+        assert_eq!(far(HUGE - (1 << 26), HUGE + 0x100), Some(vec![]));
+        for start in [HUGE - (1 << 25), HUGE - 0x800] {
+            assert_eq!(far(start, HUGE + 0x100), None);
+            // This constant is known, but a third number may be involved.
+            assert_eq!(far(start, 7), None);
+        }
+        // The same if it shrinks, and is too large only for shorter lengths.
+        let shrinking = |start: u128| {
+            let number = move |length: usize| Word::new(start - length as u128);
+            turns(move |length| Decision::Between(0x14, number(length), Word::new(HUGE + 7)))
+        };
+        assert_eq!(shrinking(HUGE - 1), Some(vec![]));
+        assert_eq!(shrinking(HUGE + LENGTHS[0] as u128 - 1), None);
+    }
+
+    /// Three texts of 96 bytes and more, with one decision about each.
+    fn turns_of_text(decision: impl Fn(usize) -> Decision) -> Option<Vec<usize>> {
+        let lengths = [96, 128, 160];
+        let [a, b, c] = lengths.map(|length| [(0, decision(length))]);
+        turning_points_of_text(lengths, 32, [&a, &b, &c])
+    }
+
+    /// Behind `length > 1000`, the code can ask for `length > 2000`, which nobody sees.
+    #[test]
+    fn nothing_may_turn_for_a_longer_text() {
+        let above = |to: usize| {
+            let decision = move |length| Decision::Between(0x11, word(length), word(to));
+            turns_of_text(decision)
+        };
+        assert_eq!(above(1000), None);
+        assert_eq!(above(96), None);
+        // All shorter ones are tried.
+        assert_eq!(above(40), Some((32..=41).collect()));
+        assert_eq!(above(32), Some(vec![32, 33]));
+        // Always longer, and longer than any text.
+        assert_eq!(above(31), Some(vec![]));
+        assert_eq!(above(1 << 26), Some(vec![]));
+        // A text that reaches other memory, and one that covers all of it.
+        let memory = |from: usize, len: usize| {
+            let lengths = [96, 128, 160];
+            let logs = lengths.map(|length| {
+                [
+                    (0, Decision::Memory(word(0x80), word(length))),
+                    (1, Decision::Memory(word(from), word(len))),
+                ]
+            });
+            turning_points_of_text(lengths, 32, [&logs[0], &logs[1], &logs[2]])
+        };
+        assert_eq!(memory(0x40, 32), Some(vec![]));
+        assert_eq!(memory(0x1080, 32), None);
+        assert_eq!(memory(0x90, 0x1000), None);
+    }
+
+    /// If its result is used as a number, `length ^ 0x400003e8` looks like a line for some lengths.
+    #[test]
+    fn an_exclusive_or_is_no_number() {
+        let mixed = |to: u128| {
+            turns_of_text(move |length| Decision::Mixed(0x18, word(length), Word::new(to)))
+        };
+        assert_eq!(mixed(0x4000_03e8), None);
+        let is_zero =
+            turns_of_text(|length| Decision::Between(0x18, word(length), Word::new(0x4000_03e8)));
+        assert_eq!(is_zero, Some(vec![]));
+    }
+
+    /// Whether a mask or a quotient of a number that depends on the length is followed.
+    #[test]
+    fn masks_and_quotients_are_exact_for_every_length() {
+        let result = |op: u8, by: u128, number: fn(usize) -> u128| {
+            turns_of_text(move |length| {
+                Decision::Uneven(op, Word::new(number(length)), Word::new(by))
+            })
+            .is_some()
+        };
+        let mask = u128::from(u32::MAX);
+        assert!(result(0x16, mask, |length| length as u128));
+        // It grows out of the mask for a text of 2,048 bytes.
+        assert!(!result(0x16, mask, |length| length as u128 + (1 << 32) - 0x800));
+        // Below zero, the quotient is that of a large number.
+        assert!(!result(0x04, 32, |length| 1000 - length as u128));
+        // The rest of a half is another one for each word.
+        assert!(result(0x04, 2, |length| length as u128));
+        assert!(!result(0x16, 31, |length| length as u128 / 2));
+        assert!(result(0x16, 31, |length| length as u128 * 2));
+        // Vyper fills up with `-length & 31`. The rest of a number that has wrapped is right, and its quotient is not.
+        let negative = |op: u8, by: Word| {
+            turns_of_text(move |length| {
+                let number = Word::apply(0x03, Word::ZERO, word(length)).unwrap();
+                Decision::Uneven(op, number, by)
+            })
+            .is_some()
+        };
+        assert!(negative(0x16, word(31)) && negative(0x16, inverted(word(31))));
+        assert!(negative(0x06, word(32)) && !negative(0x04, word(32)));
+        assert!(!negative(0x16, Word::new(mask)));
+    }
+
+    /// Inside a word, a quotient is only a line if it is the same number for all, or if nothing is left.
+    #[test]
+    fn a_quotient_inside_a_word_is_no_line() {
+        let lengths = [1, 16, 31];
+        let same = |by: u128, number: fn(usize) -> u128| {
+            let log = lengths.map(|length| {
+                let number = Word::new(number(length));
+                [(0, Decision::Uneven(0x04, number, Word::new(by)))]
+            });
+            is_same_inside_a_word(lengths, [&log[0], &log[1], &log[2]])
+        };
+        assert!(same(32, |length| length as u128));
+        assert!(same(32, |length| length as u128 + 31));
+        assert!(same(2, |length| 2 * length as u128));
+        assert!(!same(2, |length| length as u128));
+        // solc asks for the last bit of `2 * length + 1`, which is always set.
+        let masked = |mask: u128, number: fn(usize) -> u128| {
+            let log = lengths.map(|length| {
+                let number = Word::new(number(length));
+                [(0, Decision::Uneven(0x16, number, Word::new(mask)))]
+            });
+            is_same_inside_a_word(lengths, [&log[0], &log[1], &log[2]])
+        };
+        assert!(masked(1, |length| 2 * length as u128 + 1));
+        assert!(!masked(1, |length| length as u128));
+        assert!(!masked(3, |length| 2 * length as u128 + 1));
+        assert!(!masked(2, |length| 4 * length as u128));
+        assert!(masked(31, |length| length as u128));
+        // 0, 1, and 2 for the three lengths, but not in between.
+        assert!(!same(16, |length| length as u128 + 8));
+        assert!(!same(32, |length| length as u128 + 16));
     }
 
     /// Whether a loop does the same in each round, if it decides this in round `n` of 3, 5, and 7.
@@ -851,15 +1110,30 @@ mod tests {
         turning_points(LENGTHS, false, 0, [&logs[0], &logs[1], &logs[2]])
     }
 
+    /// Comparing each place with each other one takes time, so code that is made for it is not followed.
+    #[test]
+    fn only_so_many_places_are_compared() {
+        let loads = |count: usize| {
+            let logs = [96, 128, 160].map(|length| {
+                let at = |i: usize| (i, Decision::Memory(word(0x80 + length + 40 * i), word(32)));
+                (0..count).map(at).collect::<Vec<_>>()
+            });
+            turning_points_of_text([96, 128, 160], 32, [&logs[0], &logs[1], &logs[2]])
+        };
+        assert_eq!(loads(MAX_PLACES / 2), Some(vec![]));
+        assert_eq!(loads(MAX_PLACES / 2 + 1), None);
+    }
+
     #[test]
     fn a_text_that_grows_into_other_memory_is_tried_there() {
         // A text at 0x80 that the code copies, and the word behind it.
         let text = |length: usize| (0x80, length);
         let behind = |length: usize| (0x80 + length, 32);
         assert_eq!(turns_in_memory(&[&text, &behind]), Some(vec![0, 1]));
-        // The first texts that reach a word far behind it, which is there for each of these lengths.
+        // The first texts that reach a word far behind it, which is there for each of these lengths, and those that
+        // cover all of it.
         let far = |_| (0x1080, 32);
-        let expected = vec![0, 1, 0xfff, 0x1000, 0x1001];
+        let expected = vec![0, 1, 0xfff, 0x1000, 0x1001, 0x101f, 0x1020, 0x1021];
         assert_eq!(turns_in_memory(&[&text, &far]), Some(expected));
         // Two texts that grow, but not by as much, and one of which is in front of the other for these lengths.
         let slower = |length: usize| (0x480 + length / 2, 32);

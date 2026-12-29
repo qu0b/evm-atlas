@@ -22,11 +22,16 @@
 
 use super::layout::{Layout, Marks};
 use super::lengths::is_same_inside_a_word;
+use crate::cfa::hash::Seeded;
 use crate::disasm::Instruction;
 use crate::selector::word::Word;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use tiny_keccak::{Hasher, Keccak};
+
+/// Tables that contracts choose the keys of. See [`Seeded`].
+type HashMap<K, V> = std::collections::HashMap<K, V, Seeded>;
+type HashSet<T> = std::collections::HashSet<T, Seeded>;
 
 /// Bytes of memory that a call may use.
 const MAX_MEMORY: usize = 1 << 14;
@@ -675,7 +680,9 @@ impl Sources {
             0x56 => [uneven(a, &zero), None],
             0x04..=0x0b | 0x16 | 0x17 | 0x19..=0x1d => [uneven(a, b), None],
             0x20 | 0xa0..=0xa4 | 0xf3 | 0xfd => [memory(a, b), None],
-            0x37 | 0x39 | 0x3e => [memory(a, c), None],
+            0x37 => [memory(a, c), None],
+            // What is there can be anything, so it has to be the same place.
+            0x39 | 0x3e => [memory(a, c), uneven(b, &zero)],
             0x5e => [memory(a, c), memory(b, c)],
             0x51..=0x53 => [memory(a, &word), None],
             0xf1 => [memory(d, e), memory(f, g)],
@@ -1299,7 +1306,7 @@ struct Path {
 impl Path {
     /// This path if the answer to `question` is `answer`, which everything computed from it now shows.
     fn assume(mut self, question: Bytes, answer: bool, sources: &mut Sources) -> Self {
-        let mut seen = HashMap::new();
+        let mut seen = HashMap::default();
         let narrow = sources.narrowed(&question, answer);
         let settled = sources.settled(&question, answer);
         self.settled.extend(settled.iter().copied());
@@ -1642,6 +1649,16 @@ impl Program<'_> {
             let mut mark = None;
             if let Some(layout) = &mut sources.layout {
                 *budget = budget.checked_sub(marks.work(op.byte))?;
+                if matches!(op.byte, 0x3d | 0x3e) {
+                    // One that returns nothing at all is followed by itself.
+                    layout.ask(match *outcome {
+                        Outcome::Words(call, 1..) | Outcome::Any(call, 1..) => {
+                            let words = sources.calls[call as usize].0.words;
+                            Some((call, (32 * words).max(1)))
+                        }
+                        _ => None,
+                    });
+                }
                 let words = &inputs[..op.inputs.into()];
                 mark = marks.step(layout, op.byte, stack.len(), words)?;
                 // The same way for every call.
@@ -2389,7 +2406,7 @@ mod tests {
     /// Follows `source` with up to `forks` jumps on something unknown. `name:` is a `JUMPDEST`, and `@name`
     /// a `PUSH1` of its address.
     fn ways(source: &str, forks: usize, budget: &mut usize) -> Option<End> {
-        let mut labels = HashMap::new();
+        let mut labels = HashMap::default();
         let mut pc = 0;
         for word in source.split_whitespace() {
             if let Some(name) = word.strip_suffix(':') {
