@@ -72,7 +72,7 @@ const FUNCTIONS: [(&str, &str); 3] = [
     ("33333333", "alone"),
 ];
 
-fn compiled(runtime: Vec<u8>, open_ranges: Vec<ImmutableRange>) -> CompiledRuntime {
+pub(crate) fn compiled(runtime: Vec<u8>, open_ranges: Vec<ImmutableRange>) -> CompiledRuntime {
     CompiledRuntime {
         runtime,
         open_ranges,
@@ -638,7 +638,8 @@ fn as_little_as_possible_is_different() {
             // The codes end with the same instruction.
             let with_end = |code: &[u8]| [code, &[0x00]].concat();
             let code = compiled(with_end(b), Vec::new());
-            let result = compare_functions(&with_end(a), &code, Default::default(), MAX_STEPS);
+            let result =
+                compare_functions(&with_end(a), &code, Default::default(), MAX_STEPS, |_| None);
             let expected = common(a, b) + 1;
             assert_eq!(result.same_instructions, expected, "{a:x?} {b:x?}");
             assert_eq!(result.compared_instructions, a.len() + 1);
@@ -694,22 +695,22 @@ fn a_comparison_that_is_cut_off_says_so() {
     let (target, code) = (ring(2000), compiled(ring(1999), Vec::new()));
     let limit = 100_000;
     let entries = || BTreeMap::from([("0x11111111".to_string(), 0)]);
-    let result = compare_functions(&target, &code, (entries(), entries()), limit);
+    let result = compare_functions(&target, &code, (entries(), entries()), limit, |_| None);
     assert!(result.is_cut_off);
     assert_eq!(
         (result.same_functions.len(), result.differences.len()),
         (0, 0)
     );
     // Also if it is no function, or has another name.
-    let result = compare_functions(&target, &code, Default::default(), limit);
+    let result = compare_functions(&target, &code, Default::default(), limit, |_| None);
     assert!(result.is_cut_off);
     let other = || BTreeMap::from([("0x22222222".to_string(), 0)]);
-    let result = compare_functions(&target, &code, (entries(), other()), limit);
+    let result = compare_functions(&target, &code, (entries(), other()), limit, |_| None);
     assert!(result.is_cut_off);
     assert_eq!((result.other_names.len(), result.differences.len()), (0, 0));
     // A ring with itself is done after one round.
     let same = compiled(ring(2000), Vec::new());
-    let result = compare_functions(&target, &same, (entries(), entries()), limit);
+    let result = compare_functions(&target, &same, (entries(), entries()), limit, |_| None);
     assert!(!result.is_cut_off);
     assert_eq!(result.same_functions, ["0x11111111"]);
 }
@@ -730,7 +731,7 @@ fn a_function_with_another_name_is_not_called_the_same_after_a_part_of_it() {
     // The second time takes 2 steps for each block, so some of these limits are in between.
     let results = (1..40).map(|limit| {
         let functions = (entry("0x11111111"), entry("0x22222222"));
-        let result = compare_functions(&target, &code, functions, limit * 1_000);
+        let result = compare_functions(&target, &code, functions, limit * 1_000, |_| None);
         assert_eq!(result.is_cut_off, result.other_names.is_empty(), "{limit}");
         assert!(
             result.other_names.iter().all(|other| !other.is_same),
@@ -832,7 +833,7 @@ fn hostile_code_has_no_cost_that_is_not_counted() {
     run.push(0x00);
     let (result, spent) = timed(|| {
         let same = compiled(run.clone(), Vec::new());
-        compare_functions(&run, &same, Default::default(), MAX_STEPS)
+        compare_functions(&run, &same, Default::default(), MAX_STEPS, |_| None)
     });
     assert_eq!(result.same_instructions, run.len());
     assert!(!result.is_cut_off);
@@ -850,7 +851,13 @@ fn hostile_code_has_no_cost_that_is_not_counted() {
     let functions = || -> Functions { (0..10_000).map(|n| (format!("{n:#010x}"), 0)).collect() };
     let (result, spent) = timed(|| {
         let other = compiled(chain(2), Vec::new());
-        compare_functions(&chain(1), &other, (functions(), functions()), MAX_STEPS)
+        compare_functions(
+            &chain(1),
+            &other,
+            (functions(), functions()),
+            MAX_STEPS,
+            |_| None,
+        )
     });
     assert!(!result.is_cut_off);
     assert_eq!(result.differences.len(), 80);

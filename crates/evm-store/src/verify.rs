@@ -40,6 +40,7 @@ mod json_values;
 mod siblings;
 mod solc;
 mod solc_before_json;
+mod source_lines;
 mod vyper;
 
 pub use comparison::{
@@ -53,6 +54,7 @@ pub(crate) use json_values::{MAX_JSON_VALUES, charge_json_values};
 pub use siblings::{Siblings, verify_submission_and_siblings};
 pub(crate) use solc::has_immutables;
 pub use solc::{build_solc_standard_json, compile_submission_with_solc};
+pub use source_lines::SourceLine;
 pub use vyper::{build_vyper_standard_json, compile_submission_with_vyper};
 
 /// The compilers that rebuild submissions. Each is a binary, or a directory with one per version.

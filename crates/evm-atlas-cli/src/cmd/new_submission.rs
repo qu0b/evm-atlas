@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
 use evm_store::dataset::{read_bundle_json, write_atomic};
 use evm_store::verify::{
-    CodeComparison, Compilers, Metadata, OtherMetadata, OtherName, SubmissionBundle,
+    CodeComparison, Compilers, Metadata, OtherMetadata, OtherName, SourceLine, SubmissionBundle,
     VerificationReport, VerificationTier, compare_submission, compile_submission_with_solc,
     is_source_path, names_license, verify_project,
 };
@@ -66,7 +66,8 @@ pub struct Args {
     #[arg(long)]
     pub model: Option<String>,
     /// Where to write the submission. Nothing is written if it would not be accepted. Unless the code is
-    /// the same, the output says which functions are not, and where they start to differ.
+    /// the same, the output says which functions are not, where they start to differ, and which lines of
+    /// the source that comes from.
     #[arg(long)]
     pub out: PathBuf,
     /// Print the verification report as JSON instead of a summary.
@@ -372,6 +373,15 @@ fn explain(submission: &SubmissionBundle, comparison: &CodeComparison) -> String
                 some => some.join("; "),
             };
             out += &format!("    {whose} {instructions}\n");
+        }
+        if let Some(SourceLine {
+            file,
+            line,
+            column,
+            text,
+        }) = &difference.source
+        {
+            out += &printable(&format!("    source:   {file}:{line}:{column}: {text}\n"));
         }
     }
     let more = differences.len().saturating_sub(DIFFERENCES_SHOWN) + more_differences;

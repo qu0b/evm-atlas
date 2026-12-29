@@ -9,7 +9,12 @@
 //!
 //! This explains a result and decides none: nothing is accepted because of it.
 
-use super::{CompiledRuntime, Compilers, SubmissionBundle, recompile_any_license};
+use super::solc::compile_with_source_map;
+use super::source_lines::SourceLine;
+use super::{
+    CompiledRuntime, Compilers, SubmissionBundle, is_solidity, recompile_any_license,
+    validate_envelope,
+};
 use anyhow::Result;
 use evm_re::disasm::{Instruction, disassemble};
 use serde::Serialize;
@@ -148,6 +153,10 @@ pub struct Difference {
     pub target: Vec<String>,
     /// What the compiled code has instead.
     pub compiled: Vec<String>,
+    /// Where that comes from in the sources, if the compiler says so. If the compiled code has nothing
+    /// there, it is what is in front of it, or behind it at the start of a function.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceLine>,
 }
 
 /// Two instructions at the same step, as positions in the lists of the target and the compiled code.
@@ -569,6 +578,15 @@ type Functions = BTreeMap<String, usize>;
 
 /// Compare compiled code with the target.
 pub fn compare_code(target_runtime: &[u8], compiled: &CompiledRuntime) -> CodeComparison {
+    compare_and_locate(target_runtime, compiled, |_| None)
+}
+
+/// The same with the lines of the source. `line` says where some instructions of the compiled code come from.
+pub(super) fn compare_and_locate(
+    target_runtime: &[u8],
+    compiled: &CompiledRuntime,
+    line: impl Fn(Range<usize>) -> Option<SourceLine>,
+) -> CodeComparison {
     let functions = |runtime: &[u8]| -> Functions {
         let (analysis, _, _) = evm_re::analyze_bytecode(runtime);
         let functions = analysis.dispatch.functions.into_iter();
@@ -581,7 +599,7 @@ pub fn compare_code(target_runtime: &[u8], compiled: &CompiledRuntime) -> CodeCo
     };
     CodeComparison {
         metadata: (metadata.target != metadata.compiled).then_some(metadata),
-        ..compare_functions(target_runtime, compiled, functions, MAX_STEPS)
+        ..compare_functions(target_runtime, compiled, functions, MAX_STEPS, line)
     }
 }
 
@@ -590,6 +608,7 @@ fn compare_functions(
     compiled: &CompiledRuntime,
     (in_target, in_compiled): (Functions, Functions),
     max_steps: usize,
+    line: impl Fn(Range<usize>) -> Option<SourceLine>,
 ) -> CodeComparison {
     let only = |a: &Functions, b: &Functions| {
         let only = a.keys().filter(|selector| !b.contains_key(*selector));
@@ -686,6 +705,12 @@ fn compare_functions(
         // Those with another name came last.
         gap.functions.sort_unstable();
         let functions = gap.functions.iter();
+        let mut near = gap.compiled.clone();
+        if near.is_empty() {
+            // The instruction in front of it is one that both have, unless this is where a piece starts.
+            near.start -= usize::from(!gap.before.is_empty());
+            near.end = near.start + 1;
+        }
         Difference {
             functions: functions.map(|&f| selectors[f].clone()).collect(),
             target_offset: comparer.target.offset(gap.target.start),
@@ -693,6 +718,7 @@ fn compare_functions(
             before: comparer.target.show(gap.before),
             target: comparer.target.show(gap.target),
             compiled: comparer.compiled.show(gap.compiled),
+            source: line(near),
         }
     });
     result.differences = shown.collect();
@@ -706,6 +732,14 @@ pub fn compare_submission(
     target_runtime: &[u8],
     compilers: &Compilers,
 ) -> Result<CodeComparison> {
+    validate_envelope(submission, target_runtime)?;
+    if is_solidity(submission)
+        && let Ok((compiled, Some(map))) =
+            compile_with_source_map(submission, compilers.select(submission)?)
+    {
+        let line = |instructions| map.line(instructions, &submission.sources);
+        return Ok(compare_and_locate(target_runtime, &compiled, line));
+    }
     let compiled = recompile_any_license(submission, target_runtime, compilers)?;
     Ok(compare_code(target_runtime, &compiled))
 }

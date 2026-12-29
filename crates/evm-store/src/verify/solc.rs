@@ -10,6 +10,7 @@ use super::compiler::{
     with_other_white_space,
 };
 use super::solc_before_json::is_before;
+use super::source_lines::SourceMap;
 use super::{
     ImmutableRange, SubmissionBundle, keccak256_hex, matches_bytecode, solc_before_json,
     used_settings,
@@ -214,10 +215,23 @@ fn compile(
     part: Part,
     limits: Limits,
 ) -> Result<CompiledRuntime> {
-    let input = serde_json::to_vec(&standard_json(submission, part)?)?;
+    let input = standard_json(submission, part)?;
     if solc_before_json::lacks_standard_json(&submission.compiler_version) {
         return solc_before_json::compile(submission, solc, part, limits);
     }
+    compile_and_read(submission, solc, &input, limits, |output| {
+        read_solc_output(submission, output, part)
+    })
+}
+
+fn compile_and_read<T>(
+    submission: &SubmissionBundle,
+    solc: &Path,
+    input: &Value,
+    limits: Limits,
+    read: impl FnOnce(&Value) -> Result<T>,
+) -> Result<T> {
+    let input = serde_json::to_vec(input)?;
     run_and_read(
         "solc",
         solc,
@@ -226,9 +240,39 @@ fn compile(
         |output| {
             let output = serde_json::from_slice(output)
                 .context("failed to parse solc standard-json stdout")?;
-            read_solc_output(submission, &output, part)
+            read(&output)
         },
     )
+}
+
+/// Compile a submission to explain its code: also with where each instruction comes from, if the compiler
+/// says so. Nothing else asks for that, because it makes the output much larger, which has a limit.
+pub(super) fn compile_with_source_map(
+    submission: &SubmissionBundle,
+    solc: &Path,
+) -> Result<(CompiledRuntime, Option<SourceMap>)> {
+    let solc = resolve_compiler(
+        solc,
+        submission.compiler_name(),
+        &submission.compiler_version,
+    )?;
+    let part = Part::Runtime;
+    if solc_before_json::lacks_standard_json(&submission.compiler_version) {
+        let compiled = solc_before_json::compile(submission, &solc, part, COMPILER_LIMITS)?;
+        return Ok((compiled, None));
+    }
+    let mut input = standard_json(submission, part)?;
+    let selected = input["settings"]["outputSelection"]["*"].as_object_mut();
+    for outputs in selected.into_iter().flat_map(Map::values_mut) {
+        let outputs = outputs.as_array_mut().into_iter();
+        outputs.for_each(|outputs| outputs.push(json!("evm.deployedBytecode.sourceMap")));
+    }
+    compile_and_read(submission, &solc, &input, COMPILER_LIMITS, |output| {
+        let compiled = read_solc_output(submission, output, part)?;
+        let (_, artifact, _) = find_contract(submission, output, part)?;
+        let map = &artifact["evm"][part.key()]["sourceMap"];
+        Ok((compiled, SourceMap::read(map, &output["sources"])))
+    })
 }
 
 /// The first version whose metadata names only the files that the contract uses, not all of the input.
@@ -364,24 +408,12 @@ fn signatures(abi: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-pub(super) fn read_solc_output(
+/// The contract of a submission in the output of solc: its name with the file, all about it, and its code.
+fn find_contract<'a>(
     submission: &SubmissionBundle,
-    output: &Value,
+    output: &'a Value,
     part: Part,
-) -> Result<CompiledRuntime> {
-    check_errors(
-        "solc",
-        output["errors"].as_array().map_or(&[], Vec::as_slice),
-    )?;
-    if let Some(name) = output["sources"]
-        .as_object()
-        .into_iter()
-        .flat_map(Map::keys)
-        .find(|name| !submission.sources.contains_key(*name))
-    {
-        bail!("solc used source {name:?}, which is not in the submission bundle");
-    }
-
+) -> Result<(String, &'a Value, &'a str)> {
     let (want_file, want_name) = wanted_contract(submission);
     // Absent if no contract has the name that was asked for.
     let candidates: Vec<(String, &Value, &str)> = output["contracts"]
@@ -408,13 +440,13 @@ pub(super) fn read_solc_output(
             (!object.is_empty()).then_some((contract, artifact, object))
         })
         .collect();
-    let (contract, artifact, object) = match candidates.as_slice() {
+    match candidates.as_slice() {
         [] => bail!(
             "solc produced no non-empty {}.object (contract_name={:?})",
             part.key(),
             submission.contract_name
         ),
-        [(contract, artifact, object)] => (contract, *artifact, *object),
+        [found] => Ok(found.clone()),
         many => {
             let names: Vec<&str> = many.iter().map(|(name, _, _)| name.as_str()).collect();
             bail!(
@@ -422,7 +454,27 @@ pub(super) fn read_solc_output(
                 names.join(", ")
             );
         }
-    };
+    }
+}
+
+pub(super) fn read_solc_output(
+    submission: &SubmissionBundle,
+    output: &Value,
+    part: Part,
+) -> Result<CompiledRuntime> {
+    check_errors(
+        "solc",
+        output["errors"].as_array().map_or(&[], Vec::as_slice),
+    )?;
+    if let Some(name) = output["sources"]
+        .as_object()
+        .into_iter()
+        .flat_map(Map::keys)
+        .find(|name| !submission.sources.contains_key(*name))
+    {
+        bail!("solc used source {name:?}, which is not in the submission bundle");
+    }
+    let (contract, artifact, object) = find_contract(submission, output, part)?;
 
     let metadata: Value = artifact["metadata"]
         .as_str()

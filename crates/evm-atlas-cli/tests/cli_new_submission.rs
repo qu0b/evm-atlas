@@ -427,6 +427,88 @@ fn an_author_learns_where_the_code_is_another_one() {
     assert!(!json.contains("comparison"), "{json}");
 }
 
+/// An instruction alone does not say what to change. The compiler knows which part of the source each one
+/// comes from, and only the comparison asks for that.
+#[test]
+fn an_author_learns_which_line_to_change() {
+    const SOURCE: &str = "contract Token {\n    uint8 digits = 6; // \u{1b}[2J\n}\n";
+    let dir = TempDir::new("lines", &json!({}), &json!({}));
+    let address = "0x2222222222222222222222222222222222222222";
+    let row = json!({"address": address, "bytecode": two_functions(1, 18)});
+    dir.write("rows.jsonl", &row.to_string());
+    let done = dir.run(&["ingest-jsonl", "rows.jsonl", "--db", "atlas.db"]);
+    assert!(done.status.success(), "{done:?}");
+    let build = input(&[("src/Token.sol", SOURCE)]);
+    dir.write("input.json", &build.to_string());
+
+    // All of the code belongs to the contract, but for the number, which is the instruction 25.
+    let output = |digits: u8| {
+        let mut output = solc_output(&two_functions(1, digits), &[TOKEN.0]);
+        output["sources"] = json!({TOKEN.0: {"id": 0}});
+        output
+    };
+    let number = SOURCE.find('6').unwrap();
+    let whole = SOURCE.len() - 1;
+    let map = format!("0:{whole}:0:-:0{};{number}:1;0:{whole}", ";".repeat(24));
+    let with_map = |digits: u8, map: &str| {
+        let mut output = output(digits);
+        let code = &mut output["contracts"][TOKEN.0]["Token"]["evm"]["deployedBytecode"];
+        code["sourceMap"] = map.into();
+        output
+    };
+    // Prints the second output, and notes that, if it is asked for a map.
+    let run = |plain: &Value, asked: &Value, more: &[&str]| {
+        dir.write("plain.json", &plain.to_string());
+        dir.write("asked.json", &asked.to_string());
+        let _ = fs::remove_file(dir.0.join("asked"));
+        let files = dir.0.display();
+        let compiler = format!(
+            "#!/bin/sh\ncase $(cat) in *evm.deployedBytecode.sourceMap*) echo x >> '{files}/asked'; cat '{files}/asked.json';; \
+             *) cat '{files}/plain.json';; esac\n"
+        );
+        dir.write("compiler", &compiler);
+        let mut args = vec!["new-submission", "input.json", "--db", "atlas.db"];
+        args.extend(["--address", address, "--submitter", "alice"]);
+        args.extend(["--license", "MIT", "--out", "out.json"]);
+        args.extend(["--compiler-version", "0.8.28", "--solc", "./compiler"]);
+        args.extend(more);
+        let done = dir.run(&args);
+        let asked = fs::read_to_string(dir.0.join("asked")).unwrap_or_default();
+        assert!(done.status.success(), "{done:?}");
+        let shown = String::from_utf8(done.stdout).unwrap();
+        (shown, asked.lines().count())
+    };
+
+    let (shown, asked) = run(&output(6), &with_map(6, &map), &[]);
+    assert_eq!(asked, 1);
+    let line = "yours:    PUSH1 0x06\n    source:   src/Token.sol:2:20: uint8 digits = 6; // \u{fffd}[2J\n";
+    assert!(shown.contains(line), "{line:?} is not in {shown}");
+    let (shown, _) = run(&output(6), &with_map(6, &map), &["--json"]);
+    let json: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(
+        json["comparison"]["differences"][0]["source"],
+        json!({
+            "file": "src/Token.sol",
+            "line": 2,
+            "column": 20,
+            "text": "uint8 digits = 6; // \u{1b}[2J",
+        })
+    );
+
+    // A compiler that knows no map, or that fails if it is asked for one: the comparison is there all the same.
+    let failed = json!({"errors": [{"severity": "error", "message": "no such output"}]});
+    for (asked_for, expected) in [(output(6), 1), (failed, 1)] {
+        let (shown, asked) = run(&output(6), &asked_for, &[]);
+        assert_eq!(asked, expected);
+        assert!(shown.contains("yours:    PUSH1 0x06\n"), "{shown}");
+        assert!(!shown.contains("source: "), "{shown}");
+    }
+
+    // The same code: there is nothing to explain, so nobody asks.
+    let (shown, asked) = run(&output(18), &with_map(18, &map), &[]);
+    assert_eq!((shown.contains("source: "), asked), (false, 0), "{shown}");
+}
+
 /// Another release of the compiler can write the same code. Only the metadata behind it is not the same then,
 /// and it says which release made the contract.
 #[test]
