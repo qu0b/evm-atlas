@@ -363,8 +363,8 @@ impl OrderEvidence {
     /// The order to analyze the contract in again, if that can change anything. One compiler produced
     /// all of it.
     ///
-    /// A constant key next to a slot that is not known looks like Vyper, but nothing in Vyper looks like
-    /// Solidity. So one mapping in Solidity's order settles it, and Vyper's order takes unanimity.
+    /// A constant key next to a slot that is not known looks like Vyper, so one mapping in Solidity's order settles
+    /// it, and Vyper's order takes unanimity. A hash that fits both, see `hash_region`, settles nothing.
     pub(super) fn conclusion(self) -> Option<HashOrder> {
         match (self.key_first, self.slot_first) {
             (true, true) => Some(HashOrder::KeyFirst),
@@ -1358,10 +1358,17 @@ impl AbsState {
                 let may_be_vyper =
                     order == HashOrder::Unknown && is_short(first) && (hashed.is_literal)();
                 let is_key = |w: &AbsVal| may_be_vyper && !is_slot(w);
-                // A hash that is ambiguous itself may be the address of an outer Vyper mapping.
-                let may_be_slot = is_short(first) || nested(first).is_some_and(|r| !r.shows_order);
+                // The first word may be a slot in Vyper, or the address of an outer mapping there: `m[x][20]` in
+                // Solidity and `d[keccak256(_abi_encode(x, 5))]` in Vyper hash the same words.
+                let may_be_slot = is_short(first)
+                    || nested(first)
+                        .is_some_and(|r| r.layout == Layout::SlotThenKey || !r.shows_order);
                 nested(second)
                     .filter(|r| r.layout != Layout::SlotThenKey)
+                    .map(|r| Region {
+                        shows_order: r.shows_order && !may_be_slot,
+                        ..r
+                    })
                     .or_else(|| nested(first).filter(|r| r.layout == Layout::SlotThenKey))
                     .or_else(|| {
                         let slot = second.map(AbsVal::element_base).filter(|w| !is_key(w));
@@ -1500,8 +1507,9 @@ pub(super) struct Frontier {
     key: Vec<u64>,
     /// States that may still be explored before new contexts become `Coarse`.
     fine_budget: usize,
-    /// Whether contexts may be of `Precision::Function`.
-    tells_functions_apart: bool,
+    /// States that may still be explored before new contexts are shared by all functions. Those of
+    /// `Precision::Function` that exist by then stay.
+    function_budget: usize,
     /// Number of contexts by block PC and precision.
     contexts: HashMap<(usize, Precision), usize, Seeded>,
 }
@@ -1575,16 +1583,14 @@ impl Frontier {
             places: HashMap::default(),
             key: Vec::new(),
             fine_budget: max_states / 3,
-            tells_functions_apart: false,
+            function_budget: 0,
             contexts: HashMap::default(),
         }
     }
 
-    /// Give external functions contexts of their own, and never spare states. For an exploration that is
-    /// done again in another way if it does not finish.
-    pub(super) fn tell_functions_apart(&mut self) {
-        self.fine_budget = usize::MAX;
-        self.tells_functions_apart = true;
+    /// Give external functions contexts of their own until `states` were explored, and spare none until then.
+    pub(super) fn tell_functions_apart(&mut self, states: usize) {
+        self.function_budget = states;
     }
 
     /// Write the key of the context of `state` to `self.key`. Returns its place in `seen`, or its
@@ -1593,12 +1599,11 @@ impl Frontier {
     /// Precise contexts that exist keep their states, so every state is covered by the join of its own.
     fn find_context(&mut self, block_pc: usize, state: &AbsState) -> Result<usize, Precision> {
         self.write_key(block_pc, state, Precision::Fine);
-        let function = state.function.filter(|_| self.tells_functions_apart);
         for (precision, limit, function) in [
             (
                 Precision::Function,
                 MAX_FUNCTION_CONTEXTS_PER_BLOCK,
-                function,
+                state.function,
             ),
             (Precision::Fine, MAX_FINE_CONTEXTS_PER_BLOCK, None),
         ] {
@@ -1611,7 +1616,11 @@ impl Frontier {
                 return Ok(place);
             }
             let count = self.contexts.get(&(block_pc, precision));
-            if self.fine_budget > 0 && count.is_none_or(|&n| n < limit) {
+            let budget = match precision {
+                Precision::Function => self.function_budget,
+                Precision::Fine | Precision::Coarse => self.fine_budget,
+            };
+            if budget > 0 && count.is_none_or(|&n| n < limit) {
                 return Err(precision);
             }
         }
@@ -1717,7 +1726,13 @@ impl Frontier {
     }
 
     pub(super) fn pop(&mut self) -> Option<(usize, AbsState)> {
-        self.fine_budget = self.fine_budget.saturating_sub(1);
+        let is_shared = self.function_budget == 0;
+        let budget = if is_shared {
+            &mut self.fine_budget
+        } else {
+            &mut self.function_budget
+        };
+        *budget = budget.saturating_sub(1);
         if let Some(next) = self.precise.pop_front() {
             return Some(next);
         }
