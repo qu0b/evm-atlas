@@ -421,9 +421,11 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   - Vyper chooses a list by the remainder of the selector, and jumping to a list that no unknown selector reached
     looks like a comparison. So 256 unknown selectors in a row are called too, which reach each of up to 256 lists.
 - `source-eval` looks for the events and errors that an ABI does not list in the contract's sources (`--sources`,
-  see [Sources of a catalog](#sources-of-a-catalog)). ABIs omit some: solc lists events of libraries only since 0.8.20, and never an error that
-  is encoded by hand. So `eval` counts them as wrong although the authors wrote them down. **Judge the precision
-  of errors by this score.** It covers Solidity only.
+  see [Sources of a catalog](#sources-of-a-catalog)). ABIs omit some: solc lists events of libraries only since 0.8.20,
+  and never an error that is encoded by hand. So `eval` counts them as wrong although the authors wrote them down.
+  **Judge the precision of errors by this score.**
+  - A Vyper contract can hand an error to `raw_revert` itself, and no ABI lists that one. `vyper_errors` counts it as
+    `raised` if such a statement has it, else as `absent`. Nothing else of Vyper contracts is judged.
   - `slots` does the same for storage slots that solc's layout does not list, because assembly picks them:
     those of proxies, of diamond storage, and of ERC-7201 namespaces. Right are a `constant` that is a hash or is
     used as a slot, a `text` that hashes to it (EIP-1967 and ERC-7201 included), and an `element` of a mapping

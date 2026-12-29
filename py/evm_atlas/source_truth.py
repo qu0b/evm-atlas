@@ -17,6 +17,10 @@ code ends where solc's source map does. An event is wrong (`embedded`) if the an
 that. Errors have no reported place, so there it counts whether their selector occurs only behind it.
 Slots have none either, and are not checked for this. Without a source map this is not known, and such an item passes.
 
+The ABI of a Vyper contract lists its events and the errors it declares, but not those that it encodes itself
+and hands to `raw_revert`. Such an error is right (`raised`) only if a statement with `raw_revert` has it. A selector
+elsewhere proves nothing, because calls name functions in the same way.
+
 `listed` is the control. It looks for what the ABI does list in the same sources. As far as that is
 not found, the parser here misses declarations, and an `absent` item may be right all the same.
 """
@@ -88,6 +92,15 @@ _ASSIGNED_NAME = re.compile(r"([\w$]+)\s*:?=\s*([A-Za-z_$][\w$]*)\s*[;}\n]")
 _NUMBER = re.compile(r"\b(?:0x[\da-fA-F]+|\d+)\b")
 _PARAMETER = re.compile(r"([\w$.]+)\s*((?:\[[^\]]*\]\s*)*)")
 _ELEMENTARY = re.compile(r"address|bool|string|function|bytes\d*|u?int\d*|u?fixed(?:\d+x\d+)?")
+# Texts stay. `//` is no comment, it divides.
+_VYPER_REMARK = re.compile(
+    r"\"\"\".*?(?:\"\"\"|\Z)|\'\'\'.*?(?:\'\'\'|\Z)|(\"(?:\\.|[^\"\\\r\n])*\"|\'(?:\\.|[^\'\\\r\n])*\')|#[^\r\n]*",
+    re.DOTALL,
+)
+_VYPER_TEXT = re.compile(r"[\"']([^\"'\r\n]*)[\"']")
+_VYPER_SELECTOR = re.compile(r"\b0x([0-9a-fA-F]{8})\b|\bx[\"']([0-9a-fA-F]{8})[\"']")
+_VYPER_ASSIGNMENT = re.compile(r"^[ \t]*(\w+)[ \t]*(?::[^\r\n]*?)?=(?!=)", re.MULTILINE)
+_MAX_STATEMENT = 1000  # characters
 _ALIASES = {"uint": "uint256", "int": "int256", "fixed": "fixed128x18", "ufixed": "ufixed128x18"}
 
 
@@ -233,6 +246,33 @@ class Sources:
         return places
 
 
+def _statement(code: str, start: int) -> str:
+    """The Vyper statement at `start`. It ends with its line, unless a bracket is open."""
+    depth = 0
+    for at in range(start, min(len(code), start + _MAX_STATEMENT)):
+        depth += (code[at] in "([{") - (code[at] in ")]}")
+        if code[at] == "\n" and depth <= 0:
+            return code[start:at]
+    return code[start : start + _MAX_STATEMENT]
+
+
+def raised_by_hand(files: list[str]) -> set[str]:
+    """The selectors that a Vyper contract hands to `raw_revert`.
+
+    They are in the statement itself, or in what any of the files assigns to a name in it.
+    """
+    code = "\n".join(_VYPER_REMARK.sub(lambda match: match[1] or " ", file) for file in files)
+    raised = [_statement(code, m.start()) for m in re.finditer(r"\braw_revert\b", code)]
+    # Not those of functions and of their parameters: `method_id=method_id(..)` is in calls as well.
+    names = set(re.findall(r"\b\w+\b(?!\s*[(=])", _VYPER_TEXT.sub("", " ".join(raised))))
+    raised += [
+        _statement(code, m.start()) for m in _VYPER_ASSIGNMENT.finditer(code) if m[1] in names
+    ]
+    text = "\n".join(raised)
+    selectors = {f"0x{(a or b).lower()}" for a, b in _VYPER_SELECTOR.findall(text)}
+    return selectors | {_hash(t)[:10] for t in _VYPER_TEXT.findall(text) if _SIGNATURE.fullmatch(t)}
+
+
 def _slots_of_text(text: str) -> tuple[int, int, int]:
     """The hash, the one of EIP-1967, which subtracts one, and that of ERC-7201, which hashes the result again."""
     value = int(_hash(text), 16)
@@ -298,8 +338,8 @@ def evaluate_sources(
 ) -> dict[str, Any]:
     """Judge the unlisted events, errors, and slots of stored analyses by the contracts' sources.
 
-    Only Solidity is judged: the ABI of a Vyper contract lists all that its sources declare. Sources
-    are fetched for contracts with unlisted items only, by `fetch`, which takes an address.
+    Of Vyper contracts only the errors are judged. Sources are fetched for contracts with unlisted
+    items only, by `fetch`, which takes an address.
 
     A blind holdout yields totals only.
     """
@@ -316,9 +356,10 @@ def evaluate_sources(
         conn.close()
 
     totals: Counter[str] = Counter()
-    open_items = []
+    open_items, vyper_items = [], []
     for codehash, name, compiler, version, abi_json, analysis_json, blob, own, layout in rows:
-        if not compiler_stratum(version, compiler).startswith(("solidity", "solar")):
+        family = compiler_stratum(version, compiler).split()[0]
+        if family not in ("solidity", "solar", "vyper"):
             continue
         abi, analysis, code = json.loads(abi_json), json.loads(analysis_json), decompress_code(blob)
         result, _ = evaluate_contract(
@@ -329,6 +370,11 @@ def evaluate_sources(
             code=code,
             own_instructions=own,
         )
+        if family == "vyper":
+            totals["vyper_contracts"] += 1
+            if result.extra_errors:
+                vyper_items.append((codehash, name, set(result.extra_errors)))
+            continue
         extra = {"events": result.extra_events, "errors": result.extra_errors}
         listed_slots, slots, mappings = _slots(json.loads(layout) if layout else None, analysis)
         totals["contracts"] += 1
@@ -342,7 +388,7 @@ def evaluate_sources(
                 embedded.update(result.code["misplaced"]["events"])
             open_items.append((codehash, name, listed, extra, embedded, slots, mappings))
 
-    def judge(codehash: str, fetch: Callable[[str], Any]) -> Sources | str:
+    def judge(codehash: str, fetch: Callable[[str], Any], read: Callable[[list[str]], Any]) -> Any:
         outcome = "no_sources"
         for address in addresses.get(codehash, ()):
             try:
@@ -351,15 +397,16 @@ def evaluate_sources(
                 outcome = "not_fetched"
                 continue
             if files:
-                return Sources(files)
+                return read(files)
         return outcome
 
     with (
         httpx.Client(timeout=60.0, follow_redirects=True, **LIMITS) as http,
         ThreadPoolExecutor(jobs) as pool,
     ):
-        get = fetch or lookups(http, len(open_items), "sources")
-        judged = list(pool.map(lambda item: judge(item[0], get), open_items))
+        get = fetch or lookups(http, len(open_items) + len(vyper_items), "sources")
+        judged = list(pool.map(lambda item: judge(item[0], get, Sources), open_items))
+        raised = list(pool.map(lambda item: judge(item[0], get, raised_by_hand), vyper_items))
 
     wrong = []
     for (codehash, name, listed, extra, embedded, slots, mappings), sources in zip(
@@ -390,6 +437,15 @@ def evaluate_sources(
         if missing := {hex(s): place for s, place in sorted(found.items()) if place == "absent"}:
             wrong.append({"codehash": codehash, "contract": name, "slots": missing})
 
+    for (codehash, name, errors), found in zip(vyper_items, raised, strict=True):
+        if isinstance(found, str):
+            totals["unjudged_vyper"] += len(errors)
+            continue
+        totals["raised_vyper"] += len(errors & found)
+        totals["absent_vyper"] += len(errors - found)
+        if missing := dict.fromkeys(sorted(errors - found), "absent"):
+            wrong.append({"codehash": codehash, "contract": name, "errors": missing})
+
     names = ("contracts", "with_unlisted", "no_sources", "not_fetched")
     report: dict[str, Any] = {name: totals[name] for name in names}
     for kind in KINDS:
@@ -415,6 +471,11 @@ def evaluate_sources(
         **counts,
         "unjudged": totals["unjudged_slots"],
         "precision": round(1 - counts["absent"] / recovered, 4) if recovered else None,
+    }
+    names = ("contracts", "raised", "absent", "unjudged")
+    report["vyper_errors"] = {
+        name: totals["vyper_contracts" if name == "contracts" else f"{name}_vyper"]
+        for name in names
     }
     if blind:
         report["blind"] = True

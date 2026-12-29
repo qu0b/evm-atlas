@@ -10,10 +10,10 @@ import pytest
 from test_flow_truth import catalog
 
 from evm_atlas import cli, sourcify
-from evm_atlas.source_truth import Sources, evaluate_sources
+from evm_atlas.source_truth import Sources, evaluate_sources, raised_by_hand
 from evm_atlas.split import keccak_hex
 
-A, B = "0x" + "aa" * 20, "0x" + "bb" * 20
+A, B, C = ("0x" + digits * 20 for digits in ("aa", "bb", "cc"))
 SOURCES = Sources(
     [
         """
@@ -120,7 +120,7 @@ def test_an_unterminated_comment_ends():
 
 def verified(tmp_path, split=None, codes=(b"\x01", b"\x02", b"\x03"), own=None):
     """Two Solidity contracts, one of them built with Solar, and a Vyper one, each with an unlisted event and error."""
-    rows = [(A, codes[0], 7), (B, codes[1], 7), ("0x" + "cc" * 20, codes[2], 7)]
+    rows = [(A, codes[0], 7), (B, codes[1], 7), (C, codes[2], 7)]
     db = catalog(tmp_path / "catalog.db", rows, split)
     conn = sqlite3.connect(db)
     conn.execute("ALTER TABLE bytecodes ADD COLUMN analysis_json")
@@ -189,7 +189,11 @@ def test_declared_items_of_embedded_contracts_are_wrong(tmp_path):
     declared = payload("event Listed(uint); event Extra(); error Known(); error Wrong();")
     report = evaluate_sources(db, lambda _: declared)
     assert (report["errors"]["declared"], report["errors"]["embedded"]) == (1, 1)
-    assert {wrong["codehash"] for wrong in report["wrong"]} == {keccak_hex(factory)}
+    # The Vyper contract does not raise it either, `raw_revert` is nowhere.
+    assert {wrong["codehash"] for wrong in report["wrong"]} == {
+        keccak_hex(factory),
+        keccak_hex(b"\x03"),
+    }
     # The analysis found the event at 1, which is behind the code of the factory only.
     assert (report["events"]["declared"], report["events"]["embedded"]) == (1, 1)
 
@@ -234,7 +238,7 @@ def test_a_holdout_yields_totals_only(tmp_path, monkeypatch, capsys):
     assert report["events"]["absent"] == 2
     assert "wrong" not in report
     assert not any(text in printed for text in ("0x", "Name", "aa" * 20))
-    assert sorted(seen) == [(A, "sources"), (B, "sources")]
+    assert sorted(seen) == [(A, "sources"), (B, "sources"), (C, "sources")]
 
 
 def word(number):
@@ -462,3 +466,74 @@ def test_slots_of_a_holdout_yield_totals_only(tmp_path):
     assert report["slots"]["absent"] > 0
     assert "0x" not in json.dumps(report)
     assert "wrong" not in report
+
+
+RAISED = """
+NAMED: constant(bytes4) = method_id("Named(uint256)", output_type=bytes4)
+@external
+def f():
+    raw_revert(_abi_encode(start, "no, sir", method_id=method_id("Direct(uint256,string)")))
+    raw_revert(
+        _abi_encode("x", method_id=method_id('Lines(string)'))
+    )
+    raw_revert(concat(NAMED, empty(bytes32)))
+    reason: Bytes[68] = _abi_encode(1, method_id=method_id("Local(uint256)"))
+    raw_revert(reason)
+    raw_revert(errors.ELSEWHERE)
+    raw_revert(convert(0xC8FC2725, Bytes[4]))
+    raw_revert(x"01020304")
+"""
+ELSEWHERE = 'ELSEWHERE: constant(Bytes[4]) = method_id("Elsewhere()")'
+NOT_RAISED = '''"""
+raw_revert(method_id("Docstring()"))
+"""
+# raw_revert(method_id("Comment()"))
+OTHER: constant(bytes4) = method_id("Other()")
+def g():
+    raw_call(t, _abi_encode(a, method_id=method_id("transfer(address,uint256)")))
+    raw_call(
+        t,
+        _abi_encode(
+            a,
+            method_id=method_id("approve(address,uint256)")
+        ),
+    )
+    half: uint256 = a // 2  # it is "Quoted()"
+    assert half == 1, "Text()"
+    raw_revert(_abi_encode(half, "not after", method_id=method_id("Real(uint256,string)")))
+    after: Bytes[4] = method_id("After()")
+'''
+
+
+def test_errors_that_vyper_raises_by_hand():
+    names = "Named(uint256)|Direct(uint256,string)|Lines(string)|Local(uint256)".split("|")
+    raised = {*map(selector, names), "0xc8fc2725", "0x01020304"}
+    assert raised_by_hand([RAISED]) == raised
+    assert raised_by_hand([RAISED, ELSEWHERE]) == raised | {selector("Elsewhere()")}
+    # A call names a function in the same way, and texts, comments, and unused constants raise nothing.
+    assert raised_by_hand([NOT_RAISED, ELSEWHERE]) == {selector("Real(uint256,string)")}
+
+
+@pytest.mark.parametrize(
+    ("source", "counts"),
+    [
+        ('raw_revert(method_id("Wrong()"))', {"raised": 1, "absent": 0, "unjudged": 0}),
+        ('raw_call(t, method_id("Wrong()"))', {"raised": 0, "absent": 1, "unjudged": 0}),
+        (None, {"raised": 0, "absent": 0, "unjudged": 1}),
+    ],
+)
+def test_vyper_errors_are_judged_by_the_sources(tmp_path, source, counts):
+    def fetch(address):
+        return payload(source) if source and address == C else None
+
+    report = evaluate_sources(verified(tmp_path), fetch)
+    assert report["vyper_errors"] == {"contracts": 1, **counts}
+    absent = {"codehash": keccak_hex(b"\x03"), "contract": "Name"}
+    absent["errors"] = {selector("Wrong()"): "absent"}
+    assert report["wrong"] == [absent] * counts["absent"]
+    # The scores of Solidity do not change.
+    assert (report["contracts"], report["errors"]["unjudged"]) == (2, 2)
+
+
+def test_a_broken_vyper_file_ends():
+    assert raised_by_hand(['"""' + "raw_revert(" * 20_000, "raw_revert(" * 5_000]) == set()
