@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity >=0.4.16 <0.8.2;
+pragma solidity >=0.4.16;
 
 /// The same slots, returned by the encoder of solc and by inline assembly, which cleans nothing.
 contract RawResults {

@@ -1083,12 +1083,16 @@ fn with_texts(
     }
 }
 
+/// Where the free memory of solc starts: at `0x60` before 0.4.22, and at `0x80` since then. Its encoder writes nothing in
+/// front of that, in no release and no pipeline. Inline assembly does, where it needs no more than two words.
+const FIRST_FREE_MEMORY: usize = 0x60;
+
 /// What stored the result that a `RETURN` hands to the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Writer {
     /// The encoder of solc's older pipeline.
     Encoder,
-    /// Inline assembly, because the encoder of this compiler ends in another way.
+    /// Inline assembly, because the encoder of this compiler ends in another way or never writes there.
     Assembly,
     Unknown,
 }
@@ -1472,13 +1476,7 @@ impl Program<'_> {
                 };
             }
             (0xf3, &[from, len]) => {
-                let writer = if self.is_solc && self.measures(insn, machine.read_at) {
-                    Writer::Encoder
-                } else if self.encoder_cleans {
-                    Writer::Assembly
-                } else {
-                    Writer::Unknown
-                };
+                let writer = self.writer(insn, machine.read_at, from);
                 return Step::Return(machine.returned(from, len, writer));
             }
             (0xfd, _) => return Step::Halt,
@@ -1630,6 +1628,18 @@ impl Program<'_> {
             }
         }
         Maker::Unknown
+    }
+
+    /// Who wrote the result of this `RETURN(from, _)`. Solar keeps no free memory pointer and encodes wherever it likes.
+    fn writer(&self, insn: &Instruction, read_at: Option<usize>, from: Value) -> Writer {
+        let is_scratch = || (from.word().and_then(small)).is_some_and(|at| at < FIRST_FREE_MEMORY);
+        if self.is_solc && self.measures(insn, read_at) {
+            Writer::Encoder
+        } else if self.encoder_cleans || (!self.is_solar && is_scratch()) {
+            Writer::Assembly
+        } else {
+            Writer::Unknown
+        }
     }
 
     /// Whether this `RETURN(start, size)` gets both as the older pipeline of solc does it, in

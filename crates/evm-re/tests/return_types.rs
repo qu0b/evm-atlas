@@ -707,15 +707,24 @@ fn built_by_solc(code: Vec<u8>) -> Vec<u8> {
 /// size, and returns: the older pipeline of solc.
 const ENCODER: &str = "6040 51 90 81 52 6020 01 6040 51 80 91 03 90 f3";
 
-/// Inline assembly can end a call itself. It cleans nothing, so an `address` that it returns looks like a number.
+/// Inline assembly can end a call itself. It cleans nothing, so an `address` that it returns looks like a number. Up to 0.8.1,
+/// the encoder always has the same ending, so everything else is known to be from assembly. Since then, via-IR returns a word
+/// at the free memory pointer like assembly does, and nothing is asked about that here.
 #[test]
-fn what_inline_assembly_returns_has_no_type_in_old_releases() {
+fn what_inline_assembly_returns_has_no_type() {
     for row in parse(include_str!("fixtures/return_types/raw_results.txt")) {
+        let is_old = !["older", "via-ir"]
+            .iter()
+            .any(|name| row.compiler.contains(name));
         let found = found(&row.runtime);
         for function in &row.functions {
             let expected = match function.name.as_str() {
-                "rawAddress" | "rawNumber" | "rawAtPointer" | "rawOne" | "rawMinusOne" => "?",
-                "rawPair" => "?,?",
+                "rawAddress" | "rawNumber" | "rawOne" | "rawMinusOne" => "?",
+                "rawAtPointer" if is_old => "?",
+                "rawPair" if is_old => "?,?",
+                "rawAtPointer" | "rawPair" => continue,
+                // `uint256(uint8(x))`: the code of 0.8.2 and later does not always show that a number was widened.
+                "encodedWidened" if !is_old => continue,
                 // The encoder on one path, inline assembly on the other one, and what no narrower type can hold.
                 "either" | "rawHash" | "rawMasked" => &function.returns,
                 name => {
@@ -729,6 +738,25 @@ fn what_inline_assembly_returns_has_no_type_in_old_releases() {
         for len in (0..row.runtime.len()).step_by(97) {
             self::found(&row.runtime[..len]);
         }
+    }
+}
+
+/// The free memory of solc starts at `0x60` or, since 0.4.22, at `0x80`. Its encoder writes nothing in front of that. If it
+/// knows the pointer, it can return from a fixed address behind it.
+#[test]
+fn the_encoder_writes_no_result_into_scratch_memory() {
+    for (at, expected) in [
+        ("5f", "?"),
+        ("6020", "?"),
+        ("6040", "?"),
+        ("6060", "uint256"),
+        ("6080", "uint256"),
+        ("610100", "uint256"),
+    ] {
+        let of = |value: &str| returned(&format!("{value} {at} 52 6020 {at} f3"));
+        assert_eq!(of("5f54").as_deref(), Some(expected), "{at}");
+        // A mask is one, whoever wrote it.
+        assert_eq!(of("5f54 60ff 16").as_deref(), Some("uint8"), "{at}");
     }
 }
 
