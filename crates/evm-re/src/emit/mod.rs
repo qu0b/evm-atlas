@@ -130,7 +130,12 @@ fn emit(
 
     let mut structs = StructRegistry::new(&taken);
     let mut body = String::new();
-    events::write_events(&mut body, &events, &mut structs);
+    events::write_events(
+        &mut body,
+        &events,
+        analysis.symbolic.unlisted_logs,
+        &mut structs,
+    );
     errors::write_errors(&mut body, &errors, &mut structs);
     let mut slots = String::new();
     let variables = storage::write_storage(&mut slots, analysis, storage, &taken);

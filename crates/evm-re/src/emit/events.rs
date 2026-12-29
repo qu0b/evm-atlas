@@ -152,12 +152,19 @@ pub(crate) fn plan<'a>(
 pub(crate) fn write_events(
     out: &mut String,
     rows: &[(&EventTopic, EventDecl)],
+    unlisted_logs: usize,
     structs: &mut StructRegistry,
 ) {
-    if rows.is_empty() {
+    if rows.is_empty() && unlisted_logs == 0 {
         return;
     }
     let _ = writeln!(out, "    // --- Recovered Events ---");
+    if unlisted_logs > 0 {
+        let _ = writeln!(
+            out,
+            "    // Logs without an event here, because they have no first topic or it is not known: {unlisted_logs}."
+        );
+    }
     for (ev, decl) in rows {
         let safe_topic = sanitize_line_comment(&ev.topic0);
         let _ = match decl {

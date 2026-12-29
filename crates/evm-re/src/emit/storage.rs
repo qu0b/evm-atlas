@@ -245,7 +245,8 @@ pub(super) fn write_storage(
     taken: &BTreeSet<String>,
 ) -> Vec<Variable> {
     let mut declared = Vec::new();
-    if analysis.symbolic.storage_slots.is_empty() {
+    let unknown_writes = analysis.symbolic.unresolved_storage_writes;
+    if analysis.symbolic.storage_slots.is_empty() && unknown_writes == 0 {
         return declared;
     }
 
@@ -355,6 +356,13 @@ pub(super) fn write_storage(
         }
     }
     let _ = writeln!(out, "    // --- Recovered Storage Slots ---");
+    if unknown_writes > 0 {
+        let _ = writeln!(
+            out,
+            "    // Stores to a slot that is not known, such as one that the caller chooses: {unknown_writes}. They can hit any\n    \
+             // variable, also one with `access=read`."
+        );
+    }
     if !(types.values.is_empty() && types.mappings.is_empty()) {
         let _ = writeln!(
             out,

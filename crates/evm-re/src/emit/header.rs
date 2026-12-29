@@ -114,4 +114,13 @@ pub(crate) fn write_header(out: &mut String, analysis: &ContractAnalysis) {
             "/// @dev CAUTION: unmatched calls may run the code of other contracts on ways that could not be followed\n",
         );
     }
+    // What a pass has left out is missing here as well.
+    for note in &analysis.diagnostics {
+        let (pass, message) = (&note.pass, &note.message);
+        let _ = writeln!(
+            out,
+            "/// @dev CAUTION: {}",
+            sanitize_line_comment(&format!("{message} ({pass})"))
+        );
+    }
 }

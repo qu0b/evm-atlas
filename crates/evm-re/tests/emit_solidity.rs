@@ -1,5 +1,5 @@
 use evm_re::ContractAnalysis;
-use evm_re::emit::emit_solidity_skeleton;
+use evm_re::emit::{emit_solidity_skeleton, emit_solidity_skeleton_with_code};
 use evm_re::ir::{StorageAccessKind, StorageSlotSummary, SymbolicSummary};
 use evm_re::metadata::ContractMetadata;
 use evm_re::proxy::{ProxyInfo, ProxyKind};
@@ -291,6 +291,57 @@ fn storage_renders_flat_slots_mappings_and_access_annotations() {
     );
     assert!(!out.contains("bytes32 internal"));
     assert!(!out.contains("read/write"));
+}
+
+/// Nothing below shows a store or a log that the analysis could not follow, so the skeleton has to say that there is one.
+#[test]
+fn stores_and_logs_that_are_not_known_are_admitted() {
+    let (fn_names, ev_names) = empty_maps();
+    let emit = |writes, logs, slots: &[StorageSlotSummary]| {
+        let mut analysis = base_analysis();
+        analysis.symbolic.unresolved_storage_writes = writes;
+        analysis.symbolic.unlisted_logs = logs;
+        analysis.symbolic.storage_slots = slots.to_vec();
+        emit_solidity_skeleton(&analysis, &fn_names, &ev_names)
+    };
+    let store = "// Stores to a slot that is not known, such as one that the caller chooses: 2.";
+    let log = "it is not known: 3.";
+    let owner = [slot("0x0", false, StorageAccessKind::Read)];
+    for slots in [&owner[..], &[]] {
+        for (writes, logs) in [(0, 0), (2, 0), (0, 3), (2, 3)] {
+            let out = emit(writes, logs, slots);
+            assert_eq!(out.contains(store), writes > 0, "{out}");
+            assert_eq!(out.contains(log), logs > 0, "{out}");
+        }
+        assert_eq!(
+            emit(0, 0, slots).contains("Storage Slots"),
+            !slots.is_empty()
+        );
+    }
+
+    // `settle(at, word)` stores to `at`, and `note(kind)` logs `kind`: SSTORE and LOG1 of what the caller sends.
+    let code =
+        |body: &str| hex::decode(format!("5f3560e01c63aabbccdd1460105700fe5b{body}00")).unwrap();
+    for (body, writes, logs) in [
+        ("602435600435 55", 1, 0),
+        ("600435 5f5f a1", 0, 1),
+        ("600435 5f 55", 0, 0),
+    ] {
+        let code = code(&body.replace(' ', ""));
+        let analysis = evm_re::analyze_bytecode(&code).0;
+        let found = (
+            analysis.symbolic.unresolved_storage_writes,
+            analysis.symbolic.unlisted_logs,
+        );
+        assert_eq!(found, (writes, logs), "{body}");
+        let out = emit_solidity_skeleton_with_code(&code, &analysis, &fn_names, &ev_names);
+        assert_eq!(
+            out.contains("that is not known, such as"),
+            writes > 0,
+            "{out}"
+        );
+        assert_eq!(out.contains("or it is not known: 1."), logs > 0, "{out}");
+    }
 }
 
 #[test]
