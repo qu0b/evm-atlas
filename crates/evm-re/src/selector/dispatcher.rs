@@ -73,6 +73,9 @@ const MAX_LATE_INSTRUCTIONS: usize = 10_000;
 const MAX_DISPATCHER_GAP: usize = 32;
 /// Instructions evaluated per contract to run calls with a fixed selector.
 const MAX_CALL_INSTRUCTIONS: usize = 50_000;
+/// For the calls of all candidates together. A contract that hands unknown selectors to others compares them one after
+/// the other, and each candidate goes through all comparisons in front of its own: 78 of them took 52,000.
+const MAX_CANDIDATE_INSTRUCTIONS: usize = 200_000;
 /// Instructions evaluated per contract to follow such calls on every way to the function they get to.
 const MAX_WAYS_INSTRUCTIONS: usize = 100_000;
 /// Instructions evaluated per contract to look for ways on which a call ends before it gets to its function.
@@ -2378,11 +2381,13 @@ impl Walker<'_> {
             asks_few_bytes = !self.found.accepts_unmatched_calls;
         }
         let mut decided = BTreeMap::new();
+        let mut budget = MAX_CANDIDATE_INSTRUCTIONS;
         for &selector in &candidates {
             let call = Call::Selector(selector);
             let Some(behavior) = self.follow_call(call, Some(&unmatched), None, &mut budget) else {
                 // So are those that are left.
                 self.found.accepts_unmatched_calls = true;
+                self.found.is_cut = true;
                 break;
             };
             decided.insert(selector, behavior);
@@ -2391,7 +2396,7 @@ impl Walker<'_> {
         // first comparison on, which says nothing about the candidate, so compare it with one that goes to
         // the same half. This has a budget of its own. Where that ends, the answers above stay.
         let half = |s: u32| self.found.halves.range(..=s).next_back().copied();
-        let mut budget = MAX_CALL_INSTRUCTIONS;
+        let mut budget = MAX_CANDIDATE_INSTRUCTIONS;
         let mut by_half: BTreeMap<u32, Option<Behavior>> = BTreeMap::new();
         for &selector in candidates.iter().filter(|&&s| half(s) != half(usual)) {
             let start = half(selector).unwrap_or(0);
