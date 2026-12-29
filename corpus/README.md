@@ -484,9 +484,11 @@ Draw the splits one after the other. Two runs at the same time cannot exclude wh
 once put 2 of 244 contracts into both. Remove such contracts from the holdout, not from dev, where they may
 have been looked at.
 
-**Run `refine-layouts` on each draw before you add it to a catalog that others use.** `without_layout` in the output
-counts the contracts that no score of storage can judge until then. The shared catalogs did without this for 28 draws,
-so a third of them was in no such score, and no Vyper contract at all.
+`without_layout` in the output counts the contracts that no score of storage can judge until `refine-layouts` has made
+a layout. The shared catalogs did without this for 28 draws, so a third of them was in no such score, and no Vyper
+contract at all. **But that command asks Sourcify's API once for each contract,** and the API refuses this for many
+(429, "not for bulk collection", 2026-12-29). Use it for a few contracts. A whole draw has to wait until it can read
+the sources from the export.
 
 Contracts come from [Sourcify's Parquet export](https://docs.sourcify.dev/docs/repository/download-dataset/),
 read in place with DuckDB, and their bytecode from the archive RPC. Do not loop over the Sourcify
