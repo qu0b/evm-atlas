@@ -777,6 +777,27 @@ fn code_with_nothing_in_common_is_one_difference() {
     assert_eq!(difference.compiled[MAX_SHOWN], "1976 more instructions");
 }
 
+/// Only what runs together with a difference can say where that comes from.
+#[test]
+fn what_is_around_ends_where_the_code_does() {
+    let block = || [vec![0x01; 20], vec![0x00]].concat();
+    let code = Code::new(&[block(), block()].concat(), std::iter::empty());
+    let around = |own| {
+        let near = code.around(own);
+        (near.in_front, near.behind)
+    };
+    assert_eq!(around(10..12), (2..10, 12..20));
+    assert_eq!(around(0..1), (0..0, 1..9));
+    // Up to the `STOP`, and from the first instruction behind it.
+    assert_eq!(around(18..19), (10..18, 19..21));
+    assert_eq!(around(20..21), (12..20, 21..21));
+    assert_eq!(around(21..22), (21..21, 22..30));
+    assert_eq!(around(24..25), (21..24, 25..33));
+    // The end of the code, and behind it.
+    assert_eq!(around(41..42), (33..41, 42..42));
+    assert_eq!(around(42..43), (42..42, 43..43));
+}
+
 #[test]
 fn only_so_many_differences_are_listed() {
     // Two pieces with 60 differences each, and a jump from one to the other.

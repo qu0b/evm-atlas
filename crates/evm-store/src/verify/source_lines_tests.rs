@@ -9,6 +9,9 @@ use serde_json::json;
 const FIXTURE: &str = include_str!("../../tests/fixtures/solc/source-map.json");
 const FILE: &str = "Fees.sol";
 
+/// The same with a custom error, which has another name in the source of `target`.
+const ERROR: &str = include_str!("../../tests/fixtures/solc/source-map-of-an-error.json");
+
 fn sources(text: &str) -> BTreeMap<String, String> {
     BTreeMap::from([(FILE.to_string(), text.to_string())])
 }
@@ -66,6 +69,71 @@ fn real_compilers_name_the_lines_of_other_numbers() {
         }
         assert_eq!(without, result, "{name}");
     }
+}
+
+/// With the optimizer, the selector of an error is written by instructions that come from no line. Only what
+/// uses it does.
+#[test]
+fn another_error_has_the_line_that_throws_it() {
+    let fixture: Value = serde_json::from_str(ERROR).unwrap();
+    let text = fixture["source"].as_str().unwrap().to_string();
+    let sources = BTreeMap::from([("Lock.sol".to_string(), text)]);
+    let mut without = Vec::new();
+    for (name, build) in fixture.as_object().unwrap() {
+        if !build["code"].is_string() {
+            continue;
+        }
+        let code = |key: &str| hex::decode(build[key].as_str().unwrap()).unwrap();
+        let map = SourceMap::read(&build["sourceMap"], &fixture["sources"]).unwrap();
+        let compare = |line: &dyn Fn(Near) -> Option<SourceLine>| {
+            let result = compare_and_locate(&code("target"), &compiled(code("code"), vec![]), line);
+            let differences = result.differences.into_iter();
+            differences.map(|d| d.source).collect::<Vec<_>>()
+        };
+        let lines = compare(&|near| map.line(near, &sources));
+        assert!(!lines.is_empty(), "{name}");
+        for line in lines {
+            let line = line.unwrap_or_else(|| panic!("{name}"));
+            assert_eq!((line.line, line.column), (10, 28), "{name}");
+            assert_eq!(line.text, "if (locked) revert Locked();");
+        }
+        if compare(&|near| map.line(near.own, &sources)).contains(&None) {
+            without.push(&name[..]);
+        }
+    }
+    assert_eq!(without, ["0.8.28", "0.8.4"]);
+}
+
+#[test]
+fn the_nearest_line_counts_if_the_instructions_have_none() {
+    let text = "contract C {\n  a;\n  b;\n  c;\n}\n";
+    let whole = text.len() - 1;
+    // The contract, `a`, nothing, the contract, `b`, nothing, `c`, and what goes from `a` to `b`.
+    let map = format!("0:{whole}:0;15:1;-1:-1:-1;0:{whole}:0;20:1;-1:-1:-1;25:1:0;15:6");
+    let map = SourceMap::read(&json!(map), &json!({ FILE: { "id": 0 } })).unwrap();
+    let sources = sources(text);
+    let line = |in_front, own, behind| {
+        let near = Near {
+            own,
+            behind,
+            in_front,
+        };
+        map.line(near, &sources).map(|at: SourceLine| at.text)
+    };
+    let text = |text: &str| Some(text.to_string());
+    // Its own line, or that of the function or statement.
+    assert_eq!(line(0..1, 1..2, 2..7), text("a;"));
+    assert_eq!(line(0..1, 1..4, 4..7), text("a;"));
+    assert_eq!(line(6..7, 7..8, 4..7), text("a;"));
+    // Behind it, although the one in front of it is nearer. The whole contract counts as nothing.
+    assert_eq!(line(0..2, 2..3, 3..7), text("b;"));
+    assert_eq!(line(0..3, 3..4, 4..7), text("b;"));
+    // Nothing behind it has a line, so the nearest one in front of it.
+    assert_eq!(line(0..5, 5..6, 6..6), text("b;"));
+    assert_eq!(line(0..5, 5..6, 5..6), text("b;"));
+    // The contract is better than nothing.
+    assert_eq!(line(3..3, 3..4, 4..4), text("contract C {"));
+    assert_eq!(line(2..2, 2..3, 3..3), None);
 }
 
 /// The rules of the format: a field that is empty, or missing at the end, is the one of the entry before.

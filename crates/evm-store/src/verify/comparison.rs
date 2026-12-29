@@ -10,7 +10,7 @@
 //! This explains a result and decides none: nothing is accepted because of it.
 
 use super::solc::compile_with_source_map;
-use super::source_lines::SourceLine;
+use super::source_lines::{Near, SourceLine};
 use super::{
     CompiledRuntime, Compilers, SubmissionBundle, is_solidity, recompile_any_license,
     validate_envelope,
@@ -30,6 +30,9 @@ const MAX_SHOWN: usize = 24;
 
 /// Most characters of what code copies that a [`Difference`] shows.
 const MAX_WORDS: usize = 160;
+
+/// How far from a difference its place in the source is looked for, in instructions, if it has none.
+const MAX_AROUND: usize = 8;
 
 /// How many instructions in front of a difference it shows, which are the same in both.
 const SHOWN_BEFORE: usize = 4;
@@ -270,6 +273,20 @@ impl Code {
 
     pub(crate) fn at_offset(&self, pc: usize) -> Option<usize> {
         self.insns.binary_search_by_key(&pc, |insn| insn.pc).ok()
+    }
+
+    /// Instructions with a few of those that run together with them.
+    fn around(&self, own: Range<usize>) -> Near {
+        let first = own.start.saturating_sub(MAX_AROUND);
+        let blocks = first..own.start;
+        let start = blocks.rev().find(|&at| ends(&self.insns[at]));
+        let end = self.end.get(own.end.saturating_sub(1)).copied();
+        let end = end.unwrap_or(own.end).max(own.end);
+        Near {
+            in_front: start.map_or(first, |at| at + 1)..own.start,
+            behind: own.end..end.min(own.end + MAX_AROUND),
+            own,
+        }
     }
 
     /// The offset of an instruction, or the end of the code.
@@ -607,7 +624,7 @@ pub fn compare_code(target_runtime: &[u8], compiled: &CompiledRuntime) -> CodeCo
 pub(super) fn compare_and_locate(
     target_runtime: &[u8],
     compiled: &CompiledRuntime,
-    line: impl Fn(Range<usize>) -> Option<SourceLine>,
+    line: impl Fn(Near) -> Option<SourceLine>,
 ) -> CodeComparison {
     let functions = |runtime: &[u8]| -> Functions {
         let (analysis, _, _) = evm_re::analyze_bytecode(runtime);
@@ -630,7 +647,7 @@ fn compare_functions(
     compiled: &CompiledRuntime,
     (in_target, in_compiled): (Functions, Functions),
     max_steps: usize,
-    line: impl Fn(Range<usize>) -> Option<SourceLine>,
+    line: impl Fn(Near) -> Option<SourceLine>,
 ) -> CodeComparison {
     let only = |a: &Functions, b: &Functions| {
         let only = a.keys().filter(|selector| !b.contains_key(*selector));
@@ -751,7 +768,7 @@ fn compare_functions(
             before: comparer.target.show(gap.before),
             target: comparer.target.show(gap.target),
             compiled: comparer.compiled.show(gap.compiled),
-            source: line(near),
+            source: line(comparer.compiled.around(near)),
         }
     });
     result.differences = shown.collect();

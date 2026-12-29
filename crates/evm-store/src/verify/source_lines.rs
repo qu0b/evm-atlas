@@ -21,6 +21,23 @@ pub struct SourceLine {
     pub text: String,
 }
 
+/// Some instructions, and those around them that run together with them.
+pub(super) struct Near {
+    pub(super) own: Range<usize>,
+    pub(super) behind: Range<usize>,
+    pub(super) in_front: Range<usize>,
+}
+
+impl From<Range<usize>> for Near {
+    fn from(own: Range<usize>) -> Self {
+        Self {
+            behind: own.end..own.end,
+            in_front: own.start..own.start,
+            own,
+        }
+    }
+}
+
 /// Where the compiler says that each instruction comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SourceMap {
@@ -60,32 +77,35 @@ impl SourceMap {
     }
 
     /// Where these instructions come from: the first one from within a line, or else the first one that
-    /// comes from a source at all. What belongs to a whole function or contract says less.
+    /// comes from anything but the whole contract, such as a function. If there is none, the compiler has added
+    /// them, as it does with the selector of a custom error. Then it is the nearest one around them that comes
+    /// from within a line. Those behind them come first, because they use what these leave on the stack.
     pub(super) fn line(
         &self,
-        instructions: Range<usize>,
+        near: impl Into<Near>,
         sources: &BTreeMap<String, String>,
     ) -> Option<SourceLine> {
-        let end = instructions.end.min(self.instructions.len());
-        let instructions = self.instructions.get(instructions.start..end)?;
-        let known = |(file, range): &(usize, Range<usize>)| {
+        let near = near.into();
+        let known = |at: usize| {
+            let (file, range) = self.instructions.get(at)?.as_ref()?;
             let file = &self.files[*file];
             let text = sources.get(file)?;
             // The compiler counts bytes. A range that is not in the file is none.
             let part = text.get(range.clone())?;
-            Some((file, range.start, text, part))
+            Some((at, file, range.start, text, part))
         };
-        let mut first = None;
-        for (file, start, text, part) in instructions.iter().flatten().filter_map(known) {
-            let is_within_line = !part.contains('\n');
-            if first.is_none() || is_within_line {
-                first = Some((file, start, text));
-            }
-            if is_within_line {
-                break;
-            }
-        }
-        let (file, start, text) = first?;
+        let within = |range: Range<usize>| range.start..range.end.min(self.instructions.len());
+        let is_within_line =
+            |&(.., part): &(usize, &String, usize, &String, &str)| !part.contains('\n');
+        // All code belongs to the contract, and the first instruction to nothing else.
+        let is_contract = |at: usize| self.instructions[at] == self.instructions[0];
+        let own = || within(near.own.clone()).filter_map(known);
+        let behind = || within(near.behind.clone()).filter_map(known);
+        let in_front = || within(near.in_front.clone()).rev().filter_map(known);
+        let found = own().find(is_within_line);
+        let found = found.or_else(|| own().find(|&(at, ..)| !is_contract(at)));
+        let found = found.or_else(|| behind().chain(in_front()).find(is_within_line));
+        let (_, file, start, text, _) = found.or_else(|| own().next())?;
         let before = &text[..start];
         let line_start = before.rfind('\n').map_or(0, |end| end + 1);
         let line = &text[line_start..];
