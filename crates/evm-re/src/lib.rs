@@ -523,13 +523,13 @@ fn gets_to(
 
     let mut landed = BTreeSet::new();
     let mut effects = BTreeMap::new();
-    let mut stacks = Stacks::new();
+    let len = insns.last().map_or(0, |last| last.pc + 1);
+    let mut stacks = Stacks::new(MAX_WALK.max(MAX_WALK_PER_BYTE * len.min(MAX_CODE_LEN)));
     let mut seen = HashSet::new();
     // What a block does depends only on what it takes, and on the stack below that.
     let mut done = HashSet::new();
-    // A block and the top of its stack.
-    let mut work = BTreeSet::from([(0, 0)]);
-    while let Some((pc, top)) = work.pop_last() {
+    let mut work = vec![(0, vec![], 0)];
+    while let Some((pc, taken, top)) = work.pop() {
         landed.insert(pc);
         let Some(block) = cfg.blocks.get(&pc) else {
             continue;
@@ -544,7 +544,7 @@ fn gets_to(
                 .filter(move |edge| is_jump(&edge.kind) == jumps);
             edges.map(|edge| edge.target_pc)
         };
-        let ways = stacks.split((pc, top), effect.taken)?;
+        let ways = stacks.take((pc, taken, top), effect.taken)?;
         for (taken, rest) in ways {
             if !done.insert((pc, taken.clone(), rest)) {
                 continue;
@@ -579,7 +579,7 @@ fn gets_to(
                 let top = stacks.push(to, rest, left, &mut work)?;
                 if seen.insert((to, top)) {
                     stacks.charge(STEP)?;
-                    work.insert((to, top));
+                    work.push((to, vec![], top));
                 }
                 Some(())
             };
@@ -628,9 +628,11 @@ fn gets_to(
 /// All stacks of [`gets_to`] as one graph, which stays finite if functions call themselves.
 ///
 /// A path from a node down to the empty stack is a stack. What a block leaves for the next one is a row of
-/// nodes, and an equal row for the same block is the same one. So a return address keeps what its own caller
-/// had below it, while a function that many places call is walked once for each address. The graph can hold
-/// stacks that never occur, but it holds each one that does.
+/// nodes, and an equal row for the same block is the same one. What lies above the topmost address in it, such
+/// as the arguments above a return address, is a row of its own. So the blocks of a function are walked once for
+/// all places that call it, up to the one that takes the return address. That one goes back to each of them,
+/// with what the caller had below the address. The graph can hold stacks that never occur, but it holds each one
+/// that does.
 struct Stacks {
     /// The first one is the empty stack.
     nodes: Vec<StackNode>,
@@ -650,9 +652,12 @@ struct StackNode {
 #[derive(Default)]
 struct Lowest {
     below: BTreeSet<usize>,
-    /// The blocks that took this value, and the top of their stack.
-    taken_by: BTreeSet<(usize, usize)>,
+    /// The blocks that took this value, with all values that they took, from the top.
+    taken_by: BTreeSet<(usize, Vec<Value>)>,
 }
+
+/// A block, the values that it has taken from the top of its stack so far, and the node below them.
+type Taking = (usize, Vec<Value>, usize);
 
 impl StackNode {
     fn new(value: Value, is_lowest: bool) -> Self {
@@ -662,46 +667,64 @@ impl StackNode {
 }
 
 impl Stacks {
-    fn new() -> Self {
+    fn new(budget: usize) -> Self {
         Self {
             nodes: vec![StackNode::new(Value::Any, true)],
             rows: HashMap::new(),
-            budget: MAX_WALK,
+            budget,
         }
     }
 
-    /// Puts what a block leaves for the block `to` on the stack `below`. Returns the new top. If this shows
-    /// more of what lies below a value, the blocks that took it come back to `work`. `None` if there are too
-    /// many paths.
+    /// Puts what a block leaves for the block `to` on the stack `below`. Returns the new top. `None` if there
+    /// are too many paths.
     fn push(
         &mut self,
         to: usize,
         below: usize,
         left: Vec<Value>,
-        work: &mut BTreeSet<(usize, usize)>,
+        work: &mut Vec<Taking>,
     ) -> Option<usize> {
         // This also pays for finding out that `to` was seen before.
         self.charge(left.len().max(1))?;
-        if left.is_empty() {
+        let address = left.iter().rposition(|v| matches!(v, Value::Known(1..)));
+        let cut = address.map_or(0, |at| at + 1);
+        let above = left[cut..].to_vec();
+        // Another call can have the same values up to the address and others above it, on another stack. So the lower
+        // row is only the same one if all values are.
+        let below = self.push_row(to, below, left, cut, work)?;
+        let len = above.len();
+        self.push_row(to, below, above, len, work)
+    }
+
+    /// Puts the first `len` values of `row` on the stack `below`. If this shows more of what lies below a value, the
+    /// blocks that took it go on there, in `work`.
+    fn push_row(
+        &mut self,
+        to: usize,
+        below: usize,
+        row: Vec<Value>,
+        len: usize,
+        work: &mut Vec<Taking>,
+    ) -> Option<usize> {
+        if len == 0 {
             return Some(below);
         }
-        let above = left.len() - 1;
-        let mut cost = 0;
         let nodes = &mut self.nodes;
-        let lowest = *self.rows.entry((to, left)).or_insert_with_key(|(_, left)| {
+        let lowest = *self.rows.entry((to, row)).or_insert_with_key(|(_, row)| {
             let lowest = nodes.len();
-            let row = left.iter().enumerate();
+            let row = row[..len].iter().enumerate();
             nodes.extend(row.map(|(at, &value)| StackNode::new(value, at == 0)));
             lowest
         });
         let known = nodes[lowest].lowest.get_or_insert_default();
-        if known.below.insert(below) {
-            for &state in &known.taken_by {
-                cost += if work.insert(state) { 1 + STEP } else { 1 };
-            }
+        if known.below.insert(below) && !known.taken_by.is_empty() {
+            // Pay before copying.
+            let costs = known.taken_by.iter().map(|(_, taken)| STEP + taken.len());
+            self.budget = self.budget.checked_sub(costs.sum())?;
+            let known = known.taken_by.iter();
+            work.extend(known.map(|(pc, taken)| (*pc, taken.clone(), below)));
         }
-        self.charge(cost)?;
-        Some(lowest + above)
+        Some(lowest + len - 1)
     }
 
     fn charge(&mut self, cost: usize) -> Option<()> {
@@ -709,46 +732,37 @@ impl Stacks {
         Some(())
     }
 
-    /// Each way to take `count` values from the stack of a block: the values from the top, and the stack below.
-    /// `None` if there are too many paths.
-    fn split(&mut self, of: (usize, usize), count: usize) -> Option<Vec<(Vec<Value>, usize)>> {
-        let mut ways = vec![(Vec::with_capacity(count), of.1)];
-        for taken in 0..count {
-            let mut more = Vec::new();
-            let mut budget = Some(self.budget);
-            // Execution fails if the stack is empty.
-            ways.retain_mut(|(values, top)| {
-                let node = &mut self.nodes[*top];
+    /// Each way on which a block takes values until it has `count`: the values from the top, and the stack below.
+    /// Execution fails if the stack is empty. `None` if there are too many paths.
+    fn take(&mut self, from: Taking, count: usize) -> Option<Vec<(Vec<Value>, usize)>> {
+        let pc = from.0;
+        let mut ways = Vec::new();
+        let mut open = vec![(from.1, from.2)];
+        'open: while let Some((mut taken, mut top)) = open.pop() {
+            while taken.len() < count {
+                self.charge(1)?;
+                let node = &mut self.nodes[top];
+                taken.push(node.value);
                 let Some(lowest) = &mut node.lowest else {
-                    values.push(node.value);
-                    *top -= 1;
-                    return true;
+                    top -= 1;
+                    continue;
                 };
+                // What is found below this value later goes on from here, too. If the block came here with the
+                // same values before, it knows all that is below.
+                self.budget = self.budget.checked_sub(taken.len())?;
+                if !lowest.taken_by.insert((pc, taken.clone())) {
+                    continue 'open;
+                }
                 let mut below = lowest.below.iter().copied();
                 let Some(first) = below.next() else {
-                    return false;
+                    continue 'open;
                 };
-                lowest.taken_by.insert(of);
-                values.push(node.value);
                 // Pay before copying: a thousand ways can lead to a thousand stacks each.
-                let copied = (lowest.below.len() - 1) * (taken + 1);
-                budget = budget.and_then(|budget| budget.checked_sub(copied));
-                if budget.is_none() {
-                    return false;
-                }
-                more.extend(below.map(|below| (values.clone(), below)));
-                *top = first;
-                true
-            });
-            self.budget = budget?;
-            self.charge(ways.len())?;
-            if !more.is_empty() {
-                // Sorting reads all values so far.
-                self.charge(ways.len() * taken)?;
-                ways.append(&mut more);
-                ways.sort_unstable();
-                ways.dedup();
+                self.budget = self.budget.checked_sub(below.len() * taken.len())?;
+                open.extend(below.map(|below| (taken.clone(), below)));
+                top = first;
             }
+            ways.push((taken, top));
         }
         Some(ways)
     }
@@ -758,6 +772,10 @@ impl Stacks {
 /// `STEP` as well, as soon as it waits for its turn: a table leads to thousands at once.
 const MAX_WALK: usize = 1 << 20;
 const STEP: usize = 32;
+
+/// Code of more than 24,576 bytes, which EIP-7954 allows, has more blocks, and gets more work in proportion.
+const MAX_WALK_PER_BYTE: usize = 42;
+const MAX_CODE_LEN: usize = 65_536;
 
 /// The `MLOAD`s of a block that load an entry of a table in the code. Vyper jumps to such an entry:
 /// `CODECOPY(30, table + 2 * (selector % n), 2); JUMP(MLOAD(0))`.
