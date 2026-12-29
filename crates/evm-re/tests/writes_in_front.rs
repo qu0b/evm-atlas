@@ -327,6 +327,37 @@ fn a_fallback_behind_many_comparisons_says_nothing_about_the_functions() {
     }
 }
 
+/// Code written by hand compares the first byte before the whole selector. What the other bytes lead to says nothing
+/// about a function.
+#[test]
+fn the_first_bytes_are_a_part_of_the_selector() {
+    // Takes a value and writes, for calls that start with 5, or with the selector's own first or second byte.
+    let front =
+        |read: &str, byte: &str| format!("{read} 60{byte} 14 15 @on 57 6001 6002 55 00 on:");
+    for (read, own) in [
+        ("5f35 60f8 1c", "11"),
+        ("5f35 5f 1a", "11"),
+        ("5f35 6001 1a", "22"),
+        ("5f35 6002 1a", "33"),
+        ("5f35 6003 1a", "44"),
+        ("5f35 60e0 1c 6018 1c", "11"),
+    ] {
+        let of = |byte| labels(&contract(&front(read, byte)));
+        assert_eq!(of("05")["0x11223344"], "pure", "{read}");
+        assert_eq!(of("05")["0xaabbccdd"], "pure", "{read}");
+        let own = of(own);
+        assert_eq!(own["0xaabbccdd"], "pure", "{read}");
+        assert_ne!(
+            own.get("0x11223344").map(String::as_str),
+            Some("pure"),
+            "{read}"
+        );
+    }
+    // The fifth byte is an argument.
+    let argument = labels(&contract(&front("5f35 6004 1a", "05")));
+    assert_eq!(argument["0x11223344"], "payable");
+}
+
 #[test]
 fn damaged_code_does_not_panic() {
     let code = caught("6007 54", WRITE);
