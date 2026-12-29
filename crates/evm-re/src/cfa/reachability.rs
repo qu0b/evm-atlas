@@ -313,6 +313,9 @@ pub(crate) struct Constants {
 
 /// What is known about a contract over every path from PC 0.
 pub(crate) struct ContractFacts {
+    /// Whether the states ran out before every way was followed. Blocks that were not reached are still read, but
+    /// without what the code in front of them knows, so facts may be missing.
+    pub(crate) is_cut_off: bool,
     /// Those that hold for any code, and for a contract with private memory those that rest on it.
     pub(crate) constants: Vec<Constants>,
     pub(crate) storage: BTreeSet<StorageAccess>,
@@ -362,6 +365,7 @@ impl ContractFacts {
     /// Add findings that rest on an assumption. Where jumps lead does not, and data is copied from literal
     /// addresses, which both explorations know.
     fn extend(&mut self, assumed: Self) {
+        self.is_cut_off |= assumed.is_cut_off;
         self.constants.extend(assumed.constants);
         self.storage.extend(assumed.storage);
         self.calldata_offsets.extend(assumed.calldata_offsets);
@@ -450,6 +454,7 @@ fn facts_in_order(
     facts.unknown_writes.extend(facts.writes_beyond_arrays());
     let has_broken_length = facts.has_broken_length();
     let known = ContractFacts {
+        is_cut_off: result.hit_state_cap,
         has_broken_length,
         constants: vec![Constants {
             at_entry,

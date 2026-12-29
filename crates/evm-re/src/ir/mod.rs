@@ -69,6 +69,15 @@ pub(crate) fn symbolic_and_topics(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
 ) -> (SymbolicSummary, Vec<(usize, ResolvedLogTopic)>) {
+    let (summary, topics, _) = symbolic_topics_and_limit(insns, cfg);
+    (summary, topics)
+}
+
+/// [`symbolic_and_topics`], and whether a limit cut that exploration short, so that something may be missing in both.
+pub(crate) fn symbolic_topics_and_limit(
+    insns: &[Instruction],
+    cfg: &ControlFlowGraph,
+) -> (SymbolicSummary, Vec<(usize, ResolvedLogTopic)>, bool) {
     let count = |op: u8| {
         let blocks = cfg.blocks.values();
         let insns = blocks.flat_map(|blk| &insns[blk.insn_start..blk.insn_end]);
@@ -91,7 +100,7 @@ pub(crate) fn symbolic_and_topics(
         revert_selectors: recover_revert_selectors(insns, cfg, &facts),
         erc7201_slots,
     };
-    (summary, facts.log_topics)
+    (summary, facts.log_topics, facts.is_cut_off)
 }
 
 #[cfg(test)]
@@ -115,5 +124,33 @@ mod tests {
         assert_eq!(sym.storage_slots[0].slot, "0x3");
         assert!(sym.storage_slots[0].is_mapping);
         assert_eq!(sym.storage_slots[0].access, StorageAccessKind::Read);
+    }
+
+    /// Calls one function `calls` times. It runs through `blocks` blocks before it returns.
+    fn calls_through_blocks(calls: usize, blocks: usize) -> Vec<u8> {
+        const CALL: usize = 8;
+        let callee = calls * CALL + 1;
+        let push2 = |pc: usize| [&[0x61][..], &(pc as u16).to_be_bytes()].concat();
+        let mut code = Vec::new();
+        for at in 0..calls {
+            let go_on = at * CALL + CALL - 1;
+            code.extend([push2(go_on), push2(callee), vec![0x56, 0x5b]].concat());
+        }
+        code.push(0x00);
+        code.extend(vec![0x5b; blocks]);
+        code.push(0x56);
+        code
+    }
+
+    #[test]
+    fn a_summary_says_whether_a_limit_cut_it_short() {
+        let is_cut_off = |calls, blocks| {
+            let insns = disassemble(&calls_through_blocks(calls, blocks));
+            symbolic_topics_and_limit(&insns, &ControlFlowGraph::build(&insns)).2
+        };
+        assert!(is_cut_off(1_000, 100));
+        // This is above the limit of the first exploration, but the longer one behind it comes to an end.
+        assert!(!is_cut_off(300, 100));
+        assert!(!is_cut_off(3, 100));
     }
 }
