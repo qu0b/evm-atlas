@@ -400,6 +400,32 @@ fn a_short_seed_can_be_the_end_of_a_hash() {
     }
 }
 
+/// Twelve bytes next to each other are known here as well, but the caller only has to find the inner hash. It has the
+/// place of the last 32 hashed bytes, and what is known in front of them can be a part of the key.
+#[test]
+fn only_the_known_bytes_of_the_last_word_are_hard_to_find() {
+    for (at, kind) in [
+        (0x24, "rw"),
+        (0x28, "rw"),
+        (0x2b, "rw"),
+        (0x2c, "r"),
+        (0x30, "r"),
+    ] {
+        // Zeros and the seed up to `at + 0x20`, then a word, and in front of them the end of another one.
+        let words = stores(&[
+            (at, Word::Constant(&SEED)),
+            (at + 0x20, Word::Input(0x20)),
+            (at - 0x0c, KEY),
+        ]);
+        let hash = [PUSH1, 0x40, PUSH1, 0x20, KECCAK256];
+        let seeded = |what: &[u8]| [&words[..], &hash, what].concat();
+        let written = [&element(&[2], 2, READ)[..], &seeded(WRITE)];
+        assert_eq!(kind_of("0x2 ", &written), kind, "{at:#x}");
+        let read = [&element(&[2], 2, WRITE)[..], &seeded(READ)];
+        assert_eq!(kind_of("0x87a211a2 ", &read), kind, "{at:#x}");
+    }
+}
+
 /// The author can give a mapping any slot, also one that ends with a seed. Then the caller can choose the bytes in front.
 #[test]
 fn a_slot_that_ends_with_a_seed_is_reached_from_it() {

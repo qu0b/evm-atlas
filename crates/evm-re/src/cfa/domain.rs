@@ -479,8 +479,11 @@ impl StorageAccess {
     /// the end. Then the caller can also make all that is hashed from it equal.
     pub(super) fn may_be_hashed_like(&self, other: &Self) -> bool {
         // Behind the first hash, the last 32 bytes are a hash as well. The caller can try keys until it ends with a seed.
+        // Bytes in front of these are of the key, so they do not make that harder.
         let is_found = |access: &Self| {
-            (access.seed).is_some_and(|seed| seed.len >= 32 && seed.known < HOPELESS)
+            (access.seed).is_some_and(|seed| {
+                seed.len >= 32 && seed.known.min(32_u8.saturating_sub(seed.behind)) < HOPELESS
+            })
         };
         let is_tried = |nested: &Self, seeded: &Self| {
             nested.is_nested && nested.is_hashed() && is_found(seeded)
