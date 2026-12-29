@@ -339,6 +339,26 @@ def test_a_stored_slot_is_listed_admitted_or_denied():
     assert found == {"listed": listed, "admitted": unclear | denied}
 
 
+@pytest.mark.parametrize(
+    ("name", "kind", "admits"),
+    [
+        ("symbolic", "exploration_cap", True),
+        ("dispatch", "exploration_cap", False),  # the search for functions is another one
+        ("symbolic", "undefined_opcode", False),
+    ],
+)
+def test_a_note_about_a_limit_admits_that_logs_and_stores_are_missing(name, kind, admits):
+    """Such an analysis has not seen what it did not follow, so it cannot count it either."""
+    log, store = f"{TOPIC}:3", "values:0x2"
+    activity = Activity(logs={log}, stored_at={store}, made={"CALL"})
+    notes = [{"pass": name, "kind": kind, "message": "a limit"}]
+    verdicts = judge_claims(activity, {"diagnostics": notes})
+    verdict = "admitted" if admits else "denied"
+    assert (verdicts["logs"], verdicts["stores"]) == ({verdict: {log}}, {verdict: {store}})
+    # No limit cuts short how calls are counted.
+    assert verdicts["calls"] == {"denied": {"CALL"}}
+
+
 @pytest.mark.parametrize("op", sorted(activity_truth._COUNTED_AS))
 def test_a_call_that_no_opcode_can_make_is_denied(op):
     counts = {activity_truth._COUNTED_AS[op]: 1}

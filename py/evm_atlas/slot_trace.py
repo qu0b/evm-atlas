@@ -30,6 +30,7 @@ _MAX_NESTING = 16
 _NAMESPACE_SIZE = 256
 # `fold_precomputed` hashes each slot with every constant, so of the small ones it tries only these.
 _MAX_FOLDED_SLOT = 1024
+_CODECOPY = 0x39
 Place = tuple[str, int]
 """A variable: `mappings` or `values`, and its slot."""
 _PROXY_SLOTS = {
@@ -249,19 +250,33 @@ def only_computed(places: Iterable[Iterable[int]]) -> set[int]:
     return set().union(*accessed) - {min(slots) for slots in accessed}
 
 
+def _constants(code: bytes) -> set[int]:
+    """Constants that the compiler can have hashed: those that the code pushes, and words that it copies from itself.
+
+    solc moves a long constant that is used often behind the code. It pushes the offset right before the target.
+    """
+    ops = list(instructions(code))
+    offsets = {
+        int.from_bytes(pushed, "big")
+        for (_, pushed), (op, _) in zip(ops, ops[2:], strict=False)
+        if pushed and op == _CODECOPY
+    }
+    copied = (code[at : at + 32] for at in offsets if at + 32 <= len(code))
+    return _literals(code) | {int.from_bytes(word, "big") for word in copied}
+
+
 def _constant_bases(code: bytes) -> set[int]:
     """Constants that can be the slot of a mapping or array whose hash the compiler evaluated."""
-    literals = _literals(code)
-    # solc moves a repeated constant behind the code, and copies it from an offset that is pushed.
-    data = (code[at : at + 32] for at in literals if at + 32 <= len(code))
-    # Most of these offsets are other numbers. Of ERC-7201 bases, the low byte is zero.
+    # Not every copy looks like solc's. The offset is pushed, but so are other numbers.
+    data = (code[at : at + 32] for at in _literals(code) if at + 32 <= len(code))
+    # Of ERC-7201 bases, the low byte is zero.
     moved = {int.from_bytes(word, "big") for word in data if word[-1] == 0}
-    return {base for base in literals | moved if base < _MAX_FOLDED_SLOT or base >> 192}
+    return {base for base in _constants(code) | moved if base < _MAX_FOLDED_SLOT or base >> 192}
 
 
 def _evaluated(code: bytes, lengths: Iterable[int]) -> SlotResolver:
     """Resolve the hashes that the compiler can have evaluated: of a constant, or of two."""
-    keys = [key.to_bytes(32, "big") for key in _literals(code)]
+    keys = [key.to_bytes(32, "big") for key in _constants(code)]
     slots = [slot.to_bytes(32, "big") for slot in _constant_bases(code)]
     # Whoever reads an element of an array mostly reads its length too, which is at the array's slot.
     lengths = [slot.to_bytes(32, "big") for slot in lengths]

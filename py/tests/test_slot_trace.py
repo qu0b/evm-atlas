@@ -245,6 +245,29 @@ def test_hashes_of_a_large_base_behind_the_code():
     assert fold(code(at + 1), values=[entry]) == {"mappings": set(), "values": {entry}}
 
 
+@pytest.mark.parametrize("target", [b"\x83", b"\x5f"])  # DUP4, and PUSH0 since Shanghai
+def test_constants_that_the_compiler_moved_behind_the_code(target):
+    """With few runs, solc copies a constant that is used often from the end of the code instead of pushing it."""
+    key, base = KEY + 1, NAMESPACE + 1  # neither low byte is zero, unlike that of an ERC-7201 base
+    small, large = keccak(word(key), word(5)), keccak(word(key), word(base))
+
+    def code(*offsets, copy=b"\x39"):
+        loads = [b"\x60\x20\x60" + bytes([offset]) + target + copy for offset in offsets]
+        body = push(5) + b"".join(loads) + b"\x00"
+        return body + word(small) + word(large) + word(key) + word(base) + SOLC
+
+    end = len(code(0, 0)) - len(SOLC)
+    both = code(end - 64, end - 32)
+    assert fold(both, values=[small, large]) == {"mappings": {5, base}, "values": set()}
+    # `m[KEY][other]`: the constant is the slot of an inner mapping.
+    assert fold(both, mappings=[small, large]) == {"mappings": {5, base}, "values": set()}
+    # A word that no code copies is no constant of it, wherever it is.
+    for other in (code(end - 63, end - 32), code(0, 255), code(end - 64, end - 32, copy=b"\x37")):
+        assert fold(other, values=[small, large]) == {"mappings": set(), "values": {small, large}}
+    only_the_key = code(end - 64, end - 64)
+    assert fold(only_the_key, values=[small, large]) == {"mappings": {5}, "values": {large}}
+
+
 def test_an_array_whose_length_was_read_too():
     # Both constants are behind the code, and nothing says that the first one is a slot.
     base = NAMESPACE + 0x1F

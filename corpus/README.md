@@ -176,8 +176,9 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     although the analysis says that they accept no such call.
   - `logs`, `stores`, `calls`: every log, every slot that was stored to, and every kind of call, by what the
     analysis says about it. `listed`: it names it. `admitted`: it does not, but it counts something of the kind that it
-    could not follow (`unlisted_logs`, `unresolved_storage_writes`). **`denied` has to be 0:** the analysis neither
-    names nor admits it, so what it says about the whole contract is false. `unclear` is a small slot behind a listed
+    could not follow (`unlisted_logs`, `unresolved_storage_writes`), or has a note that a limit cut its search short.
+    **`denied` has to be 0:** the analysis neither names nor admits it, so what it says about the whole contract is
+    false. `unclear` is a small slot behind a listed
     one of the same kind. No analysis says how long a fixed-size array is, so it can be an element of one, as in the
     pools of Uniswap v3. If the code has the slot as a constant, `values` or `mappings` counts it as missed as well. The
     scores above leave out what no constant of the code explains, such as computed topics and slots, and only these

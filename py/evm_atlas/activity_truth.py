@@ -462,21 +462,25 @@ def score_activity(activity: Activity, analysis: dict[str, Any], code: bytes) ->
 def judge_claims(activity: Activity, analysis: dict[str, Any]) -> dict[str, dict[str, set[str]]]:
     """Sort what the code was seen doing by what the analysis says about it.
 
-    Something can be missing for a good reason, and then the analysis counts what it could not follow. If it neither
-    lists nor admits it, it claims that nothing of the kind happens, and what happened has `denied` that.
+    Something can be missing for a good reason, and then the analysis counts what it could not follow, or has a note
+    that a limit cut its search short. If it neither lists nor admits it, it claims that nothing of the kind happens,
+    and what happened has `denied` that.
     """
     dispatch, symbolic = analysis.get("dispatch") or {}, analysis.get("symbolic") or {}
     events = {f"{e['topic0'].lower()}:{e.get('log_arity')}" for e in dispatch.get("events") or []}
     written = recovered_slots(analysis, written=True)
+    # Calls are counted in the code itself, which no such limit cuts short.
+    notes = {(note["pass"], note["kind"]) for note in analysis.get("diagnostics") or []}
+    is_cut_off = ("symbolic", "exploration_cap") in notes
     claims: dict[str, dict[str, set[str]]] = {kind: defaultdict(set) for kind in CLAIMS}
     for log in activity.logs:
-        admits = symbolic.get("unlisted_logs")
+        admits = is_cut_off or symbolic.get("unlisted_logs")
         claims["logs"]["listed" if log in events else "admitted" if admits else "denied"].add(log)
     for raw in activity.stored_at:
         places = split_places(raw)
         if any(slot in written[kind] for kind, slot in places):
             verdict = "listed"
-        elif symbolic.get("unresolved_storage_writes"):
+        elif is_cut_off or symbolic.get("unresolved_storage_writes"):
             verdict = "admitted"
         else:
             # No analysis says how long a fixed-size array is, so this can be an element of one. If the code has
