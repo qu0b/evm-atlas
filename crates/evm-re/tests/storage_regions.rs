@@ -169,11 +169,11 @@ fn compiled_contracts_report_exactly_their_layout() {
                 .map(String::from)
                 .to_vec(),
             // Besides the first slot of every array: the elements that the first iterations of `sum`
-            // read (0x1, 0x2), and the second member of a point (0x7).
+            // read (0x1, 0x2) and that `add` writes at any index, and the second member of a point (0x7).
             "ArrayProbe" => [
                 "0x0 rw",
-                "0x1 r",
-                "0x2 r",
+                "0x1 rw",
+                "0x2 rw",
                 "0x5 w",
                 "0x6 rw",
                 "0x7 rw",

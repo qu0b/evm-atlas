@@ -26,6 +26,9 @@ pub struct SymbolicSummary {
     /// How many `SSTORE`s may write to a slot that is not known, for example because the caller chooses it. If there is
     /// one, any slot above may be written, also if its access is only `read`.
     ///
+    /// If the code limits an index, but not to its array, the slots above that are within reach have the access of a write,
+    /// and the `SSTORE` does not count here.
+    ///
     /// This is about the code of the contract itself. The code that a `DELEGATECALL` or `CALLCODE` runs can write any slot
     /// as well, so a variable that is only `read` may still change if there is one of them.
     ///

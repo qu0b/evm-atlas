@@ -13,7 +13,13 @@
 - The unknown writes hid a false claim: with Vyper 0.3.3 and 0.3.7, the variable behind a text of two words was reported as
   written. The loop never gets there, and the exploration followed a turn that cannot happen.
 - Checked: 30,000 random loops next to a concrete machine, with ends that move, that are stepped over, or that lie in front of
-  the start. All 170 slots that are called written now lie in the variable that is written, where the layout is known.
+  the start. Of the slots that are called written now, 204 are in a contract with a known layout, and all 204 lie in the
+  variable or the struct that is written.
+- **A bound is only as good as the number it comes from.** `n <= list.length` is assumed to make `n` small, as long as nobody can
+  store a large length. The first version took the end of a loop without that condition, and two transactions could change a
+  variable that the report called `read`. The auditor found it by asking for each number what it trusts.
+- Five older tests counted a write that may reach another variable. They name that variable as written now, which says more, and
+  each of these programs has a twin whose index has nine bytes and still counts.
 - Retry of: 2026-12-29-a-turn-costs-gas.md
 - Killed by: -
 - Worth retrying: an index that is checked against 10^29, in Curve's gauges. Its slots are up to 2^98 apart.

@@ -1,5 +1,6 @@
 //! A write to a slot that is not known can change any variable, so a report that calls one of them `read` has to count
-//! such writes. Random programs run in an interpreter, and no run may write what is only `read` without such a count.
+//! such writes. If the code limits how far the slot can be, the report calls the variables within reach written instead.
+//! Random programs run in an interpreter, and no run may write what is only `read` without such a count.
 
 #[expect(dead_code, reason = "programs and constants for `execution_oracle`")]
 mod oracle;
@@ -12,6 +13,9 @@ use oracle::generate::{Rng, interesting_words};
 use oracle::{Input, Machine, U256, keccak};
 
 const MATRIX: &str = include_str!("fixtures/unresolved_writes/matrix.txt");
+/// `next` of the struct at a hash in `far-index`.
+const BEHIND_THE_FAR_ARRAY: &str =
+    "0x4b9772919676af69ab640b3a5f6d1993faff059cd0e2f6591fa747fb63514204";
 const SLOAD: u8 = 0x54;
 const SSTORE: u8 = 0x55;
 
@@ -26,13 +30,15 @@ fn access_to(summary: &SymbolicSummary, slot: &str) -> Option<StorageAccessKind>
     found.map(|slot| slot.access.clone())
 }
 
-/// How many writes have an unknown slot, and how slot 9 is accessed.
-fn summary(code: &str) -> (usize, Option<StorageAccessKind>) {
+/// How many writes have an unknown slot, and how `slot` is accessed.
+fn writes_and_access(code: &str, slot: &str) -> (usize, Option<StorageAccessKind>) {
     let summary = analyze(&hex::decode(code.replace(' ', "")).unwrap());
-    (
-        summary.unresolved_storage_writes,
-        access_to(&summary, "0x9"),
-    )
+    (summary.unresolved_storage_writes, access_to(&summary, slot))
+}
+
+/// The same for slot 9.
+fn summary(code: &str) -> (usize, Option<StorageAccessKind>) {
+    writes_and_access(code, "0x9")
 }
 
 /// `sload(9)`
@@ -55,8 +61,8 @@ fn a_write_to_a_computed_slot_is_counted() {
             "6007 600435 6004 01 55",
         ),
         (
-            "a byte is added to slot 4",
-            "6007 600435 60ff 16 6004 01 55",
+            "nine bytes are added to slot 4",
+            "6007 600435 68ffffffffffffffffff 16 6004 01 55",
         ),
     ] {
         let expected = (1, Some(StorageAccessKind::Read));
@@ -89,8 +95,28 @@ fn a_write_to_a_known_slot_is_not() {
             Read,
         ),
         (
+            "three bits are added to slot 2",
+            "6007 600435 6007 16 6002 01 55",
+            ReadWrite,
+        ),
+        (
             "three bits are added to slot 9",
             "6007 600435 6007 16 6009 01 55",
+            ReadWrite,
+        ),
+        (
+            "a byte is added to slot 4",
+            "6007 600435 60ff 16 6004 01 55",
+            ReadWrite,
+        ),
+        (
+            "a byte is added to slot 10",
+            "6007 600435 60ff 16 600a 01 55",
+            Read,
+        ),
+        (
+            "eight bytes are added to slot 4",
+            "6007 600435 67ffffffffffffffff 16 6004 01 55",
             ReadWrite,
         ),
     ] {
@@ -165,58 +191,72 @@ fn behind_a_jump_that_nobody_can_follow_only_the_block_itself_counts() {
     }
 }
 
-/// An array in place whose index can be larger than the array, at slot 5 and at a hash. Elements of `size` slots only reach
-/// a variable whose distance is a multiple of it.
+/// An array in place whose index can be larger than the array, at slot 5 and at a hash. The variable behind it is written
+/// then, and the report says so. Elements of `size` slots only reach a variable whose distance is a multiple of it.
 #[test]
 fn an_index_in_place_may_reach_another_variable() {
+    use StorageAccessKind::{Read, ReadWrite};
     let hash = "290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e5";
-    // Where the array starts, and four slots behind that.
-    for (start, behind) in [
-        ("6005".to_string(), "6009".to_string()),
-        (format!("7f{hash}63"), format!("7f{hash}67")),
+    // Where the array starts, and the variable four slots behind that, in the code and in the report.
+    for (start, behind, slot) in [
+        ("6005".to_string(), "6009".to_string(), "0x9".to_string()),
+        (
+            format!("7f{hash}63"),
+            format!("7f{hash}67"),
+            format!("0x{hash}67"),
+        ),
     ] {
         let element = |slot: &str, last: u8, size: u8| {
             format!("600435 60{last:02x} 16 60{size:02x} 02 {slot} 01")
         };
-        let count = |last, size, read: &str| {
-            let write = format!("6007 {} 55", element(&start, last, size));
-            summary(&format!("{read} 54 50 {write} 00")).0
+        let report = |index: &str, read: &str| {
+            let code = format!("{read} 54 50 6007 {index} 55 00");
+            writes_and_access(&code, &slot)
         };
-        for (last, size, writes) in [
-            (3, 1, 0),
-            (7, 1, 1),
-            (1, 4, 1),
-            (1, 3, 0),
-            (3, 2, 1),
-            (3, 3, 0),
-            (3, 5, 0),
-            (7, 0, 0),
+        for (last, size, access) in [
+            (3, 1, Read),
+            (7, 1, ReadWrite),
+            (1, 4, ReadWrite),
+            (1, 3, Read),
+            (3, 2, ReadWrite),
+            (3, 3, Read),
+            (3, 5, Read),
+            (7, 0, Read),
         ] {
-            let found = count(last, size, &behind);
-            assert_eq!(found, writes, "{start}: {last} * {size}");
+            let found = report(&element(&start, last, size), &behind);
+            assert_eq!(found, (0, Some(access)), "{start}: {last} * {size}");
         }
         // Another array starts four slots behind the first one. In structs of three and five slots, both are members.
-        for (size, other_size, writes) in [
-            (3, 3, 0),
-            (5, 5, 0),
-            (1, 1, 1),
-            (2, 2, 1),
-            (4, 4, 1),
-            (3, 1, 1),
-            (6, 4, 1),
+        for (size, other_size, access) in [
+            (3, 3, Read),
+            (5, 5, Read),
+            (1, 1, ReadWrite),
+            (2, 2, ReadWrite),
+            (4, 4, ReadWrite),
+            (3, 1, ReadWrite),
+            (6, 4, ReadWrite),
         ] {
-            let found = count(7, size, &element(&behind, 3, other_size));
-            assert_eq!(found, writes, "{start}: {size} and {other_size}");
+            let found = report(&element(&start, 7, size), &element(&behind, 3, other_size));
+            let expected = (0, Some(access));
+            assert_eq!(found, expected, "{start}: {size} and {other_size}");
         }
+        // An index of nine bytes is no limit worth the name.
+        let far = format!("600435 68{} 16 {start} 01", "ff".repeat(9));
+        assert_eq!(report(&far, &behind), (1, Some(Read)), "{start}");
         let load = format!("{behind} 54 50 {} 54 50 00", element(&start, 7, 1));
-        assert_eq!(summary(&load).0, 0, "a load changes nothing");
+        let expected = (0, Some(Read));
+        assert_eq!(
+            writes_and_access(&load, &slot),
+            expected,
+            "a load changes nothing"
+        );
     }
     // Slot 9 is in the array, or in front of it.
-    for (slot, writes) in [(9, 0), (10, 0), (2, 1)] {
+    for (slot, access) in [(9, ReadWrite), (10, Read), (2, ReadWrite)] {
         let write = format!("6007 600435 6007 16 60{slot:02x} 01 55");
         assert_eq!(
-            summary(&format!("{READ_NINE} {write} 00")).0,
-            writes,
+            summary(&format!("{READ_NINE} {write} 00")),
+            (0, Some(access)),
             "{slot}"
         );
     }
@@ -232,17 +272,20 @@ fn an_index_into_a_list_stays_in_the_list() {
         "3a84c8169e8b636ee4",
         "3b84c8169e8b636ee3",
     ];
+    use StorageAccessKind::{Read, ReadWrite};
     let length = "6008 54 50";
     let bits = |n: usize| format!("{:02x} {} 16", 0x5f + n, "ff".repeat(n));
-    for (length, other, mask, writes) in [
-        (length, second, bits(1), 0),
-        ("", second, bits(1), 1),
-        (length, far, bits(1), 0),
-        (length, far, bits(12), 1),
+    // How many writes are unknown, and what the report says about `other` if it is a variable of its own.
+    for (length, other, mask, expected) in [
+        (length, second, bits(1), (0, None)),
+        ("", second, bits(1), (0, Some(ReadWrite))),
+        (length, far, bits(1), (0, Some(Read))),
+        (length, far, bits(12), (1, Some(Read))),
     ] {
         let write = format!("6007 600435 {mask} 7f{hash}{first} 01 55");
         let code = format!("{READ_NINE} {length} 7f{hash}{other} 54 50 {write} 00");
-        assert_eq!(summary(&code).0, writes, "{length} {other} {mask}");
+        let found = writes_and_access(&code, &format!("0x{hash}{other}"));
+        assert_eq!(found, expected, "{length} {other} {mask}");
     }
 }
 
@@ -317,12 +360,24 @@ fn compiled_writes_that_reach_another_variable_are_not_silent() {
         let summary = analyze(&hex::decode(code).unwrap());
         let owner = access_to(&summary, "0x0").expect("the getter reads it");
         let writes = summary.unresolved_storage_writes;
-        // The slot of one program is computed from constants, so the report can name `owner`.
+        // The slot of one program is computed from constants, and two add a byte to it. So the report can name the variable
+        // that they overwrite: `owner`, or the one behind the array.
+        let named = match name {
+            "constant-offset" => Some("0x0"),
+            "fixed-masked" => Some("0x5"),
+            "far-index" => Some(BEHIND_THE_FAR_ARRAY),
+            _ => None,
+        };
         let is_named = owner == StorageAccessKind::ReadWrite;
         assert_eq!(is_named, name == "constant-offset", "{name} {build}");
-        match kind {
-            "open" => assert!(is_named || writes == 1, "{name} {build}: {writes}"),
-            "known" => assert_eq!(writes, 0, "{name} {build}"),
+        match (kind, named) {
+            ("open", Some(slot)) => {
+                let found = (writes, access_to(&summary, slot));
+                let expected = (0, Some(StorageAccessKind::ReadWrite));
+                assert_eq!(found, expected, "{name} {build}: {slot}");
+            }
+            ("open", None) => assert_eq!(writes, 1, "{name} {build}"),
+            ("known", _) => assert_eq!(writes, 0, "{name} {build}"),
             _ => assert_eq!(kind, "length"),
         }
         *seen.entry(kind).or_insert(0) += 1;
