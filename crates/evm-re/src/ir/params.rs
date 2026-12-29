@@ -441,6 +441,14 @@ impl Evidence {
         out
     }
 
+    /// ABI coder v1 clears a narrow value where it loads it. What it leaves as it is has all bits, and the source can
+    /// convert it to an enum, with the same check. The elements of a list that is copied are never cleared.
+    fn is_loaded_whole(&self, compiler: Compiler) -> bool {
+        compiler.cleans_at_once
+            && !self.is_in_copy()
+            && self.first_uses.read(compiler).narrow().is_none()
+    }
+
     /// Whether the code asks for calldata behind it, as a decoder does with each offset next. A run that ended early may
     /// not have got there, unless it has seen the source calculate with the word.
     fn can_be_offset(&self) -> bool {
@@ -526,7 +534,10 @@ impl Evidence {
             _ if self.is_bounded && compiler.is_solc && self.can_be_offset() => None,
             // An enum, which the ABI calls `uint8`. The source can also convert a `uint256` to one, which no
             // decoder rejects.
-            _ if self.is_enum && compiler.is_solc && (self.is_rejected || !checks) => {
+            _ if self.is_enum
+                && compiler.is_solc
+                && (self.is_rejected || !checks && !self.is_loaded_whole(compiler)) =>
+            {
                 (self.is_rejected || !self.is_number).then_some(Cleanup::Uint(8))
             }
             // A cleanup without a check is a conversion in the source.

@@ -216,6 +216,17 @@ const SOLC_CASTS: &[(&str, &str)] = &[
     ("setOwner(address)", "address"),
     ("setFee(uint24)", "uint24"),
 ];
+const SOLC_ENUMS: &[(&str, &str)] = &[
+    ("convert(uint256)", "uint256"),
+    ("store(uint8)", "uint8"),
+    ("compare(uint256)", "uint256"),
+    ("same(uint8)", "uint8"),
+    ("convertAt(uint256,uint256)", "uint256 uint256"),
+    ("storeAt(uint256,uint8)", "uint256 uint8"),
+    ("convertByte(uint8)", "uint8"),
+    ("convertFirst(uint256[])", "uint256[]"),
+    ("storeFirst(uint8[])", "uint8[]"),
+];
 const SOLC_CALLS: &[(&str, &str)] = &[
     ("multicall((address,bytes)[])", "(address,bytes)[]"),
     (
@@ -390,6 +401,8 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("isLast(bytes4)" | "report(bytes15)", "OldProbe") if minor < 3 => Some("?"),
         // WRONG: without a check of the size, a word that only assembly reads looks like a parameter.
         ("rely(address)", "NoteProbe") if minor < 5 => Some("address uint256"),
+        // The decoder checks neither the offset nor the length, and the source reads a single element.
+        ("convertFirst(uint256[])" | "storeFirst(uint8[])", "EnumProbe") if minor < 5 => Some("?"),
         // The loop rejects other numbers as a decoder does, and nothing else shows that it is an enum.
         ("setChoices(uint8[])", _) if mode.starts_with("via-ir") || (minor, patch) >= (8, 32) => {
             Some("?[]")
@@ -421,6 +434,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "MemberProbe" => SOLC_MEMBERS,
             "NoteProbe" => SOLC_NOTES,
             "CastProbe" => SOLC_CASTS,
+            "EnumProbe" => SOLC_ENUMS,
             "FixedProbe" => SOLC_FIXED,
             "InnerProbe" => VYPER_INNER,
             "EarlyProbe" => SOLC_EARLY,
@@ -451,7 +465,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 212);
+    assert_eq!(rows, 218);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -1432,15 +1446,26 @@ fn distances_that_leave_the_number_range_are_unknown() {
     }
 }
 
-/// `if (parameter > last) fail`, or `if (!(parameter < count)) fail`, then `storage[0] = parameter`.
-fn member_check(start: u8, limit: u8, is_last: bool, fail: &[u8]) -> Vec<u8> {
-    limit_check(start, limit, is_last, false, fail)
+/// `uint8(parameter)`, as ABI coder v1 loads an enum. It leaves a `uint256` as it is.
+fn cleared_parameter() -> Vec<u8> {
+    [&first_parameter()[..], &[PUSH1, 0xff, AND]].concat()
+}
+
+/// `if (value > last) fail`, or `if (!(value < count)) fail`, then `storage[0] = value`. `load` puts the value on the stack.
+fn member_check(start: u8, load: &[u8], limit: u8, is_last: bool, fail: &[u8]) -> Vec<u8> {
+    limit_check(start, load, (limit, is_last), false, fail)
 }
 
 /// The same with `is_minimum`, or else it fails for the numbers that pass there.
-fn limit_check(start: u8, limit: u8, is_last: bool, is_minimum: bool, fail: &[u8]) -> Vec<u8> {
+fn limit_check(
+    start: u8,
+    load: &[u8],
+    (limit, is_last): (u8, bool),
+    is_minimum: bool,
+    fail: &[u8],
+) -> Vec<u8> {
     let op = if is_last { GT } else { LT };
-    let mut body = [&first_parameter()[..], &[PUSH1, limit, DUP1 + 1, op]].concat();
+    let mut body = [load, &[PUSH1, limit, DUP1 + 1, op]].concat();
     if is_last != is_minimum {
         body.push(ISZERO);
     }
@@ -1462,41 +1487,62 @@ fn panic_with(selector: [u8; 4], code: u8) -> Vec<u8> {
 
 const PANIC: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
 
+/// `x = list[0]` in front of a check of `x`. No decoder clears the elements of a list that is copied, so an enum among them
+/// only shows by that check.
+fn checked_element(check: impl Fn(u8, &[u8]) -> Vec<u8>) -> String {
+    list_type(&check(5 + copy_list().len() as u8, &FIRST_ELEMENT))
+}
+
 #[test]
 fn an_enum_is_told_by_what_happens_to_other_numbers() {
-    let with = |limit, is_last, fail: &[u8]| types(&solc(&member_check(5, limit, is_last, fail)));
+    let with = |limit, is_last, fail: &[u8]| {
+        checked_element(|start, load| member_check(start, load, limit, is_last, fail))
+    };
     // solc 0.8, and before.
-    assert_eq!(with(2, true, &panic_with(PANIC, 0x21)), "uint8");
-    assert_eq!(with(3, false, &panic_with(PANIC, 0x21)), "uint8");
-    assert_eq!(with(2, true, &[INVALID]), "uint8");
+    assert_eq!(with(2, true, &panic_with(PANIC, 0x21)), "uint8[]");
+    assert_eq!(with(3, false, &panic_with(PANIC, 0x21)), "uint8[]");
+    assert_eq!(with(2, true, &[INVALID]), "uint8[]");
     // An index into three elements fails in another way, and is compared with their count.
-    assert_eq!(with(3, false, &panic_with(PANIC, 0x32)), "uint256");
-    assert_eq!(with(3, false, &[INVALID]), "uint256");
+    assert_eq!(with(3, false, &panic_with(PANIC, 0x32)), "uint256[]");
+    assert_eq!(with(3, false, &[INVALID]), "uint256[]");
     // `require(x <= 2)`, with and without an error of the source.
-    assert_eq!(with(2, true, &[PUSH0, DUP1, REVERT]), "uint256");
-    assert_eq!(with(2, true, &panic_with([0xaa; 4], 0x21)), "uint256");
+    assert_eq!(with(2, true, &[PUSH0, DUP1, REVERT]), "uint256[]");
+    assert_eq!(with(2, true, &panic_with([0xaa; 4], 0x21)), "uint256[]");
     // One member is no choice, and none has more than 256.
-    assert_eq!(with(0, true, &panic_with(PANIC, 0x21)), "uint256");
+    assert_eq!(with(0, true, &panic_with(PANIC, 0x21)), "uint256[]");
+}
+
+/// `f(Kind x)`, and `Kind(x)` in `f(uint256 x)`, check the number in the same way.
+#[test]
+fn with_coder_v1_a_number_that_is_loaded_whole_is_no_enum() {
+    for fail in [&panic_with(PANIC, 0x21)[..], &[INVALID]] {
+        let with = |load: &[u8]| types(&solc(&member_check(5, load, 2, true, fail)));
+        assert_eq!(with(&cleared_parameter()), "uint8");
+        assert_eq!(with(&first_parameter()), "uint256");
+    }
+    // Coder v2 checks an enum itself. What only fails later is a conversion there as well.
+    let mut body = decoder(5);
+    let start = 5 + body.len() as u8;
+    body.extend(member_check(start, &first_parameter(), 2, true, &[INVALID]));
+    assert_eq!(types(&solc(&body)), "uint256 address");
 }
 
 #[test]
 fn an_enum_rejects_all_other_numbers_and_a_length_the_first_few() {
-    // `x[1]` before solc 0.8, where `x` has as many elements as the parameter says: 1 < length, or INVALID.
-    let with = |is_minimum, fail: &[u8]| types(&solc(&limit_check(5, 1, true, is_minimum, fail)));
-    assert_eq!(with(true, &[INVALID]), "uint256");
-    assert_eq!(with(false, &[INVALID]), "uint8");
-    assert_eq!(with(true, &panic_with(PANIC, 0x21)), "uint256");
-    assert_eq!(with(false, &panic_with(PANIC, 0x21)), "uint8");
+    // `x[1]` before solc 0.8, where `x` has as many elements as the word says: 1 < length, or INVALID.
+    let with = |is_minimum, fail: &[u8]| {
+        checked_element(|start, load| limit_check(start, load, (1, true), is_minimum, fail))
+    };
+    assert_eq!(with(true, &[INVALID]), "uint256[]");
+    assert_eq!(with(false, &[INVALID]), "uint8[]");
+    assert_eq!(with(true, &panic_with(PANIC, 0x21)), "uint256[]");
+    assert_eq!(with(false, &panic_with(PANIC, 0x21)), "uint8[]");
     // `require(x > 2)` behind a decoder, and `require(x <= 2)`, which can be an enum that is never used.
     let behind_decoder = |is_last, is_minimum, fail: &[u8]| {
         let mut body = decoder(5);
-        body.extend(limit_check(
-            5 + body.len() as u8,
-            2,
-            is_last,
-            is_minimum,
-            fail,
-        ));
+        let start = 5 + body.len() as u8;
+        let load = first_parameter();
+        body.extend(limit_check(start, &load, (2, is_last), is_minimum, fail));
         types(&solc(&body))
     };
     let reject = [PUSH0, DUP1, REVERT];
@@ -1668,7 +1714,7 @@ fn where_the_decoder_checks_only_what_it_rejects_is_an_enum() {
         let mut body = decoder(5);
         for fail in fails {
             let start = 5 + body.len() as u8;
-            body.extend(member_check(start, 2, true, fail));
+            body.extend(member_check(start, &first_parameter(), 2, true, fail));
         }
         types(&solc(&body))
     };
@@ -1683,10 +1729,13 @@ fn where_the_decoder_checks_only_what_it_rejects_is_an_enum() {
 }
 
 #[test]
-fn a_number_that_is_checked_like_an_enum_and_calculated_with_can_be_either() {
-    let mut body = member_check(5, 2, true, &[INVALID]);
-    body.extend([&first_parameter()[..], &[PUSH1, 1, ADD], &KEEP].concat());
-    assert_eq!(types(&solc(&body)), "?");
+fn a_number_that_is_checked_like_an_enum_and_calculated_with_has_the_bits_that_were_loaded() {
+    let program = |load: &[u8]| {
+        let check = member_check(5, load, 2, true, &[INVALID]);
+        types(&solc(&[&check[..], load, &[PUSH1, 1, ADD], &KEEP].concat()))
+    };
+    assert_eq!(program(&first_parameter()), "uint256");
+    assert_eq!(program(&cleared_parameter()), "uint8");
 }
 
 #[test]
@@ -1823,7 +1872,8 @@ fn a_difference_that_decides_a_jump_is_a_comparison() {
     let program = |uses: &[u8]| {
         let mut body = decoder(5);
         let start = 5 + body.len() as u8;
-        body.extend(member_check(start, 2, true, &[PUSH0, DUP1, REVERT]));
+        let reject = [PUSH0, DUP1, REVERT];
+        body.extend(member_check(start, &first_parameter(), 2, true, &reject));
         body.extend([PUSH1, 1, PUSH1, 4, CALLDATALOAD, SUB]);
         let end = 5 + 16 + body.len() as u8 + uses.len() as u8;
         body.extend(uses.iter().map(|&b| if b == 0xee { end } else { b }));
