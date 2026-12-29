@@ -661,6 +661,14 @@ fn a_limit_is_a_check_only_where_solar_puts_it() {
     // `require(x <= 255 && y <= 1)`: two limits do not make each other a check.
     let other = [PUSH1, 1, PUSH1, 0x24, CALLDATALOAD, GT, OR];
     assert_eq!(types(&limited(&[], false, &other)), "uint256 uint256");
+    // `require(y > 1)`, joined with the check of the size: the call fails for the first numbers, and any other is fine.
+    let least = |compare: &[u8]| {
+        let least = [&[PUSH1, 1, PUSH1, 0x24, CALLDATALOAD][..], compare, &[OR]].concat();
+        let joined = [&least[..], &[PUSH1, 0x44, CALLDATASIZE, LT, OR]].concat();
+        types(&limited(&[], false, &joined))
+    };
+    assert_eq!(least(&[GT, ISZERO]), "uint8 uint256");
+    assert_eq!(least(&[GT]), "uint8 bool");
     // Vyper joins assertions of the source with its own checks. It has a shift for the small types.
     assert_eq!(types(&limited(&[], true, &is_short)), "uint256");
     let pointer = [PUSH1, 0x80, PUSH1, 0x40, MSTORE];

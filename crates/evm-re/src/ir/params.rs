@@ -1381,8 +1381,8 @@ impl Calldata {
                                 self.is_zero(value);
                                 has_check = true;
                             }
-                            // Of an enum, or of a type with one byte.
-                            Value::Member(word, few) => {
+                            // Of an enum, or of a type with one byte. `x < 2` rejects the first numbers and is no limit.
+                            Value::Member(word, few) if few.is_other => {
                                 let bits = if few.count == 2 { 1 } else { 8 };
                                 limits.push((word, Cleanup::Uint(bits)));
                             }
