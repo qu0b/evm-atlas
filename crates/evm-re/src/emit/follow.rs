@@ -2282,7 +2282,7 @@ mod tests {
         assert_eq!(ends("5f 6002 57 00"), Some(End::Return(Vec::new())));
         assert_eq!(ends("5f 5f 54 57 00"), Some(End::Return(Vec::new())));
         // One way of two fails, and which one that is depends on the condition.
-        let mut either = |code: &str| match ways(code, 1, &mut 1000) {
+        let either = |code: &str| match ways(code, 1, &mut 1000) {
             Some(End::Either(ends)) => ends.1,
             other => panic!("{code}: {other:?}"),
         };
