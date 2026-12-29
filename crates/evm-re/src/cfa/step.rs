@@ -42,6 +42,20 @@ pub(super) struct Facts {
 }
 
 impl Facts {
+    /// What several explorations have seen of storage.
+    pub(super) fn of_writes(
+        storage: BTreeSet<StorageAccess>,
+        unknown_writes: BTreeSet<usize>,
+        in_place: BTreeMap<InPlace, BTreeSet<usize>>,
+    ) -> Self {
+        Self {
+            storage,
+            unknown_writes,
+            in_place,
+            ..Self::default()
+        }
+    }
+
     /// A write goes to a place that is only known if the number at `slot` is small.
     fn trust(&mut self, mut slot: ValueId, values: &Values) {
         while slot != ValueId::TOP {

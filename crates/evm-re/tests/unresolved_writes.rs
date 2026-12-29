@@ -297,6 +297,19 @@ fn a_block_that_can_be_entered_with_any_stack_reaches_more() {
     assert_eq!(summary(&open), (0, Some(ReadWrite)));
 }
 
+/// The code begins like solc's dispatcher, so the word at 0x80 is private and survives a store to an address of the caller. Only
+/// the exploration that assumes this knows that slot 9 is read, and only the one without limits for stored lengths knows how
+/// far the index goes.
+#[test]
+fn what_one_exploration_finds_is_in_reach_of_another_one() {
+    use StorageAccessKind::{Read, ReadWrite};
+    let fixed = "60a0604052 60043610603457 6009608052 600160443552 6080515450 6004356000548111 603457 605f1c600f16 6007906005 0155 5b00";
+    assert_eq!(summary(fixed), (0, Some(Read)));
+    // Another way stores what the caller sends at slot 0.
+    let broken = "60a0604052 60043610603a57 6009608052 600160443552 6080515450 602435603c57 6004356000548111 603a57 605f1c600f16 6007906005 0155 5b00 5b6004356000 5500";
+    assert_eq!(summary(broken), (0, Some(ReadWrite)));
+}
+
 /// The optimizer writes `keccak256(8)` as a literal, behind which a list at slot 8 has its elements. `list[k]` and `list[1]`
 /// are the same variable then, but not if there is no list, and not what is farther away than any element.
 #[test]

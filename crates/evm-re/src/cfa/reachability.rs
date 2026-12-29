@@ -1,6 +1,6 @@
 use super::bounds::{StoredBounds, always_reverts, assume};
 use super::domain::{
-    AbsState, AbsVal, CfaResult, EntryConstants, Frontier, HashOrder, OrderEvidence,
+    AbsState, AbsVal, CfaResult, EntryConstants, Frontier, HashOrder, InPlace, OrderEvidence,
     ResolvedLogTopic, StorageAccess, is_likely_bitmask,
 };
 use super::step::{Exit, Facts, Program, private_memory, step_insn};
@@ -360,6 +360,8 @@ pub(crate) struct ContractFacts {
     pub(crate) storage: BTreeSet<StorageAccess>,
     /// Addresses of the `SSTORE`s that may write to a slot which is not known, without any assumption.
     pub(crate) unknown_writes: BTreeSet<usize>,
+    /// As in [`Facts`].
+    in_place: BTreeMap<InPlace, BTreeSet<usize>>,
     /// Addresses of the `LOG`s that some way reaches without a constant as their first topic, and of each `LOG0`.
     pub(crate) unlisted_logs: BTreeSet<usize>,
     /// Whether somebody can store a number that is no length where the length of a list is expected.
@@ -391,15 +393,22 @@ pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> C
         // Only this one question depends on it.
         let unknown = explore(order.unwrap_or_default(), 0..0, StoredBounds::Unknown).0;
         facts.unknown_writes = unknown.unknown_writes;
-        // An array in place may reach more variables then, and they are noted as written.
-        let writes = unknown.storage.into_iter().filter(|a| a.is_write);
-        facts.storage.extend(writes);
+        // An array in place may reach more variables then.
+        facts.add_writes(unknown.storage, unknown.in_place);
     }
     let private = private_memory(insns);
     // Without constants, the budget was used up, and hostile code should not get another one.
     if !private.is_empty() && facts.constants.iter().any(|c| c.at_entry.is_some()) {
         facts.extend(explore(order.unwrap_or_default(), private, StoredBounds::Assumed).0);
     }
+    // One exploration may find a variable, and another one the write that reaches it.
+    let mut all = Facts::of_writes(
+        std::mem::take(&mut facts.storage),
+        std::mem::take(&mut facts.unknown_writes),
+        std::mem::take(&mut facts.in_place),
+    );
+    all.settle_writes_to_arrays();
+    (facts.storage, facts.unknown_writes) = (all.storage, all.unknown_writes);
     facts
 }
 
@@ -410,8 +419,21 @@ impl ContractFacts {
         self.is_cut_off |= assumed.is_cut_off;
         self.constants.extend(assumed.constants);
         self.storage.extend(assumed.storage);
+        self.add_writes(BTreeSet::new(), assumed.in_place);
         self.calldata_offsets.extend(assumed.calldata_offsets);
         self.log_topics.extend(assumed.log_topics);
+    }
+
+    /// Add the variables and the arrays in place that another exploration has seen written.
+    fn add_writes(
+        &mut self,
+        storage: BTreeSet<StorageAccess>,
+        in_place: BTreeMap<InPlace, BTreeSet<usize>>,
+    ) {
+        (self.storage).extend(storage.into_iter().filter(|a| a.is_write));
+        for (array, writes) in in_place {
+            self.in_place.entry(array).or_default().extend(writes);
+        }
     }
 }
 
@@ -486,7 +508,6 @@ fn facts_in_order(
             facts.in_place.entry(array).or_default().extend(writes);
         }
     }
-    facts.settle_writes_to_arrays();
     let has_broken_length = facts.has_broken_length();
     let known = ContractFacts {
         is_cut_off: result.hit_state_cap,
@@ -497,6 +518,7 @@ fn facts_in_order(
         }],
         storage: facts.storage,
         unknown_writes: facts.unknown_writes,
+        in_place: facts.in_place,
         unlisted_logs: facts.unlisted_logs,
         data_words: facts.data_words,
         log_topics,
