@@ -358,6 +358,8 @@ struct Evidence {
     is_number: bool,
     /// Compared with a number other than zero, as nobody does with a `bool`.
     is_compared: bool,
+    /// The code jumps after it has cleared all bits but the one of a `bool`.
+    is_flag: bool,
     /// Compared with a power of two, which is how Vyper checked values before 0.3.4.
     below: Option<Cleanup>,
     /// Compared with the largest or smallest `decimal`, as Vyper checked them before 0.3.4.
@@ -414,6 +416,7 @@ impl Evidence {
         out.is_decoded |= other.is_decoded;
         out.is_number |= other.is_number;
         out.is_compared |= other.is_compared;
+        out.is_flag |= other.is_flag;
         out.is_offset |= other.is_offset;
         out.is_bounded |= other.is_bounded;
         out
@@ -533,7 +536,14 @@ impl Evidence {
                 }
             }),
         };
-        cleanup.map_or_else(|| UNKNOWN_TYPE.to_string(), Cleanup::name)
+        // Only conditions depend on it. A number that the source compares with zero gets to the function as it is.
+        let is_flag = compiler.is_solc
+            && !checks
+            && self.is_flag
+            && !self.uses.is_passed_on
+            && !self.uses.ambiguous;
+        (cleanup.or(is_flag.then_some(Cleanup::Bool)))
+            .map_or_else(|| UNKNOWN_TYPE.to_string(), Cleanup::name)
     }
 }
 
@@ -800,10 +810,12 @@ impl Calldata {
     /// a list in memory is not cleaned when it is loaded from there, so that says nothing about it.
     fn pass_on(&mut self, stack: &[Value]) {
         for &value in stack.iter().rev().take(MAX_PARAMETER_WORDS) {
-            if let Value::Raw(word) = value
-                && !self.is_in_memory(value)
-            {
-                self.record(word, |uses| uses.is_passed_on = true);
+            match value {
+                Value::Raw(word) if !self.is_in_memory(value) => {
+                    self.record(word, |uses| uses.is_passed_on = true);
+                }
+                Value::Cleaned(word, Cleanup::Bool) => self.evidence(word).is_flag = true,
+                _ => {}
             }
         }
     }

@@ -137,6 +137,8 @@ const SOLC_EARLY: &[(&str, &str)] = &[
     ("tagged(bytes4,uint8)", "bytes4 uint8"),
     ("cut(bytes32,uint256)", "uint256 uint256"),
     ("twice(uint256)", "uint256"),
+    ("flagged(uint256,bool)", "uint256 bool"),
+    ("counted(uint256,uint256)", "uint256 uint256"),
     ("paid(address[],uint256)", "address[] uint256"),
 ];
 const VYPER_INNER: &[(&str, &str)] = &[

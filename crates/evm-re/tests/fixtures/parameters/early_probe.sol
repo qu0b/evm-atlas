@@ -32,6 +32,15 @@ contract EarlyProbe {
         small = uint64(a);
     }
 
+    // Only a condition looks at the second word.
+    function flagged(uint256 a, bool b) public {
+        if (b) total = a;
+    }
+
+    function counted(uint256 a, uint256 b) public {
+        if (b != 0) total = a;
+    }
+
     // The elements of a list in memory are cleaned where the function uses them.
     function paid(address[] memory a, uint256 b) public {
         for (uint256 i = 0; i < a.length; i++) {
