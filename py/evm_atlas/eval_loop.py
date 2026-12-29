@@ -44,11 +44,12 @@ from .storage_truth import declared_variables, score_storage, summarize_storage
 
 _ABI_TYPE_RE = re.compile(r"^(?P<base>[A-Za-z0-9_]+)(?P<suffix>(?:\[\d*\])*)$")
 _SEMVER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
-_LEGACY_TYPE_ALIASES = {
+LEGACY_TYPE_ALIASES = {
     "uint": "uint256",
     "int": "int256",
     "ufixed": "ufixed128x18",
     "fixed": "fixed128x18",
+    "byte": "bytes1",
 }
 # `Error(string)` and `Panic(uint256)` are built in and never listed in an ABI.
 _BUILTIN_ERRORS = {"0x08c379a0", "0x4e487b71"}
@@ -72,7 +73,7 @@ def keccak256_hex(text: str) -> str:
 def canonical_abi_type(param: dict[str, Any]) -> str:
     """Return the canonical Solidity ABI type for a parameter dict.
 
-    Normalizes legacy shorthand aliases (`uint`, `int`, `fixed`, `ufixed`) while
+    Normalizes legacy shorthand aliases (`uint`, `int`, `fixed`, `ufixed`, `byte`) while
     preserving explicit widths and recursively expanding nested tuple arrays.
     """
     if not isinstance(param, dict):
@@ -92,7 +93,7 @@ def canonical_abi_type(param: dict[str, Any]) -> str:
             components = []
         inner = ",".join(canonical_abi_type(c) for c in components)
         return f"({inner}){suffix}"
-    return f"{_LEGACY_TYPE_ALIASES.get(base, base)}{suffix}"
+    return f"{LEGACY_TYPE_ALIASES.get(base, base)}{suffix}"
 
 
 def abi_signature(item: dict[str, Any]) -> str:

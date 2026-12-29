@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand};
-use evm_eval::flow::score_lines;
 use evm_eval::gate::{GateOutcome, Regression, record_baseline, render_markdown_summary, run_gate};
 use evm_eval::known_errors::{SuiteErrors, check_suite};
+use evm_eval::{flow, types};
+use serde::Serialize;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,12 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         jobs: usize,
     },
+    /// Compare inferred types of parameters and results with ABIs: one JSON contract per line on stdin,
+    /// one JSON report per line on stdout, ordered by codehash.
+    Types {
+        #[arg(long, default_value_t = 4)]
+        jobs: usize,
+    },
     /// Compare what the engine gets wrong on the generated contracts with the list of known errors.
     KnownErrors {
         /// Directory containing known-errors.json and contract files.
@@ -52,13 +59,16 @@ enum Command {
     },
 }
 
-fn run_flow(jobs: usize) -> Result<(), String> {
+fn run_lines<R: Serialize>(
+    score: impl Fn(&str, usize) -> Result<Vec<R>, String>,
+    jobs: usize,
+) -> Result<(), String> {
     let mut input = String::new();
     std::io::stdin()
         .read_to_string(&mut input)
         .map_err(|err| err.to_string())?;
     let mut out = std::io::stdout().lock();
-    for report in score_lines(&input, jobs)? {
+    for report in score(&input, jobs)? {
         let line = serde_json::to_string(&report).map_err(|err| err.to_string())?;
         writeln!(out, "{line}").map_err(|err| err.to_string())?;
     }
@@ -181,11 +191,15 @@ fn write_summary(outcome: &GateOutcome, summary_file: Option<PathBuf>) -> Result
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Some(Command::Flow { jobs }) => {
-            return match run_flow(jobs) {
+        Some(command @ (Command::Flow { jobs } | Command::Types { jobs })) => {
+            let done = match command {
+                Command::Flow { .. } => run_lines(flow::score_lines, jobs),
+                _ => run_lines(types::score_lines, jobs),
+            };
+            return match done {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
-                    eprintln!("evm-eval flow: error: {err}");
+                    eprintln!("evm-eval: error: {err}");
                     ExitCode::from(1)
                 }
             };

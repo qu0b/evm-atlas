@@ -15,19 +15,33 @@
      "slots": [
       "0x3"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "uint256",
+      "/value/element": "bool"
+     }
     },
     {
      "slots": [
       "0x4"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "bool",
+      "/value/key": "uint8",
+      "/value/value": "uint256"
+     }
     },
     {
      "slots": [
       "0x5"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "address",
+      "/value/key": "address",
+      "/value/value": "uint8"
+     }
     },
     {
      "slots": [
@@ -67,25 +81,38 @@
      "slots": [
       "0x0"
      ],
-     "written": false
+     "written": false,
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
       "0x1"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint64",
+      ".8": "uint128"
+     }
     },
     {
      "slots": [
       "0x2"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
       "0x6"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "bool"
+     }
     },
     {
      "slots": [

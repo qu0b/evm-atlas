@@ -151,6 +151,24 @@ def find_scorer() -> Path:
     return binary
 
 
+def run_scorer(
+    scorer: Path, command: str, contracts: list[dict[str, Any]], jobs: int, blind: bool
+) -> list[dict[str, Any]]:
+    """The reports of `evm-eval <command>` about `contracts`, ordered by codehash."""
+    run = subprocess.run(
+        [str(scorer), command, "--jobs", str(jobs)],
+        input="\n".join(map(json.dumps, contracts)),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if run.returncode:
+        # Its message names a contract.
+        detail = "details withheld for a holdout" if blind else run.stderr.strip()
+        raise RuntimeError(f"evm-eval {command} failed: {detail}")
+    return [json.loads(line) for line in run.stdout.splitlines()]
+
+
 def _ratio(part: int, whole: int) -> float | None:
     return round(part / whole, 4) if whole else None
 
@@ -183,22 +201,11 @@ def evaluate_flow(db_path: Path, scorer: Path, jobs: int = 4) -> dict[str, Any]:
         }
     finally:
         conn.close()
-    lines = (
-        json.dumps({"codehash": h, "bytecode": "0x" + code.hex(), "calls": calls[h]})
+    contracts = [
+        {"codehash": h, "bytecode": "0x" + code.hex(), "calls": calls[h]}
         for h, code in codes.items()
-    )
-    run = subprocess.run(
-        [str(scorer), "flow", "--jobs", str(jobs)],
-        input="\n".join(lines),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if run.returncode:
-        # Its message names a contract.
-        detail = "details withheld for a holdout" if blind else run.stderr.strip()
-        raise RuntimeError(f"evm-eval flow failed: {detail}")
-    reports = [json.loads(line) for line in run.stdout.splitlines()]
+    ]
+    reports = run_scorer(scorer, "flow", contracts, jobs, blind)
 
     strata = {codehash: embedded_compiler(code) for codehash, code in codes.items()}
     published = blind_strata(list(strata.values())) if blind else {s: s for s in strata.values()}

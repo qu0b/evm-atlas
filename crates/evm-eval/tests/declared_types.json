@@ -1,0 +1,424 @@
+{
+ "declarations": [
+  "    struct Slot_1_Value {",
+  "        uint256 word_0;",
+  "        address word_1;",
+  "        bool word_1_byte_20;",
+  "        uint88 __gap_1_21; // bytes 21 to 31 of word 0x1 not recovered",
+  "        uint256[2] __gap_2; // words 0x2 to 0x3 not recovered",
+  "        string word_4;",
+  "    }",
+  "    struct Slot_9_Value {",
+  "        uint128 word_0;",
+  "        mapping(uint256 => bytes4) word_1;",
+  "    }",
+  "    struct Slot_9_Value_2 {",
+  "        Slot_9_Value[2] word_0;",
+  "        uint256[] word_4;",
+  "    }",
+  "    address internal slot_0; // slot=0x0 access=read",
+  "    uint64 private __gap_0_20; // bytes 20 to 27 of slot 0x0 not recovered",
+  "    bytes4 internal slot_0_byte_28; // slot=0x0 access=read",
+  "    mapping(address => Slot_1_Value) internal mapping_slot_1; // slot=0x1 access=read+write",
+  "    uint256[2] private __gap_2; // slots 0x2 to 0x3 not recovered",
+  "    uint96[5] internal slot_4; // slot=0x4 access=read",
+  "    // slot_5: part of the array above (slot=0x5 access=read)",
+  "    int24[3][] internal slot_7; // slot=0x7 access=read",
+  "    address[][2] internal slot_8; // slot=0x8 access=write",
+  "    mapping(string => mapping(bool => Slot_9_Value_2[])) internal mapping_slot_a; // slot=0xa access=read",
+  "    mapping(uint256 => uint256[3])[2] internal mapping_slot_b; // slot=0xb access=read",
+  "    string internal slot_d; // slot=0xd access=read+write",
+  "    Slot_9_Value[2] internal slot_e; // slot=0xe access=read",
+  "    bytes32 internal constant slot_360894a1 = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc; // hashed slot access=read+write"
+ ],
+ "layout": {
+  "storage": [
+   {
+    "label": "slot_0",
+    "offset": 0,
+    "slot": "0",
+    "type": "t_address"
+   },
+   {
+    "label": "__gap_0_20",
+    "offset": 20,
+    "slot": "0",
+    "type": "t_uint64"
+   },
+   {
+    "label": "slot_0_byte_28",
+    "offset": 28,
+    "slot": "0",
+    "type": "t_bytes4"
+   },
+   {
+    "label": "mapping_slot_1",
+    "offset": 0,
+    "slot": "1",
+    "type": "t_mapping(t_address,t_struct(Slot_1_Value)16_storage)"
+   },
+   {
+    "label": "__gap_2",
+    "offset": 0,
+    "slot": "2",
+    "type": "t_array(t_uint256)2_storage"
+   },
+   {
+    "label": "slot_4",
+    "offset": 0,
+    "slot": "4",
+    "type": "t_array(t_uint96)5_storage"
+   },
+   {
+    "label": "slot_7",
+    "offset": 0,
+    "slot": "7",
+    "type": "t_array(t_array(t_int24)3_storage)dyn_storage"
+   },
+   {
+    "label": "slot_8",
+    "offset": 0,
+    "slot": "8",
+    "type": "t_array(t_array(t_address)dyn_storage)2_storage"
+   },
+   {
+    "label": "mapping_slot_a",
+    "offset": 0,
+    "slot": "10",
+    "type": "t_mapping(t_string_memory_ptr,t_mapping(t_bool,t_array(t_struct(Slot_9_Value_2)32_storage)dyn_storage))"
+   },
+   {
+    "label": "mapping_slot_b",
+    "offset": 0,
+    "slot": "11",
+    "type": "t_array(t_mapping(t_uint256,t_array(t_uint256)3_storage))2_storage"
+   },
+   {
+    "label": "slot_d",
+    "offset": 0,
+    "slot": "13",
+    "type": "t_string_storage"
+   },
+   {
+    "label": "slot_e",
+    "offset": 0,
+    "slot": "14",
+    "type": "t_array(t_struct(Slot_9_Value)23_storage)2_storage"
+   }
+  ],
+  "types": {
+   "t_address": {
+    "encoding": "inplace",
+    "label": "address",
+    "numberOfBytes": "20"
+   },
+   "t_array(t_address)dyn_storage": {
+    "base": "t_address",
+    "encoding": "dynamic_array",
+    "label": "address[]",
+    "numberOfBytes": "32"
+   },
+   "t_array(t_array(t_address)dyn_storage)2_storage": {
+    "base": "t_array(t_address)dyn_storage",
+    "encoding": "inplace",
+    "label": "address[][2]",
+    "numberOfBytes": "64"
+   },
+   "t_array(t_array(t_int24)3_storage)dyn_storage": {
+    "base": "t_array(t_int24)3_storage",
+    "encoding": "dynamic_array",
+    "label": "int24[3][]",
+    "numberOfBytes": "32"
+   },
+   "t_array(t_int24)3_storage": {
+    "base": "t_int24",
+    "encoding": "inplace",
+    "label": "int24[3]",
+    "numberOfBytes": "32"
+   },
+   "t_array(t_mapping(t_uint256,t_array(t_uint256)3_storage))2_storage": {
+    "base": "t_mapping(t_uint256,t_array(t_uint256)3_storage)",
+    "encoding": "inplace",
+    "label": "mapping(uint256 => uint256[3])[2]",
+    "numberOfBytes": "64"
+   },
+   "t_array(t_struct(Slot_9_Value)23_storage)2_storage": {
+    "base": "t_struct(Slot_9_Value)23_storage",
+    "encoding": "inplace",
+    "label": "struct C.Slot_9_Value[2]",
+    "numberOfBytes": "128"
+   },
+   "t_array(t_struct(Slot_9_Value_2)32_storage)dyn_storage": {
+    "base": "t_struct(Slot_9_Value_2)32_storage",
+    "encoding": "dynamic_array",
+    "label": "struct C.Slot_9_Value_2[]",
+    "numberOfBytes": "32"
+   },
+   "t_array(t_uint256)2_storage": {
+    "base": "t_uint256",
+    "encoding": "inplace",
+    "label": "uint256[2]",
+    "numberOfBytes": "64"
+   },
+   "t_array(t_uint256)3_storage": {
+    "base": "t_uint256",
+    "encoding": "inplace",
+    "label": "uint256[3]",
+    "numberOfBytes": "96"
+   },
+   "t_array(t_uint256)dyn_storage": {
+    "base": "t_uint256",
+    "encoding": "dynamic_array",
+    "label": "uint256[]",
+    "numberOfBytes": "32"
+   },
+   "t_array(t_uint96)5_storage": {
+    "base": "t_uint96",
+    "encoding": "inplace",
+    "label": "uint96[5]",
+    "numberOfBytes": "96"
+   },
+   "t_bool": {
+    "encoding": "inplace",
+    "label": "bool",
+    "numberOfBytes": "1"
+   },
+   "t_bytes4": {
+    "encoding": "inplace",
+    "label": "bytes4",
+    "numberOfBytes": "4"
+   },
+   "t_int24": {
+    "encoding": "inplace",
+    "label": "int24",
+    "numberOfBytes": "3"
+   },
+   "t_mapping(t_address,t_struct(Slot_1_Value)16_storage)": {
+    "encoding": "mapping",
+    "key": "t_address",
+    "label": "mapping(address => struct C.Slot_1_Value)",
+    "numberOfBytes": "32",
+    "value": "t_struct(Slot_1_Value)16_storage"
+   },
+   "t_mapping(t_bool,t_array(t_struct(Slot_9_Value_2)32_storage)dyn_storage)": {
+    "encoding": "mapping",
+    "key": "t_bool",
+    "label": "mapping(bool => struct C.Slot_9_Value_2[])",
+    "numberOfBytes": "32",
+    "value": "t_array(t_struct(Slot_9_Value_2)32_storage)dyn_storage"
+   },
+   "t_mapping(t_string_memory_ptr,t_mapping(t_bool,t_array(t_struct(Slot_9_Value_2)32_storage)dyn_storage))": {
+    "encoding": "mapping",
+    "key": "t_string_memory_ptr",
+    "label": "mapping(string => mapping(bool => struct C.Slot_9_Value_2[]))",
+    "numberOfBytes": "32",
+    "value": "t_mapping(t_bool,t_array(t_struct(Slot_9_Value_2)32_storage)dyn_storage)"
+   },
+   "t_mapping(t_uint256,t_array(t_uint256)3_storage)": {
+    "encoding": "mapping",
+    "key": "t_uint256",
+    "label": "mapping(uint256 => uint256[3])",
+    "numberOfBytes": "32",
+    "value": "t_array(t_uint256)3_storage"
+   },
+   "t_mapping(t_uint256,t_bytes4)": {
+    "encoding": "mapping",
+    "key": "t_uint256",
+    "label": "mapping(uint256 => bytes4)",
+    "numberOfBytes": "32",
+    "value": "t_bytes4"
+   },
+   "t_string_memory_ptr": {
+    "encoding": "bytes",
+    "label": "string",
+    "numberOfBytes": "32"
+   },
+   "t_string_storage": {
+    "encoding": "bytes",
+    "label": "string",
+    "numberOfBytes": "32"
+   },
+   "t_struct(Slot_1_Value)16_storage": {
+    "encoding": "inplace",
+    "label": "struct C.Slot_1_Value",
+    "members": [
+     {
+      "label": "word_0",
+      "offset": 0,
+      "slot": "0",
+      "type": "t_uint256"
+     },
+     {
+      "label": "word_1",
+      "offset": 0,
+      "slot": "1",
+      "type": "t_address"
+     },
+     {
+      "label": "word_1_byte_20",
+      "offset": 20,
+      "slot": "1",
+      "type": "t_bool"
+     },
+     {
+      "label": "__gap_1_21",
+      "offset": 21,
+      "slot": "1",
+      "type": "t_uint88"
+     },
+     {
+      "label": "__gap_2",
+      "offset": 0,
+      "slot": "2",
+      "type": "t_array(t_uint256)2_storage"
+     },
+     {
+      "label": "word_4",
+      "offset": 0,
+      "slot": "4",
+      "type": "t_string_storage"
+     }
+    ],
+    "numberOfBytes": "160"
+   },
+   "t_struct(Slot_9_Value)23_storage": {
+    "encoding": "inplace",
+    "label": "struct C.Slot_9_Value",
+    "members": [
+     {
+      "label": "word_0",
+      "offset": 0,
+      "slot": "0",
+      "type": "t_uint128"
+     },
+     {
+      "label": "word_1",
+      "offset": 0,
+      "slot": "1",
+      "type": "t_mapping(t_uint256,t_bytes4)"
+     }
+    ],
+    "numberOfBytes": "64"
+   },
+   "t_struct(Slot_9_Value_2)32_storage": {
+    "encoding": "inplace",
+    "label": "struct C.Slot_9_Value_2",
+    "members": [
+     {
+      "label": "word_0",
+      "offset": 0,
+      "slot": "0",
+      "type": "t_array(t_struct(Slot_9_Value)23_storage)2_storage"
+     },
+     {
+      "label": "word_4",
+      "offset": 0,
+      "slot": "4",
+      "type": "t_array(t_uint256)dyn_storage"
+     }
+    ],
+    "numberOfBytes": "160"
+   },
+   "t_uint128": {
+    "encoding": "inplace",
+    "label": "uint128",
+    "numberOfBytes": "16"
+   },
+   "t_uint256": {
+    "encoding": "inplace",
+    "label": "uint256",
+    "numberOfBytes": "32"
+   },
+   "t_uint64": {
+    "encoding": "inplace",
+    "label": "uint64",
+    "numberOfBytes": "8"
+   },
+   "t_uint88": {
+    "encoding": "inplace",
+    "label": "uint88",
+    "numberOfBytes": "11"
+   },
+   "t_uint96": {
+    "encoding": "inplace",
+    "label": "uint96",
+    "numberOfBytes": "12"
+   }
+  }
+ },
+ "places": {
+  "0x0": {
+   "": "address",
+   ".28": "bytes4"
+  },
+  "0x1": {
+   "/key": "address",
+   "/value": "uint256",
+   "/value+1": "address",
+   "/value+1.20": "bool",
+   "/value+4": "bytes"
+  },
+  "0x4": {
+   "": "uint96",
+   ".12": "uint96"
+  },
+  "0x5": {
+   "": "uint96",
+   ".12": "uint96"
+  },
+  "0x6": {
+   "": "uint96"
+  },
+  "0x7": {
+   "/element": "int24",
+   "/element.3": "int24",
+   "/element.6": "int24"
+  },
+  "0x8": {
+   "/element": "address"
+  },
+  "0x9": {
+   "/element": "address"
+  },
+  "0xa": {
+   "/key": "bytes",
+   "/value/key": "bool",
+   "/value/value/element": "uint128",
+   "/value/value/element+1/key": "uint256",
+   "/value/value/element+1/value": "bytes4",
+   "/value/value/element+2": "uint128",
+   "/value/value/element+3/key": "uint256",
+   "/value/value/element+3/value": "bytes4",
+   "/value/value/element+4/element": "uint256"
+  },
+  "0xb": {
+   "/key": "uint256",
+   "/value": "uint256",
+   "/value+1": "uint256",
+   "/value+2": "uint256"
+  },
+  "0xc": {
+   "/key": "uint256",
+   "/value": "uint256",
+   "/value+1": "uint256",
+   "/value+2": "uint256"
+  },
+  "0xd": {
+   "": "bytes"
+  },
+  "0xe": {
+   "": "uint128"
+  },
+  "0xf": {
+   "/key": "uint256",
+   "/value": "bytes4"
+  },
+  "0x10": {
+   "": "uint128"
+  },
+  "0x11": {
+   "/key": "uint256",
+   "/value": "bytes4"
+  }
+ }
+}

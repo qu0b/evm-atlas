@@ -44,7 +44,9 @@ from .split import keccak_hex, mark_split
 Version = tuple[int, int, int]
 
 OLDEST_SOLC: Version = (0, 4, 22)
-_SOLC_TIMEOUT_SECONDS = 60
+# Only against a compiler that hangs. A busy machine needs minutes for what takes seconds, and whoever takes
+# that for a crash gets other contracts from the same seed, or loses the truth about a real one.
+_SOLC_TIMEOUT_SECONDS = 600
 MAX_CODE_SIZE = 24_576
 CRASHED = "solc crashed or timed out"
 _MEMORY_SAFE = '("memory-safe") '
@@ -63,6 +65,8 @@ _EVM_VERSIONS: dict[str, Version] = {
     "shanghai": (0, 8, 20),
     "cancun": (0, 8, 25),
 }
+# Until then, only external functions could have parameters in calldata.
+_FIRST_CALLDATA_EVERYWHERE: Version = (0, 6, 9)
 # Steps of the Yul optimizer, by the first solc that has them.
 _YUL_STEPS: dict[Version, str] = {
     (0, 6, 7): "acdefghijlmnorstuvxCDILMOTUV",
@@ -604,6 +608,13 @@ class _Generator:
         self.scope.append(("uint256", f"local{len(self.scope)}"))
         return f"uint256 {self.scope[-1][1]} = {text};"
 
+    def behind_two_offsets(self, location: str, wanted: str) -> str:
+        """Read a text or a list that is a member of an element of a list."""
+        name = self.parameter(f"Note[] {location}")
+        element = f"{name}[{self.expression('uint256', 1)} % {self.rng.randint(1, 9)}]"
+        member = self.rng.choice((f"bytes({element}.text)", f"{element}.tags"))
+        return self.convert(f"{member}.length", "uint256", wanted)
+
     def whole(self, variable: _Variable) -> str | None:
         """Return the type of `variable` or of an element, if a function can return all of it."""
         kind = variable.value + variable.array
@@ -934,7 +945,7 @@ class _Generator:
         if form == "recursive":
             depth = self.parameter("uint256")
         declared += self.free
-        if self.version >= (0, 6, 9) and rng.random() < 0.3:
+        if self.version >= _FIRST_CALLDATA_EVERYWHERE and rng.random() < 0.3:
             declared = [parameter.replace(" memory ", " calldata ") for parameter in declared]
         parameters = ", ".join(declared)
         arguments = ", ".join(parameter.split()[-1] for parameter in declared)
@@ -1084,6 +1095,10 @@ class _Generator:
             self.function("write", self.interact)
         for _ in range(rng.randint(0, 2)):
             self.function("pure", None, self.expression)
+        # Hardly any random function has such a parameter, and each batch of calls does.
+        for location in ("memory", "calldata") if self.structured else ():
+            if location == "memory" or self.version >= _FIRST_CALLDATA_EVERYWHERE:
+                self.function("pure", None, partial(self.behind_two_offsets, location))
         for kind, name in self.constants:
             declarations.append(f"{kind} constant {name} = {self.literal(kind)};")
         for kind, name in self.immutables:

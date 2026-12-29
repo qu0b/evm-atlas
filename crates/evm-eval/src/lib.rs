@@ -5,7 +5,10 @@ pub mod corpus;
 pub mod flow;
 pub mod gate;
 pub mod known_errors;
+mod parallel;
 pub mod score;
+pub mod skeleton;
+pub mod types;
 
 pub use abi::{
     AbiItem, AbiParam, abi_signature, canonical_abi_type, event_topic0, function_selector,

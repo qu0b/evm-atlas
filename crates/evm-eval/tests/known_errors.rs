@@ -1,10 +1,14 @@
 //! The gate over generated contracts, and that it notices every kind of error.
 
+use evm_eval::abi::{AbiItem, function_selector, words_of};
 use evm_eval::known_errors::{
-    Comparison, Errors, Fixture, SuiteErrors, check_suite, compare, evaluate_suite, find_errors,
+    Comparison, Errors, Fixture, Storage, SuiteErrors, check_suite, compare, evaluate_suite,
+    find_errors, find_storage_type_errors, find_type_errors,
 };
+use evm_eval::types::Words;
 use evm_re::ContractAnalysis;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -58,8 +62,9 @@ fn the_engine_makes_only_known_errors() {
 #[test]
 fn every_contract_has_a_source_and_judges_more_than_the_abi() {
     let names: Vec<_> = read_known(&suite_dir()).into_keys().collect();
-    assert_eq!(names.len(), 28);
+    assert_eq!(names.len(), 45);
     let mut with_storage = 0;
+    let (mut taken, mut returned, mut stored) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     for name in names {
         let text = fs::read_to_string(suite_dir().join(format!("contracts/{name}.json"))).unwrap();
         let fixture: Fixture = serde_json::from_str(&text).unwrap();
@@ -72,9 +77,26 @@ fn every_contract_has_a_source_and_judges_more_than_the_abi() {
         );
         assert_eq!(fixture.truth.operations.is_some(), !is_vyper, "{name}");
         assert_eq!(fixture.truth.code_length.is_some(), !is_vyper, "{name}");
-        with_storage += usize::from(fixture.truth.storage.is_some());
+        if let Some(storage) = fixture.truth.storage {
+            with_storage += 1;
+            let variables = storage.mappings.into_iter().chain(storage.values);
+            stored.extend(variables.flat_map(|v| v.types.unwrap_or_default()));
+        }
+        returned.extend(fixture.abi.iter().flat_map(|item| words_of(&item.outputs)));
+        let functions = fixture
+            .abi
+            .iter()
+            .filter(|item| item.item_type == "function");
+        taken.extend(functions.flat_map(|item| words_of(&item.inputs)));
     }
     assert!(with_storage >= 15, "only {with_storage} have storage truth");
+    assert!(returned.len() >= 20, "few types of results: {returned:?}");
+    assert!(taken.len() >= 20, "few types of parameters: {taken:?}");
+    // Its members are behind two offsets, like those of each call in a batch.
+    assert!(taken.contains("(int24,bytes,uint256[])[]"));
+    let kinds: BTreeSet<_> = stored.iter().map(|(_, name)| name).collect();
+    assert!(stored.len() >= 500, "only {} stored values", stored.len());
+    assert!(kinds.len() >= 10, "few types of variables: {kinds:?}");
 }
 
 fn analysis(functions: Value, events: Value, symbolic: Value, fallback: bool) -> ContractAnalysis {
@@ -221,6 +243,443 @@ fn facts_that_the_compiler_does_not_give_are_not_judged() {
     let inexact = json!({"storage": {"mappings": [], "values": [], "exact": false}});
     let expected = errors(&[("value 0x3", "extra")]);
     assert_eq!(find_errors(&fixture(inexact), &report), expected);
+}
+
+/// What is wrong about `inferred`, given as `selector: types` for each function, where the truth is a
+/// function `f` that returns `types`, and has the selector `F` here. A function that takes them is
+/// judged in the same way.
+fn type_errors(types: Value, inferred: &[(&str, &[&str])]) -> Errors {
+    let kinds = [
+        (Words::Results, "outputs", "result "),
+        (Words::Parameters, "inputs", "parameter "),
+    ];
+    let [results, parameters] = kinds.map(|(words, list, start)| {
+        let abi = json!([
+            {"type": "function", "name": "f", list: types},
+            {"type": "event", "name": "f", "inputs": types},
+        ]);
+        let abi: Vec<AbiItem> = serde_json::from_value(abi).unwrap();
+        let selector = function_selector(&abi[0]);
+        let inferred = inferred.iter().map(|(of, types)| {
+            let of = if *of == F { &selector } else { *of };
+            (
+                of.to_string(),
+                types.iter().map(|t| t.to_string()).collect(),
+            )
+        });
+        let found = find_type_errors(&abi, words, &inferred.collect::<BTreeMap<_, Vec<_>>>());
+        let items = found.into_iter().map(|(item, problem)| {
+            let place = item
+                .strip_prefix(start)
+                .expect("the name says what it is about");
+            (format!("result {}", place.replace(&selector, F)), problem)
+        });
+        items.collect::<Errors>()
+    });
+    assert_eq!(parameters, results);
+    results
+}
+
+const F: &str = "0x26121ff0";
+
+#[test]
+fn right_types_are_no_errors() {
+    let point = json!({"type": "tuple", "components": [{"type": "int24"}, {"type": "bytes32"}]});
+    let types = json!([{"type": "bool"}, point, {"type": "string"}, {"type": "uint160[]"}]);
+    // A selector does not say which of the types with the same encoding it was.
+    let found: &[&str] = &["bool", "int24", "uint256", "string", "address[]"];
+    assert_eq!(type_errors(types.clone(), &[(F, found)]), Errors::new());
+    let found: &[&str] = &["bool", "int24", "bytes32", "bytes", "address[]"];
+    assert_eq!(type_errors(types, &[(F, found)]), Errors::new());
+
+    // A struct behind an offset is one word, however its members are written.
+    let texts = json!([{"type": "string"}, {"type": "bytes"}]);
+    let inner =
+        json!([{"type": "int24"}, {"type": "tuple[]", "components": texts}, {"type": "uint8[3]"}]);
+    let types = json!([{"type": "tuple", "components": inner}, {"type": "bool"}]);
+    for found in [
+        "(int24,(bytes,string)[],uint8,uint8,uint8)",
+        "(int24,(bytes,bytes)[],uint8[3])",
+    ] {
+        assert_eq!(
+            type_errors(types.clone(), &[(F, &[found, "bool"])]),
+            Errors::new()
+        );
+    }
+
+    // Nothing is returned, whether the engine says so or not. Other functions are not judged here.
+    assert_eq!(type_errors(json!([]), &[(F, &[])]), Errors::new());
+    assert_eq!(
+        type_errors(json!([]), &[("0xdeadbeef", &["bool"])]),
+        Errors::new()
+    );
+}
+
+#[test]
+fn unknown_and_wrong_types_are_listed_by_word() {
+    let types = json!([{"type": "int24"}, {"type": "address"}, {"type": "bytes4[]"}]);
+    let missed = errors(&[
+        ("result 0 of 0x26121ff0", "missed int24"),
+        ("result 1 of 0x26121ff0", "missed address"),
+        ("result 2 of 0x26121ff0", "missed bytes4[]"),
+    ]);
+    assert_eq!(type_errors(types.clone(), &[]), missed);
+    assert_eq!(type_errors(types.clone(), &[(F, &["?", "?", "?"])]), missed);
+    assert_eq!(
+        type_errors(types.clone(), &[(F, &["?", "?", "?[]"])]),
+        missed
+    );
+
+    // Alone, it says that nothing is known, and not that there is one word.
+    assert_eq!(type_errors(types.clone(), &[(F, &["?"])]), missed);
+    assert_eq!(type_errors(json!([]), &[(F, &["?"])]), Errors::new());
+    let two: &[&str] = &["?", "?"];
+    let number = [(
+        "result of 0x26121ff0",
+        "predicted (?,?), expected (int24,address,bytes4[])",
+    )];
+    assert_eq!(type_errors(types.clone(), &[(F, two)]), errors(&number));
+    let number = [(
+        "result of 0x26121ff0",
+        "predicted (?[]), expected (int24,address,bytes4[])",
+    )];
+    assert_eq!(
+        type_errors(types.clone(), &[(F, &["?[]"])]),
+        errors(&number)
+    );
+
+    let found: &[&str] = &["bool", "address", "uint256[]"];
+    let wrong = errors(&[
+        ("result 0 of 0x26121ff0", "predicted bool, expected int24"),
+        (
+            "result 2 of 0x26121ff0",
+            "predicted uint256[], expected bytes4[]",
+        ),
+    ]);
+    assert_eq!(type_errors(types.clone(), &[(F, found)]), wrong);
+    // That it is a list is wrong here, even if its elements are not known.
+    let found: &[&str] = &["int24", "?[]", "bytes4[]"];
+    let wrong = errors(&[("result 1 of 0x26121ff0", "predicted ?[], expected address")]);
+    assert_eq!(type_errors(types.clone(), &[(F, found)]), wrong);
+
+    // What is known about a struct has to be right, and the rest may be open.
+    let pair = json!([{"type": "uint8[1000000000]"}, {"type": "address[]"}]);
+    let structs = json!([{"type": "tuple[]", "components": pair}]);
+    let expected = "(uint8*1000000000,address[])[]";
+    for found in [
+        "?",
+        "?[]",
+        "(uint8[1000000000],?)[]",
+        "(uint8[999999999],?,?[])[]",
+    ] {
+        let missed = errors(&[("result 0 of 0x26121ff0", &format!("missed {expected}"))]);
+        assert_eq!(
+            type_errors(structs.clone(), &[(F, &[found])]),
+            missed,
+            "{found}"
+        );
+    }
+    let texts = json!([{"type": "tuple", "components": [{"type": "string"}, {"type": "bytes"}]}]);
+    let missed = errors(&[("result 0 of 0x26121ff0", "missed (bytes*2)")]);
+    assert_eq!(type_errors(texts, &[(F, &["(?,?)"])]), missed);
+    for (found, shown) in [
+        ("(?,?)[]", "(?*2)[]"),
+        ("(bool,uint8[999999999],?)[]", "(bool,uint8*999999999,?)[]"),
+        ("(uint8[1000000000],?,?)[]", "(uint8*1000000000,?*2)[]"),
+        ("(uint8[1000000000],?)", "(uint8*1000000000,?)"),
+    ] {
+        let problem = format!("predicted {shown}, expected {expected}");
+        let wrong = errors(&[("result 0 of 0x26121ff0", &problem)]);
+        assert_eq!(
+            type_errors(structs.clone(), &[(F, &[found])]),
+            wrong,
+            "{found}"
+        );
+    }
+
+    // With another number of words, none of them can be compared.
+    for (found, text) in [(&["?", "address"] as &[&str], "?,address"), (&[], "")] {
+        let problem = format!("predicted ({text}), expected (int24,address,bytes4[])");
+        let wrong = errors(&[("result of 0x26121ff0", &problem)]);
+        assert_eq!(type_errors(types.clone(), &[(F, found)]), wrong);
+    }
+    let wrong = errors(&[("result of 0x26121ff0", "predicted (bool), expected ()")]);
+    assert_eq!(type_errors(json!([]), &[(F, &["bool"])]), wrong);
+}
+
+/// Finding a function is better than missing it. A type is only better than none if it is right.
+#[test]
+fn a_wrong_type_is_worse_than_an_unknown_one() {
+    for of in ["result", "parameter"] {
+        wrong_types_are_worse_than_unknown_ones(of);
+    }
+
+    // What is known about the results of a function excuses nothing about its parameters.
+    let suite = |item, problem| SuiteErrors::from([("a".to_string(), errors(&[(item, problem)]))]);
+    let missed = suite("parameter 1 of 0x01", "missed bool");
+    for (item, is_excused) in [("result of 0x01", false), ("parameter of 0x01", true)] {
+        let known = suite(item, "predicted (uint8), expected (bool,bool)");
+        assert_eq!(compare(&known, &missed).passed(), is_excused, "{item}");
+    }
+}
+
+fn wrong_types_are_worse_than_unknown_ones(of: &str) {
+    let suite = |list: &[(&str, &str)]| {
+        let list = errors(list).into_iter();
+        let list = list.map(|(item, problem)| (item.replace("result", of), problem));
+        SuiteErrors::from([("a".to_string(), list.collect())])
+    };
+    let missed = suite(&[("result 0 of 0x01", "missed bool")]);
+    let wrong = suite(&[("result 0 of 0x01", "predicted uint8, expected bool")]);
+    let other = suite(&[("result 0 of 0x01", "predicted uint16, expected bool")]);
+    let right = suite(&[]);
+
+    assert!(compare(&wrong, &missed).passed());
+    assert_eq!(compare(&missed, &wrong).new, wrong);
+    assert_eq!(compare(&wrong, &other).new, other);
+    for worse in [&missed, &wrong] {
+        assert!(compare(worse, worse).passed() && compare(worse, &right).passed());
+        assert_eq!(&compare(&right, worse).new, worse);
+    }
+    // The other words of a result do not make up for it.
+    let elsewhere = suite(&[("result 1 of 0x01", "missed bool")]);
+    assert_eq!(compare(&wrong, &elsewhere).new, elsewhere);
+
+    // A wrong number of words is wrong about each of them, in this function only.
+    let number = suite(&[("result of 0x01", "predicted (uint8), expected (bool,bool)")]);
+    let found = compare(&number, &elsewhere);
+    assert!(found.passed());
+    assert_eq!(found.fixed, number);
+    for worse in [
+        suite(&[("result 1 of 0x01", "predicted uint8, expected bool")]),
+        suite(&[("result 1 of 0x02", "missed bool")]),
+    ] {
+        assert_eq!(compare(&number, &worse).new, worse);
+    }
+    assert_eq!(compare(&elsewhere, &number).new, number);
+
+    // The type that a list with one word too many had in the same place is no new one.
+    let list = "predicted ((bool,uint8)[],uint8,bytes), expected (bytes,bool)";
+    let list = suite(&[("result of 0x01", list)]);
+    for (item, problem, is_known) in [
+        ("result 1 of 0x01", "predicted uint8, expected bool", true),
+        (
+            "result 0 of 0x01",
+            "predicted (bool,uint8)[], expected bytes",
+            true,
+        ),
+        ("result 1 of 0x01", "predicted uint, expected bool", false),
+        ("result 1 of 0x01", "predicted uint80, expected bool", false),
+        ("result 0 of 0x01", "predicted uint8, expected bytes", false),
+        ("result 1 of 0x02", "predicted uint8, expected bool", false),
+        ("result 3 of 0x01", "predicted uint8, expected bool", false),
+    ] {
+        let found = compare(&list, &suite(&[(item, problem)]));
+        assert_eq!(found.new.is_empty(), is_known, "{item}: {problem}");
+    }
+}
+
+/// What is wrong about the `lines` of a skeleton if the analysis has all of the `slots`.
+fn storage_type_errors(storage: &Value, slots: &[(&str, bool)], lines: &[&str]) -> Errors {
+    let found: Vec<_> = slots
+        .iter()
+        .map(|(at, map)| slot(at, *map, "read"))
+        .collect();
+    let report = analysis(
+        json!([]),
+        json!([]),
+        json!({ "storage_slots": found }),
+        false,
+    );
+    let storage: Storage = serde_json::from_value(storage.clone()).unwrap();
+    let lines = lines.join("\n    ");
+    let skeleton = format!("    // --- Recovered Storage Slots ---\n    {lines}\n\n}}");
+    find_storage_type_errors(&storage, &report, &skeleton).unwrap()
+}
+
+#[test]
+fn types_in_mappings_are_judged_by_place() {
+    let truth = json!({"exact": true, "values": [], "mappings": [{"slots": ["0x2"], "types": {
+        "/key": "address", "/value": "uint128", "/value.16": "bool", "/value+1/key": "uint8",
+        "/value+1/value": "uint256"
+    }}]});
+    let judge = |lines: &[&str]| storage_type_errors(&truth, &[("0x2", true)], lines);
+    let right = [
+        "struct Slot_2_Value {",
+        "    uint128 word_0;",
+        "    bool word_0_byte_16;",
+        "    uint120 __gap_0_17; // bytes 17 to 31 of word 0x0 not recovered",
+        "    mapping(uint8 => bytes32) word_1;",
+        "}",
+        "mapping(uint160 => Slot_2_Value) internal mapping_slot_2; // slot=0x2 access=read",
+    ];
+    assert_eq!(judge(&right), Errors::new());
+
+    // `uint256` is what a skeleton says if it does not know, for a part or for all of it.
+    let missed = [
+        ("type of mapping 0x2/key", "missed address"),
+        ("type of mapping 0x2/value", "missed uint128"),
+        ("type of mapping 0x2/value+1/key", "missed uint8"),
+        ("type of mapping 0x2/value+1/value", "missed uint256"),
+        ("type of mapping 0x2/value.16", "missed bool"),
+    ];
+    for unknown in ["uint256 => uint256", "uint256 => uint256[2]"] {
+        let line = format!("mapping({unknown}) internal mapping_slot_2; // slot=0x2 access=read");
+        assert_eq!(judge(&[&line]), errors(&missed), "{unknown}");
+    }
+    // Nothing is declared, for whatever reason.
+    assert_eq!(judge(&[]), errors(&missed));
+
+    let mut wrong = errors(&missed);
+    wrong.extend(errors(&[
+        (
+            "type of mapping 0x2/key",
+            "predicted bytes4, expected address",
+        ),
+        (
+            "type of mapping 0x2/value",
+            "predicted address, expected uint128",
+        ),
+        ("type of mapping 0x2/value+1", "extra address"),
+        ("type of mapping 0x2/value+2", "extra address"),
+    ]));
+    assert_eq!(
+        judge(&["mapping(bytes4 => address[3]) internal mapping_slot_2;"]),
+        wrong
+    );
+    // More of what is not known is wrong as well: there are only two words.
+    let found = judge(&["mapping(address => uint256[3]) internal mapping_slot_2;"]);
+    let mut wrong = errors(&missed[1..]);
+    wrong.extend(errors(&[("type of mapping 0x2/value+2", "extra uint256")]));
+    assert_eq!(found, wrong);
+}
+
+#[test]
+fn types_of_other_variables_are_judged_by_byte() {
+    let judge = |types: Value, lines: &[&str]| {
+        let values = json!([{"slots": ["0x5", "0x6"], "types": types}]);
+        let truth = json!({"exact": true, "mappings": [], "values": values});
+        storage_type_errors(&truth, &[("0x5", false), ("0x6", false)], lines)
+    };
+    let packed = json!({"": "address", ".20": "uint64"});
+    let right = [
+        "address internal slot_5;",
+        "uint64 internal slot_5_byte_20;",
+    ];
+    assert_eq!(judge(packed.clone(), &right), Errors::new());
+    // One element of an array is enough, but none may be wrong.
+    let one = [
+        "uint256 internal slot_5;",
+        "address internal slot_6;",
+        "uint64 internal slot_6_byte_20;",
+    ];
+    assert_eq!(judge(packed.clone(), &one), Errors::new());
+    let other = ["address internal slot_5;", "uint8 internal slot_6;"];
+    let expected = errors(&[
+        ("type of value 0x5", "predicted uint8, expected address"),
+        ("type of value 0x5.20", "missed uint64"),
+    ]);
+    assert_eq!(judge(packed.clone(), &other), expected);
+    let expected = errors(&[
+        ("type of value 0x5", "missed address"),
+        ("type of value 0x5.20", "missed uint64"),
+        ("type of value 0x5.8", "extra uint64"),
+    ]);
+    let cut = ["uint64 internal slot_5_byte_8;"];
+    assert_eq!(judge(packed, &cut), expected);
+
+    // Vyper has these in the upper bytes. An unknown word covers them, a narrower one does not.
+    let upper = json!({".28": "bytes4"});
+    let missed = errors(&[("type of value 0x5.28", "missed bytes4")]);
+    assert_eq!(judge(upper.clone(), &["uint256 internal slot_5;"]), missed);
+    let mut wrong = missed.clone();
+    wrong.extend(errors(&[("type of value 0x5", "extra uint32")]));
+    assert_eq!(judge(upper, &["uint32 internal slot_5;"]), wrong);
+
+    // A list is no word, and a word is no list.
+    let list = json!({"/element": "address"});
+    let missed = errors(&[("type of value 0x5/element", "missed address")]);
+    assert_eq!(judge(list.clone(), &["uint256 internal slot_5;"]), missed);
+    let mut wrong = missed.clone();
+    wrong.extend(errors(&[("type of value 0x5", "extra bool")]));
+    assert_eq!(judge(list, &["bool internal slot_5;"]), wrong);
+    let expected = errors(&[
+        ("type of value 0x5", "missed uint256"),
+        ("type of value 0x5/element", "extra uint256"),
+    ]);
+    let word = json!({"": "uint256"});
+    assert_eq!(judge(word, &["uint256[] internal slot_5;"]), expected);
+}
+
+#[test]
+fn types_are_only_judged_of_variables_that_were_found() {
+    let hash = format!("0x{}", "9".repeat(64));
+    let types = json!({"": "address"});
+    let truth = json!({"exact": true, "mappings": [], "values": [
+        {"slots": ["0x1"], "types": types}, {"slots": [hash], "types": types}, {"slots": ["0x3"]}
+    ]});
+    let wrong = ["bool internal slot_1;", "bool internal slot_3;"];
+    // Neither one that is only a mapping, nor a slot that no skeleton can declare, nor one without
+    // types in the truth.
+    let found = [("0x1", true), (&hash, false), ("0x3", false)];
+    assert_eq!(storage_type_errors(&truth, &found, &wrong), Errors::new());
+    let expected = errors(&[("type of value 0x1", "predicted bool, expected address")]);
+    assert_eq!(
+        storage_type_errors(&truth, &[("0x01", false)], &wrong),
+        expected
+    );
+}
+
+#[test]
+fn the_suite_judges_the_types_of_variables() {
+    let dir = copy_of_suite("stored", 2, &SuiteErrors::new());
+    let mut paths: Vec<_> = fs::read_dir(dir.join("contracts"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    let mut contract: Value =
+        serde_json::from_str(&fs::read_to_string(&paths[1]).unwrap()).unwrap();
+    let storage = &mut contract["truth"]["storage"];
+    for kind in ["mappings", "values"] {
+        for variable in storage[kind].as_array_mut().unwrap() {
+            variable["types"] = json!({"": "bytes31"}); // no variable has this type
+        }
+    }
+    fs::write(&paths[1], contract.to_string()).unwrap();
+    let suite = evaluate_suite(&dir).unwrap();
+    let wrong = suite
+        .values()
+        .flatten()
+        .filter(|(item, problem)| item.starts_with("type of ") && problem.contains("bytes31"));
+    assert_eq!(wrong.count(), 4);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_type_of_a_variable_may_be_lost_if_it_was_wrong_or_the_variable_was_missed() {
+    let suite = |list: &[(&str, &str)]| SuiteErrors::from([("a".to_string(), errors(list))]);
+    let item = "type of mapping 0x2/value+1.20";
+    let missed = suite(&[(item, "missed bool")]);
+    let wrong = suite(&[(item, "predicted uint8, expected bool")]);
+    let extra = suite(&[(item, "extra uint8")]);
+    let absent = suite(&[("mapping 0x2", "missed")]);
+    for (before, after) in [(&wrong, &missed), (&absent, &missed), (&extra, &suite(&[]))] {
+        assert!(compare(before, after).passed(), "{before:?} {after:?}");
+    }
+    let unwritten = suite(&[("mapping 0x2", "written, but reported as only read")]);
+    let neighbor = suite(&[("mapping 0x21", "missed"), ("value 0x2", "missed")]);
+    for (before, after) in [
+        (&suite(&[]), &missed),
+        (&missed, &wrong),
+        (&missed, &extra),
+        (&extra, &wrong),
+        (&absent, &wrong),
+        (&unwritten, &missed),
+        (&neighbor, &missed),
+    ] {
+        assert_eq!(&compare(before, after).new, after, "{before:?}");
+    }
 }
 
 #[test]

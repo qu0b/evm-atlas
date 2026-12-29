@@ -1,6 +1,9 @@
 """Scoring the types of declared storage variables: grades, packing, nesting, and what is not judged."""
 
+import json
+import re
 import shutil
+from itertools import islice
 from pathlib import Path
 
 import pytest
@@ -13,8 +16,10 @@ from evm_atlas.skeleton_storage import (
     storage_type_differences,
     summarize_storage_types,
     typed_variables,
+    value_places,
 )
 
+DECLARED_TYPES = Path(__file__).resolve().parents[2] / "crates/evm-eval/tests/declared_types.json"
 SIZES = {
     "address": 20,
     "bool": 1,
@@ -300,3 +305,31 @@ function() internal hook; function() external callback;
     assert found[4] == [(0, f"mapping(uint256 => {node})")]
     assert found[5] == [(0, f"{node}[]")]
     assert found[7] == [(0, "bytes8"), (8, "bytes24")]
+
+
+def test_places_of_values_are_those_that_the_gate_reads_from_a_skeleton():
+    """The Rust tests read the same places from the declarations, of which solc printed this layout."""
+    table = json.loads(DECLARED_TYPES.read_text())
+    types = table["layout"]["types"]
+    for kind in types.values():
+        if "members" in kind:
+            kind["members"] = [m for m in kind["members"] if not m["label"].startswith("__gap_")]
+    found = {}
+    for entry in table["layout"]["storage"]:
+        if not entry["label"].startswith("__gap_"):
+            start = int(entry["slot"]), int(entry["offset"])
+            for place, name in value_places(types, entry["type"], *start):
+                slot, rest = re.fullmatch(r"(?:\+(\d+))?(.*)", place).groups()
+                found.setdefault(hex(int(slot or 0)), {})[rest] = name
+    assert found == table["places"]
+    assert sum(len(places) for places in found.values()) > 40
+
+
+def test_a_struct_with_a_mapping_to_itself_has_no_end():
+    types = {
+        "t_uint256": named("uint256"),
+        "loop": named("mapping", encoding="mapping", key="t_uint256", value="node"),
+        "node": named("struct", 32, members=[{"type": "loop", "slot": "0", "offset": 0}]),
+    }
+    places = [place for place, _ in islice(value_places(types, "node"), 3)]
+    assert places == ["/key", "/value/key", "/value/value/key"]
