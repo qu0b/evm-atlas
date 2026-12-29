@@ -61,8 +61,11 @@ fn ndjson(rows: u32) -> Vec<u8> {
         .collect()
 }
 
+/// As our own segments are compressed.
 fn zstd(bytes: &[u8]) -> Vec<u8> {
-    zstd::stream::encode_all(bytes, 3).unwrap()
+    let mut packed = Vec::new();
+    compress(bytes, &mut packed).unwrap();
+    packed
 }
 
 fn verify(path: &Path) -> Result<SegmentManifestEntry> {
@@ -1027,6 +1030,37 @@ fn only_the_content_of_a_staged_segment_is_published() {
     assert_eq!(published, zstd(&rows));
 }
 
+/// Otherwise a segment that is staged again gets published twice.
+#[test]
+fn the_same_rows_get_the_same_name_at_any_size() {
+    let dir = TempDir::new("names");
+    let (exports, dest) = (dir.0.join("exports"), dir.0.join("dest"));
+    fs::create_dir(&exports).unwrap();
+    // One row, less than one block of `zstd` (128 KiB), and more than one.
+    for count in [1, 100, 1_000] {
+        let content = ndjson(count);
+        assert_eq!(content.len() > 128 << 10, count == 1_000);
+        let rows = (0..count).map(|i| Ok(row(i)));
+        let exported = write_segment(&exports, SegmentKind::Indexed, rows).unwrap();
+        for (name, bytes) in [
+            ("plain.ndjson", content.clone()),
+            // With the size of the content in front of it, and other settings for small ones.
+            (
+                "sized.ndjson.zst",
+                zstd::bulk::compress(&content, 3).unwrap(),
+            ),
+            ("all.ndjson.zst", zstd::encode_all(&content[..], 3).unwrap()),
+        ] {
+            let staged = dir.file(name, &bytes);
+            let promoted =
+                promote_segment(&dir.0, &staged, SegmentKind::Indexed, &dest, |_| Ok(()));
+            let promoted = promoted.unwrap().unwrap();
+            assert_eq!(promoted.sha256, exported.sha256, "{name}, {count} rows");
+        }
+    }
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 3);
+}
+
 #[test]
 fn a_copy_that_cannot_be_kept_is_not_the_fault_of_the_segment() {
     let staging = TempDir::new("kept_staging");
@@ -1132,7 +1166,7 @@ fn a_source_that_cannot_be_read_is_not_an_error_of_the_copy() {
         error: None,
     };
     let mut copy = Vec::new();
-    zstd::stream::copy_encode(&mut source, &mut copy, 3).unwrap();
+    compress(&mut source, &mut copy).unwrap();
     assert_eq!(zstd::stream::decode_all(&copy[..]).unwrap(), b"x");
     assert_eq!(source.error.unwrap().to_string(), "damaged");
 }
