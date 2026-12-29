@@ -1,0 +1,40 @@
+id = "mutability/guarded-pure-add"
+description = """
+add(uint256,uint256) has a CALLVALUE guard and only reads calldata, so it is pure, not view.
+"""
+asm = """
+    PUSH0
+    CALLDATALOAD
+    PUSH1 0xe0
+    SHR
+    PUSH4 0x771602f7          ; add(uint256,uint256)
+    EQ
+    PUSH @add
+    JUMPI
+    PUSH0
+    DUP1
+    REVERT
+add: JUMPDEST
+    CALLVALUE
+    ISZERO
+    PUSH @body
+    JUMPI
+    PUSH0
+    DUP1
+    REVERT
+body: JUMPDEST
+    PUSH1 0x24
+    CALLDATALOAD
+    PUSH1 0x04
+    CALLDATALOAD
+    ADD
+    PUSH0
+    MSTORE
+    PUSH1 0x20
+    PUSH0
+    RETURN
+"""
+
+[expect]
+selectors = ["0x771602f7"]
+functions = [{ selector = "0x771602f7", mutability = "pure", nonpayable_guard = true }]

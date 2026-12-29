@@ -1,0 +1,45 @@
+id = "proxy/eip1967-slot-forwarder"
+description = """
+A dispatcher-less forwarder: copy calldata, load the implementation from the EIP-1967 slot,
+DELEGATECALL, and bubble up the return data or revert.
+"""
+asm = """
+    CALLDATASIZE
+    PUSH0
+    PUSH0
+    CALLDATACOPY
+    PUSH0                     ; retSize
+    PUSH0                     ; retOffset
+    CALLDATASIZE              ; argsSize
+    PUSH0                     ; argsOffset
+    PUSH32 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
+    SLOAD
+    GAS
+    DELEGATECALL
+    RETURNDATASIZE
+    PUSH0
+    PUSH0
+    RETURNDATACOPY
+    PUSH @ok
+    JUMPI
+    RETURNDATASIZE
+    PUSH0
+    REVERT
+ok: JUMPDEST
+    RETURNDATASIZE
+    PUSH0
+    RETURN
+"""
+
+[expect]
+proxy_kind = "eip1967_transparent_or_uups"
+proxy_static_target = ""
+has_delegatecall = true
+selectors = []
+
+[[known_gaps]]
+reason = """
+fallback detection only looks for a CALLDATASIZE < 4 branch to a non-reverting block; a forwarder
+with no dispatcher sends every call to its fallback but reports has_fallback_or_receive = false
+"""
+expect = { has_fallback_or_receive = true }

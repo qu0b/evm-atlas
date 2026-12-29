@@ -1,0 +1,11 @@
+id = "proxy/eip1167-minimal-clone"
+description = """
+The standard 45-byte EIP-1167 minimal proxy with a synthetic implementation address.
+"""
+hex = "0x363d3d373d3d3d363d731234567890abcdef1234567890abcdef123456785af43d82803e903d91602b57fd5bf3"
+
+[expect]
+proxy_kind = "eip1167_minimal_proxy"
+proxy_static_target = "0x1234567890abcdef1234567890abcdef12345678"
+has_delegatecall = true
+selectors = []

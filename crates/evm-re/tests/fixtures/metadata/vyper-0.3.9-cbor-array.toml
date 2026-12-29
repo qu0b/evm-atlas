@@ -1,0 +1,17 @@
+id = "metadata/vyper-0.3.9-cbor-array"
+description = """
+Vyper 0.3.x style auxdata: a top-level CBOR array of three integers [0, 3, 9] and length 0x0004.
+"""
+asm = """
+    PUSH0
+    PUSH0
+    RETURN
+    .bytes 0x83 0x00 0x03 0x09
+    .bytes 0x0004
+"""
+
+[expect]
+has_metadata = true
+compiler = "vyper"
+compiler_version = "0.3.9"
+exec_len = 3

@@ -1,0 +1,21 @@
+id = "metadata/solc-0.8.20-ipfs-tail"
+description = """
+Six bytes of code followed by a solc 0.8.20 CBOR auxdata tail: {"ipfs": <34 bytes>,
+"solc": 0x000814} and the big-endian length 0x0033.
+"""
+asm = """
+    PUSH1 0x80
+    PUSH1 0x40
+    MSTORE
+    STOP
+    .bytes 0xa2 0x64 0x69706673 0x5822 0x1220
+    .bytes 0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
+    .bytes 0x64 0x736f6c63 0x43 0x000814
+    .bytes 0x0033
+"""
+
+[expect]
+has_metadata = true
+compiler = "solc"
+compiler_version = "0.8.20"
+exec_len = 6

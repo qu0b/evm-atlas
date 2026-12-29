@@ -1,0 +1,28 @@
+id = "mutability/unguarded-payable-deposit"
+description = """
+deposit() has no CALLVALUE guard and credits CALLVALUE to the caller's slot, so it is payable.
+"""
+asm = """
+    PUSH0
+    CALLDATALOAD
+    PUSH1 0xe0
+    SHR
+    PUSH4 0xd0e30db0          ; deposit()
+    EQ
+    PUSH @deposit
+    JUMPI
+    PUSH0
+    DUP1
+    REVERT
+deposit: JUMPDEST
+    CALLVALUE
+    CALLER
+    SLOAD
+    ADD
+    CALLER
+    SSTORE
+    STOP
+"""
+
+[expect]
+functions = [{ selector = "0xd0e30db0", mutability = "payable", nonpayable_guard = false }]
