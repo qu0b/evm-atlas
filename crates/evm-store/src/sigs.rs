@@ -9,12 +9,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod import;
+mod made_up;
 mod read_only;
 mod replace;
 
 pub use import::{
     IMPORT_LOCK_WAIT, ImportReport, MAX_SIGNATURE_LEN, import_signatures, is_canonical_signature,
 };
+pub use made_up::MadeUpNames;
 
 type SigTable = TableDefinition<'static, &'static str, &'static str>;
 

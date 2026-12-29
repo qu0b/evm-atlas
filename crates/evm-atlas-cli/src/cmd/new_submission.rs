@@ -269,6 +269,9 @@ fn explain(comparison: &CodeComparison) -> String {
             out += &format!("  functions, {what}: {}\n", functions.join(" "));
         }
     }
+    if !missing_functions.is_empty() {
+        out += "  If nobody knows the name of one: evm-atlas mine-name SELECTOR 'NAME(TYPES)'\n";
+    }
     for difference in differences.iter().take(DIFFERENCES_SHOWN) {
         let functions = match &difference.functions[..] {
             [] => "in front of the functions".to_string(),

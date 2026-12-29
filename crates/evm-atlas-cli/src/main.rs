@@ -36,6 +36,9 @@ enum Command {
     IngestJsonl(cmd::ingest_jsonl::Args),
     /// Add function, event, and custom error signatures to a signature database (`sigs.redb`).
     ImportSignatures(cmd::import_signatures::Args),
+    /// Make up a name for a function or custom error whose real name nobody knows. It has the same
+    /// selector, so a source with it can still get the code of the contract. Takes minutes.
+    MineName(cmd::mine_name::Args),
     /// Re-run evm-re analysis on all stored bytecodes in the DB (useful after upgrading evm-re).
     Reanalyze(cmd::reanalyze::Args),
     /// Show library statistics (unique bytecodes, addresses, compression ratio, selectors).
@@ -107,6 +110,7 @@ fn run_command(command: Command) -> anyhow::Result<ExitCode> {
         Command::Fetch(args) => cmd::fetch::run(args),
         Command::IngestJsonl(args) => cmd::ingest_jsonl::run(args),
         Command::ImportSignatures(args) => cmd::import_signatures::run(args),
+        Command::MineName(args) => cmd::mine_name::run(args),
         Command::Reanalyze(args) => cmd::reanalyze::run(args),
         Command::Stats(args) => cmd::stats::run(args),
         Command::QuerySelector(args) => cmd::query_selector::run(args),

@@ -298,6 +298,7 @@ fn an_author_learns_where_the_code_is_another_one() {
         assert!(shown.contains(line), "{line:?} is not in {shown}");
     }
     assert!(!shown.contains("settings of the compiler"), "{shown}");
+    assert!(!shown.contains("mine-name"), "{shown}");
     let (_, json, _) = run(&["--json"]);
     let json: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(json["tier"], "candidate_compiled");
@@ -325,6 +326,7 @@ fn an_author_learns_where_the_code_is_another_one() {
     for line in [
         "functions, only in the contract: 0x18160ddd 0x313ce567",
         "functions, only in your code: 0x11111111 0x22222222",
+        "evm-atlas mine-name SELECTOR 'NAME(TYPES)'",
     ] {
         assert!(shown.contains(line), "{line:?} is not in {shown}");
     }
