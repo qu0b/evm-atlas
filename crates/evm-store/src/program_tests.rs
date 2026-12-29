@@ -227,3 +227,45 @@ fn code_that_breaks_off_is_no_error() {
     let delegation = [&[0xef, 0x01, 0x00][..], &[1; 20]].concat();
     assert_eq!(program_digest(&delegation), None);
 }
+
+/// solc writes an immutable address with 32 bytes as well. One with 20 is a constant, and so is any other number.
+#[test]
+fn a_shorter_number_is_no_immutable() {
+    for len in 1..=32 {
+        let code = |byte: u8| {
+            let operand = vec![byte; usize::from(len)];
+            [&[0x5f + len][..], &operand, &[0x5f, 0x55, 0]].concat()
+        };
+        let is_same = program_digest(&code(1)) == program_digest(&code(2));
+        assert_eq!(is_same, len == 32, "PUSH{len}");
+    }
+}
+
+/// A catalog can say which compiler made a contract with a source, whatever its metadata says.
+#[test]
+fn without_immutables_every_number_counts() {
+    let digest = |bytes| code_digest(&code(bytes, RELEASE), false);
+    let first = digest(FIRST);
+    assert!(first.is_some());
+    assert_ne!(first, code_digest(&code(FIRST, RELEASE), true));
+    for (other, is_same) in [
+        (["91", "92", "93", "ab"], true),
+        (["91", "ab", "93", "44"], false),
+        (["91", "92", "ab", "44"], false),
+        (["ab", "92", "93", "44"], false),
+    ] {
+        assert_eq!(digest(other) == first, is_same, "{other:?}");
+    }
+    let code = code(FIRST, RELEASE);
+    for len in 0..=code.len() {
+        assert_eq!(
+            code_digest(&code[..len], false).is_none(),
+            len == 0,
+            "{len}"
+        );
+    }
+    assert_ne!(
+        code_digest(&[PUSH32, 1], false),
+        code_digest(&[PUSH32, 0], false)
+    );
+}

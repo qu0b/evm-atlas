@@ -2,39 +2,21 @@
 //!
 //! A factory gives each contract other immutables, and every value gives the code another hash. Somebody
 //! verified a few of these contracts, and the others look like open work, although the same source proves
-//! them. Here the codes are compared without what the source does not decide: the metadata at the end, and
-//! the operands that can be immutables.
+//! them. Here the codes are compared without what the source does not decide: the metadata at the end, the
+//! operands that can be immutables, and the own address of a library.
 //!
-//! This is a hint. A constant of 32 bytes looks like an immutable, and only a compilation tells them apart:
-//! see [`verify_submission_and_siblings`](crate::verify::verify_submission_and_siblings).
+//! This is a hint. A hash in the source looks like an immutable, and only a compilation tells them apart: see
+//! [`verify_submission_and_siblings`](crate::verify::verify_submission_and_siblings).
 
+use crate::program::code_digest;
+use crate::segment::Codehash;
 use crate::similar::KnownContract;
 use crate::verify::has_immutables;
 use crate::{AtlasStore, checked_bytecode};
 use anyhow::Result;
-use evm_re::opcode::decode_first;
 use rusqlite::Row;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-
-/// solc writes an immutable as the operand of this instruction, and zeros until its value is known.
-const PUSH32: u8 = 0x7f;
-
-/// The digest of a code without its metadata and, if `has_immutables`, without the operands of `PUSH32`. None
-/// if there is no code to run.
-pub(crate) fn code_digest(runtime: &[u8], has_immutables: bool) -> Option<String> {
-    let mut code = evm_re::split_executable(runtime).0.to_vec();
-    let mut at = 0;
-    while has_immutables && let Some(opcode) = code.get(at..).and_then(decode_first) {
-        // The last operand can be cut off.
-        let end = code.len().min(at + 1 + usize::from(opcode.immediate_len));
-        if opcode.byte == PUSH32 {
-            code[at + 1..end].fill(0);
-        }
-        at = end;
-    }
-    (!code.is_empty()).then(|| evm_re::keccak256_hex(&code))
-}
 
 /// The release of the compiler that the metadata of a code names, such as `0.8.28`.
 pub(crate) fn compiler_version(runtime: &[u8]) -> Option<String> {
@@ -78,7 +60,7 @@ impl AtlasStore {
     /// sources.
     pub fn same_code(&self, limit: usize) -> Result<SameCode> {
         // The first contract with each code, whether its compiler has immutables, and the others.
-        let mut known: HashMap<(String, bool), (String, Vec<ContractWithoutSource>)> =
+        let mut known: HashMap<(Codehash, bool), (String, Vec<ContractWithoutSource>)> =
             HashMap::new();
         // Most of the others are not as long as any of these, which is the fastest thing to find out.
         let len = |code: &[u8]| evm_re::split_executable(code).0.len();

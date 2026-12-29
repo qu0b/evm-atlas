@@ -14,15 +14,20 @@ const IS_CALLED_DIRECTLY: [u8; 2] = [0x30, 0x14];
 /// Only one hash in four billion ends with this many zeros.
 const ZEROS_BEHIND_A_CONSTANT: usize = 4;
 
-/// The digest of a code without what its source does not decide: the metadata at the end, the operands that can
-/// be immutables, and the own address of a library. None if there is no code to run.
+/// [`code_digest`] of a code whose compiler only its metadata names.
+pub(crate) fn program_digest(runtime: &[u8]) -> Option<Codehash> {
+    let metadata = evm_re::split_executable(runtime).1;
+    let has_immutables = metadata.is_none_or(|metadata| can_have_immutables(&metadata));
+    code_digest(runtime, has_immutables)
+}
+
+/// The digest of a code without what its source does not decide: the metadata at the end, the own address of a
+/// library, and, if `has_immutables`, the operands that can be immutables. None if there is no code to run.
 ///
 /// Two contracts with the same digest most likely have the same source, but only a compilation tells for sure:
 /// a hash in the source looks like an immutable.
-pub(crate) fn program_digest(runtime: &[u8]) -> Option<Codehash> {
-    let (code, metadata) = evm_re::split_executable(runtime);
-    let has_immutables = metadata.is_none_or(|metadata| can_have_immutables(&metadata));
-    let mut code = code.to_vec();
+pub(crate) fn code_digest(runtime: &[u8], has_immutables: bool) -> Option<Codehash> {
+    let mut code = evm_re::split_executable(runtime).0.to_vec();
     if code.first() == Some(&PUSH20)
         && code
             .get(1 + ADDRESS_LEN..)

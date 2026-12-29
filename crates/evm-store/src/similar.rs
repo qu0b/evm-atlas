@@ -8,7 +8,9 @@
 //!
 //! This is a hint for whoever writes a source, and nothing is accepted because of it.
 
-use crate::same_code::{code_digest, compiler_version};
+use crate::program::code_digest;
+use crate::same_code::compiler_version;
+use crate::segment::Codehash;
 use crate::verify::comparison::{Code, ends};
 use crate::verify::has_immutables;
 use crate::{AtlasStore, checked_bytecode};
@@ -199,7 +201,7 @@ pub struct SimilarSearch {
     by_shape: HashMap<u64, Vec<usize>>,
     is_cut_off: bool,
     /// Of the whole code, without and with immutables.
-    digests: [Option<String>; 2],
+    digests: [Option<Codehash>; 2],
     same_code: Option<String>,
     compiler_version: Option<String>,
     /// For each set of functions that a contract has, the contract with the fewest others. Most sets are
