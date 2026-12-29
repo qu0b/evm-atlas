@@ -327,8 +327,8 @@ impl OrderEvidence {
     /// The order to analyze the contract in again, if that can change anything. One compiler produced
     /// all of it.
     ///
-    /// A constant key next to a slot that is not known looks like Vyper, but nothing in Vyper looks like
-    /// Solidity. So one mapping in Solidity's order settles it, and Vyper's order takes unanimity.
+    /// A constant key next to a slot that is not known looks like Vyper, so one mapping in Solidity's order settles
+    /// it, and Vyper's order takes unanimity. A hash that fits both, see `hash_region`, settles nothing.
     pub(super) fn conclusion(self) -> Option<HashOrder> {
         match (self.key_first, self.slot_first) {
             (true, true) => Some(HashOrder::KeyFirst),
@@ -1316,10 +1316,17 @@ impl AbsState {
                 let may_be_vyper =
                     order == HashOrder::Unknown && is_short(first) && (hashed.is_literal)();
                 let is_key = |w: &AbsVal| may_be_vyper && !is_slot(w);
-                // A hash that is ambiguous itself may be the address of an outer Vyper mapping.
-                let may_be_slot = is_short(first) || nested(first).is_some_and(|r| !r.shows_order);
+                // The first word may be a slot in Vyper, or the address of an outer mapping there: `m[x][20]` in
+                // Solidity and `d[keccak256(_abi_encode(x, 5))]` in Vyper hash the same words.
+                let may_be_slot = is_short(first)
+                    || nested(first)
+                        .is_some_and(|r| r.layout == Layout::SlotThenKey || !r.shows_order);
                 nested(second)
                     .filter(|r| r.layout != Layout::SlotThenKey)
+                    .map(|r| Region {
+                        shows_order: r.shows_order && !may_be_slot,
+                        ..r
+                    })
                     .or_else(|| nested(first).filter(|r| r.layout == Layout::SlotThenKey))
                     .or_else(|| {
                         let slot = second.map(AbsVal::element_base).filter(|w| !is_key(w));
