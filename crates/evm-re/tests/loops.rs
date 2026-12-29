@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 const LOOPS: &str = include_str!("fixtures/loops/loops.txt");
 const HIDDEN: &str = include_str!("fixtures/loops/hidden.txt");
+const TEXTS: &str = include_str!("fixtures/loops/texts.txt");
 
 /// The body of each function in the skeleton of `code`.
 fn bodies(code: &[u8], signatures: &[&str]) -> BTreeMap<String, String> {
@@ -151,6 +152,7 @@ fn what_only_a_later_round_shows_is_in_the_body() {
         "leaves(uint256,uint256,uint256)",
         "atLeastOnce(uint256)",
         "around(uint256)",
+        "turns(uint256)",
     ];
     let builds = builds(HIDDEN, &signatures);
     for signature in signatures {
@@ -167,6 +169,12 @@ fn what_only_a_later_round_shows_is_in_the_body() {
     // It is an address before the first round only.
     let grows = body(&builds, "grows(address,uint256)");
     assert!(grows.contains("uint256 loop0 = uint160(arg0);"), "{grows}");
+    // A flag that each round turns around.
+    let turns = body(&builds, "turns(uint256)");
+    assert!(
+        turns.contains("= false;") && turns.contains("= true;"),
+        "{turns}"
+    );
     // The number of rounds was read before the loop, which changes the slot.
     let cached = body(&builds, "cached(uint256)");
     let before = "uint256 before0 = slot_0; while (loop0 < before0) {";
@@ -190,6 +198,31 @@ fn a_loop_that_depends_on_a_size_has_no_body() {
     let signatures = ["sized(string,uint256)", "counted(string)", "piece(uint256)"];
     for (build, bodies) in builds(HIDDEN, &signatures) {
         for signature in signatures {
+            assert_eq!(bodies[signature], "", "{build}: {signature}");
+        }
+    }
+}
+
+/// The size of a text, or its place, is the caller's choice. What a round takes from it for the next one is equal to what
+/// was there before in the first call that is tried, or is no other number for it. Without the text, there is a body.
+#[test]
+fn what_a_round_takes_from_a_size_is_seen() {
+    let with_a_size = [
+        "chance(string,uint256)",
+        "chanceInMemory(string,uint256)",
+        "flagged(string,uint256)",
+        "bound(string,uint256)",
+        "boundByList(uint256[],uint256)",
+        "hashed(string,uint256)",
+        "offset(string,uint256)",
+        "size(string,uint256)",
+    ];
+    let without = "beside(string,uint256)";
+    let signatures = [&with_a_size[..], &[without]].concat();
+    let builds = builds(TEXTS, &signatures);
+    body(&builds, without);
+    for (build, bodies) in builds {
+        for signature in with_a_size {
             assert_eq!(bodies[signature], "", "{build}: {signature}");
         }
     }

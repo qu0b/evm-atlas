@@ -1672,10 +1672,7 @@ impl Path {
     /// Whether the word at this place is the same for all sizes that a caller may choose.
     fn is_settled(&self, place: Place) -> bool {
         match place {
-            Place::Stack(at) => {
-                let at = at as usize;
-                !self.flags.contains_key(&at) && self.marks.at(at).is_none()
-            }
+            Place::Stack(at) => self.marks.at(at as usize).is_none(),
             // What is written in a loop has no mark.
             Place::Memory(nth) => self.marks.is_plain(32 * nth as usize, 32),
         }
@@ -1908,6 +1905,26 @@ impl Program<'_> {
         places.flatten().filter(is_place).collect()
     }
 
+    /// Notes which comparisons of known numbers the words come from that a loop changes. A round begins with the result
+    /// itself, so this is another use than a jump.
+    fn mix(&self, path: &Path, changed: &Changed, call: &Call<'_>) {
+        let Some(log) = call.log else {
+            return;
+        };
+        let Some(insn) = path.at.checked_sub(1).and_then(|at| self.insns.get(at)) else {
+            return;
+        };
+        let flags = changed.places.keys().filter_map(|place| match place {
+            Place::Stack(at) => path.flags.get(&(*at as usize)),
+            Place::Memory(_) => None,
+        });
+        for decision in flags.flatten().flatten() {
+            if let Decision::Between(op, a, b) = *decision {
+                (log.borrow_mut()).push((2 * insn.pc, Decision::Mixed(op, a, b)));
+            }
+        }
+    }
+
     /// Follows any round of the loop that `path` is at the beginning of. What a round changes is found out by following
     /// one, and then the next one with that, until nothing is missing.
     fn repeat(
@@ -1954,6 +1971,7 @@ impl Program<'_> {
             }
             let mut end = end?;
             *forks = left;
+            self.mix(path, &changed, call);
             let (used, bytes) = sources.used(number, &end);
             *budget = budget.checked_sub(bytes / 32)?;
             end.keep(number, &used);
@@ -2002,7 +2020,10 @@ impl Program<'_> {
                     };
                     let round = path.rounds.iter().rev().find(is_here).cloned();
                     break match round {
-                        Some(round) => round.again(&path, sources)?,
+                        Some(round) => {
+                            self.mix(&path, &round.changed, call);
+                            round.again(&path, sources)?
+                        }
                         None => self.repeat(&path, &returns, call, sources, budget, forks)?,
                     };
                 }
