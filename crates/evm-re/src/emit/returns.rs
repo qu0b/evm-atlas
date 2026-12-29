@@ -1075,6 +1075,9 @@ fn with_texts(
     }
     if next == words.len() {
         Returned::Words(found)
+    } else if next > results {
+        // An encoder returns nothing behind the last text.
+        Returned::NoText(types)
     } else {
         Returned::Ambiguous(types)
     }

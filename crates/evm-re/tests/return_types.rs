@@ -1018,12 +1018,7 @@ fn a_number_that_leads_to_another_word_is_a_result_if_all_paths_have_the_same_si
     let three = encode_words(&["5f54 15 15", "6040", "6001 54"]);
     let four = encode_words(&["5f54 15 15", "6040", "6001 54", "6002 54"]);
     let plain = encode_words(&["5f54 15 15", "6002 54", "6001 54"]);
-    let paths = |first: &str, second: &str| {
-        let one = returned(&format!("6024 35 @g 57 {first} g: {second}"));
-        let other = returned(&format!("6024 35 @g 57 {second} g: {first}"));
-        assert_eq!(one, other, "{second}");
-        one
-    };
+    let paths = returned_on_two_paths;
     let numbers = Some("bool,?,uint256".to_string());
     assert_eq!(returned(&three), numbers);
     assert_eq!(paths(&three, &three), numbers);
@@ -1049,6 +1044,60 @@ fn a_number_that_leads_to_another_word_is_a_result_if_all_paths_have_the_same_si
     // A text from storage has a path for no bytes and one for up to 31.
     assert_eq!(paths(&empty, &four), None);
     assert_eq!(paths(&three, &ten), None);
+}
+
+/// What a function returns that ends like `first` or like `second`. Which one comes first in the code does not matter.
+fn returned_on_two_paths(first: &str, second: &str) -> Option<String> {
+    let one = returned(&format!("6024 35 @g 57 {first} g: {second}"));
+    let other = returned(&format!("6024 35 @g 57 {second} g: {first}"));
+    assert_eq!(one, other, "{second}");
+    one
+}
+
+/// A struct that starts with an empty list looks like a text of 64 bytes. With an element, there is one word more than
+/// that text needs, and no encoder writes anything behind the last text.
+#[test]
+fn nothing_lies_behind_the_last_text() {
+    let empty = encode_words(&["5f54 15 15", "6040", "6040", "6002 54", "5f"]);
+    let one = encode_words(&["5f54 15 15", "6040", "6040", "6002 54", "6001", "6003 54"]);
+    let two = encode_words(&[
+        "5f54 15 15",
+        "6040",
+        "6040",
+        "6002 54",
+        "6002",
+        "6003 54",
+        "6004 54",
+    ]);
+    assert_eq!(returned_on_two_paths(&empty, &one), None);
+    assert_eq!(returned_on_two_paths(&empty, &two), None);
+    // Texts of 64 and of ten bytes, and nothing behind them.
+    let long = encode_words(&["5f54 15 15", "6040", "6040", "6002 54", "6003 54"]);
+    let ten = format!("69{} 60b0 1b", "61".repeat(10));
+    let short = encode_words(&["5f54 15 15", "6040", "600a", &ten]);
+    let text = Some("bool,string".to_string());
+    assert_eq!(returned_on_two_paths(&long, &short), text);
+    assert_eq!(returned_on_two_paths(&long, &long), text);
+}
+
+/// `behind.sol`: structs that start with a list, next to a value, and a list between two numbers that look like offsets.
+#[test]
+fn a_struct_that_starts_with_a_list_is_no_text() {
+    let builds = parse(include_str!("fixtures/return_types/behind.txt"));
+    assert_eq!(builds.len(), 5);
+    for row in builds {
+        let types = found(&row.runtime);
+        assert_eq!(row.functions.len(), 4, "{}", row.compiler);
+        for function in &row.functions {
+            let found = types.get(&function.selector).map(String::as_str);
+            let label = format!("{} ({})", function.name, row.compiler);
+            if function.name == "text" {
+                assert_eq!(found, Some(function.returns.as_str()), "{label}");
+            } else {
+                assert_eq!(found, None, "{label}");
+            }
+        }
+    }
 }
 
 /// One path returns `(true, text)` with ten bytes, the other one looks like it but ends in a stored word. Both have
