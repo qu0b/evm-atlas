@@ -849,15 +849,14 @@ fn the_contract_names_the_release_to_compile_with() {
     assert_eq!(submission, None);
     assert!(notes.contains("0.8.27") && !notes.contains(note), "{notes}");
 
-    // A release of solc says nothing about one of Vyper, and some contracts name none.
-    let error =
-        "give the version of the compiler with --compiler-version, because the contract names none";
-    let (submission, notes) = submit("Token.vy", named, &[]);
-    assert_eq!(submission, None);
-    assert!(notes.contains(error), "{notes}");
-    let (submission, notes) = submit("input.json", ADDRESS, &[]);
-    assert_eq!(submission, None);
-    assert!(notes.contains(error), "{notes}");
+    // A release of solc says nothing about one of Vyper, and some contracts name none. Then it is that of the
+    // only compiler, if it says so.
+    for (file, address) in [("Token.vy", named), ("input.json", ADDRESS)] {
+        let (submission, notes) = submit(file, address, &[]);
+        assert_eq!(submission, None);
+        assert!(notes.contains("the contract names no release"), "{notes}");
+        assert!(notes.contains("does not say which release"), "{notes}");
+    }
 
     // Anybody can write anything behind the code, and with a directory of compilers the release becomes a part
     // of a path. This one names `0.8.28/../x`, with an escape sequence behind it.
@@ -878,6 +877,102 @@ fn the_contract_names_the_release_to_compile_with() {
     assert!(notes.contains(shown), "{notes:?}");
     assert!(notes.contains("invalid compiler_version"), "{notes:?}");
     assert!(!notes.contains('\u{1b}'), "{notes:?}");
+}
+
+/// Nobody knows how the contract was compiled: it names no release, and never says which settings.
+#[test]
+fn release_and_settings_are_found() {
+    let output = |release: &str, code: &str| {
+        let output = solc_output(code, &["Token.sol"]).to_string();
+        let output = output.replace("src/Token.sol", "Token.sol");
+        output.replace("0.8.28", release)
+    };
+    let dir = TempDir::new("search", &json!({}), &json!({}));
+    fs::create_dir(dir.0.join("compilers")).unwrap();
+    // Only 0.8.27 with 1,000 runs makes the code of the contract.
+    for (release, code) in [("0.8.26", OTHER_CODE), ("0.8.27", CODE)] {
+        let (right, wrong) = (
+            dir.write(&format!("{release}.json"), &output(release, code)),
+            dir.write("wrong.json", &output(release, "600760085500")),
+        );
+        let wrong_name = right.with_extension("wrong.json");
+        fs::rename(wrong, &wrong_name).unwrap();
+        let compiler = format!(
+            "#!/bin/sh\ncase $(cat) in *'\"runs\":1000}}'*) cat '{}';; *) cat '{}';; esac\n",
+            right.display(),
+            wrong_name.display()
+        );
+        let compiler = dir.write(&format!("compilers/solc-{release}"), &compiler);
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    dir.write("Token.sol", TOKEN.1);
+    let submit = |file: &str, more: &[&str]| {
+        let out = dir.0.join("found.json");
+        let _ = fs::remove_file(&out);
+        let address = ["--address", ADDRESS];
+        let is_given = more.contains(&"--address");
+        let args = [
+            &["new-submission", file, "--db", "atlas.db"][..],
+            &["--solc", "compilers", "--submitter", "alice"],
+            &["--license", "MIT", "--out", "found.json"],
+            if is_given { &[] } else { &address },
+            more,
+        ];
+        let done = dir.run(&args.concat());
+        let written = fs::read(&out).map(|json| serde_json::from_slice::<Value>(&json).unwrap());
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        let code = done.status.code();
+        (written.ok(), text(done.stdout), text(done.stderr), code)
+    };
+
+    let (submission, report, notes, _) = submit("Token.sol", &["--find-settings", "--json"]);
+    let submission = submission.expect(&notes);
+    assert_eq!(submission["compiler_version"], "0.8.27");
+    assert_eq!(submission["optimizer_runs"], 1000);
+    assert!(notes.contains("the contract names no release"), "{notes}");
+    let options = "--compiler-version 0.8.27 --optimizer-runs 1000";
+    assert!(notes.contains(&format!("(100 %): {options}\n")), "{notes}");
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["tier"], "bytecode_exact");
+    let found = &report["found_settings"];
+    assert_eq!(found["compiler_version"], "0.8.27");
+    assert_eq!(found["optimizer_runs"], 1000);
+    assert_eq!(found["alike_percent"], 100);
+
+    // With these options there is nothing to search, and the result is the same.
+    let options: Vec<&str> = options.split(' ').collect();
+    let (again, _, notes, _) = submit("Token.sol", &options);
+    assert_eq!(again.as_ref(), Some(&submission));
+    assert!(!notes.contains("ways to compile"), "{notes}");
+    // Without the option, only the release is searched, because it is needed. No release makes this code
+    // without the optimizer, and nothing says that the settings were tried.
+    let (none, shown, notes, _) = submit("Token.sol", &[]);
+    assert_eq!(none, None);
+    assert!(notes.contains("ways to compile"), "{notes}");
+    assert!(!notes.contains("--optimizer-runs"), "{notes}");
+    assert!(
+        shown.contains("To try the usual ones: --find-settings"),
+        "{shown}"
+    );
+    // Whoever has tried them learns nothing from that.
+    let other = "0x4444444444444444444444444444444444444444";
+    let row = json!({"address": other, "bytecode": "0x3050305030503050305000", "block_number": 1});
+    dir.write("other.jsonl", &row.to_string());
+    let done = dir.run(&["ingest-jsonl", "other.jsonl", "--db", "atlas.db"]);
+    assert!(done.status.success(), "{done:?}");
+    let (_, shown, notes, _) = submit("Token.sol", &["--find-settings", "--address", other]);
+    assert!(notes.contains("ways to compile"), "{notes}");
+    assert!(shown.contains("may be wrong"), "{shown}");
+    assert!(!shown.contains("--find-settings"), "{shown}");
+
+    // It is this or that, not both.
+    for option in [&["--via-ir"][..], &["--optimizer-runs", "9"]] {
+        let (_, _, notes, code) = submit("Token.sol", &[&["--find-settings"], option].concat());
+        assert_eq!(code, Some(2), "{notes}");
+    }
+    dir.write("input.json", &input(&[TOKEN]).to_string());
+    let (_, _, notes, _) = submit("input.json", &["--find-settings"]);
+    assert!(notes.contains("nothing to find"), "{notes}");
 }
 
 /// Foundry gives interfaces to Vyper in a section of their own.

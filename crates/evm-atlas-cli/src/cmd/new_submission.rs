@@ -5,9 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
 use evm_store::dataset::{read_bundle_json, write_atomic};
 use evm_store::verify::{
-    CodeComparison, Compilers, Metadata, OtherMetadata, OtherName, SourceLine, SubmissionBundle,
-    VerificationReport, VerificationTier, compare_submission, compile_submission_with_solc,
-    is_source_path, names_license, verify_project,
+    CodeComparison, Compilers, FoundSettings, Metadata, OtherMetadata, OtherName, SourceLine,
+    SubmissionBundle, Unknown, VerificationReport, VerificationTier, compare_submission,
+    compile_submission_with_solc, find_settings, is_source_path, names_license, verify_project,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -39,7 +39,8 @@ pub struct Args {
     #[arg(long)]
     pub compiler_version: Option<String>,
     /// solc binary, or directory with one per version, as for verify-submission. If nothing else states the
-    /// version, the contract does: solc writes it behind the code since 0.5.9, Vyper from 0.3.4 to 0.3.9.
+    /// version, the contract does: solc writes it behind the code since 0.5.9, Vyper from 0.3.4 to 0.3.9. If
+    /// it does not either, all in the directory are tried.
     #[arg(long, required_unless_present = "vyper")]
     pub solc: Option<PathBuf>,
     /// Same as --solc for Vyper.
@@ -54,6 +55,11 @@ pub struct Args {
     /// Compile a .sol file with `viaIR`
     #[arg(long, default_value_t = false)]
     pub via_ir: bool,
+    /// Try the usual settings of the compiler for a .sol or .vy file, instead of the three options above, and
+    /// take those that make the code most like that of the contract. This also works for a source that is not
+    /// right yet. The output has the options for the next time.
+    #[arg(long, default_value_t = false, conflicts_with_all = ["optimizer_runs", "evm_version", "via_ir"])]
+    pub find_settings: bool,
     /// Who submits it. This name is published.
     #[arg(long)]
     pub submitter: String,
@@ -240,6 +246,9 @@ struct Verified<'a> {
     report: &'a VerificationReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     comparison: Option<&'a CodeComparison>,
+    /// How it was compiled, if that had to be found out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    found_settings: Option<&'a FoundSettings>,
     /// How many files name no license. Only the submitter can know if those may be published.
     #[serde(skip_serializing_if = "Option::is_none")]
     files_without_license: Option<usize>,
@@ -250,6 +259,40 @@ fn without_license(submission: &SubmissionBundle) -> Option<usize> {
     let files = submission.sources.values();
     let without = files.filter(|source| !names_license(source)).count();
     (without > 0).then_some(without)
+}
+
+/// What was found out about the compiler, as options for the next time.
+fn in_options(found: &FoundSettings, unknown: Unknown) -> String {
+    let FoundSettings {
+        compiler_version,
+        optimizer_runs,
+        via_ir,
+        evm_version,
+        compiled,
+        refused,
+        alike_percent,
+        equal_releases,
+    } = found;
+    let mut out = format!(
+        "of {} ways to compile it, {compiled} work, and this one is most like the contract ({alike_percent} %): \
+         --compiler-version {compiler_version}",
+        compiled + refused
+    );
+    if unknown.settings {
+        if let Some(runs) = optimizer_runs {
+            out += &format!(" --optimizer-runs {runs}");
+        }
+        if let Some(version) = evm_version {
+            out += &format!(" --evm-version {version}");
+        }
+        if *via_ir {
+            out += " --via-ir";
+        }
+    }
+    if !equal_releases.is_empty() {
+        out += &format!(". Just as much with {}", equal_releases.join(" "));
+    }
+    out
 }
 
 /// If fewer instructions than this are the same, in percent, the settings may be wrong. Another number or
@@ -292,7 +335,9 @@ fn how_to_get(target: &Metadata, compiled: &Metadata) -> String {
 }
 
 /// Where the code is not the same, for whoever wants to change the source.
-fn explain(submission: &SubmissionBundle, comparison: &CodeComparison) -> String {
+///
+/// `can_search`: nobody has tried other settings, but `--find-settings` can.
+fn explain(submission: &SubmissionBundle, comparison: &CodeComparison, can_search: bool) -> String {
     let CodeComparison {
         metadata,
         missing_functions,
@@ -317,6 +362,9 @@ fn explain(submission: &SubmissionBundle, comparison: &CodeComparison) -> String
     if same * 100 < compared * SAME_WITH_RIGHT_SETTINGS {
         out += "  So few that the version or the settings of the compiler may be wrong: optimizer, runs, \
                 viaIR, EVM version\n";
+        if can_search {
+            out += "  To try the usual ones: --find-settings\n";
+        }
     }
     if let Some(OtherMetadata { target, compiled }) = metadata {
         out += &format!(
@@ -455,17 +503,21 @@ pub fn run(args: Args) -> Result<()> {
         format!("{db} has no bytecode for {key}; add it with `evm-atlas fetch`")
     })?;
     let language = input.language.to_lowercase();
-    let compiler_version = match args.compiler_version.or(input.version) {
-        Some(version) => version,
-        None => {
-            let version = named_release(&target, &language).context(
-                "give the version of the compiler with --compiler-version, because the contract names none",
-            )?;
-            print_err(printable(&format!(
-                "note: compiling with {version}, the release that the contract names"
-            )));
-            version
-        }
+    ensure!(
+        !args.find_settings || input.settings.is_none(),
+        "{} has the settings of the compiler, so --find-settings has nothing to find",
+        args.input.display()
+    );
+    let given = args.compiler_version.or(input.version);
+    let release = given.clone().or_else(|| named_release(&target, &language));
+    if let Some(version) = release.as_ref().filter(|_| given.is_none()) {
+        print_err(printable(&format!(
+            "note: compiling with {version}, the release that the contract names"
+        )));
+    }
+    let unknown = Unknown {
+        release: release.is_none(),
+        settings: args.find_settings,
     };
 
     let mut submission = SubmissionBundle {
@@ -475,7 +527,7 @@ pub fn run(args: Args) -> Result<()> {
         license: args.license,
         language,
         compiler: String::new(),
-        compiler_version,
+        compiler_version: release.unwrap_or_default(),
         evm_version: args.evm_version,
         optimizer_runs: args.optimizer_runs,
         via_ir: args.via_ir,
@@ -493,6 +545,17 @@ pub fn run(args: Args) -> Result<()> {
         vyper: args.vyper,
     };
     let mut left_out = leave_out_local_paths(&mut submission);
+    let can_search = !unknown.settings && submission.compiler_settings.is_none();
+    let mut found_settings = None;
+    if unknown.release || unknown.settings {
+        if unknown.release {
+            print_err("note: the contract names no release of its compiler, so all are tried");
+        }
+        let found = find_settings(&mut submission, &target, &compilers, unknown)?;
+        let options = in_options(&found, unknown);
+        print_err(printable(&format!("note: {options}")));
+        found_settings = Some(found);
+    }
     let compare = |submission: &SubmissionBundle, report: &VerificationReport| {
         let is_same = report.tier >= Some(VerificationTier::BytecodeExecMatch);
         let compared = (!is_same).then(|| compare_submission(submission, &target, &compilers));
@@ -504,6 +567,7 @@ pub fn run(args: Args) -> Result<()> {
         let json = serde_json::to_string_pretty(&Verified {
             report,
             comparison,
+            found_settings: found_settings.as_ref(),
             files_without_license: without_license(submission),
         })?;
         print(&format!("{json}\n"))
@@ -515,7 +579,7 @@ pub fn run(args: Args) -> Result<()> {
             if args.json {
                 as_json(&used, &report, comparison.as_ref())?;
             } else if let Some(comparison) = &comparison {
-                print(&explain(&used, comparison))?;
+                print(&explain(&used, comparison, can_search))?;
             }
             bail!("it would be rejected: {}", report.reason.trim());
         }
@@ -559,7 +623,7 @@ pub fn run(args: Args) -> Result<()> {
         );
     }
     if let Some(comparison) = &comparison {
-        out += &explain(&submission, comparison);
+        out += &explain(&submission, comparison, can_search);
     }
     print(&printable(&out))
 }

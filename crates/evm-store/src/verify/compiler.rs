@@ -263,6 +263,55 @@ pub(super) fn resolve_compiler(path: &Path, name: &str, version: &str) -> Result
     })
 }
 
+/// The releases of the compiler `name` that [`resolve_compiler`] finds in a directory, the newest first. Of a
+/// single compiler, the one that it says it is.
+pub(super) fn installed(path: &Path, name: &str) -> Result<Vec<String>> {
+    if !path.is_dir() {
+        let limits = Limits {
+            time: VERSION_TIME,
+            ..COMPILER_LIMITS
+        };
+        let compiler = resolve_compiler(path, name, "")?;
+        let options = ["--version".to_string()];
+        let output = run_compiler(name, &compiler, &options, Vec::new(), limits, |_| {})?;
+        let output = String::from_utf8_lossy(&output);
+        let version = printed_version(&output).with_context(|| {
+            let path = path.display();
+            format!("{path} does not say which release it is, so give it with --compiler-version")
+        })?;
+        // What is published names no platform. solc before 0.4.0 has it behind a dash, see [`is_release`].
+        let version = match version.split_once('/') {
+            Some((version, _)) => version.split('-').next().unwrap_or(version),
+            None if solar_version(version).is_some() => version,
+            None => release(version),
+        };
+        return Ok(vec![version.to_string()]);
+    }
+    let files = fs::read_dir(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let mut releases = Vec::new();
+    for file in files {
+        let file = file?.file_name();
+        let file = file.to_string_lossy();
+        let file = file
+            .strip_suffix(std::env::consts::EXE_SUFFIX)
+            .unwrap_or(&file);
+        let of_name = file
+            .strip_prefix(name)
+            .and_then(|file| file.strip_prefix('-'));
+        let release = of_name.or(file.strip_prefix('v')).unwrap_or(file);
+        if resolve_compiler(path, name, release).is_ok() {
+            releases.push(release.to_string());
+        }
+    }
+    let numbers = |release: &String| -> Vec<u64> {
+        let numbers = release.split(|c: char| !c.is_ascii_digit());
+        numbers.filter_map(|number| number.parse().ok()).collect()
+    };
+    releases.sort_by_cached_key(|release| std::cmp::Reverse((numbers(release), release.clone())));
+    releases.dedup();
+    Ok(releases)
+}
+
 /// A new, empty working directory, so that the compiler finds no files besides the sources it is given.
 struct EmptyDir(PathBuf);
 

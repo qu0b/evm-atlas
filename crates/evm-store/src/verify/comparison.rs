@@ -116,7 +116,7 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    fn of(runtime: &[u8]) -> Self {
+    pub(super) fn of(runtime: &[u8]) -> Self {
         let Some(found) = evm_re::metadata::parse_metadata(runtime) else {
             return Self::default();
         };
