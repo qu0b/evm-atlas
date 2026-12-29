@@ -607,6 +607,10 @@ cargo run --release -p evm-eval -- known-errors --record
   the variable's getter. Slots from 2^64 up are not judged, because no skeleton can declare them.
 - `--record` never adds an error to a contract that it knows. If a change is right and still causes one, add
   the line by hand and explain it in the pull request. This happens when the old answer was right by accident.
+- Two lines are written by hand, because an engine that says more about these functions makes the errors, while one that
+  says nothing about them passes as well. `result 1 of 0x18b3bb2a` in contract 50 is an address that the source converts
+  to a number: via-IR writes the same code for both. `parameter 4 of 0x94450ac5` in contract 52 is a `bool` that nobody
+  reads. The check that Solar makes of it, `x > 1`, looks like `require(x <= 1)` for a number.
 - Do not aim changes at these contracts. They catch what breaks; whether a change generalizes shows on the
   holdout and on a new seed.
 - To replace them all, with one contract per compiler given, run `generate-suite` from `py/`, then `--record`.

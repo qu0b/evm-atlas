@@ -1550,7 +1550,7 @@
     "result 0 of 0x2d87936c": "missed int128",
     "result 0 of 0xecec6d18": "missed address",
     "result 0 of 0xed313d3a": "missed (uint128,(uint256,address,bool)[],bool)",
-    "result 1 of 0x18b3bb2a": "missed uint256",
+    "result 1 of 0x18b3bb2a": "predicted address, expected uint256",
     "result 1 of 0x2d87936c": "missed uint64",
     "type of mapping 0x0/value/value+1/key": "predicted uint16, expected uint256",
     "type of mapping 0x2/value": "predicted address, expected uint256"
@@ -1579,7 +1579,7 @@
     "parameter 2 of 0x2c95eb4f": "missed bytes",
     "parameter 3 of 0x2c95eb4f": "missed uint256",
     "parameter 4 of 0x2c95eb4f": "predicted (uint256,?*2,(?*3,(?,uint64))), expected (int24,bytes,uint256[])[]",
-    "parameter 4 of 0x94450ac5": "missed bool",
+    "parameter 4 of 0x94450ac5": "predicted uint256, expected bool",
     "parameter 5 of 0xcef13a3b": "predicted (uint256,(?*2,(?,uint64),?)), expected (int24,bytes,uint256[])[]",
     "parameter 6 of 0x2c95eb4f": "predicted (uint256,(?*2,(?,uint64),?)), expected (int24,bytes,uint256[])[]",
     "result 0 of 0x07ab9d28": "missed (int24,bytes,uint256[])",
