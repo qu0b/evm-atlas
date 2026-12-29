@@ -37,10 +37,10 @@
 //! Before 0.3.0 it checks neither the members of a struct nor a `decimal`, which look like a `uint256` then.
 
 use crate::ContractAnalysis;
+use crate::cfa::hash::Seeded;
 use crate::cfa::word::{Word, fold_binary, fold_unary, keccak};
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 
 /// Stands for a type that the code does not show, also inside of others: `?[]`.
 pub const UNKNOWN_TYPE: &str = "?";
@@ -2020,8 +2020,8 @@ impl Machine {
     }
 
     /// The return addresses and other constants that are jump targets.
-    fn context(&self, targets: &[bool]) -> u64 {
-        let mut hasher = DefaultHasher::new();
+    fn context(&self, targets: &[bool], seed: Seeded) -> u64 {
+        let mut hasher = seed.build_hasher();
         for value in &self.stack {
             if let Value::Const(word) = value
                 && let Some(at) = offset(word)
@@ -2033,11 +2033,10 @@ impl Machine {
         hasher.finish()
     }
 
-    /// Stands for everything that decides how this path goes on.
-    fn state(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.hash(&mut hasher);
-        hasher.finish()
+    /// Stands for everything that decides how this path goes on. The walk drops a path whose digest it has seen, so with
+    /// a known key, somebody could write a contract that hides a path behind another one.
+    fn state(&self, seed: Seeded) -> u64 {
+        seed.hash_one(self)
     }
 
     /// What it takes to copy it or to look at all of it, in instructions.
@@ -2091,7 +2090,7 @@ impl Pending {
         self.others = std::mem::take(&mut self.late);
     }
 
-    fn push(&mut self, visit: Visit, machine: Machine, visits: &HashMap<Visit, usize>) {
+    fn push(&mut self, visit: Visit, machine: Machine, visits: &HashMap<Visit, usize, Seeded>) {
         if visits.contains_key(&visit) {
             self.others.push_back(machine);
         } else {
@@ -2099,7 +2098,7 @@ impl Pending {
         }
     }
 
-    fn pop(&mut self, visits: &HashMap<Visit, usize>) -> Option<Machine> {
+    fn pop(&mut self, visits: &HashMap<Visit, usize, Seeded>) -> Option<Machine> {
         while let Some((visit, machine)) = self.fresh.pop_front() {
             if !visits.contains_key(&visit) {
                 return Some(machine);
@@ -2154,8 +2153,9 @@ impl<'a> Runner<'a> {
         let mut head = [0; 32];
         head[..4].copy_from_slice(&selector);
         let mut calldata = Calldata::default();
-        let mut visits: HashMap<Visit, usize> = HashMap::new();
-        let mut seen = HashSet::new();
+        let seed = Seeded::default();
+        let mut visits: HashMap<Visit, usize, Seeded> = HashMap::default();
+        let mut seen: HashSet<u64, Seeded> = HashSet::default();
         let mut pending = Pending::new(Machine {
             pc: 0,
             stack: Vec::new(),
@@ -2186,12 +2186,12 @@ impl<'a> Runner<'a> {
                 steps -= 1;
                 if self.targets.get(machine.pc) == Some(&true) {
                     steps = steps.saturating_sub(machine.cost());
-                    let state = machine.state();
+                    let state = machine.state(seed);
                     // The same state shows the same again.
                     if seen.contains(&state) {
                         break;
                     }
-                    let key = (machine.pc, machine.context(&self.targets));
+                    let key = (machine.pc, machine.context(&self.targets, seed));
                     let count = visits.entry(key).or_default();
                     if *count >= pending.max_visits {
                         // What this path would have shown.
@@ -2218,7 +2218,7 @@ impl<'a> Runner<'a> {
                     other.pc = pc;
                     other.decided_by =
                         (machine.decided_by).map(|(word, few)| (word, few.inverted()));
-                    pending.push((pc, other.context(&self.targets)), other, &visits);
+                    pending.push((pc, other.context(&self.targets, seed)), other, &visits);
                 }
             }
         }
