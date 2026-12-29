@@ -40,7 +40,7 @@ pub struct ContractAnalysis {
     /// Output of Stage 3/4 extension passes, keyed by pass id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sections: BTreeMap<String, Section>,
-    /// Pass errors and caught panics from the run that produced this analysis.
+    /// What the run that produced this analysis could not do: limits that it reached, errors, and caught panics.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<Diagnostic>,
 }

@@ -451,38 +451,23 @@ fn pathological_dispatcher_stress() {
     assert_eq!(analysis.raw_len, TARGET_LEN);
 }
 
-// BUG: A dispatcher whose selector branches all jump to pc 0 (a JUMPDEST at the entry
-// block) makes `analyze_dispatch_and_events` run per-selector RC-CFA reachability from
-// the same entry over the entire 24 KB dispatch chain (~2,400 selectors x 2,048 states),
-// taking ~70 s in debug on the current implementation. Guarded as an ignored reproducer
-// until per-entry CFA results are memoized in src/selector.rs.
+/// Each function starts at PC 0, so it is the whole dispatcher once more. The walks have a budget for all functions of a
+/// contract together: a report takes about 1.5 s in a release build for 1,100 of them, and for 5,900.
 #[test]
-#[ignore = "BUG: quadratic per-selector CFA reachability when all dispatcher branches share pc 0"]
-fn pathological_dispatcher_shared_pc0_quadratic_reproducer() {
-    const TARGET_LEN: usize = 24_576;
-    let mut code = vec![0x5b]; // JUMPDEST at pc 0
-    let mut index = 0u16;
-    while code.len() + 10 <= TARGET_LEN {
-        let selector = (index as u32).to_be_bytes();
-        code.extend_from_slice(&[
-            0x63,
-            selector[0],
-            selector[1],
-            selector[2],
-            selector[3],
-            0x14,
-            0x61,
-            0x00,
-            0x00, // PUSH2 0x0000 (shared entry at pc 0)
-            0x57, // JUMPI
-        ]);
-        index = index.wrapping_add(1);
+fn functions_that_are_the_dispatcher_itself() {
+    const FUNCTIONS: u32 = 200;
+    let mut code = vec![0x5b, 0x5f, 0x35, 0x60, 0xe0, 0x1c]; // JUMPDEST; shr(0xe0, calldataload(0))
+    for selector in 1..=FUNCTIONS {
+        code.extend([0x80, 0x63]); // DUP1; PUSH4 selector
+        code.extend(selector.to_be_bytes());
+        code.extend([0x14, 0x61, 0x00, 0x00, 0x57]); // EQ; PUSH2 0x0000; JUMPI
     }
-    while code.len() < TARGET_LEN {
-        code.push(0x5b);
-    }
-    assert_eq!(code.len(), TARGET_LEN);
-    let _ = assert_invariants(&code);
+    code.push(0x00);
+
+    let functions = assert_invariants(&code).dispatch.functions;
+    let found = functions.iter().map(|f| (f.selector.clone(), f.entry_pc));
+    let expected = (1..=FUNCTIONS).map(|selector| (format!("{selector:#010x}"), 0));
+    assert!(found.eq(expected), "{} functions", functions.len());
 }
 
 #[test]

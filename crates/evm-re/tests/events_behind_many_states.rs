@@ -1,5 +1,6 @@
 //! Events of contracts that are too large for the first exploration.
 
+use evm_re::analysis::DiagnosticKind;
 use evm_re::analyze_bytecode;
 
 const TOPIC: [u8; 32] = [0x5a; 32];
@@ -100,4 +101,18 @@ fn truncated_programs_do_not_panic() {
     {
         events(&code[..len]);
     }
+}
+
+/// Without a note, "nothing found" and "stopped before it was found" look the same.
+#[test]
+fn a_report_says_that_a_limit_cut_it_short() {
+    let is_cut_off = |code: &[u8]| {
+        let notes = analyze_bytecode(code).0.diagnostics;
+        let cut = DiagnosticKind::ExplorationCap;
+        (notes.iter()).any(|note| note.pass == "symbolic" && note.kind == cut)
+    };
+    assert!(is_cut_off(&program(1_000, 100, true)));
+    // The first limit is reached here, but not the higher one.
+    assert!(!is_cut_off(&program(300, 100, true)));
+    assert!(!is_cut_off(&program(30, 100, true)));
 }

@@ -1,6 +1,7 @@
 //! Adapter pass: storage slots, calldata offsets, and call counts (`crate::ir`), and the events that only its
 //! longer exploration finds.
 
+use crate::analysis::{Diagnostic, DiagnosticKind};
 use crate::cfa::ResolvedLogTopic;
 use crate::pipeline::{Cx, Pass, PassError};
 use crate::selector::{EventTopic, data_start_pc};
@@ -21,8 +22,18 @@ impl Pass for SymbolicPass {
         &["dispatch"]
     }
     fn run(&self, cx: &mut Cx<'_>) -> Result<(), PassError> {
-        let (symbolic, topics) = crate::ir::symbolic_and_topics(cx.insns, cx.runnable);
+        let (symbolic, topics, is_cut_off) =
+            crate::ir::symbolic_topics_and_limit(cx.insns, cx.runnable);
         cx.analysis.symbolic = symbolic;
+        if is_cut_off {
+            cx.analysis.diagnostics.push(Diagnostic {
+                pass: self.id().into(),
+                kind: DiagnosticKind::ExplorationCap,
+                message: "a limit ended the search before every way through the contract was followed, so storage \
+                          slots, errors, events, and call data offsets may be missing"
+                    .into(),
+            });
+        }
 
         // The exploration for `dispatch` has a lower limit, which large contracts reach. If this one cannot
         // follow a jump, it enters the rest of the code as well, even that of contracts to deploy.
