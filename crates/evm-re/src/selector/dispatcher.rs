@@ -486,7 +486,8 @@ impl Condition {
             Predicate::IsShort => 0,
         };
         let mut kept = if rank(&y) > rank(&x) { y } else { x };
-        if excludes_value && kept.predicate != Predicate::ValueIsZero {
+        // The one that is kept may be about the value and still not show this: `msg.value & x` can be zero for any.
+        if excludes_value && !kept.excludes_value(side) {
             kept.no_value_if = Some(side);
         }
         weaken(op, kept)

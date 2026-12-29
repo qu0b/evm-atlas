@@ -198,6 +198,36 @@ fn a_guard_in_front_of_all_functions_may_ask_for_more_than_the_value() {
     }
 }
 
+/// `msg.value | (msg.value & x)` is zero only without a value, and `msg.value & x` alone also for some values.
+#[test]
+fn a_check_of_a_part_of_the_value_does_not_hide_the_check_of_all_of_it() {
+    let some = "33"; // msg.sender
+    for value in ANY_VALUE {
+        for part in [
+            format!("{value} {some} 16"),
+            format!("{some} {value} 16"),
+            format!("{value} {some} 16 {some} 16"),
+        ] {
+            for guard in [
+                format!("{value} {part} 17"),
+                format!("{part} {value} 17"),
+                format!("{part} {value} 17 {part} 17"),
+                // `if iszero(and(iszero(value), iszero(value & x)))`
+                format!("{value} 15 {part} 15 16 15"),
+                format!("{part} 15 {value} 15 16 15"),
+            ] {
+                let found = two_functions_behind(&guard);
+                assert_eq!(found, both(Nonpayable, View), "{guard}");
+            }
+            // Without the check of all of it, some callers can send a value.
+            for guard in [part.clone(), format!("{part} {part} 17")] {
+                let found = two_functions_behind(&guard);
+                assert_eq!(found, both(Payable, Payable), "{guard}");
+            }
+        }
+    }
+}
+
 /// `if iszero(or(xor(selector, X), callvalue())) { x() }`, then the next function, which takes a value.
 #[test]
 fn a_function_that_refuses_a_value_in_its_comparison_says_nothing_about_the_next() {
