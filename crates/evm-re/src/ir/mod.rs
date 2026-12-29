@@ -26,6 +26,9 @@ pub struct SymbolicSummary {
     /// How many `SSTORE`s may write to a slot that is not known, for example because the caller chooses it. If there is
     /// one, any slot above may be written, also if its access is only `read`.
     ///
+    /// This is about the code of the contract itself. The code that a `DELEGATECALL` or `CALLCODE` runs can write any slot
+    /// as well, so a variable that is only `read` may still change if there is one of them.
+    ///
     /// A list whose length only the constructor stored is taken for an honest one. No runtime code can tell whether that is
     /// a length, but the slot on chain shows it.
     #[serde(default, skip_serializing_if = "is_zero")]
