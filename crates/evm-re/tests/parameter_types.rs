@@ -278,6 +278,21 @@ const SOLC_MIXED: &[(&str, &str)] = &[
     ("second(address,uint256)", "? uint256"),
     ("outer(uint256,address,uint256)", "uint256 ? uint256"),
 ];
+/// The source uses a value together with a part of it, as the decoder does to reject what does not fit.
+const SOLC_COMBINED: &[(&str, &str)] = &[
+    ("unversioned(uint256)", "uint256"),
+    ("versioned(uint256,uint32)", "uint256 uint32"),
+    ("rounded(uint256)", "uint256"),
+    ("above(uint256)", "uint256"),
+    ("rest(bytes32)", "uint256"),
+    ("fits(uint256)", "uint256"),
+    ("fitsSigned(int256)", "uint256"),
+    ("mark(uint32)", "uint32"),
+    ("keep(address)", "address"),
+    ("pair(uint64,uint32)", "uint64 uint32"),
+    ("signed(int64)", "int64"),
+    ("selector(bytes4)", "bytes4"),
+];
 const SOLC_BY_HAND: &[(&str, &str)] = &[
     ("packed(uint256)", "uint256"),
     ("flagged(uint256)", "uint256"),
@@ -614,6 +629,16 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         // Without the optimizer, the check of an enum looks like this too.
         ("low(uint256)", "SolarProbe") if mode == "default" => Some("?"),
         ("either(uint256,uint256)", "SolarProbe") if mode == "default" => Some("uint256 ?"),
+        // WRONG: Solar joins its checks before it jumps, and what the source compares looks the same.
+        ("unversioned(uint256)" | "rounded(uint256)" | "fits(uint256)", "CombinedProbe")
+            if compiler.starts_with("solar") =>
+        {
+            Some("uint32")
+        }
+        ("versioned(uint256,uint32)", _) if compiler.starts_with("solar") => Some("uint32 uint32"),
+        ("above(uint256)", _) if compiler.starts_with("solar") => Some("address"),
+        ("rest(bytes32)", _) if compiler.starts_with("solar") => Some("bytes4"),
+        ("fitsSigned(int256)", _) if compiler.starts_with("solar") => Some("int64"),
         // WRONG: a limit of 255 at the start of a function is joined with the check of the size.
         ("low(uint256)", "SolarProbe") => Some("uint8"),
         _ => None,
@@ -660,6 +685,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "ScaledProbe" => SOLC_SCALED,
             "HandProbe" => SOLC_BY_HAND,
             "MixedProbe" => SOLC_MIXED,
+            "CombinedProbe" => SOLC_COMBINED,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -675,7 +701,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 267);
+    assert_eq!(rows, 276);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -2407,6 +2433,24 @@ fn a_check_after_the_value_was_used_is_not_the_decoders() {
     let end = 5 + 16 + list.len() as u8 + 6;
     list.extend([PUSH1, end, JUMPI, STOP, JUMPDEST, STOP]);
     assert_eq!(types(&solc(&list)), "uint256[] address");
+}
+
+#[test]
+fn a_check_that_a_loop_repeats_leaves_room_for_others() {
+    // 520 times `if (x != uint32(x)) revert`, and then the same once for an address.
+    let mut body = size_check(5, 2);
+    body.extend(first_parameter());
+    for _ in 0..520 {
+        body.extend([DUP1, DUP1, PUSH4, 0xff, 0xff, 0xff, 0xff, AND, EQ]);
+        let [high, low] = (5 + 16 + body.len() as u16 + 7).to_be_bytes();
+        body.extend([PUSH2, high, low, JUMPI, PUSH0, DUP1, REVERT, JUMPDEST]);
+    }
+    body.extend([PUSH1, 36, CALLDATALOAD, DUP1]);
+    body.extend(address_mask());
+    body.extend([DUP1 + 1, AND, EQ]);
+    let [high, low] = (5 + 16 + body.len() as u16 + 7).to_be_bytes();
+    body.extend([PUSH2, high, low, JUMPI, PUSH0, DUP1, REVERT, JUMPDEST, STOP]);
+    assert_eq!(types(&solc(&body)), "uint32 address");
 }
 
 #[test]

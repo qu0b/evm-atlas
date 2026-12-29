@@ -172,6 +172,9 @@ enum Value {
     Signed(WordId, u16),
     /// Index into [`Calldata::joined`]: several checks as one condition.
     Joined(u16),
+    /// Whether a word is equal to itself without the bits that a type does not have, or the difference. The flag is set if
+    /// only releases of Vyper before 0.3.0 compare it like this.
+    Compared(WordId, Cleanup, bool),
     /// A word of the calldata, times the second plus the third.
     Linear(WordId, u32, i64),
     /// Calculated from two words of the calldata, or from one if they are the same. None of its bits were cleared since.
@@ -1478,27 +1481,16 @@ impl Calldata {
         }
     }
 
-    /// `EQ`, `SUB`, or `XOR` of a word with its cleaned self.
-    fn check(&mut self, a: Value, b: Value) -> bool {
-        for (a, b) in [(a, b), (b, a)] {
-            if let (Value::Raw(word), Value::Cleaned(same, cleanup)) = (a, b)
-                && self.first(word) == self.first(same)
-            {
-                self.begin_check(word, false);
-                self.evidence(word).check(cleanup);
-                return true;
-            }
-            // All bits above the sign are equal to it.
-            if let (Value::Signed(word, bits), Value::Signed(same, more)) = (a, b)
-                && (self.first(word), bits + 1) == (self.first(same), more)
-                && Cleanup::Int(more).is_type()
-            {
-                self.begin_check(word, true);
-                self.evidence(word).check(Cleanup::Int(more));
-                return true;
-            }
-        }
-        false
+    /// The code rejects the word unless it has no other bits than those of a type.
+    fn check(&mut self, word: WordId, cleanup: Cleanup, is_old: bool) {
+        self.begin_check(word, is_old);
+        self.evidence(word).check(cleanup);
+    }
+
+    /// Whether this is a [comparison](Value::Compared) that the code has not jumped on yet.
+    fn is_compared(&self, value: Value) -> bool {
+        let is_pair = |id: u16| matches!(self.joined[usize::from(id)].0, Value::Compared(..));
+        matches!(value, Value::Joined(id) if is_pair(id))
     }
 
     fn join(&mut self, a: Value, b: Value) -> Value {
@@ -1523,6 +1515,11 @@ impl Calldata {
                 let mut limits = Vec::new();
                 let mut has_check = false;
                 while let Some(id) = pending.pop() {
+                    if let (Value::Compared(word, cleanup, is_old), _) = self.joined[id] {
+                        // This stays, so that another path finds it instead of taking more room.
+                        self.check(word, cleanup, is_old);
+                        continue;
+                    }
                     let nothing = (Value::Unknown, Value::Unknown);
                     let (a, b) = std::mem::replace(&mut self.joined[id], nothing);
                     seen.push(id);
@@ -1612,8 +1609,16 @@ impl Calldata {
             self.use_sum(a);
             self.use_sum(b);
         }
-        if matches!(op, 0x03 | 0x14 | 0x18) && self.check(a, b) {
+        if matches!(op, 0x03 | 0x14 | 0x18)
+            && let Some(Value::Compared(word, cleanup, is_old)) =
+                compared(a, b, |word| self.first(word))
+        {
+            if self.is_solc {
+                // The source can use the result as well: `id ^ uint32(id)` clears the low bits. A decoder jumps on it.
+                return self.join(Value::Compared(word, cleanup, is_old), Value::Unknown);
+            }
             // Solar joins it with others.
+            self.check(word, cleanup, is_old);
             return self.join(PASSED_CHECK.0, PASSED_CHECK.1);
         }
         if matches!(op, 0x10..=0x13) {
@@ -2008,6 +2013,22 @@ fn is_modular(op: u8) -> bool {
 /// `bytes4`, takes a byte out of one, or logs a topic. A number that is compared is cleaned in all of them.
 fn is_loose(op: u8) -> bool {
     is_modular(op) || matches!(op, 0x14 | 0x1a | 0x52 | 0xa0..=0xa4)
+}
+
+/// `EQ`, `SUB`, or `XOR` of a word with its cleaned self. `first` is the first word with the same place in the calldata.
+fn compared(a: Value, b: Value, first: impl Fn(WordId) -> WordId) -> Option<Value> {
+    [(a, b), (b, a)].into_iter().find_map(|pair| match pair {
+        (Value::Raw(word), Value::Cleaned(same, cleanup)) if first(word) == first(same) => {
+            Some(Value::Compared(word, cleanup, false))
+        }
+        // All bits above the sign are equal to it.
+        (Value::Signed(word, bits), Value::Signed(same, more))
+            if (first(word), bits + 1) == (first(same), more) && Cleanup::Int(more).is_type() =>
+        {
+            Some(Value::Compared(word, Cleanup::Int(more), true))
+        }
+        _ => None,
+    })
 }
 
 /// The first bit of an address, if the mask clears just the bits of one. What fills a slot up to its end can be shorter.
@@ -2592,7 +2613,10 @@ impl<'a> Runner<'a> {
                 Value::Const(word) => fold_unary(op, &word).map_or(Value::Unknown, Value::Const),
                 value if op == 0x15 => {
                     calldata.use_sum(value);
-                    calldata.is_zero(value)
+                    match calldata.is_compared(value) {
+                        true => value,
+                        false => calldata.is_zero(value),
+                    }
                 }
                 value => {
                     // `~x` is `x ^ -1`.
@@ -2616,8 +2640,14 @@ impl<'a> Runner<'a> {
                 // solc writes `if (a != b)` as a jump on `a - b`, which is no arithmetic.
                 let is_condition = op == 0x03 && self.is_jump_condition(machine.pc);
                 if is_condition && !matches!((a, b), (Value::Const(_), Value::Const(_))) {
-                    calldata.binary(0x14, a, b);
-                    machine.stack.push(Value::Unknown);
+                    let condition = calldata.binary(0x14, a, b);
+                    let is_compared = calldata.is_compared(condition);
+                    let condition = if is_compared {
+                        condition
+                    } else {
+                        Value::Unknown
+                    };
+                    machine.stack.push(condition);
                     return Some(None);
                 }
                 calldata.binary(op, a, b)
