@@ -434,6 +434,32 @@ fn a_license_only_matters_if_the_contract_needs_the_file() {
     }
 }
 
+/// Some imports give a file a name like this one in the build. No submission can have it.
+#[test]
+fn a_name_only_matters_if_the_contract_needs_the_file() {
+    let odd = ("lib/../extra.sol", "library Extra {}");
+    let project = input(&[TOKEN, odd]).to_string();
+    let version = ["--compiler-version", "0.8.28"];
+    // The stand-in prints its second output as long as the input has that file.
+    let without = solc_output(CODE, &[TOKEN.0]);
+    let dir = TempDir::new("unused-name", &without, &json!({}));
+    dir.write("input.json", &project);
+    let (submission, shown) = dir.submit("input.json", &version).unwrap();
+    assert_eq!(names(&submission), [TOKEN.0]);
+    assert!(shown.contains("files: 1 of 2"), "{shown}");
+
+    let with = solc_output(CODE, &[TOKEN.0, odd.0]);
+    for without in [json!({}), solc_output(OTHER_CODE, &[TOKEN.0])] {
+        let dir = TempDir::new("needed-name", &without, &with);
+        dir.write("input.json", &project);
+        let error = dir.submit("input.json", &version).unwrap_err();
+        assert!(
+            error.contains("invalid source path \"lib/../extra.sol\""),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn a_source_file_becomes_a_submission() {
     let output = |file: &str| {

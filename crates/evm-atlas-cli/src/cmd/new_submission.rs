@@ -344,6 +344,19 @@ fn verify(
     target: &[u8],
     compilers: &Compilers,
 ) -> Result<(SubmissionBundle, VerificationReport)> {
+    // No submission can have a file called `a/../B.sol`, but that is no loss if the contract does not use
+    // it. If it does, the error is about this name.
+    let names = submission.sources.keys();
+    let unusable: Vec<String> = names
+        .filter(|name| !is_source_path(name))
+        .cloned()
+        .collect();
+    if !unusable.is_empty()
+        && let Ok(smaller) = verify(&submission.without(&unusable), target, compilers)
+        && smaller.1.accepted
+    {
+        return Ok(smaller);
+    }
     let check = |submission: &SubmissionBundle| verify_project(submission, target, compilers);
     if let Some(solc) = &compilers.solc
         && submission.language.eq_ignore_ascii_case("solidity")
