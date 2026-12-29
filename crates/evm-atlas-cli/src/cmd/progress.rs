@@ -4,7 +4,10 @@ use evm_store::AtlasStore;
 use evm_store::dataset::{
     check_chain, check_replaces, lock_indexes_of, use_bucket_paths, write_json_atomic,
 };
-use evm_store::progress::{ProgressReport, render_progress_summary, rollup_segments};
+use evm_store::progress::{
+    ProgressReport, render_progress_summary, render_unresolved, rollup_segments,
+    unresolved_in_segments,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +24,9 @@ pub enum ProgressAction {
     Rollup(RollupArgs),
     /// Display overarching decompilation progress from a local SQLite DB, progress.json file, or public URL.
     Show(ShowArgs),
+    /// List the contracts that nobody has a source for yet, those whose code runs at the most
+    /// addresses first. `fetch ADDRESS --block BLOCK` gets one from an archive node.
+    Unresolved(UnresolvedArgs),
 }
 
 #[derive(clap::Args)]
@@ -69,11 +75,62 @@ pub struct ShowArgs {
     pub json: bool,
 }
 
+#[derive(clap::Args)]
+pub struct UnresolvedArgs {
+    /// One or more .ndjson / .ndjson.zst files or directories of IndexedContractRef rows.
+    #[arg(long = "indexed", required = true)]
+    pub indexed: Vec<PathBuf>,
+    /// Optional .ndjson / .ndjson.zst files or directories of upstream SourcifyRef rows.
+    #[arg(long = "sourcify")]
+    pub sourcify: Vec<PathBuf>,
+    /// Optional .ndjson / .ndjson.zst files or directories of VerifiedSubmissionRecord rows.
+    #[arg(long = "submissions")]
+    pub submissions: Vec<PathBuf>,
+    /// Chain to look at
+    #[arg(long, default_value_t = 1)]
+    pub chain_id: u64,
+    /// Catalog with the code of the contracts. Those that only pass their calls on (EIP-1167 clones,
+    /// EIP-7702 accounts) are left out, because no submission can be about them, and count for the
+    /// contract that they call. Contracts that are the same program, but for immutables and metadata, are
+    /// one entry, because one source proves them all. Without a catalog, most of the list is clones
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// List at most this many programs, and as many contracts outside of the index that clones call
+    #[arg(long, default_value_t = 25)]
+    pub limit: usize,
+    /// Print the list as JSON instead of a table
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
 pub fn run(args: Args) -> Result<()> {
     match args.action {
         ProgressAction::Rollup(r) => run_rollup(r),
         ProgressAction::Show(s) => run_show(s),
+        ProgressAction::Unresolved(u) => run_unresolved(u),
     }
+}
+
+fn run_unresolved(args: UnresolvedArgs) -> Result<()> {
+    let catalog = args
+        .db
+        .as_deref()
+        .map(AtlasStore::open_existing)
+        .transpose()?;
+    let list = unresolved_in_segments(
+        &args.indexed,
+        &args.sourcify,
+        &args.submissions,
+        args.chain_id,
+        catalog.as_ref(),
+        args.limit,
+    )?;
+    let output = if args.json {
+        format!("{}\n", serde_json::to_string_pretty(&list)?)
+    } else {
+        render_unresolved(&list)
+    };
+    print(&output)
 }
 
 fn run_rollup(args: RollupArgs) -> Result<()> {
