@@ -21,6 +21,17 @@
   generated contracts had three of these functions as known errors all along. The explanation holds for the other 14 of
   its 17, and EVMole sees no parameter there either. On dev, what is left after that line are mostly pools of Curve, whose
   long loops run into the limit of visits per block (all ten that were traced), so it does not hold there.
+- **Round two, 46,000 random codes.** The 259 selectors that only this engine reports are all real: the code treats each of them
+  unlike its neighbors, or compares with it. EVMole was wrong about six codes, always because a jump target is no `JUMPDEST`.
+  19 of 83,477 codes lose their functions to a zero that is not evaluated, 17 of them to `MSIZE`.
+  - **Agreement says nothing about a function that the other tool does not see.** Where EVMole contradicted a `view`, `pure`,
+    or `payable`, this engine was right about all 13 functions that were read, and "no false label" was written down. Five
+    false `payable` of an open branch were in the same codes, in functions that EVMole does not list. They were found by
+    comparing `main` with the merge and executing what changed.
+  - **Count a cause by removing it.** Seven codes read calldata at `CALLVALUE` and get no functions in the report. That looked
+    like seven lost interfaces. With `PUSH0` in its place, two of them have functions.
+  - **Calls with ether need a sender that has some.** The first run of them "refuted" 12 right labels, because no call had
+    started. Three small programs are the control now: one takes ether, one refuses it, one writes.
 - What did not work:
   - Taking over what the other tool guesses. It says `uint256` where nothing is known. Of the 4,510 words that the engine
     leaves open on dev, 37 % are one, and 29 % are an `address`.

@@ -5,7 +5,7 @@
 | Golden | `corpus/golden/` (in git, CI gate) | everyone |
 | Dev | off-git catalog | everyone: diagnose failures here |
 | Blind holdout | off-git catalog marked `holdout` | nobody: aggregate scores only |
-| Generated | made on demand by `generate-catalog`, and 50 contracts in `corpus/generated/` (in git, CI gate) | everyone |
+| Generated | made on demand by `generate-catalog`, and 53 contracts in `corpus/generated/` (in git, CI gate) | everyone |
 
 An engine change generalizes when dev **and** holdout improve. If golden or dev improves while the
 holdout stays flat or loses precision, treat the change as overfit.
@@ -584,7 +584,7 @@ and most of them use a few common settings. With Solar alone, 404 of 409 contrac
 
 ### Known errors
 
-`corpus/generated/` holds 50 of these contracts, with their sources, for CI: `cargo test` compares what the
+`corpus/generated/` holds 53 of these contracts, with their sources, for CI: `cargo test` compares what the
 engine reports about them with `known-errors.json`, which lists every error that it still makes. Any other
 error fails, whatever else improves. See the list, or shorten it after an improvement, from the root:
 
@@ -634,6 +634,9 @@ uv run evm-atlas-py generate-suite --seed 20261225 --solc /path/to/solc-0.4.26 .
   that reads a word behind its arguments (`slice(msg.data, 36, 32)`). The generator writes the first into every
   contract with structs now, and the second into every one for Vyper 0.3.3 and later. The two of solc 0.7.6 are left
   out: they drew the older ABI coder, which knows no structs.
+- Three more are the first draw of seed 20261231 with solc 0.9.0, the first breaking release in six years. One is from
+  the older pipeline, two are from via-IR, one of these for `constantinople`. Check each new compiler like this: 18 more
+  contracts of 0.9.0 and eight of Vyper 0.5.0b3 were drawn into catalogs of their own and scored, before these were added.
 - The last five are from the first draw of seed 20261231 with solc 0.4.26, 0.6.12, 0.8.4, and 0.8.28 (twice), and Solar
   0.3.1. `type-eval` had shown on dev that 23 of 175 functions with a struct as their only result, and a list or a text
   in that struct, are reported as returning the list alone. No contract here had such a function; each one with structs
