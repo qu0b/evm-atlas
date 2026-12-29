@@ -6,7 +6,7 @@ judges with the same code. Both have now seen the same engine (`main` at f1cc7da
 | Wrong parameters | Generated (39 contracts) | Dev (5,362 contracts) |
 |---|---|---|
 | A `bytes` member of a struct in a list, such as `(address,bytes)[]`, is taken for two unknown words | none | 58 contracts, solc |
-| Vyper before 0.3.4: parameters at the end that nobody reads are missing (documented) | 17 functions | 81 contracts |
+| Vyper before 0.3.4: parameters at the end are missing (see the lesson of the next day for the causes) | 17 functions | 81 contracts |
 | Vyper: a conversion in the source is taken for the check of the decoder | 94 types, the largest class | at most 9 contracts |
 | Vyper: one function makes all lists of the contract one word longer | none | 16 contracts |
 | Two of eight contracts of Solar lose every function | 34 functions | not seen in 20 contracts |
