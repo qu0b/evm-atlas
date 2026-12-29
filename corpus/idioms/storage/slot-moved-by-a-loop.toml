@@ -1,0 +1,61 @@
+# solc copies and clears text and lists in loops over slots. What such a loop compares differs by release and pipeline.
+id = "slot-moved-by-a-loop"
+license = "MIT"
+compilers = ["solc"]
+
+mechanism = """
+`name = text;` and `list = values;` copy word by word, and then clear what is left of a longer old value. Each turn stores to the
+next slot behind the hash of the variable. Not every loop compares that slot:
+
+    legacy up to 0.8.31
+      list, copy    position in the calldata    DUP3 DUP2 GT ISZERO PUSH2 end JUMPI DUP3 CALLDATALOAD DUP3 SSTORE .. PUSH1 01 ADD
+      list, clear   slot, with its end          DUP1 DUP3 GT ISZERO PUSH2 end JUMPI PUSH0 DUP2 SSTORE PUSH1 01 ADD
+    legacy from 0.8.32 on
+      list, copy    counter, with the length    DUP6 DUP2 LT ISZERO PUSH2 end JUMPI DUP3 CALLDATALOAD DUP3 DUP3 ADD SSTORE ..
+      list, clear   counter, with a length      DUP3 DUP2 LT ISZERO PUSH2 end JUMPI PUSH0 DUP3 DUP3 ADD SSTORE PUSH1 01 ADD
+    IR
+      list, copy    counter, with the length    DUP2 DUP2 LT PUSH2 body JUMPI .. DUP2 PUSH32 first ADD SSTORE ADD
+      text, copy    number of bytes             DUP6 DUP2 LT PUSH2 body JUMPI .. CALLDATALOAD DUP2 SSTORE ADD .. ADD .. ADD
+      clear         slot, with its end          DUP2 DUP2 LT PUSH2 body JUMPI .. PUSH0 DUP2 SSTORE PUSH1 01 ADD
+
+Behind the loop, the last word of a text is stored with a mask:
+
+    PUSH0 NOT PUSH1 03 DUP5 SWAP1 SHL PUSH1 f8 AND SHR NOT AND SWAP1 SSTORE
+"""
+
+rule = """
+The slot of a turn is the first one plus the number of turns before it, whatever the loop compares. That number is at most a
+length. solc checks each length that comes from the calldata against 2**64, and a stored one was checked when it was stored,
+unless assembly did that.
+
+Without any comparison there is a bound as well if every turn adds the same small constant. A turn costs gas, and no block pays
+for 2**64 of them. Behind a hash, everything that near belongs to the same variable. At a numbered slot it does not, because the
+next variable begins right behind it.
+"""
+
+counterexamples = [
+  "`sstore(at, 0) at := add(at, step)` with a `step` from the calldata: the second turn reaches any slot that the caller wants.",
+  "`sstore(add(base, far), 0) far := mul(far, 2)`: the distance doubles, so a few hundred turns are enough for all of them.",
+  "`at := add(keccak256(0, 32), from)` with a `from` from the calldata: each turn adds 1, but the loop starts anywhere.",
+]
+
+# The merge of 2026-12-29 cannot place 4 of these stores in code of the IR pipeline (0.8.19 to 0.8.35): the three loops and the last
+# word. In legacy code from 0.8.32 on it cannot place 2, both loops of the list. Up to 0.8.31 it places all of them. It counts the
+# three counterexamples in all builds, as it should.
+[reproduction]
+solc = "0.8.35"
+optimizer_runs = 200
+mappings = []
+values = [0, 1]
+source = """
+// SPDX-License-Identifier: MIT
+pragma solidity >=0.8.4 <0.10.0;
+contract Loops {
+    string name;
+    uint256[] list;
+    function setName(string calldata text) external { name = text; }
+    function setList(uint256[] calldata values) external { list = values; }
+}
+"""
+runtime_legacy = "0x608060405234801561000f575f5ffd5b5060043610610034575f3560e01c8063c47f002714610038578063fb6fef2c1461004d575b5f5ffd5b61004b61004636600461007e565b610060565b005b61004b61005b3660046100ec565b610071565b5f61006c8284836101f6565b505050565b600161006c8284836102b0565b5f5f6020838503121561008f575f5ffd5b823567ffffffffffffffff8111156100a5575f5ffd5b8301601f810185136100b5575f5ffd5b803567ffffffffffffffff8111156100cb575f5ffd5b8560208284010111156100dc575f5ffd5b6020919091019590945092505050565b5f5f602083850312156100fd575f5ffd5b823567ffffffffffffffff811115610113575f5ffd5b8301601f81018513610123575f5ffd5b803567ffffffffffffffff811115610139575f5ffd5b8560208260051b84010111156100dc575f5ffd5b634e487b7160e01b5f52604160045260245ffd5b600181811c9082168061017557607f821691505b60208210810361019357634e487b7160e01b5f52602260045260245ffd5b50919050565b5f5b8281101561006c575f8282015560010161019b565b601f82111561006c578282111561006c57805f5260205f20601f840160051c60208510156101db57505f5b6101ef81601f860160051c03828401610199565b5050505050565b67ffffffffffffffff83111561020e5761020e61014d565b6102228361021c8354610161565b836101b0565b5f601f841160018114610253575f851561023c5750838201355b5f19600387901b1c1916600186901b1783556101ef565b5f83815260208120601f198716915b828110156102825786850135825560209485019460019092019101610262565b508682101561029e575f1960f88860031b161c19848701351681555b505060018560011b0183555050505050565b67ffffffffffffffff8311156102c8576102c861014d565b680100000000000000008311156102e1576102e161014d565b80548382558084101561030557815f528360205f200161030385830382610199565b505b5081815f5260205f205f5b8581101561032c57823582820155602090920191600101610310565b50505050505056fea2646970667358221220b008181f691e0e3776503420e202b9118540184ebb6e76fb7bc524010db8c7d464736f6c63430008230033"
+runtime_via_ir = "0x60806040526004361015610011575f80fd5b5f3560e01c8063c47f0027146101335763fb6fef2c1461002f575f80fd5b3461012f57602036600319011261012f5760043567ffffffffffffffff811161012f573660238201121561012f5780600401359067ffffffffffffffff821161012f573660248360051b8301011161012f5768010000000000000000821161011b5760249060015483600155838181106100e7575b505001905f5b8181106100b357005b60019060208435940193817fb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf60155016100aa565b6101149103847fb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf6016102d5565b5f836100a4565b634e487b7160e01b5f52604160045260245ffd5b5f80fd5b3461012f57602036600319011261012f5760043567ffffffffffffffff811161012f573660238201121561012f57806004013567ffffffffffffffff811161012f57366024828401011161012f575f54600181811c911680156102cb575b60208210146102b757601f811161025b575b505f601f82116001146101de5781925f926101d0575b50505f19600383901b1c191660019190911b175f55005b6024925001013582806101b9565b601f198216927f290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563915f5b85811061024057508360019510610224575b505050811b015f55005b01602401355f19600384901b60f8161c1916905582808061021a565b90926020600181926024878701013581550194019101610208565b818111156101a3576102a990601f830160051c90602084106102af575b601f82910160051c03907f290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563016102d5565b826101a3565b5f9150610278565b634e487b7160e01b5f52602260045260245ffd5b90607f1690610191565b5f5b8281106102e357505050565b5f828201556001016102d756fea26469706673582212202bcec711204220a7116aa779c4b4f51cb87de11b4c61b5c3b7c08088b665eb8964736f6c63430008230033"
