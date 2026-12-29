@@ -1111,6 +1111,84 @@ fn a_struct_that_starts_with_a_list_is_no_text() {
     }
 }
 
+/// `inside.sol` in builds of solc 0.4.26 to 0.8.28 and of Solar: structs with a list of structs or another struct in them,
+/// and lists and texts that look like such structs.
+#[test]
+fn a_struct_with_a_list_in_it_is_no_list() {
+    let builds = parse(include_str!("fixtures/return_types/inside.txt"));
+    assert_eq!(builds.len(), 7);
+    let (mut structs, mut without_type) = (0, 0);
+    for row in builds {
+        let types = found(&row.runtime);
+        assert_eq!(row.functions.len(), 13, "{}", row.compiler);
+        let is_solar = row.compiler.starts_with("solar");
+        for function in &row.functions {
+            let label = format!("{} ({})", function.name, row.compiler);
+            // Not known yet: Solar stores the second word of a pair where the engine does not look for it.
+            if is_solar && matches!(function.name.as_str(), "behind" | "between") {
+                continue;
+            }
+            let is_struct = function.returns.starts_with('(');
+            match types.get(&function.selector) {
+                Some(types) => {
+                    assert_eq!(same_words(types, &function.returns), Ok(()), "{label}");
+                    structs += usize::from(is_struct);
+                }
+                None => {
+                    assert!(is_struct || is_solar, "{label} has no type");
+                    without_type += usize::from(is_struct);
+                }
+            }
+        }
+    }
+    assert_eq!((structs, without_type), (6, 27));
+}
+
+/// The word behind the first offset is the length of a list or a text, or the first member of a struct.
+#[test]
+fn a_length_fits_the_size_on_every_path() {
+    let (some, other, third) = ("6001 54", "6002 54", "6003 54");
+    let words = |words: &[&str]| encode_words(&[&["6020"], words].concat());
+    // A list with two and with three elements, or a struct with a list, whose place the second word tells.
+    let two_sizes = |second: &str| {
+        let short = words(&[some, second, other]);
+        let long = words(&[some, second, other, third]);
+        returned_on_two_paths(&short, &long)
+    };
+    for second in ["6040", "6060"] {
+        assert_ne!(two_sizes(second).as_deref(), Some("?[]"), "{second}");
+    }
+    // Not behind itself, behind the end, no whole word, and not known.
+    for second in ["6020", "610100", "6041", some] {
+        assert_eq!(two_sizes(second).as_deref(), Some("?[]"), "{second}");
+    }
+    // A struct with a list and a number looks like a text of 64 bytes while the list is empty.
+    let empty = words(&["6040", some, "5f"]);
+    let filled = words(&["6040", some, "6001", other]);
+    assert_ne!(
+        returned_on_two_paths(&empty, &filled).as_deref(),
+        Some("string")
+    );
+    // Two texts, each as long as it says, and one without any data.
+    let nothing = words(&["5f"]);
+    assert_eq!(
+        returned_on_two_paths(&nothing, &empty).as_deref(),
+        Some("string")
+    );
+    let longer = words(&["6060", some, other, third]);
+    assert_eq!(
+        returned_on_two_paths(&empty, &longer).as_deref(),
+        Some("string")
+    );
+    // 32 and 7 are two numbers if another path returns two of them.
+    let numbers = encode_words(&["6020", "6007"]);
+    let values = encode_words(&[some, other]);
+    assert_eq!(
+        returned_on_two_paths(&numbers, &values).as_deref(),
+        Some("uint256,uint256")
+    );
+}
+
 /// One path returns `(true, text)` with ten bytes, the other one looks like it but ends in a stored word. Both have
 /// the same type, so it is no text on either.
 #[test]

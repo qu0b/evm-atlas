@@ -944,11 +944,11 @@ impl Machine {
             words.collect::<Vec<_>>()
         });
         if starts_dynamic && len.is_none_or(|len| len >= 0x40) {
-            let mut returned = match (self.returned_dynamic(region, start, len, is_rounded), words)
-            {
-                (Returned::Unclear, Some(words)) => {
-                    Returned::Ambiguous(words.into_iter().map(evidence_of).collect())
-                }
+            let returned = self.returned_dynamic(region, start, len, is_rounded);
+            let found = |words: Vec<_>| words.into_iter().map(evidence_of).collect();
+            let mut returned = match (returned, words) {
+                (Returned::Unclear, Some(words)) => Returned::Ambiguous(found(words)),
+                (Returned::NoText(_), Some(words)) => Returned::NoText(found(words)),
                 (returned, _) => returned,
             };
             let (members, rest) = (start + 0x20, len.map(|len| len - 0x20));
@@ -1084,7 +1084,8 @@ impl Machine {
             // The length counts the bytes of a text or the elements of an array. If it is one, only the
             // terminator tells them apart.
             let stated = small(*stated).unwrap_or(usize::MAX);
-            let is_text = stated.div_ceil(32) == words && (stated > 1 || is_terminated);
+            let fits_a_text = stated.div_ceil(32) == words;
+            let is_text = fits_a_text && (stated > 1 || is_terminated);
             return if is_text && could_be_text {
                 Returned::Text
             } else if stated == words && stated > 1 {
@@ -1092,12 +1093,40 @@ impl Machine {
                     element,
                     words: None,
                 }
-            } else {
+            } else if fits_a_text {
+                // Its data can be encoded values, and one word can be the only element of a list.
                 Returned::Unclear
+            } else {
+                // The distance to the first member of a struct, which is a list or a text. While that is empty, the
+                // struct has as many bytes behind this word as it says, like a text.
+                Returned::NoText(Vec::new())
             };
+        }
+        // Without a length, a struct has its first member there. It says how far behind that each of its lists and
+        // texts begins, and nothing in front of them is left out. A number in a list can lead anywhere.
+        let gap = (start + 0x20..)
+            .step_by(32)
+            .find(|&at| !self.memory.cells.contains_key(&(region, at)));
+        let leads_on = |at: usize, value: &Value| {
+            let far = value.word().and_then(small).unwrap_or(0);
+            let place = start + 0x20 + far;
+            far.is_multiple_of(32)
+                && place > at
+                && place < end
+                && gap.is_none_or(|gap| place <= gap)
+        };
+        // A text or a list whose length is known here has a known size, unless the list is too long to be followed. Then
+        // as many of its words are known as rounds of its loop were followed, on every path.
+        let is_long = gap == Some(data + 32 * MAX_EXACT_VISITS);
+        if !is_long && stated.is_some_and(|value| leads_on(start + 0x20, value)) {
+            return Returned::Nested;
         }
         if is_rounded && could_be_text {
             return Returned::Text;
+        }
+        let is_stated = matches!(stated, Some(Value::Const(..)));
+        if !is_stated && cells.clone().any(|((_, at), value)| leads_on(*at, value)) {
+            return Returned::Nested;
         }
         // Elements of several words are stored at several distances from the loop's pointer.
         if self.rounded || self.may_be_rounded || is_empty || beyond.len() > 1 {
@@ -1312,7 +1341,7 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
     let mut words: Option<Vec<Evidence>> = None;
     let (mut texts, mut arrays, mut doubts) = (false, Vec::new(), Vec::new());
     let is_text = |returned: &Returned| match returned {
-        Returned::Text => true,
+        Returned::Text | Returned::Array { .. } => true,
         Returned::Words(found) => found.iter().any(|w| w.cleanup == Some(Cleanup::Text)),
         _ => false,
     };
