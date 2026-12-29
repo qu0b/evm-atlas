@@ -15,7 +15,7 @@ pub use analysis::ContractAnalysis;
 
 use crate::pipeline::{Cx, Pipeline, assert_usable};
 use analysis::ANALYSIS_VERSION;
-use cfa::{Word, fold_binary};
+use cfa::{Word, fold_binary, hash::Seeded};
 use cfg::{BasicBlock, ControlFlowGraph, EdgeKind};
 use disasm::{Instruction, disassemble};
 use ir::{SymbolicSummary, analyze_symbolic};
@@ -517,12 +517,12 @@ fn gets_to(
         insns,
         cfg,
         bytecode,
-        known: HashMap::new(),
+        known: HashMap::default(),
         budget: MAX_EVALUATED,
     };
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::<_, Seeded>::default();
     // What a block does depends only on what it takes, and on the stack below that.
-    let mut done = HashSet::new();
+    let mut done = HashSet::<_, Seeded>::default();
     let mut work = vec![(0, vec![], 0)];
     while let Some((pc, taken, top)) = work.pop() {
         landed.insert(pc);
@@ -639,7 +639,7 @@ struct Stacks {
     /// The first one is the empty stack.
     nodes: Vec<StackNode>,
     /// The lowest node of each row.
-    rows: HashMap<(usize, Vec<Value>), usize>,
+    rows: HashMap<(usize, Vec<Value>), usize, Seeded>,
     /// Counts down the values that are read or written.
     budget: usize,
 }
@@ -672,7 +672,7 @@ impl Stacks {
     fn new(budget: usize) -> Self {
         Self {
             nodes: vec![StackNode::new(Value::Any, true)],
-            rows: HashMap::new(),
+            rows: HashMap::default(),
             budget,
         }
     }
@@ -793,7 +793,7 @@ struct Tables<'a> {
     cfg: &'a ControlFlowGraph,
     bytecode: &'a [u8],
     /// What [`Tables::addresses`] has found.
-    known: HashMap<(usize, usize, usize), BTreeSet<usize>>,
+    known: HashMap<(usize, usize, usize), BTreeSet<usize>, Seeded>,
     /// Counts down the instructions that are evaluated.
     budget: usize,
 }
