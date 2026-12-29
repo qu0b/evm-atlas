@@ -14,6 +14,9 @@ use std::rc::Rc;
 /// solc's nested ABI encoders alone put nine return addresses on the stack.
 pub(super) const MAX_CALL_STRING: usize = 12;
 const MAX_COARSE_CALL_STRING: usize = 8;
+/// Return addresses of a longer chain, in which no call waits twice. Without the optimizer, via-IR code has a function for
+/// every conversion and every mask, and more than twelve calls wait where it stores a member of a struct.
+const MAX_CALL_CHAIN: usize = 64;
 /// A loop that pushes a word per turn enters its blocks in a new context every time.
 const MAX_FINE_CONTEXTS_PER_BLOCK: usize = 128;
 /// Contracts can have hundreds of functions, which share the blocks that encode their results.
@@ -1030,10 +1033,11 @@ enum Precision {
     /// `Fine`, and which external function was called. solc merges equal ends of functions, and then
     /// nothing else tells them apart: `a[key] = 1` and `b[key] = 1` differ in the slot on the stack.
     Function,
-    /// Up to `MAX_CALL_STRING` return PCs, their depths, and the depth of the stack.
+    /// Up to `MAX_CALL_STRING` return PCs, or all of a chain in which none occurs twice, their depths, and the depth of
+    /// the stack.
     Fine,
-    /// Up to `MAX_COARSE_CALL_STRING` return PCs. Recursive functions combine a few return PCs and
-    /// depths to more fine contexts with every level, and would use up the whole budget.
+    /// Up to `MAX_COARSE_CALL_STRING` return PCs, or all of a chain in which none occurs twice. Recursive functions combine
+    /// a few return PCs and depths to more fine contexts with every level, and would use up the whole budget.
     Coarse,
 }
 
@@ -1793,25 +1797,40 @@ impl Frontier {
             Precision::Function | Precision::Fine => (MAX_CALL_STRING, true),
             Precision::Coarse => (MAX_COARSE_CALL_STRING, false),
         };
-        // Repeats count: nested calls of one helper must not share a context. The limit bounds recursion.
-        let mut left = limit;
+        // Repeats count: nested calls of one helper must not share a context. The limit bounds recursion. Without one, no call
+        // waits twice, so the chain ends by itself. If only a part of it told contexts apart, states with different callers
+        // would be joined, and nobody would know where the last call returns to.
+        let first = key.len();
+        let mut is_whole = true;
         for (depth, &v) in state.stack.iter().rev().enumerate() {
             // Most values are no return address.
             let Some(pc) = values.return_pc(v) else {
                 continue;
             };
+            let calls = &key[first..];
+            if calls.len() >= limit {
+                let address = |call: &u64| (call - 1) as u32;
+                let is_repeated = |at: usize| {
+                    calls[..at]
+                        .iter()
+                        .any(|call| address(call) == address(&calls[at]))
+                };
+                let is_recursion = calls.len() == limit && (1..limit).any(is_repeated)
+                    || calls.iter().any(|call| address(call) == pc);
+                if is_recursion || calls.len() == MAX_CALL_CHAIN {
+                    key.truncate(first + limit);
+                    is_whole = false;
+                    break;
+                }
+            }
             let depth = if is_fine {
                 depth as u64
             } else {
                 u32::MAX.into()
             };
             key.push(entry(depth, pc));
-            left -= 1;
-            if left == 0 {
-                break;
-            }
         }
-        if is_fine && left > 0 {
+        if is_fine && is_whole {
             key.push(entry(state.stack.len() as u64, 0));
         }
         key.push(0);
