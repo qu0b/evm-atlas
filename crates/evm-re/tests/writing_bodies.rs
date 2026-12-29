@@ -396,8 +396,19 @@ fn an_event_has_the_topics_and_the_data_of_its_declaration() {
         body(&format!("33 33 7f{topic} 5f 5f a3")),
         format!("{emitted} {emitted}")
     );
+    // With another number of topics it is another event. Only one of the two can be declared, which is the one with fewer
+    // topics, and that one has a word of data.
+    let one = body(&format!("33 7f{topic} 5f 5f a2"));
+    assert_eq!(one.matches("_log3(").count(), 1, "{one}");
+    assert_eq!(one.matches("_log2(").count(), 1, "{one}");
+    assert!(!one.contains("emit "), "{one}");
+    let data = body(&format!("33 7f{topic} 6020 5f a2"));
+    assert!(data.starts_with("_log3("), "{data}");
+    assert!(
+        data.ends_with(" emit OwnerChanged(msg.sender, address(0));"),
+        "{data}"
+    );
     for other in [
-        format!("33 7f{topic} 5f 5f a2"),
         format!("33 33 7f{topic} 6020 5f a3"),
         format!("6004 35 33 7f{topic} 5f 5f a3"),
         format!("6004 35 33 33 7f{topic} 5f 5f a4"),
