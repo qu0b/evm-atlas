@@ -5,8 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
 use evm_store::dataset::{read_bundle_json, write_atomic};
 use evm_store::verify::{
-    CodeComparison, Compilers, OtherName, SubmissionBundle, VerificationReport, VerificationTier,
-    compare_submission, compile_submission_with_solc, is_source_path, verify_project,
+    CodeComparison, Compilers, Metadata, OtherMetadata, OtherName, SubmissionBundle,
+    VerificationReport, VerificationTier, compare_submission, compile_submission_with_solc,
+    is_source_path, verify_project,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -239,9 +240,41 @@ const SAME_WITH_RIGHT_SETTINGS: usize = 85;
 /// How many differences the text shows. The first ones are often the reason for the others.
 const DIFFERENCES_SHOWN: usize = 10;
 
+/// Such as `ipfs, solc 0.8.28`. The compiler is the last one of the keys.
+fn in_words(metadata: &Metadata) -> String {
+    let mut words = metadata.keys.join(", ");
+    if let Some(version) = &metadata.compiler_version {
+        words += &format!(" {version}");
+    }
+    if words.is_empty() {
+        words += "none";
+    }
+    words
+}
+
+/// What to change, so that the compiler writes the metadata of the target.
+fn how_to_get(target: &Metadata, compiled: &Metadata) -> String {
+    let release = match &target.compiler_version {
+        Some(version) if target.compiler_version != compiled.compiler_version => version,
+        // Seen in the output of 0.4.6, 0.4.7, 0.5.8, and 0.5.9.
+        None if target.keys.iter().any(|key| key == "bzzr0") => {
+            "0.4.7 to 0.5.8, which do not name themselves"
+        }
+        _ => {
+            return "The release of the compiler, the settings under `metadata`, and `pragma experimental` \
+                    decide what it has"
+                .to_string();
+        }
+    };
+    format!(
+        "Compile with release {release}. If it refuses the source, change what the `pragma` allows"
+    )
+}
+
 /// Where the code is not the same, for whoever wants to change the source.
 fn explain(submission: &SubmissionBundle, comparison: &CodeComparison) -> String {
     let CodeComparison {
+        metadata,
         missing_functions,
         extra_functions,
         other_names,
@@ -258,6 +291,14 @@ fn explain(submission: &SubmissionBundle, comparison: &CodeComparison) -> String
     if same * 100 < compared * SAME_WITH_RIGHT_SETTINGS {
         out += "  So few that the version or the settings of the compiler may be wrong: optimizer, runs, \
                 viaIR, EVM version\n";
+    }
+    if let Some(OtherMetadata { target, compiled }) = metadata {
+        out += &format!(
+            "  the metadata behind the code is another one\n    contract: {}\n    yours:    {}\n  {}\n",
+            in_words(target),
+            in_words(compiled),
+            how_to_get(target, compiled)
+        );
     }
     let lists = [
         ("only in the contract", missing_functions),
@@ -329,7 +370,11 @@ fn explain(submission: &SubmissionBundle, comparison: &CodeComparison) -> String
     }
     if *is_cut_off {
         out += "  This is not all: there was too much code to compare\n";
-    } else if differences.is_empty() && missing_functions.is_empty() && extra_functions.is_empty() {
+    } else if metadata.is_none()
+        && differences.is_empty()
+        && missing_functions.is_empty()
+        && extra_functions.is_empty()
+    {
         out += "  Every function has the same instructions. They are in another order, or there is something else \
                 in the code that no function gets to\n";
     }

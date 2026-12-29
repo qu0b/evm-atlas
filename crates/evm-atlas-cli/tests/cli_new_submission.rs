@@ -240,17 +240,19 @@ fn a_candidate_has_no_other_files_either() {
     assert_eq!(names(&submission), [TOKEN.0]);
 }
 
+/// Two functions that return a number: `totalSupply()` and `decimals()`.
+fn two_functions(supply: u8, decimals: u8) -> String {
+    format!(
+        "5f3560e01c806318160ddd14601c578063313ce567146025575f5ffd\
+         5b60{supply:02x}5f5260205ff35b60{decimals:02x}5f5260205ff3"
+    )
+}
+
 /// Whoever writes a source for a contract that nobody has one for needs many attempts. The report only had
 /// the first byte that differs, which is mostly a selector or the place of a jump.
 #[test]
 fn an_author_learns_where_the_code_is_another_one() {
-    // Two functions that return a number: `totalSupply()` and `decimals()`.
-    let code = |supply: u8, decimals: u8| {
-        format!(
-            "5f3560e01c806318160ddd14601c578063313ce567146025575f5ffd\
-             5b60{supply:02x}5f5260205ff35b60{decimals:02x}5f5260205ff3"
-        )
-    };
+    let code = two_functions;
     let start = |tag: &str, compiled: &str, via_ir: bool| {
         let mut output = solc_output(compiled, &[TOKEN.0]);
         // The compiler says how the functions are called in the source, one of them with a wrong type here.
@@ -394,6 +396,68 @@ fn an_author_learns_where_the_code_is_another_one() {
     assert!(!shown.contains("compared with"), "{shown}");
     let (_, json, _) = run(&["--json"]);
     assert!(!json.contains("comparison"), "{json}");
+}
+
+/// Another release of the compiler can write the same code. Only the metadata behind it is not the same then,
+/// and it says which release made the contract.
+#[test]
+fn an_author_learns_which_release_made_the_contract() {
+    let digest = |byte: &str| byte.repeat(32);
+    let named = |byte: &str, release: &str| {
+        format!(
+            "a2646970667358221220{}64736f6c6343{release}0033",
+            digest(byte)
+        )
+    };
+    let code = two_functions(1, 18);
+    let output = solc_output(&format!("{code}{}", named("11", "00081c")), &[TOKEN.0]);
+    let dir = TempDir::new("release", &output, &output);
+    dir.write("input.json", &input(&[TOKEN]).to_string());
+    let shown_for = |contract: &str| {
+        let row =
+            json!({"address": "0x2222222222222222222222222222222222222222", "bytecode": contract});
+        dir.write("rows.jsonl", &row.to_string());
+        let done = dir.run(&["ingest-jsonl", "rows.jsonl", "--db", "atlas.db"]);
+        assert!(done.status.success(), "{done:?}");
+        let codehash = evm_store::verify::keccak256_hex(&hex::decode(contract).unwrap());
+        let args = ["--codehash", &codehash, "--compiler-version", "0.8.28"];
+        dir.submit("input.json", &args).unwrap().1
+    };
+    let unnamed = format!("a165627a7a72305820{}0029", digest("22"));
+    let cases = [
+        (
+            named("22", "000812"),
+            "ipfs, solc 0.8.18",
+            "Compile with release 0.8.18. If",
+        ),
+        (
+            unnamed,
+            "bzzr0",
+            "Compile with release 0.4.7 to 0.5.8, which",
+        ),
+        (String::new(), "none", "the settings under `metadata`"),
+    ];
+    let elsewhere = "They are in another order, or there is something else";
+    for (metadata, in_words, advice) in cases {
+        let shown = shown_for(&format!("{code}{metadata}"));
+        for line in [
+            "31 of 31 instructions are the same",
+            &format!("the metadata behind the code is another one\n    contract: {in_words}\n"),
+            "    yours:    ipfs, solc 0.8.28\n",
+            advice,
+        ] {
+            assert!(shown.contains(line), "{line:?} is not in {shown}");
+        }
+        assert!(!shown.contains(elsewhere), "{shown}");
+    }
+
+    // The same release and more code that no function gets to: the reason is not the metadata.
+    let shown = shown_for(&format!("{code}fe00{}", named("22", "00081c")));
+    assert!(shown.contains(elsewhere), "{shown}");
+    assert!(!shown.contains("the metadata behind the code"), "{shown}");
+    // The same metadata but for the digest of the source: this is the contract.
+    let shown = shown_for(&format!("{code}{}", named("22", "00081c")));
+    assert!(!shown.contains("compared with"), "{shown}");
 }
 
 /// The settings of a build can name directories of the machine that it ran on.

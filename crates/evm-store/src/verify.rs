@@ -42,7 +42,10 @@ mod solc;
 mod solc_before_json;
 mod vyper;
 
-pub use comparison::{CodeComparison, Difference, OtherName, compare_code, compare_submission};
+pub use comparison::{
+    CodeComparison, Difference, Metadata, OtherMetadata, OtherName, compare_code,
+    compare_submission,
+};
 pub use compiler::{CompiledRuntime, is_source_path};
 pub(crate) use compiler::{HostFault, shorten};
 pub use creation::{CreationReport, verify_submission_with_creation};

@@ -118,6 +118,61 @@ fn code_is_the_same_as_itself() {
     assert_eq!(result.same_instructions, result.compared_instructions);
 }
 
+/// The code of all functions can be the same with another release, and then nothing else shows why the
+/// contract is not.
+#[test]
+fn metadata_says_what_compiled_the_code() {
+    let code = contract(&FUNCTIONS, &blocks("6005", "5f"));
+    let with = |metadata: &str, digest: &str| {
+        let metadata = metadata.replace("DIGEST", &digest.repeat(32));
+        [&code[..], &hex::decode(metadata).unwrap()].concat()
+    };
+    let words = |metadata: &Metadata| {
+        let version = metadata.compiler_version.as_deref().unwrap_or("-");
+        format!("{} {version}", metadata.keys.join(","))
+    };
+    // In the form that solc gives it: 0.5.8, 0.5.14, 0.8.18, 0.8.19, then 0.8.18 with `bytecodeHash: none`, with
+    // `pragma experimental`, and with `appendCBOR: false`.
+    let forms = [
+        ("a165627a7a72305820DIGEST0029", "bzzr0 -"),
+        (
+            "a265627a7a72315820DIGEST64736f6c634300050e0032",
+            "bzzr1,solc 0.5.14",
+        ),
+        (
+            "a2646970667358221220DIGEST64736f6c63430008120033",
+            "ipfs,solc 0.8.18",
+        ),
+        (
+            "a2646970667358221220DIGEST64736f6c63430008130033",
+            "ipfs,solc 0.8.19",
+        ),
+        ("a164736f6c6343000812000a", "solc 0.8.18"),
+        (
+            "a3646970667358221220DIGEST6c6578706572696d656e74616cf564736f6c63430008120041",
+            "ipfs,experimental,solc 0.8.18",
+        ),
+        ("", " -"),
+        // A target can have anything: a key that clears the screen, and a version that does.
+        ("a2641b5b324a0164736f6c63430008120010", "?,solc 0.8.18"),
+        ("a164736f6c63641b5b324a000b", "solc ?"),
+    ];
+    for (target, in_target) in forms {
+        for (compiled, in_compiled) in forms {
+            let comparison = compare(&with(target, "11"), &with(compiled, "22"));
+            assert_eq!(comparison.differences, [], "{in_target} | {in_compiled}");
+            assert_eq!(comparison.same_functions.len(), FUNCTIONS.len());
+            let found = comparison
+                .metadata
+                .map(|m| (words(&m.target), words(&m.compiled)));
+            // The digest of the source is always another one, and says nothing about the compiler.
+            let expected =
+                (in_target != in_compiled).then(|| (in_target.into(), in_compiled.into()));
+            assert_eq!(found, expected);
+        }
+    }
+}
+
 #[test]
 fn only_the_function_that_changed_is_different() {
     let target = contract(&FUNCTIONS, &blocks("6005", "6000"));

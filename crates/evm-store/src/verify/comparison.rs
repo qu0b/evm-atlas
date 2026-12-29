@@ -44,6 +44,9 @@ const ALIKE: usize = 75;
 /// How compiled code differs from the target, function by function.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CodeComparison {
+    /// What the metadata of both says, if that is not the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<OtherMetadata>,
     /// Selectors that only the target has.
     pub missing_functions: Vec<String>,
     /// Selectors that only the compiled code has.
@@ -71,6 +74,42 @@ pub struct CodeComparison {
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
+}
+
+/// Compilers write behind the code which release they are, and some settings decide what else is there. So the
+/// code of all functions can be the same, and the contract still is not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OtherMetadata {
+    pub target: Metadata,
+    pub compiled: Metadata,
+}
+
+/// What metadata says, without the digest of the source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Metadata {
+    /// What it has, such as `ipfs` and `solc`. Nothing if there is no metadata.
+    pub keys: Vec<String>,
+    /// The release of the compiler, which solc writes since 0.5.9.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compiler_version: Option<String>,
+}
+
+impl Metadata {
+    fn of(runtime: &[u8]) -> Self {
+        let Some(found) = evm_re::metadata::parse_metadata(runtime) else {
+            return Self::default();
+        };
+        // Anything can be in a target, so only plain words and numbers are repeated.
+        let plain = |text: String| {
+            let is_plain = |b: u8| b.is_ascii_alphanumeric() || b"._+-:;".contains(&b);
+            let is_plain = text.len() <= 80 && text.bytes().all(is_plain);
+            if is_plain { text } else { "?".to_string() }
+        };
+        Self {
+            keys: found.keys.into_iter().map(plain).collect(),
+            compiler_version: found.compiler_version.map(plain),
+        }
+    }
 }
 
 /// A function that is called something else in the source, so it has another selector there. Often nobody
@@ -473,7 +512,14 @@ pub fn compare_code(target_runtime: &[u8], compiled: &CompiledRuntime) -> CodeCo
         functions.map(|f| (f.selector, f.entry_pc)).collect()
     };
     let functions = (functions(target_runtime), functions(&compiled.runtime));
-    compare_functions(target_runtime, compiled, functions, MAX_STEPS)
+    let metadata = OtherMetadata {
+        target: Metadata::of(target_runtime),
+        compiled: Metadata::of(&compiled.runtime),
+    };
+    CodeComparison {
+        metadata: (metadata.target != metadata.compiled).then_some(metadata),
+        ..compare_functions(target_runtime, compiled, functions, MAX_STEPS)
+    }
 }
 
 fn compare_functions(
