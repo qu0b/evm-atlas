@@ -1,6 +1,7 @@
 //! What a word says about how a call is encoded.
 //!
-//! The caller chooses where the data of an argument like `bytes` lies, how long it is, and how long the call is.
+//! The caller chooses where the data of an argument like `bytes` lies, how long it is, and how long the call is. Another
+//! contract chooses how many bytes it returns behind those that it has to return.
 //! [`follow`](super::follow) runs a call in which each of these is some number. No list of numbers to try covers all
 //! calls: two arguments may share their data, or a condition may only hold for one sum of two lengths. So a word that
 //! follows from one of these choices has a [`Mark`], which goes along with it through the stack and the memory. The
@@ -40,6 +41,8 @@ enum Choice {
     Length(usize),
     /// How many bytes the call has.
     Size,
+    /// How many bytes the call of another contract with this number returns behind the least, see [`Layout::ask`].
+    Answer(u32),
     /// The rest and the quotient of this one of [`Layout::divided`].
     Rest(usize),
     Quotient(usize),
@@ -151,6 +154,8 @@ pub(super) struct Layout {
     head: i128,
     arguments: Vec<Argument>,
     divided: Vec<Division>,
+    /// How many bytes the last call of another contract has returned, if it chooses that.
+    answer: Option<Sum>,
 }
 
 /// Bytes that a type without a length takes, if a call can have that many.
@@ -212,6 +217,14 @@ impl Layout {
         Some(layout)
     }
 
+    /// The last call of another contract was the one with this number and returned at least so many bytes. `None` if
+    /// the size is one that is not chosen, or not known.
+    pub(super) fn ask(&mut self, answer: Option<(u32, usize)>) {
+        self.answer = answer.and_then(|(call, least)| {
+            Sum::of(Choice::Answer(call)).plus_number(i128::try_from(least).ok()?)
+        });
+    }
+
     /// A number that `sum` is never above.
     fn most(&self, sum: &Sum) -> Option<i128> {
         if let Some(number) = sum.as_number() {
@@ -222,7 +235,8 @@ impl Layout {
             let (low, high) = match *choice {
                 Choice::Rest(number) => (0, (1 << self.divided[number].bits) - 1),
                 Choice::Quotient(number) => self.divided[number].bounds,
-                _ => continue,
+                Choice::Answer(_) => (0, MAX_SIZE),
+                Choice::Offset(_) | Choice::Length(_) | Choice::Size => continue,
             };
             let bound = if *factor > 0 { high } else { low };
             most = most.checked_add(bound.checked_mul(*factor)?)?;
@@ -323,7 +337,7 @@ impl Layout {
         let most = |choice: Choice| match choice {
             Choice::Rest(number) => 1 << self.divided[number].bits,
             Choice::Quotient(number) => self.divided[number].bounds.1,
-            Choice::Offset(_) | Choice::Length(_) | Choice::Size => MAX_SIZE,
+            Choice::Offset(_) | Choice::Length(_) | Choice::Size | Choice::Answer(_) => MAX_SIZE,
         };
         let add = |size: i128, (choice, factor): &(Choice, i128)| {
             size.checked_add(most(*choice).checked_mul(factor.abs())?)
@@ -441,6 +455,8 @@ struct Region {
 pub(super) struct Marks {
     stack: BTreeMap<usize, Mark>,
     memory: Vec<Region>,
+    /// Where the memory has a copy of all that the last call has returned, and its size, if nothing was written since.
+    copied: Option<(Sum, Sum)>,
 }
 
 /// A word as a sum, if it is a number that sizes are computed with.
@@ -505,7 +521,7 @@ impl Marks {
         // These may have a mark, or depend on one, although their inputs have none.
         let is_about_places = matches!(
             op,
-            0x20 | 0x35..=0x37 | 0x39 | 0x3e | 0x51..=0x53 | 0x5e | 0xa0..=0xa4 | 0xf1 | 0xf3 | 0xfa | 0xfd
+            0x20 | 0x35..=0x37 | 0x39 | 0x3d | 0x3e | 0x51..=0x53 | 0x5e | 0xa0..=0xa4 | 0xf1 | 0xf3 | 0xfa | 0xfd
         );
         if !is_about_places && self.stack.range(height..).next().is_none() {
             return Some(None);
@@ -571,15 +587,29 @@ impl Marks {
                 self.write(to, len, mark)?;
                 Some(None)
             }
+            0x3d => Some(layout.answer.clone().map(Mark::Sum)),
             0x3e => {
-                let (true, Some(to)) = (is_free(1..3), sum(0)) else {
+                let (true, Some(to)) = (is_free(1..2), sum(0)) else {
                     return None;
                 };
-                match number_of(&inputs[2]) {
+                match sum(2) {
                     Some(len) if len.as_number() == Some(0) => {}
-                    Some(len) => self.write(to, len, None)?,
+                    Some(len) => {
+                        let from = sum(1)?;
+                        // Reading more than there is fails.
+                        if let Some(size) = &layout.answer
+                            && layout.least(&size.minus(&len)?.minus(&from)?)? < 0
+                        {
+                            return None;
+                        }
+                        self.write(to.clone(), len.clone(), None)?;
+                        let is_all =
+                            from.as_number() == Some(0) && layout.answer.as_ref() == Some(&len);
+                        self.copied = is_all.then_some((to, len));
+                    }
                     // All of the data that a call has failed with, which nothing but a `REVERT` comes behind.
-                    None => {}
+                    None if marks[2].is_none() => {}
+                    None => return None,
                 }
                 Some(None)
             }
@@ -594,6 +624,8 @@ impl Marks {
                 self.write(sum(0)?, Sum::number(1), mark)?;
                 Some(None)
             }
+            // A failure is passed on with all that the call has returned, whatever that is.
+            0xfd if self.copied.is_some() && self.copied == sum(0).zip(sum(1)) => Some(None),
             0xa0..=0xa4 | 0xf3 | 0xfd => {
                 (is_free(2..7) && read(self, layout, 0, 1)?.is_none()).then_some(None)
             }
@@ -619,6 +651,7 @@ impl Marks {
     }
 
     fn write(&mut self, start: Sum, len: Sum, mark: Option<Mark>) -> Option<()> {
+        self.copied = None;
         // The same bytes for every call.
         (self.memory).retain(|region| region.start != start || region.len != len);
         self.memory.push(Region { start, len, mark });
