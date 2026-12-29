@@ -190,6 +190,24 @@ fn is_shift_down(op: u8, constant: Word, constant_on_top: bool) -> bool {
     }
 }
 
+/// What makes `SHR(constant, head)` or `BYTE(constant, head)` from the selector, for the first word of the calldata, if
+/// only the selector is in the result. Small contracts compare its first byte before the rest.
+fn first_bytes(op: u8, constant: Word) -> Option<SelectorHash> {
+    let step = |op, constant: usize| HashStep {
+        op,
+        constant: Word::new(constant as u128),
+        constant_on_top: true,
+    };
+    match (op, constant.as_usize()?) {
+        (0x1c, by @ 225..256) => Some(SelectorHash::from_iter([step(0x1c, by - 224)])),
+        (0x1a, at @ 0..4) => {
+            let steps = [step(0x1c, 24 - 8 * at), step(0x16, 0xff)];
+            Some(SelectorHash::from_iter(steps))
+        }
+        _ => None,
+    }
+}
+
 /// A number that `hash` turns into `result`, if any does. `None` if it has a step that cannot be taken back.
 fn invert(hash: &[HashStep], result: Word) -> Option<Word> {
     hash.iter().rev().try_fold(result, |result, step| {
@@ -593,6 +611,9 @@ fn binary(op: u8, a: Value, b: Value) -> Value {
                 }
                 if op == 0x16 && word == selector_mask() {
                     return Value::Selector(SelectorHash::from_iter([LEFT_ALIGN]));
+                }
+                if constant_on_top && let Some(steps) = first_bytes(op, word) {
+                    return Value::Selector(steps);
                 }
                 // The whole word equals `selector || 0..0`: the arguments decide as well.
                 if matches!(op, 0x14 | 0x03 | 0x18)
