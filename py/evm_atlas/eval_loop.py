@@ -29,7 +29,7 @@ from typing import Any, NamedTuple
 
 from Crypto.Hash import keccak
 
-from .code_truth import OPERATIONS, own_code, score_code
+from .code_truth import OPERATIONS, own_length, score_code
 from .slot_trace import is_library
 from .split import (
     MIN_BLIND_STRATUM,
@@ -538,8 +538,7 @@ def evaluate_contract(
             wrong_mutability.append(f"{sel} {predicted} for {expected}")
         _increment_confusion(mut_confusion, expected, predicted)
 
-    own = own_code(code or b"", own_instructions)
-    end = own[1] if own else None
+    end = own_length(code or b"", own_instructions)
 
     missed = [f"{sel} ({gt_fn_map[sel][0]})" for sel in sorted(gt_s_set - pred_s_set)]
     extra = sorted(pred_s_set - gt_s_set)

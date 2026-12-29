@@ -18,7 +18,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from .split import instructions, strip_cbor_metadata
+from .split import split_instructions, strip_cbor_metadata
 
 KINDS = ("mappings", "values")
 # Undeclared slots from here on are taken for hashes such as EIP-1967 or ERC-7201 slots. Unless a
@@ -210,10 +210,13 @@ def score_storage(layout: Any, analysis: Any, code: bytes | None) -> dict[str, A
     if not variables:
         return None
     recovered = recovered_slots(analysis)
-    literals = {0} | {  # zero has many encodings, such as PUSH0 and RETURNDATASIZE
-        int.from_bytes(immediate, "big")
-        for _, immediate in instructions(strip_cbor_metadata(code or b""))
-    }
+    literals = (
+        {0}
+        | {  # zero has many encodings, such as PUSH0 and RETURNDATASIZE
+            int.from_bytes(instruction[1:], "big")
+            for instruction in set(split_instructions(strip_cbor_metadata(code or b"")))
+        }
+    )
     reserved = _reserved_roots(layout)
     placed = {int(entry["slot"]) for entry in layout["storage"] if entry.get(PLACED)}
     # Of a contract without variables of its own, assembly picks the small slots too.

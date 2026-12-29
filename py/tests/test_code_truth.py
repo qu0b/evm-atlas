@@ -1,6 +1,7 @@
 """Scoring operations against the contract's own code: where it ends, what counts, bad input."""
 
 import json
+import random
 import sqlite3
 import sys
 
@@ -8,9 +9,15 @@ import pytest
 import zstandard
 
 from evm_atlas import cli
-from evm_atlas.code_truth import count_instructions, own_code, score_code
+from evm_atlas.code_truth import (
+    OPERATIONS,
+    count_instructions,
+    own_code,
+    own_length,
+    score_code,
+)
 from evm_atlas.eval_loop import evaluate_contract, evaluate_store
-from evm_atlas.split import mark_split
+from evm_atlas.split import instructions, mark_split
 
 # PUSH1 0xff, CALL, STOP; the separator; then data that decodes to CREATE and SELFDESTRUCT.
 CODE = bytes.fromhex("60fff100fef0ff")
@@ -46,6 +53,7 @@ def test_own_code_excludes_immediates_and_data():
     assert dict(opcodes) == {0x60: 1, 0xF1: 1, 0x00: 1}
     assert end == 4
     assert own_code(CODE[:4], OWN) == own  # without metadata nothing follows
+    assert own_length(CODE, OWN) == 4 and own_length(CODE, 1) is None
 
 
 @pytest.mark.parametrize(
@@ -269,3 +277,56 @@ def test_blind_eval_hides_operations_of_few_contracts(tmp_path, known, published
     report = evaluate_store(db)
     assert ("code" in report) is published
     assert "0x" not in json.dumps(report)
+
+
+def _runs_by_walking(own):
+    """What `score_code` calls real, found one instruction after the other."""
+    starts, at = {}, 0
+    for index, (opcode, immediate) in enumerate(own):
+        if opcode == 0x5B:
+            starts[at] = index
+        at += 1 + len(immediate)
+    seen, work = set(), [0]
+    while work:
+        for index in range(work.pop(), len(own)):
+            if index in seen:
+                break
+            seen.add(index)
+            opcode, immediate = own[index]
+            if immediate and int.from_bytes(immediate) in starts:
+                work.append(starts[int.from_bytes(immediate)])
+            if opcode in (0x00, 0x56, 0xF3, 0xFD, 0xFE, 0xFF):
+                break
+    return {own[index][0] for index in seen}
+
+
+def test_undecided_operations_are_those_that_no_walk_reaches():
+    rng = random.Random(87)
+    pieces = [
+        b"\x5b",
+        b"\x00",
+        b"\x56",
+        b"\xfd",
+        b"\xf1",
+        b"\xfa",
+        b"\xf4",
+        b"\xf0",
+        b"\xff",
+        b"\x01",
+    ]
+    undecided = reached = 0
+    for _ in range(3000):
+        code = b"".join(
+            bytes((0x60, rng.randrange(30))) if rng.random() < 0.4 else rng.choice(pieces)
+            for _ in range(rng.randint(1, 24))
+        )
+        own = list(instructions(code))
+        judged = score_code(analysis(), code, len(own))
+        if judged is None:
+            continue
+        there, runs = {opcode for opcode, _ in own}, _runs_by_walking(own)
+        expected = [name for name, (_, ops) in OPERATIONS.items() if ops & there and not ops & runs]
+        assert judged["undecided_operations"] == expected, code.hex()
+        undecided += bool(expected)
+        reached += len(runs) > 3
+    assert undecided > 300 and reached > 300  # so both answers were asked for

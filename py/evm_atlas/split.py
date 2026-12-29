@@ -7,6 +7,7 @@ aggregates over at least `MIN_BLIND_STRATUM` contracts, never per-contract detai
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from collections import Counter
@@ -142,13 +143,22 @@ def strip_cbor_metadata(code: bytes) -> bytes:
     return code
 
 
+# An opcode and what is there of its immediate. Every byte matches, so the matches leave nothing out.
+_INSTRUCTION = re.compile(
+    b"[^\x60-\x7f]|"
+    + b"|".join(re.escape(bytes([0x5F + n])) + b".{0,%d}" % n for n in range(1, 33)),
+    re.DOTALL,
+)
+
+
+def split_instructions(code: bytes) -> list[bytes]:
+    """Cut `code` into its instructions, in the order the EVM uses to find valid jump targets."""
+    return _INSTRUCTION.findall(code)
+
+
 def instructions(code: bytes) -> Iterator[tuple[int, bytes]]:
-    """Yield `(opcode, immediate)` in the order the EVM uses to find valid jump targets."""
-    pc = 0
-    while pc < len(code):
-        width = code[pc] - 0x5F if 0x60 <= code[pc] <= 0x7F else 0
-        yield code[pc], code[pc + 1 : pc + 1 + width]
-        pc += 1 + width
+    """Yield `(opcode, immediate)` for each instruction of `code`."""
+    return ((found[0], found[1:]) for found in split_instructions(code))
 
 
 def opcode_skeleton(code: bytes) -> str:
@@ -157,7 +167,7 @@ def opcode_skeleton(code: bytes) -> str:
     Clones that differ only in immutables, linked libraries, embedded constants, or metadata
     have distinct codehashes but the same skeleton.
     """
-    return keccak_hex(bytes(op for op, _ in instructions(strip_cbor_metadata(code))))
+    return keccak_hex(bytes(i[0] for i in split_instructions(strip_cbor_metadata(code))))
 
 
 def strip_trailing_zero_bits(value: int) -> int:
@@ -171,9 +181,9 @@ def push_constants(code: bytes) -> set[int]:
     zero bits as well as zero bytes. Both forms have the same value here.
     """
     return {
-        strip_trailing_zero_bits(int.from_bytes(immediate, "big"))
-        for _, immediate in instructions(strip_cbor_metadata(code))
-        if immediate
+        strip_trailing_zero_bits(int.from_bytes(instruction[1:], "big"))
+        for instruction in set(split_instructions(strip_cbor_metadata(code)))
+        if len(instruction) > 1
     }
 
 

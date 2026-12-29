@@ -37,7 +37,7 @@ from typing import Any
 
 import httpx
 
-from .code_truth import own_code
+from .code_truth import own_length
 from .eval_loop import (
     OWN_INSTRUCTIONS_SQL,
     STORAGE_LAYOUT_SQL,
@@ -280,10 +280,10 @@ def _slots(layout: Any, analysis: Any) -> tuple[int, set[int], set[int]]:
 
 def _embedded(items: set[str], code: bytes, own_instructions: Any) -> set[str]:
     """Those of `items` that occur in `code`, but not in the contract's own part of it."""
-    own = own_code(code, own_instructions)
-    if own is None:
+    end = own_length(code, own_instructions)
+    if end is None:
         return set()
-    return attainable_hashes(items, code) - attainable_hashes(items, code[: own[1]])
+    return attainable_hashes(items, code) - attainable_hashes(items, code[:end])
 
 
 def _solidity_files(payload: Any) -> list[str]:

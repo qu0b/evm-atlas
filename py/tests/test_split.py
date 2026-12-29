@@ -24,14 +24,18 @@ from evm_atlas.split import (
     catalog_fingerprints,
     fetch_codes,
     golden_fingerprints,
+    instructions,
     interface_fingerprint,
     is_blind,
     keccak_hex,
     mark_split,
     opcode_skeleton,
     parse_code,
+    push_constants,
     require_not_blind,
+    split_instructions,
     strip_cbor_metadata,
+    strip_trailing_zero_bits,
 )
 
 GOLDEN = Path(__file__).resolve().parents[2] / "corpus" / "golden"
@@ -763,3 +767,31 @@ def test_quota_validation(raw):
     with pytest.raises(cli.argparse.ArgumentTypeError):
         cli.parse_quota(raw)
     assert cli.parse_quota("solidity 0.8 via-ir=35") == ("solidity 0.8 via-ir", 35)
+
+
+def test_code_is_cut_where_the_evm_cuts_it():
+    def walk(code):
+        at = 0
+        while at < len(code):
+            width = code[at] - 0x5F if 0x60 <= code[at] <= 0x7F else 0
+            yield code[at], code[at + 1 : at + 1 + width]
+            at += 1 + width
+
+    rng = random.Random(87)
+    # Line ends and signs with a meaning in patterns are ordinary bytes here.
+    odd = b"\x0a\x0d\x00\x5b\x5c\x5d\x5e\x5f\x60\x61\x7b\x7c\x7d\x7e\x7f\x80\xff"
+    codes = [
+        bytes(rng.choices(pool, k=rng.randrange(80)))
+        for pool in (range(256), odd)
+        for _ in range(2000)
+    ]
+    codes += [bytes([opcode]) + b"\x0a" * size for opcode in range(256) for size in range(34)]
+    for code in codes:
+        expected = list(walk(code))
+        assert list(instructions(code)) == expected, code.hex()
+        assert split_instructions(code) == [bytes([op]) + rest for op, rest in expected]
+        assert push_constants(code) == {
+            strip_trailing_zero_bits(int.from_bytes(rest))
+            for _, rest in walk(strip_cbor_metadata(code))
+            if rest
+        }

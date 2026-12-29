@@ -11,12 +11,13 @@ Vyper's source maps have another format, so its contracts are not judged.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Mapping
 from itertools import accumulate, pairwise
 from typing import Any
 
-from .split import instructions
+from .split import split_instructions
 
 # Counters in `analysis.symbolic`, by the opcodes that they count.
 OPERATIONS: dict[str, tuple[str, frozenset[int]]] = {
@@ -29,9 +30,9 @@ OPERATIONS: dict[str, tuple[str, frozenset[int]]] = {
 # solc writes one of these between code and data: INVALID, or STOP before 0.5. Solar writes nothing.
 _SEPARATORS = (0xFE, 0x00)
 _JUMPS = (0x56, 0x57)
-_JUMPDEST = 0x5B
+_JUMPDEST = b"\x5b"
 # STOP, JUMP, RETURN, REVERT, INVALID, SELFDESTRUCT: execution does not go on behind these.
-_ENDS = (0x00, 0x56, 0xF3, 0xFD, 0xFE, 0xFF)
+_ENDS = frozenset((b"\x00", b"\x56", b"\xf3", b"\xfd", b"\xfe", b"\xff"))
 
 
 def count_instructions(source_map: Any) -> int | None:
@@ -44,12 +45,16 @@ def count_instructions(source_map: Any) -> int | None:
 def own_code(code: bytes, own_instructions: Any) -> tuple[Counter[int], int] | None:
     """Count the opcodes of the contract's own code and return its length, or None if unknown."""
     own = _own_instructions(code, own_instructions)
-    return own and (Counter(opcode for opcode, _ in own[0]), own[1])
+    return own and (Counter(instruction[0] for instruction in own[0]), own[1])
 
 
-def _own_instructions(
-    code: bytes, own_instructions: Any
-) -> tuple[list[tuple[int, bytes]], int] | None:
+def own_length(code: bytes, own_instructions: Any) -> int | None:
+    """Return the length of the contract's own code, or None if unknown."""
+    own = _own_instructions(code, own_instructions)
+    return own and own[1]
+
+
+def _own_instructions(code: bytes, own_instructions: Any) -> tuple[list[bytes], int] | None:
     """Return the instructions of the contract's own code and its length.
 
     None if the number of instructions is unknown or does not lead to the end of the code. It would
@@ -58,11 +63,8 @@ def _own_instructions(
     """
     if type(own_instructions) is not int or own_instructions <= 0:
         return None
-    own: list[tuple[int, bytes]] = []
-    end = 0
-    for instruction, _ in zip(instructions(code), range(own_instructions), strict=False):
-        own.append(instruction)
-        end += 1 + len(instruction[1])
+    own = split_instructions(code)[:own_instructions]
+    end = sum(map(len, own))
     if len(own) != own_instructions:
         return None
     if end < len(code) and code[end] not in _SEPARATORS and not _is_closed(own):
@@ -70,42 +72,50 @@ def _own_instructions(
     return own, end
 
 
-def _jumpdests(own: list[tuple[int, bytes]]) -> dict[int, int]:
+def _jumpdests(own: list[bytes]) -> dict[int, int]:
     """Map the address of each `JUMPDEST` in `own` to its index."""
-    addresses = accumulate((1 + len(immediate) for _, immediate in own), initial=0)
+    addresses = accumulate(map(len, own), initial=0)
     numbered = enumerate(zip(addresses, own, strict=False))
-    return {at: index for index, (at, (opcode, _)) in numbered if opcode == _JUMPDEST}
+    return {at: index for index, (at, instruction) in numbered if instruction == _JUMPDEST}
 
 
-def _named_opcodes(own: list[tuple[int, bytes]]) -> set[int]:
+def _named_opcodes(own: list[bytes]) -> set[int]:
     """Return the opcodes that run if each pushed address of a `JUMPDEST` may be jumped to.
 
     solc also leaves functions in the code that no other code calls. They cannot run, unless the
     constructor stored a pointer to one, which the runtime code does not show.
     """
     jumpdests = _jumpdests(own)
-    seen: set[int] = set()
+    # Where each of the different `PUSH`es leads, and which instructions end a run.
+    targets = {
+        push: target
+        for push in set(own)
+        if len(push) > 1 and (target := jumpdests.get(int.from_bytes(push[1:]))) is not None
+    }
+    ends = [index for index, instruction in enumerate(own) if instruction in _ENDS]
+    # Execution goes on to the next end, so what was seen in front of each end is the last part of that run.
+    seen: dict[int, int] = {}
+    found: set[bytes] = set()
     work = [0]
     while work:
-        for index in range(work.pop(), len(own)):
-            if index in seen:
-                break
-            seen.add(index)
-            opcode, immediate = own[index]
-            if immediate and (target := jumpdests.get(int.from_bytes(immediate))) is not None:
-                work.append(target)
-            if opcode in _ENDS:
-                break
-    return {own[index][0] for index in seen}
+        start = work.pop()
+        run = bisect_left(ends, start)
+        stop = seen.get(run, ends[run] + 1 if run < len(ends) else len(own))
+        if start < stop:
+            seen[run] = start
+            new = set(own[start:stop])
+            found |= new
+            work += [targets[push] for push in new & targets.keys()]
+    return {instruction[0] for instruction in found}
 
 
-def _is_closed(own: list[tuple[int, bytes]]) -> bool:
+def _is_closed(own: list[bytes]) -> bool:
     """Whether execution cannot leave `own` by running on or by a jump to a pushed address."""
     targets = _jumpdests(own)
-    return own[-1][0] in _ENDS and all(
-        int.from_bytes(pushed) in targets
-        for (_, pushed), (opcode, _) in pairwise(own)
-        if pushed and opcode in _JUMPS
+    return own[-1] in _ENDS and all(
+        int.from_bytes(pushed[1:]) in targets
+        for pushed, jump in pairwise(own)
+        if jump[0] in _JUMPS and len(pushed) > 1
     )
 
 
@@ -129,7 +139,7 @@ def score_code(
     if judged is None:
         return None
     own, end = judged
-    opcodes = {opcode for opcode, _ in own}
+    opcodes = {instruction[0] for instruction in set(own)}
     named = _named_opcodes(own) if pushes_targets else opcodes
     symbolic = analysis.get("symbolic") if isinstance(analysis, dict) else None
     counters: Mapping[str, Any] = symbolic if isinstance(symbolic, dict) else {}
