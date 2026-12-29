@@ -290,6 +290,33 @@ fn the_caller_cannot_hide_a_write_to_a_mapping_in_the_order_of_vyper() {
     assert_eq!(storage(&solidity), (both, 0));
 }
 
+/// Both hash the 40 bytes at 0x0c. One stores behind a key, eight zeros, the first seed, and eight bytes of the caller. The
+/// other reads behind 36 bytes of the caller and the second seed, and these can be the same bytes. (Found by the audit.)
+#[test]
+fn a_store_behind_one_seed_can_be_one_behind_another() {
+    let read = |words: Stores| {
+        let hash = [PUSH1, 0x28, PUSH1, 0x0c, KECCAK256, SLOAD, POP];
+        [stores(words), hash.to_vec()].concat()
+    };
+    let other = Word::Constant(&[0xbb; 4]);
+    let store = program(
+        &[seed_in(0x0c), (0, KEY), (0x2c, Word::Input(0x20))],
+        0x0c,
+        0x28,
+    );
+    let at_the_end = read(&[(0x14, other), (0x10, KEY)]);
+    let both = ["map 0x87a211a2 w", "map 0xbbbbbbbb rw"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(storage(&[at_the_end, store.clone()].concat()), (both, 0));
+    // In the same place, the seeds are different bytes.
+    let at_the_same_place = read(&[(0x0c, other), (0, KEY), (0x2c, Word::Input(0x20))]);
+    let apart = ["map 0x87a211a2 w", "map 0xbbbbbbbb r"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(storage(&[at_the_same_place, store].concat()), (apart, 0));
+}
+
 /// `require(index < sload(slot)); sstore(keccak256(slot) + index, 1)` next to a store with a seed.
 #[test]
 fn only_the_length_of_a_list_at_a_hash_can_be_what_a_seeded_store_writes() {

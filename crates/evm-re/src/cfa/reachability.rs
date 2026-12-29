@@ -408,6 +408,7 @@ pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> C
         std::mem::take(&mut facts.in_place),
     );
     all.settle_writes_to_arrays();
+    all.settle_writes_with_seeds();
     (facts.storage, facts.unknown_writes) = (all.storage, all.unknown_writes);
     facts
 }

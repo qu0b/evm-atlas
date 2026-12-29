@@ -181,9 +181,9 @@ impl Extent {
                 let is_same_variable = self.first == other.first && layout == other_layout;
                 match (layout, other_layout) {
                     // The bytes around the constant may look like another one.
-                    (Layout::Seeded, Layout::Seeded) => true,
-                    (Layout::Seeded, _) => other.may_be_seeded(),
-                    (_, Layout::Seeded) => self.may_be_seeded(),
+                    (Layout::Seeded(_), Layout::Seeded(_)) => true,
+                    (Layout::Seeded(_), _) => other.may_be_seeded(),
+                    (_, Layout::Seeded(_)) => self.may_be_seeded(),
                     _ => is_same_variable && may_be_as_deep && is_same_member,
                 }
             }
@@ -338,7 +338,17 @@ pub(super) enum Layout {
     SlotThenKey,
     /// Bytes that are not known around a constant, as Solady hashes a key and a seed: `keccak256(key . seed)`. The
     /// constant names the variable.
-    Seeded,
+    Seeded(Seed),
+}
+
+/// Which of the bytes that were hashed are known, counted from the end. The caller may choose all others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Seed {
+    /// How many bytes were hashed.
+    len: u8,
+    /// How many of them are known, and how many follow behind these.
+    known: u8,
+    behind: u8,
 }
 
 /// The operands of a `KECCAK256`.
@@ -389,7 +399,7 @@ impl OrderEvidence {
         };
         match r.layout {
             Layout::Array => {}
-            Layout::Seeded => self.seeded = true,
+            Layout::Seeded(_) => self.seeded = true,
             _ if !r.shows_order => self.ambiguous = true,
             Layout::KeyThenSlot => self.key_first = true,
             Layout::SlotThenKey => self.slot_first = true,
@@ -426,6 +436,8 @@ pub(crate) struct StorageAccess {
     /// Whether it is behind the hash of the slot alone, where the elements of a list are.
     pub(crate) is_element: bool,
     pub(crate) is_write: bool,
+    /// If a seed names it, which of the hashed bytes `slot` has.
+    pub(crate) seed: Option<Seed>,
 }
 
 impl StorageAccess {
@@ -446,7 +458,39 @@ impl StorageAccess {
             is_mapping,
             is_element,
             is_write,
+            seed: match address {
+                AbsVal::Region(Region {
+                    layout: Layout::Seeded(seed),
+                    depth: 1,
+                    ..
+                }) => Some(seed),
+                _ => None,
+            },
         })
+    }
+
+    /// Whether what was hashed for this, which has a seed, can be what is hashed for `other`: it is as long, and no byte
+    /// that is known in both differs. An element of a list or of a mapping has the slot of it at the end.
+    pub(super) fn may_be_hashed_like(&self, other: &Self) -> bool {
+        let Some(seed) = self.seed else { return false };
+        let whole = Seed {
+            len: if other.is_element { 32 } else { seed.len },
+            known: 32,
+            behind: 0,
+        };
+        let theirs = other.seed.unwrap_or(whole);
+        // The distance from the end of what was hashed.
+        let byte = |access: &Self, seed: Seed, at: u8| {
+            let at = at.checked_sub(seed.behind).filter(|&at| at < seed.known)?;
+            Some(access.slot[31 - usize::from(at)])
+        };
+        let is_same = |at| match (byte(self, seed, at), byte(other, theirs, at)) {
+            (Some(mine), Some(theirs)) => mine == theirs,
+            _ => true,
+        };
+        let is_hashed = other.is_mapping || other.is_element;
+        let is_long_enough = other.seed.is_some() || seed.len >= 32;
+        is_hashed && is_long_enough && theirs.len == seed.len && (0..seed.len).all(is_same)
     }
 }
 
@@ -1540,11 +1584,16 @@ impl AbsState {
         if from + first as u64 + 0x20 < end {
             return None;
         }
+        let shape = Seed {
+            len: u8::try_from(end - start).ok()?,
+            known: u8::try_from(seed.len()).ok()?,
+            behind: u8::try_from(end - to).ok()?,
+        };
         let mut root = [0; 32];
         root[32 - seed.len()..].copy_from_slice(seed);
         (!is_small_number(&root)).then_some(Region {
             root,
-            layout: Layout::Seeded,
+            layout: Layout::Seeded(shape),
             shows_order: false,
             position: Position::Start(ValueId::TOP),
             depth: 1,

@@ -159,7 +159,28 @@ impl Facts {
                 is_mapping: false,
                 is_element: false,
                 is_write: true,
+                seed: None,
             }));
+    }
+
+    /// The bytes around a seed are chosen by the caller, so a write there may be one to another variable that is hashed.
+    /// That counts as written then.
+    pub(super) fn settle_writes_with_seeds(&mut self) {
+        let is_seeded = |a: &&StorageAccess| a.is_write && a.seed.is_some();
+        let writes: Vec<_> = self.storage.iter().filter(is_seeded).collect();
+        let is_too_much = writes.len().saturating_mul(self.storage.len()) > MAX_COMPARED_ARRAYS;
+        let is_reached = |a: &&StorageAccess| {
+            is_too_much && (a.is_mapping || a.is_element)
+                || writes.iter().any(|write| write.may_be_hashed_like(a))
+        };
+        let reached = self.storage.iter().filter(is_reached);
+        let reached: Vec<_> = reached
+            .map(|&access| StorageAccess {
+                is_write: true,
+                ..access
+            })
+            .collect();
+        self.storage.extend(reached);
     }
 }
 
