@@ -9,10 +9,10 @@ use evm_re::analyze_bytecode;
 use evm_re::selector::Mutability::{self, Nonpayable, Pure, View};
 use std::collections::BTreeMap;
 use std::time::Duration;
-use timing::timed;
+use timing::{seconds, timed};
 
 /// Generous, because other processes may be using the machine.
-const LIMIT: Duration = Duration::from_secs(60);
+const LIMIT: Duration = seconds(60);
 const MATRIX: &str = include_str!("fixtures/function_bodies/matrix.txt");
 
 /// `(label, selector -> mutability, runtime)`

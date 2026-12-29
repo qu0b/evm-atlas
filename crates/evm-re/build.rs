@@ -4,7 +4,8 @@
 //! each member (`<name>.rs` or `<name>/mod.rs`) must define `pub(crate) const ENTRY: super::Entry`.
 //! Generates `$OUT_DIR/registry__<path>.rs` exporting `mod` items, `NAMES`, and `all()` sorted by name.
 //!
-//! Also sets `EVM_RE_SOURCE_DIGEST`, which the engine fingerprint contains.
+//! Also sets `EVM_RE_SOURCE_DIGEST`, which the engine fingerprint contains, and `EVM_RE_OPT_LEVEL`, on which the
+//! time limits of the tests depend.
 
 use std::env;
 use std::fmt::Write as _;
@@ -20,6 +21,8 @@ fn main() {
 
     let digest = source_digest(&src);
     println!("cargo:rustc-env=EVM_RE_SOURCE_DIGEST={digest:016x}");
+    let level = env::var("OPT_LEVEL").expect("set by cargo");
+    println!("cargo:rustc-env=EVM_RE_OPT_LEVEL={level}");
 
     let mut dirs = Vec::new();
     find_registry_dirs(&src, &mut dirs);

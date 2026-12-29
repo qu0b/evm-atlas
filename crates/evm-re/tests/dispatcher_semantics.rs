@@ -46,8 +46,7 @@ mod timing;
 use evm_re::selector::{DispatchAnalysis, Mutability};
 use evm_re::{analyze_bytecode, decode_hex_bytecode};
 use std::collections::BTreeMap;
-use std::time::Duration;
-use timing::timed;
+use timing::{seconds, timed};
 
 const VYPER_0_3_10_SPARSE: &str = "5f3560e01c60026007821660011b61010f01601e395f51565b638da5cb5b8118610033573461010b575f5460\
     405260206040f35b637cb97b2b81186101075760243610341761010b576004358060a01c61010b5760405260\
@@ -443,7 +442,7 @@ fn evaluation_is_bounded_on_hostile_dispatchers() {
         dispatch(&chain).functions.len()
     });
     assert_eq!(entries, 2_200);
-    assert!(spent < Duration::from_secs(5), "{spent:?}");
+    assert!(spent < seconds(5), "{spent:?}");
 }
 
 /// Entry of a single function whose body is `prologue`, then stop; `0x00` is not a `JUMPDEST`.

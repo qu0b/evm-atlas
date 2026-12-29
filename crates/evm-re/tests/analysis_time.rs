@@ -6,6 +6,7 @@
 //! slower until most of the pieces are in place. They were found by reading loops inside loops.
 
 mod hostile;
+mod timing;
 
 use evm_re::analyze_bytecode;
 use evm_re::emit::emit_solidity_skeleton_with_code;
@@ -14,7 +15,8 @@ use hostile::{
     MAX_CODE_LEN, one_type_behind_many_slots, push2, shifting_stacks, tables_behind_a_table,
 };
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use timing::{seconds, timed};
 
 const STOP: u8 = 0x00;
 const DIV: u8 = 0x04;
@@ -41,28 +43,18 @@ const PUSH32: u8 = 0x7f;
 const DUP1: u8 = 0x80;
 const REVERT: u8 = 0xfd;
 
-/// CPU time of this thread, which other processes do not change. Elsewhere than on Linux, wall time.
-fn cpu_time(start: Instant) -> Duration {
-    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
-    let nanos = stat.split(' ').next().and_then(|n| n.parse().ok());
-    nanos.map_or_else(|| start.elapsed(), Duration::from_nanos)
-}
-
 /// CPU time for the report on `code` and for its skeleton.
 fn time_of(code: &[u8]) -> Duration {
     assert!(code.len() <= MAX_CODE_LEN, "{} bytes of code", code.len());
-    let start = Instant::now();
-    let before = cpu_time(start);
     let names = BTreeMap::new();
-    let analysis = analyze_bytecode(code).0;
-    drop(emit_solidity_skeleton_with_code(
-        code, &analysis, &names, &names,
-    ));
-    cpu_time(start).saturating_sub(before)
+    let (_, spent) = timed(|| {
+        let analysis = analyze_bytecode(code).0;
+        emit_solidity_skeleton_with_code(code, &analysis, &names, &names)
+    });
+    spent
 }
 
-/// `limit` is in seconds, for a build without optimizations. Those take about ten times as long as
-/// release builds.
+/// `limit` is in seconds, for a build without optimizations.
 ///
 /// The limits were set for 24,576 bytes, each below the time that some fault took. With [`MAX_CODE_LEN`], a limit is higher
 /// by at most as much as the time of its program, and never by more than the size (2.67 times). So none has more room
@@ -71,8 +63,9 @@ fn assert_fast(name: &str, code: &[u8], limit: u64) {
     let taken = time_of(code);
     println!("{name}, {} bytes: {taken:?}", code.len());
     assert!(
-        taken <= Duration::from_secs(limit),
-        "{name} took {taken:?}, the limit is {limit} s"
+        taken <= seconds(limit),
+        "{name} took {taken:?}, the limit is {:?}",
+        seconds(limit)
     );
 }
 

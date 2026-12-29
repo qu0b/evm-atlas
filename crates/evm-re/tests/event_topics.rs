@@ -9,8 +9,7 @@ use evm_re::analyze_bytecode;
 use evm_re::keccak256_hex;
 use evm_re::selector::EventTopic;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
-use timing::timed;
+use timing::{seconds, timed};
 
 const MATRIX: &str = include_str!("fixtures/event_topics/matrix.txt");
 
@@ -337,5 +336,5 @@ fn work_is_bounded_when_everything_is_reachable() {
             events(&asm(&source));
         }
     });
-    assert!(spent < Duration::from_secs(5), "{spent:?}");
+    assert!(spent < seconds(5), "{spent:?}");
 }

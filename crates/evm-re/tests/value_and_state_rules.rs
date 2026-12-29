@@ -59,8 +59,7 @@ use evm_re::selector::FunctionEntry;
 use evm_re::selector::Mutability::{self, Nonpayable, Payable, Pure, View};
 use evm_re::{analyze_bytecode, decode_hex_bytecode};
 use std::collections::BTreeMap;
-use std::time::Duration;
-use timing::timed;
+use timing::{seconds, timed};
 
 const SPILLED: &str = "60a080604052600436101561001357600080fd5b60006080526080513560e01c9081631b9265b8146103e4578163\
      60fe47b1146103c85781636d4ce63c146103ab575063eb5563081461005157600080fd5b3461035a576040366003\
@@ -465,7 +464,7 @@ fn hostile_memory_and_value_checks_are_bounded() {
         functions(&forks);
         assert_eq!(functions(&shared).len(), 900);
     });
-    assert!(spent < Duration::from_secs(5), "{spent:?}");
+    assert!(spent < seconds(5), "{spent:?}");
 }
 
 /// The label of a function with this body, padded in front with `padding` empty blocks.

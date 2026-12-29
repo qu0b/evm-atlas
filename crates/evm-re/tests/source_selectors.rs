@@ -9,8 +9,7 @@ mod timing;
 use evm_re::analyze_bytecode;
 use evm_re::selector::{DispatchAnalysis, Mutability};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
-use timing::timed;
+use timing::{seconds, timed};
 
 const MATRIX: &str = include_str!("fixtures/source_selectors/matrix.txt");
 
@@ -473,5 +472,5 @@ fn work_is_bounded_with_many_candidates_and_much_state() {
     });
     // This took 2.9 to 3.7 s, and all tests of this file up to 4.1 s on slow runners of GitHub. With a budget for each
     // candidate, it took 20.6 s.
-    assert!(spent < Duration::from_secs(10), "{spent:?}");
+    assert!(spent < seconds(10), "{spent:?}");
 }

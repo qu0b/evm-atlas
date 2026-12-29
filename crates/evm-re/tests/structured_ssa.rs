@@ -486,7 +486,7 @@ fn an_instruction_with_several_results_is_refused() {
 #[test]
 fn long_and_nested_code_neither_overflows_nor_takes_long() {
     let ((), took) = timing::timed(long_and_nested_code);
-    assert!(took.as_secs() < 20, "{took:?}");
+    assert!(took < timing::seconds(20), "{took:?}");
 }
 
 fn long_and_nested_code() {
@@ -526,7 +526,7 @@ fn a_loop_at_the_start_is_not_a_condition_of_itself() {
 #[test]
 fn many_conditions_neither_overflow_nor_take_long() {
     let ((), took) = timing::timed(many_conditions);
-    assert!(took.as_secs() < 20, "{took:?}");
+    assert!(took < timing::seconds(20), "{took:?}");
 }
 
 fn many_conditions() {
@@ -940,7 +940,7 @@ fn hostile_calls_do_not_take_long() {
         let cfg = ControlFlowGraph::build(&insns);
         let (program, took) = timing::timed(|| lift_with_calls(&insns, &cfg, SELECTOR));
         assert_eq!(program.expect("lifts").functions.len(), functions);
-        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        assert!(took < timing::seconds(10), "{took:?}");
     }
 }
 

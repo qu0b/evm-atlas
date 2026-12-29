@@ -23,7 +23,7 @@ fn lift_bounded(code: &[u8], name: &str) -> [Result<usize, LiftError>; 2] {
     runs.map(|run| {
         let ((functions, mib), took) = timing::timed(|| peak::peak_mib(run));
         assert!(mib < 192, "{name} held {mib} MiB");
-        assert!(took.as_secs() < 5, "{name} took {took:?}");
+        assert!(took < timing::seconds(5), "{name} took {took:?}");
         let blocks = functions.iter().flatten().flat_map(|f| &f.blocks);
         let effects = blocks.map(|block| block.effects.len()).sum();
         functions.map(|_| effects)
@@ -248,7 +248,7 @@ fn lift_all(code: &[u8], functions: usize, seconds: u64, name: &str) -> [Results
         };
         let ((lifted, mib), took) = timing::timed(|| peak::peak_mib(run));
         assert!(mib < 400, "{name} held {mib} MiB");
-        assert!(took.as_secs() < seconds, "{name} took {took:?}");
+        assert!(took < timing::seconds(seconds), "{name} took {took:?}");
         let blocks = |functions: Vec<_>| functions.iter().map(blocks).sum();
         lifted.into_iter().map(|f| f.map(blocks)).collect()
     })

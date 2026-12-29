@@ -11,7 +11,6 @@ use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::ir::{StorageAccessKind, analyze_symbolic};
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 const STOP: u8 = 0x00;
 const ADD: u8 = 0x01;
@@ -440,6 +439,6 @@ fn tables_of_jumps_stay_within_the_budget() {
     ];
     for code in [code, dense.concat()] {
         let (_, spent) = timing::timed(|| analyze(&code));
-        assert!(spent < Duration::from_secs(8), "{spent:?}");
+        assert!(spent < timing::seconds(8), "{spent:?}");
     }
 }

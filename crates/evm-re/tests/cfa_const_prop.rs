@@ -10,7 +10,6 @@ use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::{analyze_bytecode, keccak256_hex};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 const JUMPDEST: u8 = 0x5b;
 
@@ -1093,5 +1092,5 @@ fn diverging_memory_joins_stay_bounded() {
     let (cfa, elapsed) = timing::timed(|| run_rc_cfa(&insns, &cfg, &[]));
     eprintln!("{} states in {elapsed:?}", cfa.states_explored);
     assert!(!cfa.hit_state_cap, "joins must converge");
-    assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+    assert!(elapsed < timing::seconds(2), "took {elapsed:?}");
 }

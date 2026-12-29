@@ -6,8 +6,7 @@ use evm_re::analyze_bytecode;
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::{Instruction, disassemble, format_listing};
 use evm_re::opcode::{EvmFork, OpcodeInfo, decode_first, decode_opcode};
-use std::time::Duration;
-use timing::timed;
+use timing::{seconds, timed};
 
 fn listing(code: &str) -> Vec<String> {
     let insns = disassemble(&hex::decode(code).unwrap());
@@ -238,6 +237,6 @@ fn deep_instructions_everywhere_stay_cheap() {
         code.extend([0x60, 250, 0x56]);
         let (report, spent) = timed(|| analyze_bytecode(&code).0);
         assert_eq!(report.instruction_count, 250 + 1 + 12_000 + 2);
-        assert!(spent < Duration::from_secs(20), "{op:02x?}: {spent:?}");
+        assert!(spent < seconds(20), "{op:02x?}: {spent:?}");
     }
 }

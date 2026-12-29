@@ -8,8 +8,7 @@ use evm_re::disasm::disassemble;
 use evm_re::ir::{SymbolicSummary, analyze_symbolic};
 use evm_re::proxy::ProxyKind;
 use evm_re::{analyze_bytecode, runnable_cfg};
-use std::time::Duration;
-use timing::timed;
+use timing::{seconds, timed};
 
 /// `Minted(uint256)`
 const MINTED: &str = "0x176b02bb2d12439ff7a20b59f402cca16c76f50508b13ef3166a600eb719354a";
@@ -1138,7 +1137,7 @@ fn many_jumps_with_many_stacks_are_too_many_paths() {
         assert!(runnable.blocks.contains_key(&0x5ff2));
         // At most 0.1 s in a release build. The first two took 3 and 6 s there without the limit, and much longer in
         // a debug build.
-        assert!(spent < Duration::from_secs(10));
+        assert!(spent < seconds(10));
     }
 }
 
@@ -1255,6 +1254,6 @@ fn hostile_code_of_maximum_size_is_fast() {
         let cfg = ControlFlowGraph::build(&insns);
         // The fastest of three runs, because other work on the machine can slow one down.
         let runs = std::array::from_fn::<_, 3, _>(|_| timed(|| runnable_cfg(&insns, &cfg)).1);
-        assert!(runs.into_iter().min() < Some(Duration::from_secs(1)));
+        assert!(runs.into_iter().min() < Some(seconds(1)));
     }
 }

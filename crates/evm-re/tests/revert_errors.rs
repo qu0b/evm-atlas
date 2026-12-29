@@ -11,7 +11,6 @@ use evm_re::disasm::disassemble;
 use evm_re::ir::analyze_symbolic;
 use evm_re::keccak256_hex;
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 const SEL: &str = "0xaabbccdd";
 
@@ -772,7 +771,7 @@ fn malformed_and_random_programs_are_deterministic_and_do_not_panic() {
 
 #[test]
 fn hostile_programs_stay_within_the_budget() {
-    let limit = Duration::from_secs(4);
+    let limit = timing::seconds(4);
     let timed = |name: &str, code: &[u8]| {
         assert!(code.len() <= 24_576, "{name}");
         let (_, elapsed) = timing::timed(|| errors(code));

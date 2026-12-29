@@ -3,10 +3,9 @@ use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use evm_re::metadata::strip_metadata;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
 
 mod timing;
-use timing::timed;
+use timing::{seconds, timed};
 
 const VYPER_CBOR: [u8; 11] = [
     0xA1, 0x65, b'v', b'y', b'p', b'e', b'r', 0x83, 0x00, 0x03, 0x0A,
@@ -252,7 +251,7 @@ fn dispatcher_scaling_is_linear_and_bounded() {
         assert!(analysis.block_count <= analysis.instruction_count);
         // Generous bound: catches super-linear blowups without flaking on loaded CI.
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < seconds(2),
             "{size}-selector dispatcher took {elapsed:?}, expected well under 2s"
         );
         block_counts.push(analysis.block_count);
@@ -299,7 +298,7 @@ fn large_contract_pipeline_stays_bounded() {
         let ((analysis, analyzed_insns, analyzed_cfg), elapsed) = timed(|| analyze_bytecode(&raw));
         // Generous bound: catches catastrophic regressions without CI flakiness.
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < seconds(5),
             "16KB+ contract took {elapsed:?} in debug mode"
         );
         assert_eq!(analysis.dispatch.functions.len(), expected_functions);

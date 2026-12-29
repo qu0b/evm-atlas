@@ -1165,5 +1165,6 @@ fn hostile_literals_and_mappings_are_bounded() {
     }
     let (sym, elapsed) = timing::timed(|| analyze(&code));
     assert_eq!(sym.storage_slots.len(), 512);
+    // Nearly all of it is spent on hashing, in a crate with an optimization level of its own.
     assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
 }
