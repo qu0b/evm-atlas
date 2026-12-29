@@ -60,7 +60,12 @@ impl FunctionWords {
     /// The verdict on each word, or `None` if the engine reports another number of them: then nothing
     /// says which ones belong together.
     pub fn verdicts(&self) -> Option<Vec<Verdict>> {
-        let Some(inferred) = &self.inferred else {
+        // Alone, the unknown type stands for a list of which nothing is known. The emitter takes it like that, too.
+        let known = self
+            .inferred
+            .as_ref()
+            .filter(|types| types.as_slice() != [UNKNOWN_TYPE]);
+        let Some(inferred) = known else {
             return Some(vec![Verdict::Unknown; self.declared.len()]);
         };
         let judge = |(found, expected): (&String, &String)| match found {

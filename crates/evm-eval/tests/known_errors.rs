@@ -330,6 +330,24 @@ fn unknown_and_wrong_types_are_listed_by_word() {
         missed
     );
 
+    // Alone, it says that nothing is known, and not that there is one word.
+    assert_eq!(type_errors(types.clone(), &[(F, &["?"])]), missed);
+    assert_eq!(type_errors(json!([]), &[(F, &["?"])]), Errors::new());
+    let two: &[&str] = &["?", "?"];
+    let number = [(
+        "result of 0x26121ff0",
+        "predicted (?,?), expected (int24,address,bytes4[])",
+    )];
+    assert_eq!(type_errors(types.clone(), &[(F, two)]), errors(&number));
+    let number = [(
+        "result of 0x26121ff0",
+        "predicted (?[]), expected (int24,address,bytes4[])",
+    )];
+    assert_eq!(
+        type_errors(types.clone(), &[(F, &["?[]"])]),
+        errors(&number)
+    );
+
     let found: &[&str] = &["bool", "address", "uint256[]"];
     let wrong = errors(&[
         ("result 0 of 0x26121ff0", "predicted bool, expected int24"),

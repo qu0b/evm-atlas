@@ -27,6 +27,10 @@ judges with the same code. Both have now seen the same engine (`main` at f1cc7da
   a function of its own in each contract. In the six new contracts (45 in all), `main` is wrong about each of the five lists
   of such structs in calldata, knows nothing about the four in memory, and sees a word too many in each of the 12 functions
   of Vyper that take a text.
+- **A judge has to take "not known" as the reader does.** The engine says `?` alone if it knows nothing about a list, and the
+  emitter prints no parameters then. The judge took it for one word, so it was a wrong number of them: 41 of the 233 wrong
+  lists that a later engine had on 6,819 contracts of dev, and 18 of the 43 of Vyper 0.2. Look at what a score calls wrong
+  before you explain it.
 - **An improvement can uncover an older mistake.** The gate has one line for a list with a wrong number of words. A repair made
   three of these lists as long as they should be, and the wrong `uint8` that each had all along looked like a new error. What
   the old list said about a place is known now.

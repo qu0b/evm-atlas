@@ -202,7 +202,7 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   needs them for functions whose signature is in no database, and no report contains them. `compile-rate` sees the
   results in skeletons, but parameters only where a function has no name, which are few.
   - `right` and `wrong` count functions. One wrong type makes a list wrong, and so does a wrong number of words.
-    The rest is not known. `precision` is `right` over both, and `recall` is `right` over `declared`. Functions that
+    The rest is not known, also where the engine says nothing but `?`: that is about the whole list. `precision` is `right` over both, and `recall` is `right` over `declared`. Functions that
     neither take nor return anything do not count, unless the engine claims something about them.
   - `words_*` count single words, in functions with the right number of them. Types that no code tells apart are
     equal, by the same rules as in `known-errors`, so a perfect score is possible for them.
