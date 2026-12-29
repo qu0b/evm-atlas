@@ -542,7 +542,7 @@ impl Evidence {
         let cleanup = match checked {
             // The ABI calls it `decimal` or `fixed168x10`, which Solidity cannot declare.
             _ if self.is_decimal && !compiler.is_solc => Some(Cleanup::Int(168)),
-            Some(checked) if compiler.checks => Some(checked),
+            Some(checked) if compiler.checks || compiler.reads_by_hand => Some(checked),
             // An enum, or a limit in the source. Without its optimizer, Solar writes both in the same way.
             _ if self.is_member && self.is_rejected && compiler.has_separate_checks => None,
             // An offset to data that is never read. The length of a new array has the same limit.
@@ -1422,7 +1422,10 @@ impl Calldata {
         if end <= 0 || end % 32 != 0 {
             return;
         }
-        if self.size.is_none() && self.is_solc && self.progress.has_loaded {
+        // A decoder of solc begins with the size of what is behind the selector. Before that, only the source compares
+        // `msg.data.length`, or anything after it has loaded a word.
+        let is_source = self.is_solc && (start < 0 || self.progress.has_loaded);
+        if self.size.is_none() && is_source {
             self.least_size = self.least_size.max(end);
         } else if self.size.is_none() {
             self.size = Some(end);
@@ -1907,7 +1910,11 @@ impl Calldata {
     }
 
     fn types(&self, mut compiler: Compiler) -> Vec<String> {
-        compiler.reads_by_hand = compiler.asks_for_size && self.size.is_none();
+        if compiler.asks_for_size && self.size.is_none() {
+            // The other functions have a decoder that checks, but that says nothing about this one.
+            compiler.reads_by_hand = true;
+            compiler.checks = false;
+        }
         let size = self.size.unwrap_or(self.end().max(self.least_size));
         let mut count = (size / 32) as usize;
         if !compiler.is_solc && self.size.is_some() {
@@ -2795,10 +2802,11 @@ impl<'a> Runner<'a> {
                         calldata.use_sums(machine, known(operands[0]), known(operands[1]));
                         (operands[2..].iter()).for_each(|&topic| calldata.use_sum(topic));
                     }
-                    0xf1 | 0xf2 if known(operands[1]) != Some(IDENTITY) => {
-                        calldata.use_sums(machine, known(operands[3]), known(operands[4]));
+                    0xf1 | 0xf2 | 0xf4 | 0xfa if known(operands[1]) != Some(IDENTITY) => {
+                        // CALL and CALLCODE take an amount in front of the place and the length.
+                        let at = if matches!(op, 0xf1 | 0xf2) { 3 } else { 2 };
+                        calldata.use_sums(machine, known(operands[at]), known(operands[at + 1]));
                     }
-                    0xf4 => calldata.use_sums(machine, known(operands[2]), known(operands[3])),
                     _ => {}
                 }
                 for (i, &value) in operands.iter().enumerate() {

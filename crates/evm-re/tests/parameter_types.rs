@@ -65,6 +65,7 @@ const SWAP1: u8 = 0x90;
 const LOG1: u8 = 0xa1;
 const LOG4: u8 = 0xa4;
 const CALL: u8 = 0xf1;
+const CALLCODE: u8 = 0xf2;
 const RETURN: u8 = 0xf3;
 const DELEGATECALL: u8 = 0xf4;
 const STATICCALL: u8 = 0xfa;
@@ -267,6 +268,16 @@ const SOLC_SCALED: &[(&str, &str)] = &[
     ),
 ];
 /// A `fallback` finds the function and reads the arguments, each time with a load of its own.
+const SOLC_MIXED: &[(&str, &str)] = &[
+    ("plain(uint256,uint8)", "uint256 uint8"),
+    ("owned(address)", "address"),
+    ("masked(uint24)", "uint24"),
+    ("rejects(address)", "address"),
+    ("sized(uint256)", "?"),
+    ("sizedWhole(uint256)", "uint256"),
+    ("second(address,uint256)", "? uint256"),
+    ("outer(uint256,address,uint256)", "uint256 ? uint256"),
+];
 const SOLC_BY_HAND: &[(&str, &str)] = &[
     ("packed(uint256)", "uint256"),
     ("flagged(uint256)", "uint256"),
@@ -477,6 +488,7 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
             Some("? ? address")
         }
         ("unread(uint256,address)", _) if mode == "via-ir-optimized" => Some("? address"),
+        ("plain(uint256,uint8)", "MixedProbe") if mode == "via-ir-optimized" => Some("? uint8"),
         // The decoder has rejected other numbers, so the optimizer removes the check that only an enum has.
         ("choose(uint8,address)", _) if mode == "via-ir-optimized" => Some("? address"),
         // The decoder rejects them while it copies the list, and the run does not see what is loaded from it.
@@ -606,6 +618,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "SizeProbe" => SOLC_SIZES,
             "ScaledProbe" => SOLC_SCALED,
             "HandProbe" => SOLC_BY_HAND,
+            "MixedProbe" => SOLC_MIXED,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -621,7 +634,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 250);
+    assert_eq!(rows, 255);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -716,10 +729,16 @@ fn the_size_of_the_calldata_counts_parameters_that_are_not_read() {
     );
 }
 
-/// `if (calldatasize < size) stop`, compared by `op`: `LT`, or `SLT` as in ABI coder v2.
+/// `if (calldatasize < size) stop`, as the source writes it, compared by `op`: `LT` or `SLT`.
 fn least_size(start: u8, op: u8, size: u8) -> Vec<u8> {
     let check = [PUSH1, size, CALLDATASIZE, op, ISZERO, PUSH1, start + 9];
     [&check[..], &[JUMPI, STOP, JUMPDEST]].concat()
+}
+
+/// `if (calldatasize - 4 < size) stop`, as all decoders of solc write it: with `LT`, or `SLT` in ABI coder v2.
+fn decoded_size(start: u8, op: u8, size: u8) -> Vec<u8> {
+    let check = [PUSH1, size, PUSH1, 4, CALLDATASIZE, SUB, op, ISZERO];
+    [&check[..], &[PUSH1, start + 12, JUMPI, STOP, JUMPDEST]].concat()
 }
 
 /// Two parameters are loaded, and then the size is compared with each of these.
@@ -746,8 +765,16 @@ fn a_size_that_is_compared_behind_a_parameter_is_a_least_one() {
         [PUSH1, 4, CALLDATALOAD, PUSH0, SSTORE, STOP],
         [PUSH1, 0x24, CALLDATALOAD, PUSH1, 1, SSTORE],
     ];
-    let decoder = [&least_size(21, LT, 0x24)[..], &load_two[1], &load_two[0]].concat();
+    let decoder = [&decoded_size(21, LT, 32)[..], &load_two[1], &load_two[0]].concat();
     assert_eq!(types(&solc(&decoder)), "uint256");
+    // Behind them, the source can leave out the selector as well.
+    let load_first = [PUSH1, 4, CALLDATALOAD, PUSH1, 0x24, CALLDATALOAD];
+    let keep_both = [PUSH0, SSTORE, PUSH1, 1, SSTORE];
+    let source = [&load_first[..], &decoded_size(27, LT, 32), &keep_both].concat();
+    assert_eq!(types(&solc(&source)), "uint256 uint256");
+    // It can also compare the size in front of all parameters.
+    let source = [&least_size(21, LT, 0x24)[..], &load_two[1], &load_two[0]].concat();
+    assert_eq!(types(&solc(&source)), "uint256 uint256");
     // The decoder of Solar loads a parameter first, and compares the size in one condition with it.
     let load_second = |start: &[u8]| {
         let mut code = limited(start, false, &[PUSH1, 0x24, CALLDATASIZE, LT, OR]);
@@ -764,7 +791,7 @@ fn a_parameter_that_another_path_loads_does_not_make_a_size_the_sources() {
     // if (caller) { storage[1] = calldata[36]; stop } and then a decoder that asks for one word.
     let other = [PUSH1, 0x24, CALLDATALOAD, PUSH1, 1, SSTORE, STOP];
     let front = [&[CALLER, PUSH1, 32, JUMPI][..], &other, &[JUMPDEST]].concat();
-    let decoder = least_size(21 + front.len() as u8, LT, 0x24);
+    let decoder = decoded_size(21 + front.len() as u8, LT, 32);
     let body = [front, decoder, first_parameter(), KEEP.to_vec()].concat();
     assert_eq!(types(&solc(&body)), "uint256");
 }
@@ -773,9 +800,11 @@ fn a_parameter_that_another_path_loads_does_not_make_a_size_the_sources() {
 fn only_the_decoder_shows_abi_coder_v2_by_a_signed_size() {
     // Coder v2 rejects an address with more bits, so one that is only cleaned is converted in the source.
     let clean = [&address_mask()[..], &[AND], &KEEP].concat();
-    let decoder = [&least_size(21, SLT, 0x24)[..], &first_parameter(), &clean].concat();
+    let decoder = [&decoded_size(21, SLT, 32)[..], &first_parameter(), &clean].concat();
     assert_eq!(types(&solc(&decoder)), "uint256");
     let source = [&first_parameter()[..], &least_size(24, SLT, 0x24), &clean].concat();
+    assert_eq!(types(&solc(&source)), "address");
+    let source = [&least_size(21, SLT, 0x24)[..], &first_parameter(), &clean].concat();
     assert_eq!(types(&solc(&source)), "address");
 }
 
@@ -1553,6 +1582,29 @@ fn an_element_in_memory_has_not_been_cleaned() {
     assert_eq!(types(&solc(&sum)), "uint256");
 }
 
+/// solc cleans what it encodes for a call. The identity precompile only copies it.
+#[test]
+fn a_sum_that_a_call_gets_has_all_bits() {
+    let sum = [&FIRST_ELEMENT[..], &[PUSH1, 3, ADD, PUSH1, 0, MSTORE]].concat();
+    let part = [&FIRST_ELEMENT[..], &address_mask(), &[AND], &KEEP].concat();
+    // From the last operand to the first one: the output, and `len` bytes of input, with or without an amount.
+    let call = |op: u8, to: u8, len: u8| {
+        let mut body = vec![PUSH1, 0, PUSH1, 0, PUSH1, len, PUSH1, 0];
+        if matches!(op, CALL | CALLCODE) {
+            body.extend([PUSH1, 0]);
+        }
+        body.extend([PUSH1, to, GAS, op, POP]);
+        body
+    };
+    for op in [CALL, CALLCODE, DELEGATECALL, STATICCALL] {
+        let with = |to: u8, len: u8| list_type(&[&sum[..], &call(op, to, len), &part].concat());
+        // The source also converts the element to an address, which would be its type otherwise.
+        assert_eq!(with(9, 32), "uint256[]", "{op:#x}");
+        assert_eq!(with(4, 32), "address[]", "{op:#x}");
+        assert_eq!(with(9, 0), "address[]", "{op:#x}");
+    }
+}
+
 #[test]
 fn a_decoder_that_checks_does_not_look_at_a_list_in_memory() {
     // ABI coder v2, which asks for the size with a sign, checks what it loads.
@@ -2151,10 +2203,9 @@ fn a_number_that_is_checked_like_an_enum_and_calculated_with_has_the_bits_that_w
 
 #[test]
 fn what_a_run_did_not_reach_is_not_known() {
-    // if (calldatasize < 100) revert; if (x > 2) jump to an error of the source at the end; storage[0] = x
+    // if (calldatasize - 4 < 96) stop; if (x > 2) jump to an error of the source at the end; storage[0] = x
     let program = |filler: usize| {
-        let size = [PUSH1, 100, CALLDATASIZE, SLT, ISZERO, PUSH1, 30, JUMPI];
-        let mut body = [&size[..], &[STOP, JUMPDEST]].concat();
+        let mut body = decoded_size(21, SLT, 96);
         // calldatasize - 4 < 64, for a struct that the last parameter is not in.
         let pair = [PUSH1, 64, PUSH1, 4, CALLDATASIZE, SUB, SLT];
         body.extend(stop_if(5 + body.len() as u8, &pair));
