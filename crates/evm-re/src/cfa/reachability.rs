@@ -12,9 +12,10 @@ use std::ops::Range;
 
 const MAX_STATES_TOTAL: usize = 24_000;
 /// Storage accesses and custom errors come from one exploration per contract, so it may be longer.
-const MAX_STATES_FOR_FACTS: usize = 4 * MAX_STATES_TOTAL;
-/// For the first try, which tells external functions apart.
-const MAX_STATES_BY_FUNCTION: usize = MAX_STATES_FOR_FACTS / 4;
+const MAX_STATES_FOR_FACTS: usize = 5 * MAX_STATES_TOTAL;
+/// So many of them tell external functions apart. That takes more states, so functions share what is new behind this
+/// limit: it is better to join them than to miss some.
+const MAX_STATES_BY_FUNCTION: usize = 2 * MAX_STATES_TOTAL;
 /// Blocks of compiled contracts have about ten instructions. Hostile ones have thousands, so a limit on
 /// states alone would allow seconds.
 const MAX_STEPS_PER_STATE: usize = 64;
@@ -332,7 +333,7 @@ pub fn run_rc_cfa(
         &program,
         extra_roots,
         MAX_STATES_TOTAL,
-        false,
+        0,
         facts,
     )
     .result
@@ -418,27 +419,15 @@ fn facts_in_order(
     let program = Program::new(insns, order)
         .assuming_private(private_memory.clone())
         .with_stored_bounds(stored_bounds);
-    // Telling functions apart takes more states. Where they do not suffice, it is better to join
-    // functions than to miss some of them.
-    let explore = |max_states, tell_functions_apart, facts| {
-        explore(
-            insns,
-            cfg,
-            &program,
-            &[],
-            max_states,
-            tell_functions_apart,
-            facts,
-        )
-    };
-    let mut exploration = explore(MAX_STATES_BY_FUNCTION, true, Facts::default());
-    if exploration.result.hit_state_cap {
-        // What was found until then holds, and joined functions may hide it.
-        let mut found = std::mem::take(&mut exploration.facts);
-        found.log_topics = std::mem::take(&mut exploration.result.resolved_log_topics);
-        drop(exploration);
-        exploration = explore(MAX_STATES_FOR_FACTS, false, found);
-    }
+    let exploration = explore(
+        insns,
+        cfg,
+        &program,
+        &[],
+        MAX_STATES_FOR_FACTS,
+        MAX_STATES_BY_FUNCTION,
+        Facts::default(),
+    );
     let Exploration {
         result,
         frontier,
@@ -585,7 +574,7 @@ fn explore(
     program: &Program<'_>,
     extra_roots: &[usize],
     max_states: usize,
-    tell_functions_apart: bool,
+    states_by_function: usize,
     mut facts: Facts,
 ) -> Exploration {
     let mut result = CfaResult::default();
@@ -603,9 +592,7 @@ fn explore(
         program.return_pcs(&cfg.valid_jumpdests),
         topics,
     );
-    if tell_functions_apart {
-        frontier.tell_functions_apart();
-    }
+    frontier.tell_functions_apart(states_by_function);
     let mut effort = Effort::default();
     let mut explored = BTreeSet::new();
     let mut places = Place::all(cfg);
@@ -753,7 +740,7 @@ fn explore(
                         is_required,
                         values,
                     );
-                    let function_side = test.function_side().filter(|_| tell_functions_apart);
+                    let function_side = test.function_side().filter(|_| states_by_function > 0);
                     match (function_side, true_pc, false_pc) {
                         (Some(true), Some(pc), _) => true_state.enter_function(pc),
                         (Some(false), _, Some(pc)) => false_state.enter_function(pc),

@@ -196,7 +196,7 @@ fn facts_are_found_behind_more_states_than_the_dispatcher_run_has() {
 #[test]
 fn facts_have_a_budget_too() {
     // The code behind the branches is still read, but on its own, where the slot is unknown.
-    assert_eq!(value_slots(&slot_behind_branches(14)), [""; 0]);
+    assert_eq!(value_slots(&slot_behind_branches(15)), [""; 0]);
 }
 
 /// Pushes the selector and jumps to `f0`, `f1` and so on, one for each function.
@@ -260,6 +260,23 @@ fn what_was_found_before_the_functions_are_joined_is_kept() {
         assert_eq!(found(true, levels), all, "{levels}");
         let others = (all.0[1..].to_vec(), all.1[1..].to_vec());
         assert_eq!(found(false, levels), others, "{levels}");
+    }
+}
+
+/// Behind the limit for functions of their own, only new contexts are shared. A write that was reached before keeps the slot of
+/// each function, and does not become one to a slot that nobody knows. With 8 levels there are 26,000 states, with 9 there
+/// are 79,000, and the limit is in between. An exploration that is cut off, as with 10, has to admit such a write.
+#[test]
+fn functions_that_were_told_apart_stay_apart() {
+    let unknown_writes = |known, levels| {
+        let report = analyze_bytecode(&joined_functions(known, levels)).0;
+        report.symbolic.unresolved_storage_writes
+    };
+    assert_eq!(unknown_writes(true, 10), 1);
+    for levels in [1, 8, 9] {
+        assert_eq!(unknown_writes(true, levels), 0, "{levels}");
+        // Counterexample: one of the functions takes its slot from the call data.
+        assert_eq!(unknown_writes(false, levels), 1, "{levels}");
     }
 }
 

@@ -1465,8 +1465,9 @@ pub(super) struct Frontier {
     key: Vec<u64>,
     /// States that may still be explored before new contexts become `Coarse`.
     fine_budget: usize,
-    /// Whether contexts may be of `Precision::Function`.
-    tells_functions_apart: bool,
+    /// States that may still be explored before new contexts are shared by all functions. Those of
+    /// `Precision::Function` that exist by then stay.
+    function_budget: usize,
     /// Number of contexts by block PC and precision.
     contexts: HashMap<(usize, Precision), usize, Seeded>,
 }
@@ -1540,16 +1541,14 @@ impl Frontier {
             places: HashMap::default(),
             key: Vec::new(),
             fine_budget: max_states / 3,
-            tells_functions_apart: false,
+            function_budget: 0,
             contexts: HashMap::default(),
         }
     }
 
-    /// Give external functions contexts of their own, and never spare states. For an exploration that is
-    /// done again in another way if it does not finish.
-    pub(super) fn tell_functions_apart(&mut self) {
-        self.fine_budget = usize::MAX;
-        self.tells_functions_apart = true;
+    /// Give external functions contexts of their own until `states` were explored, and spare none until then.
+    pub(super) fn tell_functions_apart(&mut self, states: usize) {
+        self.function_budget = states;
     }
 
     /// Write the key of the context of `state` to `self.key`. Returns its place in `seen`, or its
@@ -1558,12 +1557,11 @@ impl Frontier {
     /// Precise contexts that exist keep their states, so every state is covered by the join of its own.
     fn find_context(&mut self, block_pc: usize, state: &AbsState) -> Result<usize, Precision> {
         self.write_key(block_pc, state, Precision::Fine);
-        let function = state.function.filter(|_| self.tells_functions_apart);
         for (precision, limit, function) in [
             (
                 Precision::Function,
                 MAX_FUNCTION_CONTEXTS_PER_BLOCK,
-                function,
+                state.function,
             ),
             (Precision::Fine, MAX_FINE_CONTEXTS_PER_BLOCK, None),
         ] {
@@ -1576,7 +1574,11 @@ impl Frontier {
                 return Ok(place);
             }
             let count = self.contexts.get(&(block_pc, precision));
-            if self.fine_budget > 0 && count.is_none_or(|&n| n < limit) {
+            let budget = match precision {
+                Precision::Function => self.function_budget,
+                Precision::Fine | Precision::Coarse => self.fine_budget,
+            };
+            if budget > 0 && count.is_none_or(|&n| n < limit) {
                 return Err(precision);
             }
         }
@@ -1683,7 +1685,13 @@ impl Frontier {
     }
 
     pub(super) fn pop(&mut self) -> Option<(usize, AbsState)> {
-        self.fine_budget = self.fine_budget.saturating_sub(1);
+        let is_shared = self.function_budget == 0;
+        let budget = if is_shared {
+            &mut self.fine_budget
+        } else {
+            &mut self.function_budget
+        };
+        *budget = budget.saturating_sub(1);
         if let Some(next) = self.precise.pop_front() {
             return Some(next);
         }
