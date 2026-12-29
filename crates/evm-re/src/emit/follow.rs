@@ -50,6 +50,9 @@ pub(super) const MAX_FORKS: usize = 16;
 /// How often a call may go another way than all calls that the ABI wants, because of bits that a type does not have.
 /// Code that looks at them refuses the call the first time.
 const MAX_STRAYED: usize = 16;
+/// The place behind a jump that fails, because its target is no `JUMPDEST`. That is how the first releases of solc
+/// wrote `throw`. For a caller it is the same as `INVALID`: all gas is lost, and nothing is returned.
+const NOWHERE: usize = usize::MAX;
 
 /// The number of a word in [`Sources`]: equal words have equal numbers.
 type Term = u32;
@@ -1607,6 +1610,9 @@ impl Program<'_> {
                 strayed: _,
             } = &mut *path;
             *budget = budget.checked_sub(1)?;
+            if *at == NOWHERE {
+                return Some(Stop::End(End::Invalid));
+            }
             let insn = self.insns.get(*at)?;
             *at += 1;
             let op = insn.opcode;
@@ -1968,6 +1974,11 @@ impl Program<'_> {
                         _ => sources.is_zero(b),
                     };
                     let target = || {
+                        known(a)?;
+                        // Another byte is no `JUMPDEST`, wherever the code ends and its data begin.
+                        if small(a).and_then(|target| self.code.get(target)) != Some(&0x5b) {
+                            return Some(NOWHERE);
+                        }
                         let target = small(a).filter(|target| self.jumpdests.contains(target))?;
                         (self.insns)
                             .binary_search_by_key(&target, |insn| insn.pc)
@@ -2230,7 +2241,7 @@ mod tests {
         for start in [
             "5f 54 6005 57 5b",        // a jump that depends on a slot
             "5f 54 56",                // a jump to a slot
-            "6001 56",                 // a jump into a `PUSH`
+            "6004 56 605b",            // a jump to a byte of a `PUSH` that looks like a `JUMPDEST`
             "5f 5f 5d",                // TSTORE
             "5f 5f 5f 5f 5f 5f 5f f1", // CALL without gas
             "5f 5f 5f 5f 5f 5f fa",    // STATICCALL without gas
@@ -2249,6 +2260,37 @@ mod tests {
         assert_eq!(follow("fe", &[], &mut 1000).0, Some(End::Invalid));
         assert!(follow("61ff", &[], &mut 1000).0.is_none());
         assert!(follow("5b", &[], &mut 1000).0.is_none());
+    }
+
+    #[test]
+    fn a_jump_to_no_jumpdest_fails_like_invalid() {
+        let huge = format!("7f{} 56", "ff".repeat(32));
+        let ends = |code: &str| follow(code, &[], &mut 1000).0;
+        for code in [
+            "6002 56",          // `throw` in the first releases of solc
+            "6001 56",          // into a `PUSH`
+            "61ffff 56",        // behind the end
+            &huge,              // no place at all
+            "6001 6002 57",     // always taken
+            "5f 5f 55 6002 56", // what it wrote is lost, too
+        ] {
+            let end = ends(code).unwrap_or_else(|| panic!("{code} has no end"));
+            assert!(end.is_refusal(), "{code}: {end:?}");
+        }
+        assert_eq!(ends("6002 56"), Some(End::Invalid));
+        // A jump that is not taken may have any target.
+        assert_eq!(ends("5f 6002 57 00"), Some(End::Return(Vec::new())));
+        assert_eq!(ends("5f 5f 54 57 00"), Some(End::Return(Vec::new())));
+        // One way of two fails, and which one that is depends on the condition.
+        let mut either = |code: &str| match ways(code, 1, &mut 1000) {
+            Some(End::Either(ends)) => ends.1,
+            other => panic!("{code}: {other:?}"),
+        };
+        let [taken, other] = either("5f 54 6002 57 00");
+        assert_ne!(taken, other);
+        assert!([taken, other].contains(&End::Invalid));
+        let reverted = either("5f 54 6002 57 5f 5f fd");
+        assert!(reverted.contains(&End::Invalid) && reverted.contains(&End::Revert(Vec::new())));
     }
 
     /// What a slot, a balance, and the size of a code are may be something else after a `CALL`.
