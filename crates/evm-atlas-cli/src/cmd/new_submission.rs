@@ -297,8 +297,13 @@ fn explain(submission: &SubmissionBundle, comparison: &CodeComparison) -> String
         differences,
         more_differences,
     } = comparison;
-    let mut out =
-        format!("compared with the contract, {same} of {compared} instructions are the same\n");
+    let mut out = "compared with the contract, ".to_string();
+    out += &if *compared == 0 {
+        "nothing is certain yet: no function has the same name, or enough of the same code\n"
+            .to_string()
+    } else {
+        format!("{same} of {compared} instructions are the same\n")
+    };
     if same * 100 < compared * SAME_WITH_RIGHT_SETTINGS {
         out += "  So few that the version or the settings of the compiler may be wrong: optimizer, runs, \
                 viaIR, EVM version\n";
@@ -322,17 +327,23 @@ fn explain(submission: &SubmissionBundle, comparison: &CodeComparison) -> String
             out += &format!("  functions, {what}: {}\n", functions.join(" "));
         }
     }
-    for OtherName {
-        target,
-        compiled,
-        signature,
-        is_same,
-    } in other_names
-    {
+    for other in other_names {
+        let OtherName {
+            target,
+            compiled,
+            signature,
+            is_same,
+            same_percent,
+        } = other;
         let yours = signature.as_ref().unwrap_or(compiled);
         out += &if *is_same {
             format!(
                 "  {target} has the same instructions as your {yours}, only the name is another one\n"
+            )
+        } else if other.is_guess() {
+            format!(
+                "  {target} is compared with your {yours}, but that is a guess: only {same_percent} % of their \
+                 instructions are the same\n"
             )
         } else {
             format!("  {target} is compared with your {yours}, because they are alike\n")

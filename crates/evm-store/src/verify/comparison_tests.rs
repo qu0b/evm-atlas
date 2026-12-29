@@ -322,12 +322,13 @@ fn functions_of_only_one_code_are_named() {
     assert_eq!(result.differences, []);
 }
 
-fn other_name(target: &str, compiled: &str, is_same: bool) -> OtherName {
+fn other_name(target: &str, compiled: &str, same_percent: usize) -> OtherName {
     OtherName {
         target: target.into(),
         compiled: compiled.into(),
         signature: None,
-        is_same,
+        is_same: same_percent == 100,
+        same_percent,
     }
 }
 
@@ -341,7 +342,7 @@ fn a_function_with_another_name_is_compared_all_the_same() {
     let result = compare_code(&target, &code);
     assert_eq!(
         result.other_names,
-        [other_name("0x22222222", "0x44444444", true)]
+        [other_name("0x22222222", "0x44444444", 100)]
     );
     assert_eq!(result.differences, []);
     assert_eq!(result.same_functions, ["0x11111111", "0x33333333"]);
@@ -361,7 +362,7 @@ fn a_function_with_another_name_is_compared_all_the_same() {
     let result = compare(&target, &contract(&others, &wrong));
     assert_eq!(
         result.other_names,
-        [other_name("0x22222222", "0x44444444", false)]
+        [other_name("0x22222222", "0x44444444", 91)]
     );
     assert_eq!(
         shown(&result),
@@ -376,7 +377,7 @@ fn a_function_with_another_name_is_compared_all_the_same() {
     let result = compare(&target, &contract(&others, &blocks("6005", "6001")));
     assert_eq!(
         result.other_names,
-        [other_name("0x11111111", "0x44444444", false)]
+        [other_name("0x11111111", "0x44444444", 91)]
     );
     let both = "0x11111111 0x22222222";
     assert_eq!(shown(&result), [text(both, "PUSH1 0x00", "PUSH1 0x01")]);
@@ -417,14 +418,20 @@ fn the_functions_that_are_most_alike_belong_together() {
     );
     let result = compare(&target, &code);
     let expected = [
-        other_name("0x10000000", "0x70000000", true),
-        other_name("0x20000000", "0x60000000", true),
-        other_name("0x30000000", "0x50000000", false),
+        other_name("0x10000000", "0x70000000", 100),
+        other_name("0x20000000", "0x60000000", 100),
+        other_name("0x30000000", "0x50000000", 87),
+        // What is left. They push the same number, and that is all.
+        other_name("0x40000000", "0x80000000", 26),
     ];
     assert_eq!(result.other_names, expected);
+    let guess = "CALLDATALOAD PUSH1 0x04 SSTORE POP POP POP POP POP STOP";
     assert_eq!(
         shown(&result),
-        [text("0x30000000", "PUSH1 0x03", "PUSH1 0x09")]
+        [
+            text("0x30000000", "PUSH1 0x03", "PUSH1 0x09"),
+            text("0x40000000", "PUSH0 REVERT", guess),
+        ]
     );
     // The functions that have nothing in common count for nothing, and neither do the attempts.
     assert_eq!(
@@ -438,9 +445,10 @@ fn the_functions_that_are_most_alike_belong_together() {
     // The other way around, the same functions belong together.
     let result = compare(&code, &target);
     let expected = [
-        other_name("0x50000000", "0x30000000", false),
-        other_name("0x60000000", "0x20000000", true),
-        other_name("0x70000000", "0x10000000", true),
+        other_name("0x50000000", "0x30000000", 87),
+        other_name("0x60000000", "0x20000000", 100),
+        other_name("0x70000000", "0x10000000", 100),
+        other_name("0x80000000", "0x40000000", 26),
     ];
     assert_eq!(result.other_names, expected);
 }
@@ -459,10 +467,10 @@ fn a_function_that_is_the_same_wins_over_one_that_is_like_it() {
             "0x30000000"
         };
         let result = compare(&target, &code);
-        assert_eq!(result.other_names, [other_name("0x10000000", right, true)]);
+        assert_eq!(result.other_names, [other_name("0x10000000", right, 100)]);
         // And if two functions want the same one, it goes to the one that it is the same as.
         let result = compare(&code, &target);
-        assert_eq!(result.other_names, [other_name(right, "0x10000000", true)]);
+        assert_eq!(result.other_names, [other_name(right, "0x10000000", 100)]);
     }
 }
 
@@ -482,12 +490,12 @@ fn of_two_functions_that_are_like_one_the_nearer_one_belongs_to_it() {
         ],
     );
     let result = compare(&target, &code);
-    let expected = [other_name("0x10000000", "0x30000000", false)];
+    let expected = [other_name("0x10000000", "0x30000000", 90)];
     assert_eq!(result.other_names, expected);
     assert_eq!(result.differences.len(), 1);
     // And of two that want the same one, the nearer one gets it.
     let result = compare(&code, &target);
-    let expected = [other_name("0x30000000", "0x10000000", false)];
+    let expected = [other_name("0x30000000", "0x10000000", 90)];
     assert_eq!(result.other_names, expected);
 }
 
@@ -499,28 +507,127 @@ fn no_function_belongs_to_two_others() {
     let target = contract(&functions, &[("a", getter()), ("b", getter())]);
     let code = contract(&[("30000000", "c")], &[("c", getter())]);
     let result = compare(&target, &code);
-    let expected = [other_name("0x10000000", "0x30000000", true)];
+    let expected = [other_name("0x10000000", "0x30000000", 100)];
     assert_eq!(result.other_names, expected);
     let result = compare(&code, &target);
-    let expected = [other_name("0x30000000", "0x10000000", true)];
+    let expected = [other_name("0x30000000", "0x10000000", 100)];
     assert_eq!(result.other_names, expected);
 }
 
-/// `ALIKE` counts the instructions of both: here 6 of 8 are the same, and then 6 of 9.
+/// The instructions of both count: 6 of 10 are the same, 6 of 9, and 6 of 8.
 #[test]
-fn functions_with_too_little_in_common_do_not_belong_together() {
+fn functions_with_too_little_in_common_are_a_guess() {
     let function = |parts: &'static str| contract(&[("10000000", "a")], &[("a", vec![Hex(parts)])]);
     let other = |parts: &'static str| contract(&[("20000000", "b")], &[("b", vec![Hex(parts)])]);
-    let result = compare(&function("5f015f00"), &other("5f025000"));
-    assert_eq!(result.other_names, []);
-    let result = compare(&function("5f015000"), &other("5f0200"));
-    assert_eq!(result.other_names, []);
-    let result = compare(&function("5f015000"), &other("5f00"));
+    for (target, code, percent, is_guess, difference) in [
+        ("5f015f00", "5f025000", 60, true, ("ADD PUSH0", "MUL POP")),
+        ("5f015000", "5f0200", 66, true, ("ADD POP", "MUL")),
+        ("5f015000", "5f00", 75, false, ("ADD POP", "")),
+    ] {
+        let result = compare(&function(target), &other(code));
+        let expected = other_name("0x10000000", "0x20000000", percent);
+        assert_eq!(expected.is_guess(), is_guess);
+        assert_eq!(result.other_names, [expected]);
+        let (target, compiled) = difference;
+        assert_eq!(shown(&result), [text("0x10000000", target, compiled)]);
+        let compared = if is_guess { 0 } else { 5 };
+        assert_eq!(result.compared_instructions, compared);
+    }
+}
+
+/// `count` pushes with the numbers from 1 on, but 0xff every `other` ones, and a `STOP`.
+fn pushes(count: u8, other: u8) -> String {
+    let numbers = (1..=count).map(|n| if n % other == 0 { 0xff } else { n });
+    let pushes: Vec<String> = numbers.map(|n| format!("60{n:02x}")).collect();
+    pushes.concat() + "00"
+}
+
+/// Two short functions with less in common can have fewer instructions that are not the same than two long
+/// ones. The long ones belong together.
+#[test]
+fn the_share_in_common_decides_and_not_the_number_of_others() {
+    let function = |selector, count, other| {
+        let code: &'static str = pushes(count, other).leak();
+        ((selector, code), (code, vec![Hex(code)]))
+    };
+    // The first one is the start of the one in the code, which goes on for 22 more: 40 and 40 of 102 are the
+    // same. The second one has 12 other numbers, so 24 are not: 50 and 50 of 124.
+    let short = function("10000000", 38, 0xff);
+    let long = function("20000000", 60, 5);
+    let code = function("30000000", 60, 0xff);
+    let target = contract(&[short.0, long.0], &[short.1, long.1]);
+    let code = contract(&[code.0], &[code.1]);
+    let expected = [other_name("0x20000000", "0x30000000", 80)];
+    assert_eq!(compare(&target, &code).other_names, expected);
+    let expected = [other_name("0x30000000", "0x20000000", 80)];
+    assert_eq!(compare(&code, &target).other_names, expected);
+}
+
+/// A guess has the 60 differences of the block that it shares with a function that is certain, and one of its
+/// own. That one is the first to go if there are too many.
+#[test]
+fn differences_of_a_guess_are_cut_off_first() {
+    let code = |selector: &'static str, unknown: &'static str, byte: &str| {
+        let many: &'static str = format!("{byte}0303").repeat(60).leak();
+        contract(
+            &[(selector, "unknown"), ("20000000", "known")],
+            &[
+                ("unknown", vec![Hex(unknown), Place("shared"), Hex("56")]),
+                ("known", vec![Hex(many), Place("shared"), Hex("56")]),
+                ("shared", vec![Hex(many), Hex("00")]),
+            ],
+        )
+    };
+    let result = compare(&code("10000000", "34", "01"), &code("30000000", "33", "02"));
+    assert!(result.other_names[0].is_guess(), "{result:?}");
+    assert_eq!(result.differences.len(), MAX_DIFFERENCES);
+    assert_eq!(result.more_differences, 60 + 60 + 1 - MAX_DIFFERENCES);
+    let known = "0x20000000".to_string();
+    let mut functions = result.differences.iter().map(|d| &d.functions);
+    assert!(functions.all(|functions| functions.contains(&known)));
+}
+
+/// The contract has a function that nobody has written yet, and the source has one that the contract lacks.
+/// These two are compared, because nobody can know that, but what is certain comes first.
+#[test]
+fn a_guess_comes_last_and_counts_for_nothing() {
+    let contract = |unknown: &'static str, names: [&'static str; 2], number, shared| {
+        contract(
+            &[(names[0], "unknown"), (names[1], "known")],
+            &[
+                ("unknown", vec![Hex(unknown), Place("shared"), Hex("56")]),
+                ("known", vec![Hex(number), Place("shared"), Hex("56")]),
+                ("shared", vec![Hex(shared)]),
+            ],
+        )
+    };
+    let target = contract("34545f3410", ["10000000", "20000000"], "6001", "600300");
+    let code = contract("3301620102030b", ["30000000", "20000000"], "6002", "600400");
+    let result = compare(&target, &code);
+    let [other] = &result.other_names[..] else {
+        panic!("{result:?}");
+    };
+    assert!(other.is_guess() && !other.is_same, "{other:?}");
+    let both = "0x10000000 0x20000000";
     assert_eq!(
-        result.other_names,
-        [other_name("0x10000000", "0x20000000", false)]
+        shown(&result),
+        [
+            text("0x20000000", "PUSH1 0x01", "PUSH1 0x02"),
+            // The guess gets here as well, but it is not the only one.
+            text(both, "PUSH1 0x03", "PUSH1 0x04"),
+            text(
+                "0x10000000",
+                "CALLVALUE SLOAD PUSH0 CALLVALUE LT",
+                "CALLER ADD PUSH3 0x010203 SIGNEXTEND"
+            ),
+        ]
     );
-    assert_eq!(shown(&result), [text("0x10000000", "ADD POP", "")]);
+    // JUMPDEST, a number, a place, JUMP, and then JUMPDEST, a number, STOP.
+    assert_eq!(
+        (result.compared_instructions, result.same_instructions),
+        (4 + 3, 4 + 3 - 2)
+    );
+    assert_eq!(result.more_differences, 0);
 }
 
 #[test]

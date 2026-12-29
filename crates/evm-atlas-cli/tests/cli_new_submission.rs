@@ -389,10 +389,33 @@ fn an_author_learns_where_the_code_is_another_one() {
     assert_eq!(
         json["comparison"]["other_names"],
         json!([
-            {"target": "0x18160ddd", "compiled": supply, "signature": "supply()", "is_same": true},
-            {"target": "0x313ce567", "compiled": "0x11111111", "is_same": false},
+            {"target": "0x18160ddd", "compiled": supply, "signature": "supply()", "is_same": true, "same_percent": 100},
+            {"target": "0x313ce567", "compiled": "0x11111111", "is_same": false, "same_percent": 85},
         ])
     );
+
+    // The first draft of a function can have so little in common with it that nobody knows if it is meant.
+    let draft = code(1, 6).replace("60065f5260205ff3", "3460015500000000");
+    let draft = draft.replace("313ce567", "11111111");
+    let run = start("compared-guess", &draft, false);
+    let (_, shown, _) = run(&[]);
+    for line in [
+        "compared with the contract, 7 of 7 instructions are the same",
+        "0x313ce567 is compared with your 0x11111111, but that is a guess: only 16 % of their instructions are the same",
+        "yours:    CALLVALUE; PUSH1 0x01; SSTORE; STOP",
+    ] {
+        assert!(shown.contains(line), "{line:?} is not in {shown}");
+    }
+    // If that is so for all of them, there is no number to give.
+    let draft = draft.replace("60015f5260205ff3", "3360025500000000");
+    let run = start(
+        "compared-guesses",
+        &draft.replace("18160ddd", "22222222"),
+        false,
+    );
+    let (_, shown, _) = run(&[]);
+    let line = "compared with the contract, nothing is certain yet: no function has the same name";
+    assert!(shown.starts_with(line), "{shown}");
 
     // The names matter more there.
     assert!(!shown.contains("viaIR"), "{shown}");

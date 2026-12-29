@@ -49,8 +49,8 @@ const STEPS_TO_KEEP: usize = 20;
 /// code of another contract is not, but the digest in it is another one with each change of the source.
 const MAX_COPIED: usize = 4096;
 
-/// Two functions with different selectors belong together if at least this share of their instructions is
-/// the same, in percent.
+/// If fewer of the instructions of two functions with different selectors are the same, in percent, it is
+/// only a guess that they belong together.
 const ALIKE: usize = 75;
 
 /// How compiled code differs from the target, function by function.
@@ -63,7 +63,8 @@ pub struct CodeComparison {
     pub missing_functions: Vec<String>,
     /// Selectors that only the compiled code has.
     pub extra_functions: Vec<String>,
-    /// Functions of these two lists that belong together, because their code is alike.
+    /// Functions of these two lists that belong together, because their code is alike. Each one has a
+    /// partner until one of the lists is used up, so some of them can be [guesses](OtherName::is_guess).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub other_names: Vec<OtherName>,
     /// Functions with the same instructions in both, wherever these are.
@@ -74,10 +75,12 @@ pub struct CodeComparison {
     /// these lists.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_cut_off: bool,
-    /// How many instructions of the target were compared, and how many of them are the same.
+    /// How many instructions of the target were compared, and how many of them are the same. Guesses do not
+    /// count.
     pub compared_instructions: usize,
     pub same_instructions: usize,
-    /// In the order of the target. If one has several functions, they share the code.
+    /// In the order of the target, but those that only guesses have come last. If one has several functions,
+    /// they share the code.
     pub differences: Vec<Difference>,
     /// How many are not in `differences`, because there are too many.
     #[serde(skip_serializing_if = "is_zero")]
@@ -138,6 +141,16 @@ pub struct OtherName {
     /// Whether all instructions are the same, so only the name is another one. If not, `differences` has
     /// what is not, under the selector of the target.
     pub is_same: bool,
+    /// How many of the instructions of both are the same, in percent.
+    pub same_percent: usize,
+}
+
+impl OtherName {
+    /// Whether they have so little in common that they may not belong together. The source can lack a
+    /// function of the target, and have one that the target lacks.
+    pub fn is_guess(&self) -> bool {
+        self.same_percent < ALIKE
+    }
 }
 
 /// One place where the instructions are not the same.
@@ -532,10 +545,14 @@ impl Comparer {
         }
     }
 
-    /// Which functions of two lists are the same ones under other names, as positions in these lists. The
-    /// two that are most alike belong together, then the most alike of the others, and so on. None if there
-    /// is too much to compare.
-    fn alike(&mut self, target: &[Option<usize>], compiled: &[Option<usize>]) -> Option<Vec<Pair>> {
+    /// Which functions of two lists are the same ones under other names, as positions in these lists, and how
+    /// many of their instructions are the same, in percent. The two that are most alike belong together, then
+    /// the most alike of the others, and so on. None if there is too much to compare.
+    fn alike(
+        &mut self,
+        target: &[Option<usize>],
+        compiled: &[Option<usize>],
+    ) -> Option<Vec<(Pair, usize)>> {
         let (mut names, mut taken) = (BTreeMap::new(), HashSet::new());
         let mut found = Vec::new();
         for (a, &in_target) in target.iter().enumerate() {
@@ -550,26 +567,28 @@ impl Comparer {
                 let gaps = self.differences(&pieces);
                 if gaps.is_empty() {
                     // Nothing can be more alike.
-                    names.insert(a, b);
+                    names.insert(a, (b, 100));
                     taken.insert(b);
                     break;
                 }
                 let same: usize = pieces.iter().map(|pair| self.pieces[pair].same).sum();
                 let gaps = gaps.iter().map(|at| &self.gaps[at]);
                 let other: usize = gaps.map(|gap| gap.target.len() + gap.compiled.len()).sum();
-                // Each instruction that is the same is one of both.
-                if 2 * same * (100 - ALIKE) >= other * ALIKE {
-                    found.push((other, (a, b)));
-                }
+                // Each instruction that is the same is one of both. The share counts and not the number, or
+                // two short functions that have little in common would come before two long ones.
+                let all = 2 * same + other;
+                let others = other * 1_000_000 / all;
+                found.push((others, (a, b), 2 * same * 100 / all));
             }
         }
         found.sort_unstable();
-        for (_, (a, b)) in found {
+        for (_, (a, b), percent) in found {
             if !names.contains_key(&a) && taken.insert(b) {
-                names.insert(a, b);
+                names.insert(a, (b, percent));
             }
         }
-        Some(names.into_iter().collect())
+        let names = names.into_iter();
+        Some(names.map(|(a, (b, percent))| ((a, b), percent)).collect())
     }
 }
 
@@ -673,7 +692,8 @@ fn compare_functions(
     let extra = entries(&comparer.compiled, &in_compiled, &result.extra_functions);
     let alike = comparer.alike(&missing, &extra);
     result.is_cut_off |= alike.is_none();
-    for (a, b) in alike.unwrap_or_default() {
+    let mut guessed: BTreeSet<Pair> = BTreeSet::new();
+    for ((a, b), same_percent) in alike.unwrap_or_default() {
         let Some(start) = missing[a].zip(extra[b]) else {
             continue;
         };
@@ -684,22 +704,29 @@ fn compare_functions(
         }
         let differences = comparer.differences(&pieces);
         let (target, compiled_as) = (&result.missing_functions[a], &result.extra_functions[b]);
-        result.other_names.push(OtherName {
+        let other_name = OtherName {
             target: target.clone(),
             compiled: compiled_as.clone(),
             signature: compiled.signatures.get(compiled_as).cloned(),
             is_same: differences.is_empty(),
-        });
+            same_percent,
+        };
         comparer.name_gaps(&differences, number(target));
-        found.extend(differences);
-        counted.extend(pieces);
+        if other_name.is_guess() {
+            guessed.extend(differences);
+        } else {
+            found.extend(differences);
+            counted.extend(pieces);
+        }
+        result.other_names.push(other_name);
     }
+    guessed.retain(|at| !found.contains(at));
     for piece in counted.iter().filter_map(|pair| comparer.pieces.get(pair)) {
         result.compared_instructions += piece.compared;
         result.same_instructions += piece.same;
     }
-    result.more_differences = found.len().saturating_sub(MAX_DIFFERENCES);
-    let shown = found.into_iter().take(MAX_DIFFERENCES);
+    result.more_differences = (found.len() + guessed.len()).saturating_sub(MAX_DIFFERENCES);
+    let shown = found.into_iter().chain(guessed).take(MAX_DIFFERENCES);
     let shown = shown.filter_map(|at| comparer.gaps.remove(&at));
     let shown = shown.map(|mut gap| {
         // Those with another name came last.
