@@ -1,6 +1,7 @@
 //! Commands that work on a stored contract use its bytecode, not the analysis stored next to it,
 //! which an older or newer engine may have written.
 
+use evm_re::analysis::EngineStamp;
 use evm_re::{analyze_bytecode, keccak256_hex};
 use evm_store::AtlasStore;
 use std::path::{Path, PathBuf};
@@ -141,6 +142,51 @@ fn reanalyze_replaces_an_analysis_that_is_wrong_or_cannot_be_read() {
             "the address is the same"
         );
     }
+}
+
+/// After an interruption, nobody wants to wait for the contracts that are done.
+#[test]
+fn reanalyze_can_leave_out_the_reports_of_this_engine() {
+    // The report is wrong, but this engine wrote it, so without the option it would be replaced.
+    let catalog = Catalog::new("outdated");
+    let mut store = AtlasStore::open(&catalog.db()).unwrap();
+    for (selector, fingerprint) in [
+        (0x01, None),
+        (0x02, Some("0123456789abcdef")),
+        (0x03, Some("")),
+    ] {
+        let code = dispatcher([selector; 4]);
+        let mut analysis = analyze_bytecode(&code).0;
+        let stamp = analysis.engine.take().unwrap();
+        analysis.engine = fingerprint.map(|fingerprint| EngineStamp {
+            fingerprint: fingerprint.into(),
+            ..stamp
+        });
+        let blob = zstd::stream::encode_all(code.as_slice(), 3).unwrap();
+        store
+            .upsert_preanalyzed(&analysis, &blob, None, None, "rpc", None)
+            .unwrap();
+    }
+    drop(store);
+
+    let reanalyze = |options: &[&str], count: usize| {
+        let command = [&["reanalyze"], options].concat();
+        let report = stdout(&mut evm_atlas(&command, &catalog.db()));
+        let expected = format!("Re-analyzing {count} unique bytecodes");
+        assert!(report.starts_with(&expected), "{options:?}: {report}");
+        // The totals are those of the whole catalog.
+        assert!(
+            report.contains("4 bytecodes -> 4 selector rows"),
+            "{report}"
+        );
+        let query = ["query-selector", "0x11223344"];
+        stdout(&mut evm_atlas(&query, &catalog.db()))
+            .lines()
+            .count()
+    };
+    assert_eq!(reanalyze(&["--outdated"], 3), 1);
+    assert_eq!(reanalyze(&["--outdated"], 0), 1);
+    assert_eq!(reanalyze(&[], 4), 0);
 }
 
 #[test]

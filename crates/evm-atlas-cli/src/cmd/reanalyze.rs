@@ -1,6 +1,7 @@
 use crate::util::print;
 use anyhow::Result;
 use evm_re::analyze_bytecode;
+use evm_re::pipeline::Pipeline;
 use evm_store::AtlasStore;
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -9,13 +10,21 @@ use std::path::PathBuf;
 pub struct Args {
     #[arg(long, default_value = "data/atlas.db")]
     pub db: PathBuf,
+    /// Only contracts whose report is not from this build of the engine. If the command is interrupted,
+    /// it goes on where it stopped.
+    #[arg(long, default_value_t = false)]
+    pub outdated: bool,
 }
 
 pub fn run(args: Args) -> Result<()> {
     // `open` would create a missing catalog, and add tables to a database that is not one.
     AtlasStore::open_existing(&args.db)?;
     let mut store = AtlasStore::open(&args.db)?;
-    let hashes = store.list_codehashes()?;
+    let hashes = if args.outdated {
+        store.outdated_codehashes(&Pipeline::standard().stamp().fingerprint)?
+    } else {
+        store.list_codehashes()?
+    };
     print(&format!(
         "Re-analyzing {} unique bytecodes in {} across {} threads...\n",
         hashes.len(),

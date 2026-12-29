@@ -1,3 +1,4 @@
+pub mod contracts;
 pub mod dataset;
 pub mod progress;
 mod read_only;
@@ -390,7 +391,7 @@ impl AtlasStore {
             return Ok(None);
         };
         let raw_bytecode = checked_bytecode(&norm, &compressed)?;
-        let analysis: ContractAnalysis = serde_json::from_str(&json_str)?;
+        let analysis = ContractAnalysis::from_json(&json_str)?;
         Ok(Some(StoredContract {
             codehash: norm,
             raw_bytecode,
@@ -478,6 +479,17 @@ impl AtlasStore {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// The codehashes whose report is not from the engine with this fingerprint, also those with a
+    /// report that is no JSON.
+    pub fn outdated_codehashes(&self, fingerprint: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT codehash FROM bytecodes WHERE CASE WHEN json_valid(analysis_json) \
+             THEN json_extract(analysis_json, '$.engine.fingerprint') END IS NOT ?1",
+        )?;
+        let rows = stmt.query_map([fingerprint], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn stats(&self) -> Result<StoreStats> {

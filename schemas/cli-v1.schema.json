@@ -47,6 +47,32 @@
       "properties": {
         "type": {
           "type": "string",
+          "const": "catalog"
+        }
+      },
+      "$ref": "#/$defs/Catalog",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "stored"
+        }
+      },
+      "$ref": "#/$defs/Stored",
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
           "const": "error"
         }
       },
@@ -70,6 +96,54 @@
     }
   ],
   "$defs": {
+    "Address": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "`0x` + 40 lowercase hex chars.",
+          "type": "string"
+        },
+        "block_number": {
+          "description": "The block at which it had this code, if that is known.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "source": {
+          "description": "Where the bytecode is from, such as `rpc` or `sourcify_export`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address",
+        "source"
+      ]
+    },
+    "Catalog": {
+      "description": "What `export` says about a catalog before it lists the contracts.",
+      "type": "object",
+      "properties": {
+        "chain_id": {
+          "description": "The chain of all addresses, null if there are none.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "split": {
+          "description": "`holdout` if the contracts are for total scores only, and nobody may look at a single one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "Contract": {
       "description": "Analysis result for one input bytecode.",
       "type": "object",
@@ -85,6 +159,14 @@
         "codehash": {
           "description": "`0x` + lowercase keccak256 of the raw runtime bytecode.",
           "type": "string"
+        },
+        "diagnostics": {
+          "description": "What the analysis could not do. Every list above may lack something then. An engine that writes no\nsuch field has the same limits, but does not say when it reaches one.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Diagnostic"
+          }
         },
         "disasm": {
           "description": "One disassembled instruction per entry (`--include disasm`).",
@@ -174,6 +256,27 @@
         "events",
         "unlisted_logs",
         "proxy"
+      ]
+    },
+    "Diagnostic": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "What happened, in snake_case, such as `exploration_cap` if it stopped at a limit and `panic` if its\nresult is missing. There can be new ones without a new contract version.",
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "pass": {
+          "description": "The part of the analysis, such as `dispatch`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pass",
+        "kind",
+        "message"
       ]
     },
     "Error": {
@@ -368,6 +471,61 @@
         "targets_incomplete"
       ]
     },
+    "Stored": {
+      "description": "A contract as a catalog has it (`export`), in the order of the codehash. There is no analysis here, because\nthe one in a catalog can be from an older engine: send `bytecode` to `analyze`.",
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "The address with this code that was added first, if there is one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Address"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bytecode": {
+          "description": "`0x` + lowercase hex (`--include bytecode`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "codehash": {
+          "description": "`0x` + lowercase keccak256 of the raw runtime bytecode.",
+          "type": "string"
+        },
+        "index": {
+          "description": "0-based position in this stream.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "raw_len": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "verified": {
+          "description": "What is known about the source, if it is verified.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Verified"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "index",
+        "codehash",
+        "raw_len"
+      ]
+    },
     "Summary": {
       "description": "Last record of every complete stream.",
       "type": "object",
@@ -401,6 +559,58 @@
         "ok",
         "errors",
         "exit_code"
+      ]
+    },
+    "Verified": {
+      "description": "What a service that verifies sources says about a contract.",
+      "type": "object",
+      "properties": {
+        "abi_json": {
+          "description": "The ABI as the JSON text that was stored (`--include abi`). It is not a part of this record's own JSON,\nbecause it can have numbers above 2^64, which many parsers round.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compiler": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "compiler_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contract_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "match_type": {
+          "description": "How well the source fits, in the words of `provider`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "description": "Where this is from, such as `sourcify_v2`.",
+          "type": "string"
+        },
+        "sources_json": {
+          "description": "The files, settings, and whatever else was stored with them, also as a JSON text (`--include sources`).\nWhoever adds a contract to the catalog decides what is in it, so its fields are not part of this contract.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "provider"
       ]
     },
     "Version": {
