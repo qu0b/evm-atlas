@@ -4,7 +4,7 @@
   of its own, so it never ended.
 - Scope: `crates/evm-re/src/emit/follow.rs`, `emit/layout.rs`, `emit/bodies.rs`
 - Yield: 10 bodies more in 2,330 functions of 107 random contracts of dev, and 10 in 2,342 of 107 blind ones. None is
-  lost, none has changed. 40 functions written for this have the right body or none in 11 builds each
+  lost, none has changed. 47 functions written for this have the right body or none in 11 builds each
 - Retry of: -
 - Killed by: -
 - Worth retrying: loops over a list among the arguments, loops that write a list to memory, and loops that move the free
@@ -23,7 +23,9 @@
 4. **Most places that change do not matter.** The key of a mapping is written to the same place in memory in each round.
    Only places that something depends on become variables, which needs a look at the finished round.
 5. **What is equal may be equal by chance.** The length of a text is 32 in the first call that is tried, and so is a
-   constant. So a word also has to follow from the same choices of the caller as before, or the loop has no body.
+   constant. Calls of other sizes show it. A word that follows from a size is refused at the end of a round as well, but
+   that is a second line: without it, the eight functions written for this still have no body. No test needs it, and it
+   costs loops that write to memory next to a text their body.
    A flag that is computed from known numbers is another matter: its use is written down like any other, and only calls of
    other sizes show whether it matters. The first version refused it, and `on = !on` had no body.
 6. **A function that is called twice is no loop.** The same jump is reached twice at the same height of the stack. What

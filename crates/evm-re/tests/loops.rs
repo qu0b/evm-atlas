@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 const LOOPS: &str = include_str!("fixtures/loops/loops.txt");
 const HIDDEN: &str = include_str!("fixtures/loops/hidden.txt");
 const TEXTS: &str = include_str!("fixtures/loops/texts.txt");
+const AGAIN: &str = include_str!("fixtures/loops/again.txt");
 
 /// The body of each function in the skeleton of `code`.
 fn bodies(code: &[u8], signatures: &[&str]) -> BTreeMap<String, String> {
@@ -203,8 +204,35 @@ fn a_loop_that_depends_on_a_size_has_no_body() {
     }
 }
 
+/// A loop around it, of which the code says how many rounds it has, reaches a loop again after it was left. Then both are
+/// one loop with two ways to go on.
+#[test]
+fn a_loop_may_be_reached_again() {
+    let signatures = [
+        "fixedAround(uint256)",
+        "between(uint256)",
+        "shorter(uint256)",
+        "byHand(uint256)",
+        "inLoop(uint256,uint256)",
+        "twoSteps(uint256)",
+        "back(uint256,uint256)",
+    ];
+    let builds = builds(AGAIN, &signatures);
+    for signature in signatures {
+        body(&builds, signature);
+    }
+    let fixed = body(&builds, "fixedAround(uint256)");
+    assert_eq!(fixed.matches("while (").count(), 1, "{fixed}");
+    assert_eq!(fixed.matches("continue; }").count(), 2, "{fixed}");
+    assert!(fixed.contains(" < 3) {"), "{fixed}");
+    // Each call of one function has a loop of its own.
+    let by_hand = body(&builds, "byHand(uint256)");
+    assert_eq!(by_hand.matches("while (").count(), 3, "{by_hand}");
+}
+
 /// The size of a text, or its place, is the caller's choice. What a round takes from it for the next one is equal to what
-/// was there before in the first call that is tried, or is no other number for it. Without the text, there is a body.
+/// was there before in the first call that is tried, or is no other number for it. Calls of other sizes show that.
+/// Without the text, there is a body.
 #[test]
 fn what_a_round_takes_from_a_size_is_seen() {
     let with_a_size = [
