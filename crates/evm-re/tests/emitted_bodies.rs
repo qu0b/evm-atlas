@@ -600,7 +600,7 @@ fn a_word_of_unknown_type_is_returned_without_one() {
     let signatures: Vec<&str> = WORDS.iter().map(|row| row.0).collect();
     let rows = rows("Words");
     assert_eq!(rows.len(), 12);
-    let mut untyped = 0;
+    let (mut untyped, mut bodies) = (0, 0);
     for (compiler, code) in rows {
         let skeleton = skeleton(&code, &analyze_bytecode(&code).0, &signatures);
         for (signature, forms) in WORDS {
@@ -610,10 +610,13 @@ fn a_word_of_unknown_type_is_returned_without_one() {
             if !body.is_empty() {
                 assert_eq!(is_typed, !body.contains("assembly"), "{compiler}: {body}");
                 untyped += usize::from(!is_typed);
+                bodies += 1;
             }
         }
     }
-    assert!(untyped >= 20, "{untyped}");
+    // A type that becomes known changes how a body is written, and never whether there is one.
+    assert_eq!(bodies, 96);
+    assert!(untyped >= 10, "{untyped}");
 }
 
 /// Functions of `Failing`, and all bodies that they may have.
