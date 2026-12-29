@@ -50,8 +50,10 @@ const MAX_EFFECTS: usize = 32;
 const MAX_LOGGED: usize = 1024;
 /// Hashes that are looked into to tell two slots apart.
 const MAX_COMPARED: usize = 16;
-/// Jumps of one call that may depend on something unknown.
-pub(super) const MAX_FORKS: usize = 16;
+/// Jumps of one call that may depend on something unknown, on all of its ways and on one. A way is followed inside of
+/// the one that it has split off from, which takes stack.
+pub(super) const MAX_FORKS: usize = 64;
+const MAX_NESTED: usize = 16;
 /// Places in the code where loops begin, and words that one of them changes.
 const MAX_LOOPS: usize = 4;
 /// Loops that a call may be in or have been in. Each is followed inside of the ones before, which takes stack.
@@ -1638,9 +1640,18 @@ struct Path {
     asked: Vec<(Head, Returns, usize)>,
     /// The loops that it is in, or was in.
     rounds: Vec<Rc<Round>>,
+    /// How many of the forks it came through.
+    nested: usize,
 }
 
 impl Path {
+    /// Takes one of the `forks` for this path.
+    fn split(&mut self, forks: &mut usize) -> Option<()> {
+        *forks = forks.checked_sub(1)?;
+        self.nested += 1;
+        (self.nested <= MAX_NESTED).then_some(())
+    }
+
     /// Where the loop begins that this path is in, if it has come to the jump that it is at before. That is the first
     /// place that the way from there to here has in common with the way that led there. `returns` is where the functions
     /// return to that it is in: two calls of one function are no loop.
@@ -2009,7 +2020,14 @@ impl Program<'_> {
             path = match stop {
                 Stop::End(end) => break end,
                 Stop::Asked { asked, to, size } => {
-                    break self.answer(&path, (asked, to, size), call, sources, budget, forks)?;
+                    break self.answer(
+                        &mut path,
+                        (asked, to, size),
+                        call,
+                        sources,
+                        budget,
+                        forks,
+                    )?;
                 }
                 Stop::Head => {
                     *budget = budget.checked_sub(path.stack.len() + path.memory.len() / 32)?;
@@ -2066,13 +2084,14 @@ impl Program<'_> {
     fn either(
         &self,
         question: Bytes,
-        [yes, no]: [Path; 2],
+        [mut yes, mut no]: [Path; 2],
         call: &Call<'_>,
         sources: &mut Sources,
         budget: &mut usize,
         forks: &mut usize,
     ) -> Option<End> {
-        *forks = forks.checked_sub(1)?;
+        yes.split(forks)?;
+        no.nested = yes.nested;
         let yes = yes.assume(question, true, sources);
         let yes = self.go_on(yes, call, sources, budget, forks)?;
         let no = no.assume(question, false, sources);
@@ -2085,7 +2104,7 @@ impl Program<'_> {
     fn as_wanted(
         &self,
         (question, wanted): (Bytes, Bytes),
-        [yes, no]: [Path; 2],
+        [mut yes, mut no]: [Path; 2],
         call: &Call<'_>,
         sources: &mut Sources,
         budget: &mut usize,
@@ -2096,7 +2115,8 @@ impl Program<'_> {
         let answer = match is_known {
             Some(answer) => answer,
             None => {
-                *forks = forks.checked_sub(1)?;
+                yes.split(forks)?;
+                no.nested = yes.nested;
                 let settles = |answer| !sources.settled(&question, answer).is_empty();
                 [true, false].into_iter().find(|&answer| settles(answer))?
             }
@@ -2130,14 +2150,14 @@ impl Program<'_> {
     /// How the call goes on after another contract was `asked` for `size` bytes, which are in memory from `to` on.
     fn answer(
         &self,
-        path: &Path,
+        path: &mut Path,
         (asked, to, size): (u32, usize, usize),
         call: &Call<'_>,
         sources: &mut Sources,
         budget: &mut usize,
         forks: &mut usize,
     ) -> Option<End> {
-        *forks = forks.checked_sub(1)?;
+        path.split(forks)?;
         *budget = budget.checked_sub(5 * (path.stack.len() + path.memory.len() / 32))?;
         let log = call.log;
         let mut after = |sources: &mut Sources, outcome, flag, written: usize| {
@@ -2206,6 +2226,7 @@ impl Program<'_> {
                 trail,
                 asked: _,
                 rounds: _,
+                nested: _,
             } = &mut *path;
             *budget = budget.checked_sub(1)?;
             if *at == NOWHERE {
@@ -3098,6 +3119,7 @@ mod tests {
     fn count(end: &End) -> usize {
         match end {
             End::Either(either) => either.1.iter().map(count).sum(),
+            End::Wrote(_, end) => count(end),
             _ => 1,
         }
     }
@@ -3150,6 +3172,23 @@ mod tests {
         assert_eq!(returned("15"), [0, 1].map(Byte::Literal));
     }
 
+    /// Both ways behind each condition go on, so the number of ways doubles. All of them together have a limit, too.
+    #[test]
+    fn ways_that_go_on_side_by_side_are_limited_together() {
+        let code = |asked: usize| {
+            let asks = (0..asked)
+                .map(|n| format!("60{n:02x} 54 @on{n} 57 6001 60{:02x} 55 on{n}:", n + 32));
+            format!("{} 00", asks.collect::<Vec<_>>().join(" "))
+        };
+        let most = MAX_FORKS.ilog2() as usize;
+        assert!(most < MAX_NESTED);
+        for asked in [1, 4, most] {
+            let end = ways(&code(asked), MAX_FORKS, &mut 100_000);
+            assert_eq!(end.as_ref().map(count), Some(1 << asked));
+        }
+        assert_eq!(ways(&code(most + 1), MAX_FORKS, &mut 100_000), None);
+    }
+
     #[test]
     fn a_call_has_a_limited_number_of_ways() {
         // Asks whether slot `n` is zero, for each `n`, and stops at the first that is not.
@@ -3159,12 +3198,12 @@ mod tests {
                 .collect();
             format!("{} 00 end: 00", asks.join(" "))
         };
-        for asked in [1, 5, MAX_FORKS] {
+        for asked in [1, 5, MAX_NESTED] {
             let end = ways(&code(asked), MAX_FORKS, &mut 100_000);
             assert_eq!(end.as_ref().map(count), Some(asked + 1));
         }
         let mut budget = 100_000;
-        assert_eq!(ways(&code(MAX_FORKS + 1), MAX_FORKS, &mut budget), None);
+        assert_eq!(ways(&code(MAX_NESTED + 1), MAX_FORKS, &mut budget), None);
         // So does what asks something new each time and leaves another word on the stack, which is no loop.
         let growing = "5f loop: 6001 01 80 80 54 @loop 57 00";
         assert_eq!(ways(growing, MAX_FORKS, &mut budget), None);
