@@ -13,23 +13,27 @@ engine is compared to them, here and in `eval`:
 
 - A label that is looser than this is `too_loose`: solc has accepted a stricter one.
 - A label that is stricter is `unproven`, with a reason. `immutable`: the getter of an immutable
-  variable, whose value is part of the code like a constant. `override`: a function that this one
-  overrides, or that overrides this one, needs the looser label, so this says nothing about the
-  body. `check`: solc refuses the body. That can still be due to another contract, because a call to
-  a virtual function counts as the loosest of its overrides.
+  variable, whose value is part of the code like a constant. `check`: solc refuses the body. That can
+  still be due to another contract, because a call to a virtual function counts as the loosest of its
+  overrides.
+
+A function has to fit those that it overrides and those that override it, so it can need a looser label
+although its body does not. Then solc judges the body once more, in a copy that overrides nothing. Only if
+it refuses the copy, the reason stays `override`, and that says nothing about the body.
 
 `declared` compares the ABI to the same truth.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import sqlite3
 import subprocess
 from bisect import bisect_right
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -56,6 +60,7 @@ _STORED_AT_ONCE = 200
 _TIMEOUT_SECONDS = 60
 _KEYWORD = re.compile(rb"\b(?:pure|view|constant)\b")
 _OVERRIDE = re.compile(r'changes state mutability from "(\w+)" to "(\w+)"')
+_INHERITS = re.compile(rb"\boverride\b(?:\s*\([^)]*\))?|\bvirtual\b")
 _PLACE = re.compile(r"^(\S.*?):(\d+):(\d+): ", re.MULTILINE)
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
@@ -135,6 +140,18 @@ class Solc:
             return json.loads(result.stdout)
         except (subprocess.TimeoutExpired, ValueError) as error:
             raise NotJudged("compiler_failed") from error
+
+    def parse(self) -> dict[str, Any]:
+        """The syntax tree of each file."""
+        result = self.run(self.sources, {"*": {"": ["ast"]}})
+        if any(message.get("severity") == "error" for message in result.get("errors") or ()):
+            raise NotJudged("sources_refused")
+        asts = {file: entry.get("ast") for file, entry in (result.get("sources") or {}).items()}
+        if not asts or not all(
+            isinstance(ast, dict) and "nodeType" in ast for ast in asts.values()
+        ):
+            raise NotJudged("no_ast")
+        return asts
 
 
 class _Labels:
@@ -247,6 +264,47 @@ class _Labels:
                 return
         raise NotJudged("too_many_rounds")
 
+    def judge_alone(self, places: Container[tuple[str, int]]) -> None:
+        """Find what the body needs where only another function asked for the label.
+
+        solc gets a copy of each such function. Its name is new, so it overrides nothing, and nothing
+        overrides or calls it.
+        """
+        sources, copies, new = dict(self.solc.sources), dict[str, int](), "_alone"
+        while any(new.encode() in source for source in sources.values()):
+            new += "_"
+        for number in reversed(range(len(self.functions))):  # from the end, so that no place moves
+            function = self.functions[number]
+            if self.reasons[number] != "override" or function[:2] not in places:
+                continue
+            source, name = self.solc.sources[function.file], f"{function.name}{new}{number}"
+            copies[name] = number
+            head, label = function.start + len(b"function"), slice(*function[3:5])
+            text = [
+                source[: function.end],
+                b"\nfunction ",
+                name.encode(),
+                source[source.index(b"(", head) : label.start],
+                _INHERITS.sub(b"", source[label]),
+                source[label.stop : function.end],
+                sources[function.file][function.end :],
+            ]
+            sources[function.file] = b"".join(text)
+        if not copies:
+            return
+        solc = copy.copy(self.solc)
+        solc.sources = sources
+        try:
+            alone = _Labels(solc, solc.parse())
+            known = iter(self.levels)  # in the same order, with each copy behind its function
+            alone.levels = [0 if f.name in copies else next(known) for f in alone.functions]
+            alone.solve()
+        except NotJudged:
+            return  # What is known about the others stays known.
+        for function, *truth in zip(alone.functions, alone.levels, alone.reasons, strict=True):
+            if (number := copies.get(function.name)) is not None:
+                self.levels[number], self.reasons[number] = truth
+
 
 Truth = dict[tuple[str, int] | str, tuple[str, str]]
 
@@ -259,12 +317,7 @@ def strictest_labels(solc: Solc, target: str, *, pure_constants: bool = True) ->
 
     Before 0.5, constants can be computed from state, at each use. `pure_constants` is false there.
     """
-    result = solc.run(solc.sources, {"*": {"": ["ast"]}})
-    asts = {file: entry.get("ast") for file, entry in (result.get("sources") or {}).items()}
-    if any(message.get("severity") == "error" for message in result.get("errors") or ()):
-        raise NotJudged("sources_refused")
-    if not asts or not all(isinstance(ast, dict) and "nodeType" in ast for ast in asts.values()):
-        raise NotJudged("no_ast")
+    asts = solc.parse()
     file, _, name = target.rpartition(":")
     contracts = {
         node["id"]: (path, node)
@@ -279,11 +332,12 @@ def strictest_labels(solc: Solc, target: str, *, pure_constants: bool = True) ->
         raise NotJudged("no_target")
     labels = _Labels(solc, asts)
     labels.solve()
+    line = [contracts[base] for base in chosen["linearizedBaseContracts"]]
+    labels.judge_alone({(path, _span(node)[0]) for path, base in line for node in base["nodes"]})
 
     found: Truth = {}
     unknown = "", ""
-    for base in chosen["linearizedBaseContracts"]:  # from the most derived one on
-        path, contract = contracts[base]
+    for path, contract in line:  # from the most derived one on
         here: Truth = {}
         for node in contract["nodes"]:
             if node.get("visibility") not in ("public", "external") or not node.get("name"):

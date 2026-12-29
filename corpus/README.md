@@ -99,8 +99,8 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
     on dev. Without a fault it comes from a function that a derived contract replaces with a stricter one (most of 25),
     a check that always fails, `if (false)` around a write, a constant argument that switches the write off, or an
     immutable in an expression.
-  - It is `unproven`, neither right nor wrong, if only another function's label or the rule for immutable variables
-    refuses it: nobody knows then what the body needs. `compare` still reports the change, so that somebody looks.
+  - It is `unproven`, neither right nor wrong, if only the rule for immutable variables refuses it, or rarely another
+    function's label: nobody knows then what the body needs. `compare` still reports the change, so that somebody looks.
   - Rarely, solc accepts too much: `pure` for a function that returns a struct from storage.
 - Storage slots are scored against solc's `storageLayout` (printed from solc 0.5.13 on, and made by `refine-layouts` for
   older releases and for Vyper; generated Vyper contracts have one too). **`without_layout` counts the contracts that this score leaves
@@ -465,6 +465,8 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
   - `unproven`: stricter than what solc accepts, which is the dangerous kind if it is wrong. Look at each
     `check` on dev. Code that never runs, a value that is not used, or a hook that another contract of the
     sources overrides explain it without a fault. An `immutable` of 32 bytes looks like a constant.
+    `override` says nothing about the body, only that a function which this one overrides, or which overrides
+    this one, needs the label. It is rare, because solc judges such a body once more without the others.
   - `without_labels` counts the contracts that are left out. Functions with `payable` are not compared.
 - `cost-eval` analyzes each contract in a process of its own and reports CPU milliseconds, crashes, and
   timeouts. Compare engines only within one run, with `--baseline`: times from different runs also
@@ -530,10 +532,11 @@ uv run evm-atlas-py refine-labels --db "$DEV" --sources "$SOURCES" --solc ~/.sol
 ```
 
 This stores the strictest mutability of each function in the catalog, once for all engines. Every function starts as
-`pure`, and what solc's own check refuses is loosened until nothing is. That takes about six runs without code
-generation per contract, 0.2 s of CPU time, and the release that the contract was built with. It only looks at contracts
-that have no labels yet, keeps what it has when it is stopped, and prints totals, with the reasons why some have none.
-So run it after each draw, like `refine-layouts`.
+`pure`, and what solc's own check refuses is loosened until nothing is. A function also gets the label of those that it
+overrides or that override it, 16 % of all from solc 0.4 to 0.6. So solc then judges its body alone, in a copy with a name
+of its own. All that takes six to ten runs without code generation per contract, and the release that the contract was
+built with. The command only looks at contracts that have no labels yet, keeps what it has when it is stopped, and prints
+totals, with the reasons why some have none. So run it after each draw, like `refine-layouts`.
 
 ### Other catalogs
 

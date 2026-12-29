@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 import stat
@@ -39,9 +40,14 @@ abstract contract Base {
     function runHook() external { hook(); }
     function kept() external virtual returns (uint) { return 1; }
     function shared() public virtual returns (uint) { return 1; }
+    function shared(uint a) public virtual returns (uint) { return a + stored; }
     function price() external virtual returns (uint) { return 1; }
 }
-contract Main is Base {
+interface Third { function set(uint a) external; function get() external returns (uint); }
+contract Main is Base, Third {
+    function set(uint a) external virtual override(Third) onlyKnown { changing = a; }
+    function get() external virtual override returns (uint) { return again(); }
+    function again() public virtual returns (uint) { return changing; }
     uint public constant FIXED = 7;
     uint public immutable burned = 8;
     uint public changing;
@@ -78,6 +84,11 @@ contract Stranger {
 }
 contract Unrelated is Base {
     function shared() public override returns (uint) { return stored++; }
+    function shared(uint a) public override returns (uint) { return stored += a; }
+}
+abstract contract Later is Main {
+    function set(uint a) external override { delete changing; stored = a; }
+    function get() external override returns (uint) { return stored--; }
 }
 """
 EXPECTED = {
@@ -101,8 +112,13 @@ EXPECTED = {
     # A complaint about the variable behind it is not one about this function.
     "before()": ("pure", ""),
     "price()": ("view", "check"),
-    # Another contract overrides it, so this says nothing about the body.
-    "shared()": ("nonpayable", "override"),
+    # `Unrelated` and `Later` need looser labels for these. The bodies here do not.
+    "shared()": ("pure", ""),
+    "shared(uint256)": ("view", "check"),
+    "get()": ("view", "check"),
+    "again()": ("view", "check"),
+    # The body needs the label, too.
+    "set(uint256)": ("nonpayable", "check"),
 }
 
 
@@ -128,9 +144,49 @@ def test_the_compiler_finds_the_strictest_labels():
 
 
 @needs_solc
-def test_an_override_does_not_change_functions_of_the_same_name():
+def test_an_override_does_not_change_functions_of_the_same_name(monkeypatch):
+    parsed = []
+    parse = Solc.parse
+    monkeypatch.setattr(Solc, "parse", lambda self: parsed.append(self) or parse(self))
     found = strictest_labels(Solc("solc", given()["stdJsonInput"]), "a.sol:Stranger")
     assert found == {selector("shared()"): ("pure", "")}
+    # What other contracts share with each other needs no second look.
+    assert len(parsed) == 1
+
+
+SHARED = """
+contract Main {
+    uint internal stored;
+    function reads() public virtual returns (uint) { return stored; }
+    function NAME() public virtual returns (uint) { return 1; }
+}
+contract Writes is Main {
+    function reads() public override returns (uint) { return stored++; }
+    function other() public override returns (uint) { return stored++; }
+}
+"""
+
+
+@needs_solc
+@pytest.mark.parametrize(
+    ("name", "reads", "other"),
+    [
+        ("other", ("view", "check"), ("pure", "")),
+        # A name that a copy could get is taken.
+        (
+            "reads_alone0() public {} function reads_alone_0() public {} function other",
+            ("view", "check"),
+            ("pure", ""),
+        ),
+        # No copy can be made of this one, so nothing new is known, and what was known stays.
+        ("/* ( */ other", ("nonpayable", "override"), ("nonpayable", "override")),
+    ],
+)
+def test_a_body_is_judged_without_what_overrides_it(name, reads, other):
+    source = SHARED.replace("NAME", name)
+    found = strictest_labels(Solc("solc", given(source)["stdJsonInput"]), "a.sol:Main")
+    assert found[selector("reads()")] == reads and found[selector("other()")] == other
+    assert len(found) == source.partition("contract Writes")[0].count("function ")
 
 
 @needs_solc
@@ -177,15 +233,14 @@ contract Main is Base {
 """
 
 
-def old_ast():
-    def function(name, body):
-        start = OLD.index(name, OLD.index("Main"))
-        parameters = OLD.index("()", start)
-        opening = OLD.index("{", start)
-        closing = OLD.index("}", start)
+def old_ast(text=OLD):
+    def function(start):
+        parameters = text.index("()", start)
+        opening = text.index("{", start)
+        closing = text.index("}", start)
         return {
             "nodeType": "FunctionDefinition",
-            "name": name.split()[1],
+            "name": text[start + len("function ") : parameters],
             "visibility": "public",
             "stateMutability": "nonpayable",
             "src": f"{start}:{closing + 1 - start}:0",
@@ -194,7 +249,10 @@ def old_ast():
             "body": {"src": f"{opening}:{closing + 1 - opening}:0", "nodeType": "Block"},
         }
 
-    nodes = [function("function g", "h"), function("function f", "1")]
+    own = text.index("Main")
+    nodes = [
+        function(match.start()) for match in re.finditer("function", text) if match.start() > own
+    ]
     values = {"FIXED": {"isPure": True}, "COMPUTED": {"isPure": False}, "NAMED": {}}
     for name, value in values.items():
         nodes.append(
@@ -221,20 +279,28 @@ def test_old_releases_tell_places_only_in_the_message(monkeypatch):
     """0.4.18 has no `sourceLocation` here, only warns, and overrides must keep the label."""
 
     def run(self, sources, outputs):
+        given = sources["a.sol"].decode()
         if outputs:
-            return {"sources": {"a.sol": {"ast": old_ast()}}}
-        line = sources["a.sol"].decode().splitlines()[4]
+            return {"sources": {"a.sol": {"ast": old_ast(given)}}}
         messages = []
-        g, f = line.split("function f")
-        if "pure" in f or "view" in f:
-            label = "pure" if "pure" in f else "view"
-            text = f'Overriding function changes state mutability from "nonpayable" to "{label}".'
-            place = f"a.sol:5:{len(g) + 1}: TypeError: {text}\n  code\na.sol:2:3: here:\n  code\n"
-            messages.append({"severity": "error", "message": text, "formattedMessage": place})
-        if "pure" in g:
-            text = 'Function declared as pure, but this expression reads and requires "view".'
-            place = f"a.sol:5:{g.index('h;') + 1}: Warning: {text}\n"
-            messages.append({"severity": "warning", "message": text, "formattedMessage": place})
+        for number, line in enumerate(given.splitlines(), 1):
+            for found in re.finditer(r"function (\w+)\(\)([^;{]*)\{ (h?)", line):
+                name, header, reads = found.groups()
+                label = next((label for label in ("pure", "view") if label in header), "nonpayable")
+                if name == "f" and label != "nonpayable":
+                    text = f'Overriding function changes state mutability from "nonpayable" to "{label}".'
+                    place = f"a.sol:{number}:{found.start() + 1}: TypeError: {text}\n  code\na.sol:2:3: here:\n  code\n"
+                    messages.append(
+                        {"severity": "error", "message": text, "formattedMessage": place}
+                    )
+                if reads and label == "pure":
+                    text = (
+                        'Function declared as pure, but this expression reads and requires "view".'
+                    )
+                    place = f"a.sol:{number}:{found.start(3) + 1}: Warning: {text}\n"
+                    messages.append(
+                        {"severity": "warning", "message": text, "formattedMessage": place}
+                    )
         return {"errors": messages}
 
     monkeypatch.setattr(Solc, "run", run)
@@ -242,7 +308,7 @@ def test_old_releases_tell_places_only_in_the_message(monkeypatch):
     found = strictest_labels(solc, "a.sol:Main", pure_constants=False)
     assert found == {
         ("g", 0): ("view", "check"),
-        ("f", 0): ("nonpayable", "override"),
+        ("f", 0): ("pure", ""),  # what its own body needs
         ("FIXED", 0): ("pure", "check"),
         # `10 ** uint(decimals)`, which these releases compute again at each use
         ("COMPUTED", 0): ("view", "check"),
