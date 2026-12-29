@@ -483,6 +483,44 @@ fn an_instruction_with_several_results_is_refused() {
     assert!(matches!(block.exit, Exit::Halt { op: INVALID, .. }));
 }
 
+/// DUPN, SWAPN, and EXCHANGE of EIP-8024 move items like chains of DUP and SWAP do.
+#[test]
+fn items_that_deep_instructions_move_are_known() {
+    // Twenty numbers, `moves`, and the upper 20 items are stored to slots of their own.
+    let stored = |moves: &[u8]| {
+        let mut parts: Vec<Part> = (0..20).map(|n| Number(100 + n)).collect();
+        parts.extend(moves.iter().map(|&byte| Op(byte)));
+        for slot in 0..20 {
+            parts.extend([Number(slot), Op(SSTORE)]);
+        }
+        let stores = stores(&lifted(&parts).expect("lifts"));
+        let values = stores
+            .into_iter()
+            .map(|(_, value)| value.expect("a number"));
+        values.collect::<Vec<u8>>()
+    };
+    let before: Vec<u8> = (100..120).rev().collect();
+    assert_eq!(stored(&[]), before);
+    // DUPN 18: the operand is 18 + 111. The lowest number is not stored then.
+    let copied = [&[before[17]][..], &before[..19]].concat();
+    assert_eq!(stored(&[0xe6, 129]), copied);
+    // SWAPN 17 changes the first and the eighteenth item.
+    let mut swapped = before.clone();
+    swapped.swap(0, 17);
+    assert_eq!(stored(&[0xe7, 128]), swapped);
+    // EXCHANGE 1 2 and 3 12 leave the top where it is.
+    for (n, m) in [(1, 2), (3, 12)] {
+        let mut exchanged = before.clone();
+        exchanged.swap(n, m);
+        let operand = (16 * (n - 1) + m - 1) as u8 ^ 143;
+        assert_eq!(stored(&[0xe8, operand]), exchanged, "{n} {m}");
+    }
+    // The operand 0x5b is not allowed, and the call fails there.
+    let failing = [Number(1), Number(1), Op(0xe8), Op(JUMPDEST), Op(SSTORE)];
+    let function = lifted(&failing).expect("lifts");
+    assert!(stores(&function).is_empty());
+}
+
 #[test]
 fn long_and_nested_code_neither_overflows_nor_takes_long() {
     let ((), took) = timing::timed(long_and_nested_code);

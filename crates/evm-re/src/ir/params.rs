@@ -39,6 +39,7 @@
 use crate::ContractAnalysis;
 use crate::cfa::hash::Seeded;
 use crate::cfa::word::{Word, fold_binary, fold_unary, keccak};
+use crate::opcode::{OpcodeInfo, decode_first, exchanged};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
 
@@ -2301,14 +2302,23 @@ impl<'a> Runner<'a> {
         calldata: &mut Calldata,
         head: Word,
     ) -> Option<Option<usize>> {
-        let op = *self.code.get(machine.pc)?;
         let pc = machine.pc;
+        let info = decode_first(self.code.get(pc..)?)?;
+        let op = info.byte;
         calldata.pc = pc;
         calldata.is_recent |= matches!(
             op,
-            0x1b..=0x1e | 0x3d..=0x3f | 0x46..=0x4a | 0x5c..=0x5f | 0xf5 | 0xfa | 0xfd | 0xfe
+            0x1b..=0x1e
+                | 0x3d..=0x3f
+                | 0x46..=0x4b
+                | 0x5c..=0x5f
+                | 0xe6..=0xe8
+                | 0xf5
+                | 0xfa
+                | 0xfd
+                | 0xfe
         );
-        machine.pc += 1 + push_len(op);
+        machine.pc += 1 + usize::from(info.immediate_len);
         let known = |value: Value| match value {
             Value::Const(word) => offset(&word),
             _ => None,
@@ -2322,14 +2332,14 @@ impl<'a> Runner<'a> {
                 }
                 Value::Const(word)
             }
-            0x80..=0x8f => {
-                let at = (machine.stack.len()).checked_sub(usize::from(op) - 0x7f)?;
+            _ if let Some(depth) = info.dup_depth() => {
+                let at = machine.stack.len().checked_sub(depth.into())?;
                 machine.stack[at]
             }
-            0x90..=0x9f => {
+            _ if let Some(depths) = swapped_depths(info, self.code.get(pc + 1)) => {
                 let top = machine.stack.len().checked_sub(1)?;
-                let other = top.checked_sub(usize::from(op) - 0x8f)?;
-                machine.stack.swap(top, other);
+                let [upper, lower] = depths.map(|depth| top.checked_sub(depth.into()));
+                machine.stack.swap(upper?, lower?);
                 return Some(None);
             }
             // Vyper before 0.3.0 computes where an internal function returns to.
@@ -2578,7 +2588,6 @@ impl<'a> Runner<'a> {
                 return None;
             }
             _ => {
-                let info = crate::opcode::decode_opcode(op);
                 let (inputs, outputs) = (info.inputs, info.outputs);
                 let rest = (machine.stack.len()).checked_sub(usize::from(inputs))?;
                 let address = match op {
@@ -2636,6 +2645,15 @@ impl<'a> Runner<'a> {
     }
 }
 
+/// The depths of the two values that `SWAP1` to `SWAP16`, `SWAPN`, or `EXCHANGE` swaps. The top has depth 0.
+fn swapped_depths(info: OpcodeInfo, operand: Option<&u8>) -> Option<[u8; 2]> {
+    if info.byte == 0xe8 && !info.has_invalid_operand() {
+        let (upper, lower) = exchanged(operand.copied().unwrap_or(0));
+        return Some([upper, lower]);
+    }
+    info.swap_depth().map(|depth| [0, depth])
+}
+
 /// Whether the first word that the code stores is where solc keeps the free memory pointer.
 fn sets_free_pointer(code: &[u8]) -> bool {
     // Small constants on the stack, and what is not known.
@@ -2678,6 +2696,8 @@ fn sets_free_pointer(code: &[u8]) -> bool {
     false
 }
 
+/// Only `PUSH` has an operand that can look like an instruction with one, or like a `JUMPDEST`. So this is enough to
+/// step through the code, but not to run it.
 fn push_len(op: u8) -> usize {
     usize::from(op.wrapping_sub(0x5f)) * usize::from(matches!(op, 0x60..=0x7f))
 }

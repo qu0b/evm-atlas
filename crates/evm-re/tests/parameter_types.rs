@@ -1233,6 +1233,75 @@ fn count_from(first: u8, limit: u8, step: u8) -> String {
 }
 
 #[test]
+fn an_operand_of_a_stack_instruction_is_no_instruction() {
+    // `f(uint256, address)`. Behind the load of the first, two zeros are pushed, moved, and dropped.
+    let with = |moves: &[u8]| {
+        let mut body = size_check(5, 2);
+        body.extend(
+            [
+                &[PUSH0][..],
+                &first_parameter(),
+                &[PUSH0, PUSH0],
+                moves,
+                &[POP, POP],
+            ]
+            .concat(),
+        );
+        body.extend(checked_address_at(5 + body.len() as u8, 36));
+        body.extend(KEEP);
+        types(&solc(&body))
+    };
+    assert_eq!(with(&[]), "uint256 address");
+    // `EXCHANGE 1 2` and `EXCHANGE 2 3`. The operands are `DUP15` and `SWAP14`, for which the stack is too short.
+    assert_eq!(with(&[0xe8, 0x8e]), "uint256 address");
+    assert_eq!(with(&[0xe8, 0x9d, 0xe8, 0x9d]), "uint256 address");
+    // With 0x5b as the operand, `EXCHANGE` fails, and nothing behind it runs.
+    assert_ne!(with(&[0xe8, 0x5b]), "uint256 address");
+}
+
+/// Twenty parameters are loaded, `moves` moves them, and the value at `depth` is cleaned like an address. Which parameter is
+/// that, counted from the top of the stack?
+fn cleaned_behind(moves: &[u8], depth: usize) -> Option<usize> {
+    let loads = (0..20).flat_map(|n| {
+        let [high, low] = (4 + 32 * n as u16).to_be_bytes();
+        [PUSH2, high, low, CALLDATALOAD]
+    });
+    let mut body: Vec<u8> = loads.collect();
+    body.extend([moves, &vec![POP; depth], &address_mask(), &[AND], &KEEP].concat());
+    let types = types(&solc(&body));
+    let types: Vec<&str> = types.split(' ').collect();
+    assert_eq!(types.len(), 20, "{types:?}");
+    assert!(types.iter().filter(|&&t| t == "address").count() < 2);
+    types.iter().rev().position(|&t| t == "address")
+}
+
+/// `DUPN`, `SWAPN`, and `EXCHANGE` of EIP-8024.
+#[test]
+fn deep_instructions_move_the_right_values() {
+    for depth in 0..20 {
+        assert_eq!(cleaned_behind(&[], depth), Some(depth));
+    }
+    for n in 17..=20 {
+        // The operand is 128 for 17. The item is the n-th one, counted from 1.
+        let copied = cleaned_behind(&[0xe6, 111 + n as u8], 0);
+        assert_eq!(copied, Some(n - 1), "DUPN {n}");
+    }
+    for n in 17..=19 {
+        let swapped = [0xe7, 111 + n as u8];
+        assert_eq!(cleaned_behind(&swapped, 0), Some(n), "SWAPN {n}");
+        assert_eq!(cleaned_behind(&swapped, n), Some(0), "SWAPN {n}");
+        assert_eq!(cleaned_behind(&swapped, n - 1), Some(n - 1), "SWAPN {n}");
+    }
+    // The operands for both items at most 16 deep, and for one that is deeper.
+    for (operand, n, m) in [(0x8e, 1, 2), (0xa4, 3, 12), (0x2f, 1, 19)] {
+        let exchanged = [0xe8, operand];
+        assert_eq!(cleaned_behind(&exchanged, 0), Some(0), "EXCHANGE {n} {m}");
+        assert_eq!(cleaned_behind(&exchanged, n), Some(m), "EXCHANGE {n} {m}");
+        assert_eq!(cleaned_behind(&exchanged, m), Some(n), "EXCHANGE {n} {m}");
+    }
+}
+
+#[test]
 fn a_counter_is_no_address() {
     // The first parameter lies at 4, and 100 is as far behind it as three words. The source converts a number.
     for (first, limit) in [(0, 99), (0, 100), (0, 36), (1, 100), (4, 100)] {
