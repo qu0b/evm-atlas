@@ -288,8 +288,7 @@ def evaluate_calls(
             return None
         return compile_skeleton(solc, source, outputs=("abi",)).abi
 
-    # Before #338, processes that look names up at the same time lose them.
-    with ThreadPoolExecutor(max_workers=jobs if no_sigs else 1) as pool:
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
         abis = dict(zip(calls, pool.map(compiled, calls), strict=True))
     published = blind_strata(list(strata.values())) if blind else {s: s for s in strata.values()}
     totals: dict[str | None, Counter[str]] = {None: Counter()}

@@ -21,7 +21,6 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from functools import cache, partial
 from heapq import heappop, heappush
 from itertools import chain, islice, zip_longest
@@ -1339,8 +1338,6 @@ def make_up_calls(
     codes = {codehash: decompress_code(stored[codehash]) for codehash in chosen}
     block = block or rpc.block_number() - _DEPTH
     version = evm_version(block - 1)
-    # Before #338, processes that look names up at the same time lose them.
-    names = nullcontext() if no_sigs else Lock()
 
     def interface(codehash: str) -> list[Any]:
         if codehash in verified:
@@ -1348,8 +1345,7 @@ def make_up_calls(
             return with_implied_payable(as_hashed(json.loads(abi), codes[codehash]), *compiler)
         # Nobody published an ABI, so the calls are made from what the skeleton declares.
         try:
-            with names:
-                source = emit(cli_bin, db_path, codehash, no_sigs)
+            source = emit(cli_bin, db_path, codehash, no_sigs)
         except EmitError:
             return []  # `behavior-eval` counts it as failed
         return compile_skeleton(solc, source, ("abi",), version).abi or []
@@ -1394,8 +1390,6 @@ def evaluate_behavior(
     finally:
         conn.close()
 
-    # Before #338, processes that look names up at the same time lose them.
-    names = nullcontext() if no_sigs else Lock()
     if made_up:
         codes, strata, known, calls, block, releases = make_up_calls(
             db_path,
@@ -1417,8 +1411,7 @@ def evaluate_behavior(
 
     def compiled(codehash: str, coder: str = "") -> Compiled:
         try:
-            with names:
-                source = coder + emit(cli_bin, db_path, codehash, no_sigs)
+            source = coder + emit(cli_bin, db_path, codehash, no_sigs)
         except EmitError as error:
             return Compiled(str(error))
         if coder and needs_via_ir(source):

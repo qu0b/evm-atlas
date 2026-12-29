@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 from collections import Counter
 from collections.abc import Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -168,19 +168,17 @@ def measure_compile_rate(
     strata = [compiler_stratum(*row[1:4]) for row in rows]
     published = blind_strata(strata) if blind else {stratum: stratum for stratum in strata}
 
-    # `sigs.redb` is exclusively locked and contention silently loses names, so emit serially.
+    def compiled_skeleton(codehash: str) -> tuple[bool, Compiled]:
+        try:
+            source = emit(cli_bin, db_path, codehash, no_sigs)
+        except EmitError as error:
+            return False, Compiled(str(error))
+        return needs_via_ir(source), compile_skeleton(solc, source)
+
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        pending: list[Compiled | Future[Compiled]] = []
-        via_ir = 0
-        for row in rows:
-            try:
-                source = emit(cli_bin, db_path, row[0], no_sigs)
-            except EmitError as error:
-                pending.append(Compiled(str(error)))
-                continue
-            via_ir += needs_via_ir(source)
-            pending.append(pool.submit(compile_skeleton, solc, source))
-        skeletons = [job if isinstance(job, Compiled) else job.result() for job in pending]
+        done = list(pool.map(compiled_skeleton, [row[0] for row in rows]))
+    via_ir = sum(is_asked for is_asked, _ in done)
+    skeletons = [skeleton for _, skeleton in done]
     outcomes = [skeleton.error for skeleton in skeletons]
 
     if _PRAGMA_MISMATCH in outcomes:

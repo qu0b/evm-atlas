@@ -149,6 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_compile.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
     p_compile.add_argument("--solc", default="solc")
     p_compile.add_argument("--no-sigs", action="store_true")
+    p_compile.add_argument("--jobs", type=int, default=4)
 
     p_proxy = sub.add_parser(
         "proxy-eval", help="Score proxy detection against calls traced on an archive RPC"
@@ -876,7 +877,9 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0 if result["disjoint"] and not result["damaged"] else 1
 
     if args.cmd == "compile-rate":
-        report = measure_compile_rate(args.db, find_rust_cli(), args.solc, no_sigs=args.no_sigs)
+        report = measure_compile_rate(
+            args.db, find_rust_cli(), args.solc, no_sigs=args.no_sigs, jobs=args.jobs
+        )
         print(json.dumps(report, indent=2))
         return 0
 

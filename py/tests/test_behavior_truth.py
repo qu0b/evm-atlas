@@ -10,7 +10,7 @@ import subprocess
 import httpx
 import pytest
 from test_flow_truth import SOLC, A, B, catalog, frame
-from test_split import write_exe
+from test_split import EMIT_IN_PAIRS, write_exe
 
 from evm_atlas import behavior_truth, cli, compile_rate
 from evm_atlas.abi_calls import forwarder
@@ -621,6 +621,20 @@ def test_a_contract_without_a_skeleton_is_named(tmp_path, monkeypatch, engine, o
     report = evaluate_behavior(db, engine, Node({5: [frame(to=B, data=SEL)]}, {}))
     assert (report["contracts"], report["failed"]) == (1, 1)
     assert report["not_compiled"] == {keccak_hex(b"\x02"): outcome}
+
+
+def test_skeletons_with_names_are_emitted_at_the_same_time(tmp_path, monkeypatch):
+    db = tmp_path / "active.db"
+    catalog(db, [(A, b"\x01" + SOLC, 5), (B, b"\x02", 5)])
+    engine = write_exe(tmp_path / "evm-atlas", EMIT_IN_PAIRS)
+    compiled = Compiled(None, abi=[], runtime=b"\xaa", ast=tree(function("f", SEL, 1)))
+    monkeypatch.setattr(behavior_truth, "compile_skeleton", lambda *_: compiled)
+    monkeypatch.setattr(behavior_truth, "_BYZANTIUM", 0)  # this node runs any code in block 5
+    calls = [frame(data=SEL), frame(to=B, data=SEL)]
+    codes = ("0x01" + SOLC.hex(), "0x02", "0xaa")
+    node = Node({5: calls}, dict.fromkeys(codes, {SEL: result(ONE)}))
+    report = evaluate_behavior(db, engine, node, jobs=2)
+    assert (report["contracts"], report["failed"], report["same"]) == (2, 0, 2)
 
 
 @pytest.mark.parametrize("split", ["dev", "holdout"])

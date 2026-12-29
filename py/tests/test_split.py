@@ -337,6 +337,31 @@ def test_compile_rate_dev_and_blind(tmp_path):
     assert "failures" not in blind and "secretFn" not in json.dumps(blind)
 
 
+# An engine that fails unless another contract is emitted at the same time.
+EMIT_IN_PAIRS = """
+import sys, time
+from pathlib import Path
+started = Path(sys.argv[0] + ".started")
+started.mkdir(exist_ok=True)
+(started / sys.argv[sys.argv.index("--codehash") + 1]).touch()
+for _ in range(200):
+    if len(list(started.iterdir())) > 1:
+        print("good")
+        raise SystemExit
+    time.sleep(0.05)
+raise SystemExit(1)
+"""
+
+
+def test_skeletons_with_names_are_emitted_at_the_same_time(tmp_path):
+    engine = write_exe(tmp_path / "engine", EMIT_IN_PAIRS)
+    solc = str(write_exe(tmp_path / "solc", FAKE_SOLC % "3546"))
+    for n in (1, 2):
+        add_contract(tmp_path / "dev.db", n)
+    report = compile_rate.measure_compile_rate(tmp_path / "dev.db", engine, solc, jobs=2)
+    assert (report["compiled"], report["errors"]) == (2, {})
+
+
 def test_only_a_skeleton_that_asks_for_via_ir_gets_it(tmp_path):
     solc = write_exe(
         tmp_path / "solc",

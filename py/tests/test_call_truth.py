@@ -7,7 +7,7 @@ import sqlite3
 
 import pytest
 from test_flow_truth import SOLC, A, B, catalog, frame
-from test_split import write_exe
+from test_split import EMIT_IN_PAIRS, write_exe
 
 from evm_atlas import call_truth, cli, compile_rate
 from evm_atlas.call_truth import (
@@ -271,3 +271,15 @@ def test_contracts_without_a_skeleton_are_counted(tmp_path, monkeypatch):
     assert (report["contracts"], report["failed"]) == (2, 1)
     # As with calls that a proxy forwards, only functions that a skeleton declares are compared.
     assert (report["parameters"]["seen"], report["parameters"]["fit"]) == (1, 1)
+
+
+def test_skeletons_with_names_are_emitted_at_the_same_time(tmp_path, monkeypatch):
+    db = tmp_path / "active.db"
+    catalog(db, [(A, b"\x01" + SOLC, 5), (B, b"\x02", 5)])
+    call = frame(data=SEL + words(1).hex(), output="0x" + words(1).hex())
+    trace_calls(db, Node({5: [call, frame(to=B, data=SEL + words(1).hex())]}))
+    engine = write_exe(tmp_path / "evm-atlas", EMIT_IN_PAIRS)
+    skeleton = Compiled(None, [function("unresolved_11223344", ["uint256"], ["uint256"])])
+    monkeypatch.setattr(call_truth, "compile_skeleton", lambda *_, **__: skeleton)
+    report = evaluate_calls(db, engine, jobs=2)
+    assert (report["contracts"], report["failed"]) == (2, 0)
