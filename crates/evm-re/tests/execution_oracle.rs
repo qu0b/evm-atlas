@@ -255,10 +255,23 @@ fn violations(claims: &Claims, input: &Input, run: &Run) -> Vec<String> {
     for (function, full, cut) in &claims.functions {
         let entry = function.entry_pc;
         assert!(claims.is_block[entry], "{entry:#x} starts no block");
+        let (name, mutability) = (&function.selector, function.mutability);
         let Some(&(start, _)) = executed.iter().find(|&&(_, pc)| pc == entry) else {
+            // Something in front of the function has ended the call. Its label is about all calls of it.
+            let is_called = hex::encode(input.calldata.get(..4).unwrap_or_default()) == name[2..];
+            let is_reader = matches!(mutability, Mutability::Pure | Mutability::View);
+            let write = run.path.iter().find(|&&(_, op)| modifies_state(op));
+            if is_called
+                && is_reader
+                && run.halt == Halt::Success
+                && let Some((pc, _)) = write
+            {
+                out.push(format!(
+                    "{mutability:?} {name} modifies state in front of it, at {pc:#x}"
+                ));
+            }
             continue;
         };
-        let (name, mutability) = (&function.selector, function.mutability);
         for (label, (reachable, partial)) in [("full", full), ("cut", cut)] {
             if !partial && let Some(pc) = missed(reachable, start) {
                 out.push(format!("function reachability ({label}): {name} {pc:#x}"));
@@ -587,6 +600,33 @@ fn false_claims_are_detected() {
         "storage",
     ];
     assert_eq!(detected, expected.map(String::from).into());
+}
+
+/// A label is about every call of the function, also about one that something in front of it ends.
+#[test]
+fn a_false_label_is_detected_in_front_of_the_function() {
+    // if (calldataload(4) != 0) { sstore(0, caller()); stop() } and a dispatcher with one function that returns 1.
+    let front = "60043515600b57335f5500";
+    let dispatcher = "5b5f3560e01c631122334414601d575f5ffd";
+    let function = "5b60015f5260205ff3";
+    let code = hex::decode([front, dispatcher, function].concat()).expect("hex");
+    let mut claims = Claims::new(&code);
+    let (selectors, pool) = (claims.selectors(), claims.pool());
+    let found = |claims: &Claims| -> BTreeSet<String> {
+        let mut rng = Rng(7);
+        let inputs = (0..100).map(|_| Input::random(&mut rng, &selectors, &pool));
+        inputs
+            .flat_map(|input| violations(claims, &input, &execute(&code, &input, CONTRACT_STEPS)))
+            .collect()
+    };
+    assert_eq!(found(&claims), BTreeSet::new());
+    claims.functions[0].0.mutability = Mutability::View;
+    let expected = [
+        "View 0x11223344 modifies state in front of it, at 0x9",
+        // Nothing in this program refuses a value.
+        "View 0x11223344 accepts value",
+    ];
+    assert_eq!(found(&claims), expected.map(String::from).into());
 }
 
 /// The interpreter divides limb by limb where it can, and leaves out rounds that find nothing.

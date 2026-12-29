@@ -321,7 +321,7 @@ fn what_a_call_does_on_any_way_to_a_function_counts() {
         (
             "a way that ends where any call does",
             format!("{no_value} 5f 54 @log 57 {test} log: 5f 5f a0 00"),
-            Mutability::View,
+            Mutability::Nonpayable,
         ),
         (
             "a write behind the test",
@@ -351,7 +351,8 @@ fn calls_are_compared_with_one_to_the_same_half() {
         ));
         let functions = dispatch(&code).functions;
         assert_eq!(functions.len(), 1, "{pivot}");
-        assert_eq!(functions[0].mutability, Mutability::View, "{pivot}");
+        // The tail writes, also in a call of the function.
+        assert_eq!(functions[0].mutability, Mutability::Nonpayable, "{pivot}");
         assert_eq!(functions[0].entry_pc, code.len() - 9, "{pivot}");
     }
 }
