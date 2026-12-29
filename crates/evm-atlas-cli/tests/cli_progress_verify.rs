@@ -986,6 +986,130 @@ fn serve_once(
 }
 
 #[test]
+fn progress_unresolved_lists_what_to_work_on_first() {
+    let root = temp_dir("unresolved");
+    let contract = make_single_selector_contract([0x12, 0x34, 0x56, 0x78], 3, Some(1));
+    let other = make_single_selector_contract([0x12, 0x34, 0x56, 0x78], 9, None);
+    let verified = make_single_selector_contract([0xaa; 4], 0, None);
+    let decompiled = make_single_selector_contract([0xbb; 4], 0, None);
+    // Of the contract at 0x1111.., which is `contract`, and of one that is not in the index.
+    let [clone, stranger] = ["11", "ee"].map(|byte| {
+        let target = byte.repeat(20);
+        let code = format!("363d3d373d3d3d363d73{target}5af43d82803e903d91602b57fd5bf3");
+        evm_re::decode_hex_bytecode(&code).unwrap()
+    });
+    let db = root.join("atlas.db");
+    let mut store = AtlasStore::open(&db).unwrap();
+    for code in [&contract, &other, &verified, &clone, &stranger] {
+        store
+            .upsert_bytecode(code, None, None, "rpc", None)
+            .unwrap();
+    }
+    drop(store);
+
+    let address = |digit: u64| format!("0x{}", digit.to_string().repeat(40));
+    let row = |digit: u64, code: &[u8], more: &str| {
+        let (address, codehash) = (address(digit), keccak256_hex(code));
+        format!("{{\"address\":\"{address}\",\"codehash\":\"{codehash}\",{more}}}\n")
+    };
+    let indexed = root.join("indexed.ndjson");
+    let codes = [
+        &contract,
+        &other,
+        &other,
+        &verified,
+        &clone,
+        &clone,
+        &clone,
+        &decompiled,
+        &stranger,
+    ];
+    let rows = (1..).zip(codes).map(|(digit, code)| {
+        let more = format!("\"block_number\":{digit}00,\"bytecode_ref\":{{\"kind\":\"rpc\"}}");
+        row(digit, code, &more)
+    });
+    fs::write(&indexed, rows.collect::<String>()).unwrap();
+    let sourcify = root.join("sourcify.ndjson");
+    fs::write(&sourcify, row(4, &verified, "\"match_type\":\"match\"")).unwrap();
+    let submissions = root.join("submissions.ndjson");
+    let record = format!(
+        r#"{{"codehash":"{}","tier":"candidate_compiled","submitter":"a","license":"MIT"}}"#,
+        keccak256_hex(&decompiled)
+    );
+    fs::write(&submissions, record).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(cli_bin())
+            .args(["progress", "unresolved", "--indexed"])
+            .arg(&indexed)
+            .arg("--sourcify")
+            .arg(&sourcify)
+            .arg("--submissions")
+            .arg(&submissions)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = |args: &[&str]| -> serde_json::Value {
+        serde_json::from_str(&run(&[args, &["--json"]].concat())).unwrap()
+    };
+
+    // The clones come first until the catalog says what they are.
+    let expected = serde_json::json!({
+        "codehash": keccak256_hex(&clone), "addresses": 3, "clones": 0,
+        "address": address(5), "block_number": 500,
+    });
+    let list = json(&["--limit", "1"]);
+    assert_eq!(list["contracts"], serde_json::json!([expected]));
+    assert_eq!(list["unresolved"]["unique_codehashes"], 4);
+    assert_eq!(list.get("clones"), None);
+    let other_chain = json(&["--chain-id", "10"]);
+    assert_eq!(other_chain["chain_id"], 10);
+    assert_eq!(other_chain["contracts"], serde_json::json!([]));
+
+    let db = db.to_str().unwrap();
+    let list = json(&["--db", db]);
+    let expected = serde_json::json!({
+        "chain_id": 1,
+        "unresolved": {"unique_codehashes": 2, "addresses": 3},
+        "clones": {
+            "unique_codehashes": 2, "addresses": 4, "of_unindexed": 1,
+            "unindexed": [{"address": format!("0x{}", "ee".repeat(20)), "clones": 1}],
+        },
+        "contracts": [
+            {
+                "codehash": keccak256_hex(&contract), "addresses": 1, "clones": 3,
+                "address": address(1), "block_number": 100,
+                "bytes": contract.len(), "functions": 1,
+            },
+            {
+                "codehash": keccak256_hex(&other), "addresses": 2, "clones": 0,
+                "address": address(2), "block_number": 200,
+                "bytes": other.len(), "functions": 1,
+            },
+        ],
+    });
+    assert_eq!(list, expected);
+
+    let table = run(&["--db", db]);
+    let lines: Vec<&str> = table.lines().collect();
+    assert_eq!(lines.len(), 10, "{table}");
+    assert!(lines[1].contains("2 clones that the catalog knows, at 4 addresses"));
+    assert_eq!(lines[9].trim(), format!("1  0x{}", "ee".repeat(20)));
+    for (line, code, digit, counts) in [(4, &contract, 1, "1 3"), (5, &other, 2, "2 0")] {
+        let shown: Vec<&str> = lines[line].split_whitespace().collect();
+        let (bytes, codehash, address) = (code.len(), keccak256_hex(code), address(digit));
+        assert_eq!(
+            shown.join(" "),
+            format!("{counts} {bytes} 1 {codehash} {address} {digit}00")
+        );
+    }
+    assert!(run(&[]).contains("Clones are among them"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn progress_show_reads_a_report_from_a_url_but_not_an_endless_one() {
     let root = temp_dir("show_url");
     let indexed = root.join("indexed.ndjson");

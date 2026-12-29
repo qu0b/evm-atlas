@@ -888,6 +888,7 @@ fn commands_for_stored_contracts_do_not_create_a_database() {
         vec!["disasm", "--codehash", &hash],
         vec!["emit", "--codehash", &hash],
         vec!["progress", "show"],
+        vec!["progress", "unresolved", "--indexed", "indexed.ndjson"],
         vec!["reanalyze"],
         vec!["verify-submission", "--submission", "bundle.json"],
         vec!["dataset", "export-indexed", "--out", "out.ndjson"],
@@ -940,6 +941,7 @@ fn reading_commands_refuse_a_file_that_is_not_a_catalog() {
         vec!["stats"],
         vec!["query-selector", "0xa9059cbb"],
         vec!["progress", "show"],
+        vec!["progress", "unresolved", "--indexed", "indexed.ndjson"],
         vec!["reanalyze"],
         vec!["emit", "--codehash", "0x00"],
     ] {
