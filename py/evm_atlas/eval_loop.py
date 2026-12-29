@@ -130,6 +130,24 @@ def _safe_text(value: Any, default: str) -> str:
     return value if isinstance(value, str) and value.strip() else default
 
 
+LABELS = ("pure", "view", "nonpayable")  # from strict to loose
+
+
+def expected_label(declared: str, reported: str, strictest: Any) -> str | None:
+    """The label that a reported one is compared to, or None if it is unproven.
+
+    An ABI says what authors declared, which is often looser than the code. So the strictest label that the
+    compiler accepts counts where it is known, as a label and what refuses the one before it. If that is a
+    function that this one overrides, or how the language sees immutable variables, it says nothing about the
+    body, so nobody knows whether a stricter label is right.
+    """
+    if declared == "payable" or not strictest:
+        return declared
+    label, reason = strictest
+    is_unproven = reason != "check" and reported in LABELS[: LABELS.index(label)]
+    return None if is_unproven else label
+
+
 def normalize_abi_mutability(item: dict[str, Any]) -> str:
     if not isinstance(item, dict):
         return "nonpayable"
@@ -181,9 +199,13 @@ class ContractEvalResult:
     tp_version: int = 0
     mut_checked: int = 0
     mut_exact: int = 0
+    # Of these, how many the compiler's own check decides, and not the ABI.
+    mut_by_compiler: int = 0
+    # Found functions with a stricter label than anything proves. They are neither right nor wrong.
+    unproven_mutability: int = 0
     # Declared functions for which the ABI does not say if they take ether.
     unlabelled_functions: int = 0
-    # Found functions whose label is not the declared one.
+    # Found functions whose label is not the expected one, or unproven.
     wrong_mutability: list[str] = field(default_factory=list)
     # None if the compiler's storage layout is unknown.
     storage: dict[str, Any] | None = None
@@ -363,6 +385,11 @@ STORAGE_LAYOUT_SQL = (
     "CASE WHEN json_valid(gt.sources_json) "
     "THEN json_extract(gt.sources_json, '$.storageLayout') END"
 )
+# Of each function by selector, what solc's own check accepts and why not less (see `mutability_truth`).
+STRICTEST_LABELS_SQL = (
+    "CASE WHEN json_valid(gt.sources_json) "
+    "THEN json_extract(gt.sources_json, '$.strictestLabels') END"
+)
 OWN_INSTRUCTIONS_SQL = (
     "CASE WHEN json_valid(gt.sources_json) "
     "THEN json_extract(gt.sources_json, '$.ownInstructions') END"
@@ -457,13 +484,15 @@ def evaluate_contract(
     code: bytes | None = None,
     storage_layout: Any = None,
     own_instructions: Any = None,
+    strictest_labels: Any = None,
     is_exact: bool = True,
 ) -> tuple[ContractEvalResult, dict[str, dict[str, int]]]:
     """Score one contract offline without touching SQLite.
 
     Runtime bytecode is only needed for the attainable counts, for the selectors of libraries, and
     for scoring operations, which also takes the number of `own_instructions`. Scoring storage takes
-    the compiler's `storageLayout`. `is_exact` says whether the verifier also got the same metadata.
+    the compiler's `storageLayout`. Without `strictest_labels`, the ABI says which mutability is expected.
+    `is_exact` says whether the verifier also got the same metadata.
 
     Returns the per-contract result and a mutability confusion matrix mapping
     `expected_mutability -> {predicted_mutability: count}` over matched selectors.
@@ -566,10 +595,21 @@ def evaluate_contract(
     mut_confusion: dict[str, dict[str, int]] = {}
     wrong_mutability = []
     labels = {sel: label for sel, (_, label) in gt_fn_map.items() if label is not None}
+    strictest = strictest_labels if isinstance(strictest_labels, dict) else {}
+    exact = by_compiler = unproven = 0
     for sel in sorted(tp_s & labels.keys()):
-        expected, predicted = labels[sel], pred_fn_map[sel]
+        predicted = pred_fn_map[sel]
+        expected = expected_label(labels[sel], predicted, strictest.get(sel))
+        if expected is None:
+            unproven += 1
+            wrong_mutability.append(f"{sel} {predicted} is unproven")
+            continue
+        is_checked = sel in strictest and labels[sel] != "payable"
+        by_compiler += is_checked
+        exact += predicted == expected
         if predicted != expected:
-            wrong_mutability.append(f"{sel} {predicted} for {expected}")
+            source = " (solc)" if is_checked else ""  # and not the ABI
+            wrong_mutability.append(f"{sel} {predicted} for {expected}{source}")
         _increment_confusion(mut_confusion, expected, predicted)
 
     end = own_length(code or b"", own_instructions)
@@ -603,8 +643,10 @@ def evaluate_contract(
         pred_fallback=int(pred_fallback),
         tp_fallback=int(gt_fallback and pred_fallback),
         **score_compiler(analysis, compiler_version, compiler, is_exact=is_exact),
-        mut_checked=len(tp_s & labels.keys()),
-        mut_exact=len(tp_s & labels.keys()) - len(wrong_mutability),
+        mut_checked=len(tp_s & labels.keys()) - unproven,
+        mut_exact=exact,
+        mut_by_compiler=by_compiler,
+        unproven_mutability=unproven,
         unlabelled_functions=len(gt_fn_map) - len(labels),
         wrong_mutability=wrong_mutability,
         storage=score_storage(storage_layout, analysis, code),
@@ -634,6 +676,9 @@ def _add_to_group(
     counts["contracts"] += 1
     counts["mut_checked"] += result.mut_checked
     counts["mut_exact"] += result.mut_exact
+    counts["mut_by_compiler"] += result.mut_by_compiler
+    counts["unproven_labels"] += result.unproven_mutability
+    counts["with_strictest"] += result.mut_by_compiler > 0
     counts["unlabelled_functions"] += result.unlabelled_functions
     counts["with_unlabelled"] += result.unlabelled_functions > 0
     counts["without_labels"] += 0 < result.unlabelled_functions == result.gt_selectors
@@ -686,6 +731,9 @@ def _summarize(bucket: dict[str, Any], min_known: int) -> dict[str, Any]:
         "checked": checked,
         "accuracy": round(exact / checked, 4) if checked else 0.0,
     }
+    if counts["with_strictest"] >= min_known:
+        summary["mutability"]["by_compiler"] = counts["mut_by_compiler"]
+        summary["mutability"]["unproven"] = counts["unproven_labels"]
     if counts["with_unlabelled"] >= min_known:
         summary["mutability"]["unlabelled"] = counts["unlabelled_functions"]
     summary["mutability_confusion"] = _sorted_confusion(confusion)
@@ -763,6 +811,7 @@ def score_store(db_path: Path) -> tuple[bool, list[ScoredContract]]:
         via_ir_expr = VIA_IR_SQL if has_sources else "NULL"
         layout_expr = STORAGE_LAYOUT_SQL if has_sources else "NULL"
         own_expr = OWN_INSTRUCTIONS_SQL if has_sources else "NULL"
+        strictest_expr = STRICTEST_LABELS_SQL if has_sources else "NULL"
         bytecode_columns = {row["name"] for row in conn.execute("PRAGMA table_info(bytecodes)")}
         code_expr = "b.bytecode_zstd" if "bytecode_zstd" in bytecode_columns else "NULL"
         rows = conn.execute(
@@ -770,7 +819,7 @@ def score_store(db_path: Path) -> tuple[bool, list[ScoredContract]]:
             SELECT gt.codehash, gt.contract_name, {compiler_expr}, {via_ir_expr} AS via_ir,
                    gt.compiler_version, {match_expr} AS match_type, gt.abi_json, b.analysis_json,
                    {code_expr} AS bytecode_zstd, {layout_expr} AS storage_layout,
-                   {own_expr} AS own_instructions
+                   {own_expr} AS own_instructions, {strictest_expr} AS strictest_labels
             FROM verified_ground_truth gt
             JOIN bytecodes b ON b.codehash = gt.codehash
             ORDER BY gt.codehash
@@ -801,6 +850,7 @@ def score_store(db_path: Path) -> tuple[bool, list[ScoredContract]]:
             code=decompress_code(row["bytecode_zstd"]) if row["bytecode_zstd"] else None,
             storage_layout=_load_json(row["storage_layout"], None),
             own_instructions=row["own_instructions"],
+            strictest_labels=_load_json(row["strictest_labels"], None),
             is_exact=row["match_type"] not in _PARTIAL_MATCHES,
         )
         group = _compiler_group(compiler_version, compiler)

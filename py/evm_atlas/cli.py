@@ -30,7 +30,7 @@ from .flow_truth import evaluate_flow, find_scorer, trace_flow
 from .generated import generate_catalog, load_compiler
 from .layout_truth import refine_layouts
 from .llm import batch_lift_contracts, check_llm_status, diagnose_eval_failures
-from .mutability_truth import evaluate_mutability, load_releases
+from .mutability_truth import evaluate_mutability, load_releases, refine_labels
 from .older_layouts import FIRST_WITH_TREE
 from .proxy_truth import evaluate_proxies
 from .recompiled import recompile_catalog
@@ -311,12 +311,19 @@ def build_parser() -> argparse.ArgumentParser:
         "mutability-eval",
         help="Compare `view` and `pure` to the strictest labels that solc accepts for the sources",
     )
-    p_mutability.add_argument("--db", type=Path, required=True)
     p_mutability.add_argument(
-        "--solc", nargs="+", required=True, help="Binaries, one for each release to judge"
+        "--db", type=Path, required=True, help="A catalog that `refine-labels` has seen"
     )
-    p_mutability.add_argument("--contracts", type=int, default=300, help="Size of the sample")
-    p_mutability.add_argument("--jobs", type=int, default=4)
+
+    p_labels = sub.add_parser(
+        "refine-labels",
+        help="Store the strictest `view` or `pure` that solc accepts for each function of a catalog",
+    )
+    p_labels.add_argument("--db", type=Path, required=True)
+    p_labels.add_argument(
+        "--solc", nargs="+", required=True, help="Binaries, one for each release from 0.4.17 on"
+    )
+    p_labels.add_argument("--jobs", type=int, default=4)
 
     p_cost = sub.add_parser(
         "cost-eval", help="Measure CPU time and memory per contract, and count crashes"
@@ -411,7 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--to", type=Path, required=True, help="Of the same split. Adds what the file does not have"
     )
 
-    for p_reader in (p_sources, p_mutability, p_recompile, p_refine):
+    for p_reader in (p_sources, p_labels, p_recompile, p_refine):
         p_reader.add_argument(
             "--sources",
             type=Path,
@@ -516,6 +523,9 @@ def format_eval_summary(report: dict[str, Any]) -> str:
             )
     m = report["mutability"]
     lines.append(f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})")
+    if "by_compiler" in m:
+        lines[-1] += f", {m['by_compiler']} of them judged by the compiler's own check"
+        lines[-1] += f", and {m['unproven']} are stricter than anything proves"
     if m.get("unlabelled"):
         lines[-1] += f", and {m['unlabelled']} functions whose ABI does not say if they take ether"
     f = report["fallback"]
@@ -891,9 +901,11 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "mutability-eval":
-        report = evaluate_mutability(
-            args.db, load_releases(args.solc), stored, contracts=args.contracts, jobs=args.jobs
-        )
+        print(json.dumps(evaluate_mutability(args.db), indent=2))
+        return 0
+
+    if args.cmd == "refine-labels":
+        report = refine_labels(args.db, load_releases(args.solc), stored, jobs=args.jobs)
         print(json.dumps(report, indent=2))
         return 0
 

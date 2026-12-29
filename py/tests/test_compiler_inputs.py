@@ -191,16 +191,14 @@ def test_the_commands_take_the_file_and_leave_the_api_alone(tmp_path, monkeypatc
     monkeypatch.setattr(cli, "refine_layouts", command)
     monkeypatch.setattr(cli, "recompile_catalog", command)
     monkeypatch.setattr(cli, "evaluate_sources", lambda _, fetch: command(fetch=fetch))
-    monkeypatch.setattr(
-        cli, "evaluate_mutability", lambda _, __, fetch, **___: command(fetch=fetch)
-    )
+    monkeypatch.setattr(cli, "refine_labels", lambda _, __, fetch, **___: command(fetch=fetch))
     given = ["--db", str(db), "--sources", str(archive)]
     recompile = ["--origin", str(db), "--seed", "1", "--solc", "solc"]
     for argv in (
         ["refine-layouts", *given, "--solc", "solc"],
         ["recompile-catalog", *given, *recompile],
         ["source-eval", *given],
-        ["mutability-eval", *given, "--solc", "solc"],
+        ["refine-labels", *given, "--solc", "solc"],
     ):
         assert cli.main(argv) == 0
     assert answers == [{"a.sol": {"content": OWN}}] * 4

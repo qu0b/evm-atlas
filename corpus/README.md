@@ -88,10 +88,20 @@ uv run evm-atlas-py cost-eval --db "$CATALOG" --baseline /path/to/other/evm-atla
   that time do not say so and do not list a declared fallback. So `payable` is the expected label for these
   functions, and their fallbacks are not judged. Tried on the chain for 75 contracts: 580 of 582 functions that
   work without ether also work with it, and the two others look at the amount themselves.
-- An ABI bounds mutability from above only. `pure` predicted for a declared `view` can be a correct
-  reading of a constant getter or a missed read. `nonpayable` predicted for a declared `view` is an
-  error from solc 0.5 on, unless the function calls an external library: that takes a `DELEGATECALL`,
-  and no bytecode shows that the library only reads.
+- **Mutability is compared to the strictest label that solc's own check accepts, if `refine-labels` has stored it.**
+  `by_compiler` says for how many labels, and `compare` marks them with `(solc)`. The others are compared to the ABI,
+  which only says what authors declared: 7 % of those labels are looser than the code, such as that of each getter of a
+  constant. There a better engine can look worse, and one that sees less can look better. Contracts of Vyper and of
+  solc before 0.4.17 have only an ABI.
+  - A label that is too loose can be all that the code shows. A call to a `view` function of a linked library is a
+    `DELEGATECALL`, and before 0.5 any call to a `view` function is a `CALL`. Both may write.
+  - A label that is stricter than what solc accepts counts as wrong, because that is the dangerous kind. Read each one
+    on dev. Without a fault it comes from a function that a derived contract replaces with a stricter one (most of 25),
+    a check that always fails, `if (false)` around a write, a constant argument that switches the write off, or an
+    immutable in an expression.
+  - It is `unproven`, neither right nor wrong, if only another function's label or the rule for immutable variables
+    refuses it: nobody knows then what the body needs. `compare` still reports the change, so that somebody looks.
+  - Rarely, solc accepts too much: `pure` for a function that returns a struct from storage.
 - Storage slots are scored against solc's `storageLayout` (printed from solc 0.5.13 on, and made by `refine-layouts` for
   older releases and for Vyper; generated Vyper contracts have one too). **`without_layout` counts the contracts that this score leaves
   out,** for each compiler. Before it was there, a third of the catalogs was missing without a word. Mappings and all
@@ -447,18 +457,15 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     how often that rule hits an item that the ABI does list.
   - `unjudged` items are in contracts without sources (`no_sources`), or that could not be asked for at the API
     (`not_fetched`). Repeat the run if there are any of the latter.
-- `mutability-eval` compares `view` and `pure` to the strictest labels that solc accepts. An ABI says what
-  authors declared, and they often declare less than they could: the getter of a constant is always `view`.
-  So `eval` counts a label as wrong that is right. **Judge mutability by this score.** It takes the compiler
-  input (`--sources`), starts with `pure` everywhere, and loosens what solc's own check refuses. It needs
-  the releases that the contracts were built with (`--solc ~/.solc-select/artifacts/*/solc-*`), from 0.4.17 on.
+- `mutability-eval` lists the labels that differ from those of `refine-labels`, with the reason why solc refuses a
+  stricter one. `eval` and `compare` judge by the same labels.
   - `reported` is the analysis, `declared` is the ABI, both compared to the same truth.
   - `too_loose`: solc accepts a stricter label. Not always in the reach of an analysis: a call to a linked
     library is a `DELEGATECALL`, which may write, and before 0.5 a call to a `view` function is a `CALL`.
   - `unproven`: stricter than what solc accepts, which is the dangerous kind if it is wrong. Look at each
     `check` on dev. Code that never runs, a value that is not used, or a hook that another contract of the
     sources overrides explain it without a fault. An `immutable` of 32 bytes looks like a constant.
-  - `not_judged` says why contracts are left out. Functions with `payable` are not compared.
+  - `without_labels` counts the contracts that are left out. Functions with `payable` are not compared.
 - `cost-eval` analyzes each contract in a process of its own and reports CPU milliseconds, crashes, and
   timeouts. Compare engines only within one run, with `--baseline`: times from different runs also
   differ by what else the machine was doing, and small differences stay noise even then. Look at
@@ -505,7 +512,7 @@ API to collect contracts: it is for single lookups, and Sourcify asks bulk users
 uv run --with duckdb evm-atlas-py fetch-sources --db "$DEV" --to "$SOURCES"
 ```
 
-`refine-layouts`, `source-eval`, `mutability-eval`, and `recompile-catalog` need what the authors compiled. This
+`refine-layouts`, `refine-labels`, `source-eval`, and `recompile-catalog` need what the authors compiled. This
 command reads it from the export and keeps it in a file next to the catalog, each source once: 6,403 dev contracts
 took 3 minutes and 76 MB. Hand it to the others as `--sources`. After a new draw run it again, it adds what is missing.
 
@@ -517,6 +524,16 @@ took 3 minutes and 76 MB. Hand it to the others as `--sources`. After a new draw
 - An input is kept only with all of its sources, each checked against its hash. `incomplete` and `not_in_export` count
   the rest, and the next run looks for them again.
 - The file belongs to the split of its catalog. That of a holdout holds the sources of blind contracts, so do not open it.
+
+```bash
+uv run evm-atlas-py refine-labels --db "$DEV" --sources "$SOURCES" --solc ~/.solc-select/artifacts/*/solc-*
+```
+
+This stores the strictest mutability of each function in the catalog, once for all engines. Every function starts as
+`pure`, and what solc's own check refuses is loosened until nothing is. That takes about six runs without code
+generation per contract, 0.2 s of CPU time, and the release that the contract was built with. It only looks at contracts
+that have no labels yet, keeps what it has when it is stopped, and prints totals, with the reasons why some have none.
+So run it after each draw, like `refine-layouts`.
 
 ### Other catalogs
 

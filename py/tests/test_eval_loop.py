@@ -1334,3 +1334,46 @@ def test_blind_eval_hides_the_labels_of_few_contracts(
         assert labels["checked"] == labels["exact"] == (labelled if is_published else 0)
         assert bool(scores["mutability_confusion"]) is is_published
         assert labels.get("unlabelled") == (silent if is_counted else None)
+
+
+@pytest.mark.parametrize(
+    ("declared", "strictest", "reported", "wrong"),
+    [
+        # The getter of a constant is always declared `view`.
+        ("view", ["pure", ""], "pure", None),
+        ("view", ["pure", ""], "view", "view for pure (solc)"),
+        ("nonpayable", ["view", "check"], "view", None),
+        ("nonpayable", ["view", "check"], "nonpayable", "nonpayable for view (solc)"),
+        # A label that is too strict is the dangerous kind.
+        ("nonpayable", ["nonpayable", "check"], "view", "view for nonpayable (solc)"),
+        ("nonpayable", ["view", "check"], "pure", "pure for view (solc)"),
+        # Here another function or the language refuses `pure`, so nobody knows about the body.
+        ("view", ["view", "override"], "pure", "pure is unproven"),
+        ("view", ["view", "immutable"], "pure", "pure is unproven"),
+        ("nonpayable", ["nonpayable", "override"], "view", "view is unproven"),
+        ("view", ["view", "immutable"], "view", None),
+        ("view", ["view", "immutable"], "nonpayable", "nonpayable for view (solc)"),
+        ("view", ["view", "override"], "payable", "payable for view (solc)"),
+        ("view", ["view", "override"], "unknown", "unknown for view (solc)"),
+        # Whether a function takes ether is not what the check is about.
+        ("payable", ["pure", ""], "payable", None),
+        ("payable", ["pure", ""], "pure", "pure for payable"),
+        ("view", None, "view", None),
+        ("view", None, "pure", "pure for view"),
+    ],
+)
+def test_the_strictest_label_outranks_the_declared_one(declared, strictest, reported, wrong):
+    abi = [{"type": "function", "name": "get", "inputs": [], "stateMutability": declared}]
+    selector = _selector("get()")
+    analysis = {"dispatch": {"functions": [{"selector": selector, "mutability": reported}]}}
+    known = {selector: strictest} if strictest else None
+    result, confusion = evaluate_contract(abi, analysis, strictest_labels=known)
+    assert result.wrong_mutability == ([f"{selector} {wrong}"] if wrong else [])
+    if wrong and "unproven" in wrong:
+        assert (result.mut_checked, result.mut_exact, result.mut_by_compiler) == (0, 0, 0)
+        assert (result.unproven_mutability, confusion) == (1, {})
+        return
+    assert (result.mut_checked, result.mut_exact) == (1, int(wrong is None))
+    assert result.mut_by_compiler == int(strictest is not None and declared != "payable")
+    expected = wrong.split(" for ")[1].split(" ")[0] if wrong else reported
+    assert (result.unproven_mutability, confusion) == (0, {expected: {reported: 1}})

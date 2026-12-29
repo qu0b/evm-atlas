@@ -1,12 +1,15 @@
 """Find the strictest state mutability that solc accepts for each function, and compare labels to it.
 
 An ABI only says what authors declared. A function that reads nothing may be declared `view`, or
-nothing at all, and the getter of a constant always is. So `eval` counts a label as wrong that is
-stricter than the ABI, whether the code bears it out or not.
+nothing at all, and the getter of a constant always is. So a label that is stricter than the ABI can
+be right, and nothing in the ABI tells whether it is.
 
 The compiler can tell. Here every function of the contract's sources starts as `pure`. Where solc's
 own check refuses that, the function becomes `view`, and then not even that, until nothing is
 refused. What is left is the strictest label for each function:
+
+`refine_labels` stores them in a catalog, next to the storage layout, so that they are worked out once and every
+engine is compared to them, here and in `eval`:
 
 - A label that is looser than this is `too_loose`: solc has accepted a stricter one.
 - A label that is stricter is `unproven`, with a reason. `immutable`: the getter of an immutable
@@ -33,16 +36,23 @@ from typing import Any, NamedTuple
 
 import httpx
 
-from .eval_loop import abi_signature, compiler_stratum, normalize_abi_mutability
+from .compiler_inputs import source_addresses
+from .eval_loop import (
+    LABELS,
+    STRICTEST_LABELS_SQL,
+    abi_signature,
+    compiler_stratum,
+    normalize_abi_mutability,
+)
 from .limits import LIMITS
 from .sourcify import compiler_input, lookups
 from .split import blind_strata, is_blind, keccak_hex
 
-LABELS = ("pure", "view", "nonpayable")  # from strict to loose
 OLDEST_CHECKED = (0, 4, 17)  # the first release that compares bodies with labels
 REASONS = ("immutable", "override", "check")
 _WIDTH = len(" nonpayable ")
 _MAX_ROUNDS = 60
+_STORED_AT_ONCE = 200
 _TIMEOUT_SECONDS = 60
 _KEYWORD = re.compile(rb"\b(?:pure|view|constant)\b")
 _OVERRIDE = re.compile(r'changes state mutability from "(\w+)" to "(\w+)"')
@@ -353,19 +363,95 @@ def _summarize(counts: Counter[tuple[str, str, str]]) -> dict[str, Any]:
     return summary
 
 
-def evaluate_mutability(
+def _by_selector(truth: Truth, abi: Any) -> dict[str, tuple[str, str]]:
+    """`truth` with selectors only. The ABI tells those that an old release does not tell."""
+    found = {key: answer for key, answer in truth.items() if isinstance(key, str)}
+    for item in abi if isinstance(abi, list) else ():
+        if not isinstance(item, dict) or item.get("type") != "function":
+            continue
+        if answer := truth.get((item["name"], len(item["inputs"]))):
+            found[keccak_hex(abi_signature(item).encode())[:10]] = answer
+    return found
+
+
+def refine_labels(
     db_path: Path,
     compilers: Mapping[tuple[int, ...], str],
     fetch: Callable[[str], Any] | None = None,
     *,
-    contracts: int = 300,
     jobs: int = 4,
 ) -> dict[str, Any]:
-    """Judge the labels of stored analyses. `compilers` maps releases to solc binaries.
+    """Store the strictest labels of the contracts that have none yet. Returns totals only, so a holdout is fine.
 
-    The first `contracts` by codehash are a random sample. Their compiler inputs come from
-    `fetch`, which takes an address. Functions with `payable` in the ABI or the analysis are left
-    out: no label can take that away. A blind holdout yields totals only.
+    `compilers` maps releases to solc binaries. `fetch` takes an address and has the compiler input.
+    """
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        blind = is_blind(conn)
+        rows = [
+            (codehash, abi_json)
+            for codehash, version, compiler, abi_json, stored in conn.execute(
+                "SELECT gt.codehash, gt.compiler_version, gt.compiler, gt.abi_json, "
+                f"{STRICTEST_LABELS_SQL} FROM verified_ground_truth gt "
+                "WHERE gt.sources_json IS NULL OR json_valid(gt.sources_json) ORDER BY gt.codehash"
+            )
+            if stored is None and compiler_stratum(version, compiler).startswith("solidity")
+        ]
+        addresses = source_addresses(conn)
+
+        def judge(row: tuple[str, str]) -> Truth | str:
+            outcome: Truth | str = "no_sources"
+            for address in addresses.get(row[0], ()):
+                try:
+                    return _judge(get(address), compilers)
+                except httpx.HTTPError:
+                    outcome = "not_fetched"
+                except NotJudged as reason:
+                    outcome = str(reason)
+                if outcome not in ("no_sources", "not_fetched"):
+                    break
+            return outcome
+
+        totals = Counter[str]()
+        with (
+            httpx.Client(timeout=60.0, follow_redirects=True, **LIMITS) as http,
+            ThreadPoolExecutor(jobs) as pool,
+        ):
+            get = fetch or lookups(http, len(rows), "stdJsonInput,compilation")
+            # A whole catalog takes a while, and a run that is stopped keeps what it has.
+            for at in range(0, len(rows), _STORED_AT_ONCE):
+                part = rows[at : at + _STORED_AT_ONCE]
+                changed = []
+                for (codehash, abi_json), truth in zip(part, pool.map(judge, part), strict=True):
+                    if isinstance(truth, str):
+                        totals[truth] += 1
+                        continue
+                    labels = _by_selector(truth, json.loads(abi_json))
+                    totals.update(judged=1, functions=len(labels))
+                    changed.append((json.dumps(labels), codehash))
+                with conn:  # Only this key, because others may refine the same row meanwhile.
+                    conn.executemany(_STORE_SQL, changed)
+    finally:
+        conn.close()
+    report = {"contracts": len(rows), "judged": 0, **dict(sorted(totals.items()))}
+    return report | ({"blind": True} if blind else {})
+
+
+_STORE_SQL = """
+UPDATE verified_ground_truth SET sources_json = json_set(
+    CASE WHEN sources_json IS NULL THEN '{}'
+         WHEN json_type(sources_json) = 'object' THEN sources_json
+         ELSE json_object('files', json(sources_json)) END,
+    '$.strictestLabels', json(?))
+WHERE codehash = ?
+"""
+
+
+def evaluate_mutability(db_path: Path) -> dict[str, Any]:
+    """Judge the labels of stored analyses by those that `refine_labels` stored.
+
+    Functions with `payable` in the ABI or the analysis are left out: no label can take that away.
+    A blind holdout yields totals only.
     """
     conn = sqlite3.connect(db_path)
     try:
@@ -373,43 +459,25 @@ def evaluate_mutability(
         rows = [
             row
             for row in conn.execute(
-                "SELECT gt.codehash, min(a.address), gt.contract_name, gt.compiler, "
-                "gt.compiler_version, gt.abi_json, b.analysis_json FROM verified_ground_truth gt "
-                "JOIN bytecodes b USING (codehash) JOIN addresses a USING (codehash) "
-                "GROUP BY gt.codehash ORDER BY gt.codehash"
+                "SELECT gt.codehash, gt.contract_name, gt.compiler, gt.compiler_version, gt.abi_json, "
+                f"b.analysis_json, {STRICTEST_LABELS_SQL} FROM verified_ground_truth gt "
+                "JOIN bytecodes b USING (codehash) ORDER BY gt.codehash"
             )
-            if compiler_stratum(row[4], row[3]).startswith("solidity")
-        ][:contracts]
+            if compiler_stratum(row[3], row[2]).startswith("solidity")
+        ]
     finally:
         conn.close()
 
-    def judge(row: tuple[Any, ...]) -> Truth | str:
-        try:
-            return _judge(get(row[1]), compilers)
-        except httpx.HTTPError:
-            return "not_fetched"
-        except NotJudged as reason:
-            return str(reason)
-
-    with (
-        httpx.Client(timeout=60.0, follow_redirects=True, **LIMITS) as http,
-        ThreadPoolExecutor(jobs) as pool,
-    ):
-        get = fetch or lookups(http, len(rows), "stdJsonInput,compilation")
-        judged = list(pool.map(judge, rows))
-
-    reasons: Counter[str] = Counter()
-    unknown = 0
+    without_labels = unknown = 0
     unproven = Counter[str]()
     totals: dict[str, Counter[tuple[str, str, str]]] = {}
     published: list[str] = []
     differences = []
-    for (codehash, _, name, compiler, version, abi_json, analysis_json), truth in zip(
-        rows, judged, strict=True
-    ):
-        if isinstance(truth, str):
-            reasons[truth] += 1
+    for codehash, name, compiler, version, abi_json, analysis_json, stored in rows:
+        if stored is None:
+            without_labels += 1
             continue
+        truth = json.loads(stored)
         analysis = json.loads(analysis_json) if analysis_json else {}
         reported = {
             f["selector"]: f["mutability"]
@@ -425,7 +493,7 @@ def evaluate_mutability(
             labels = reported.get(selector), normalize_abi_mutability(item)
             if not {*labels} <= {*LABELS}:
                 continue
-            answer = truth.get(selector) or truth.get((item["name"], len(item["inputs"])))
+            answer = truth.get(selector)
             if answer is None:
                 unknown += 1
                 continue
@@ -456,8 +524,8 @@ def evaluate_mutability(
         confusion[strictest][label] = confusion[strictest].get(label, 0) + number
     report = {
         "contracts": len(rows),
-        "judged": len(rows) - sum(reasons.values()),
-        "not_judged": dict(sorted(reasons.items())),
+        "judged": len(rows) - without_labels,
+        "without_labels": without_labels,
         "functions_unknown": unknown,
         **_summarize(everything),
         "unproven_because": {reason: unproven[reason] for reason in REASONS},

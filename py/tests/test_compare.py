@@ -8,6 +8,7 @@ import sys
 import pytest
 
 from evm_atlas import cli
+from evm_atlas.cli import format_eval_summary
 from evm_atlas.compare import (
     Facts,
     _untransferred,
@@ -17,8 +18,13 @@ from evm_atlas.compare import (
     format_comparison,
     verdict,
 )
-from evm_atlas.eval_loop import ContractEvalResult, evaluate_contract, keccak256_hex
-from evm_atlas.split import mark_split
+from evm_atlas.eval_loop import (
+    ContractEvalResult,
+    evaluate_contract,
+    evaluate_store,
+    keccak256_hex,
+)
+from evm_atlas.split import MIN_BLIND_STRATUM, mark_split
 
 NAMES = ("alpha", "beta", "gamma")
 SELECTORS = {name: keccak256_hex(f"{name}()")[:10] for name in NAMES}
@@ -222,6 +228,62 @@ def test_labels_are_compared_by_function(tmp_path):
     ]
     assert (labels["right"], labels["wrong"], labels["total"]) == ([4, 5], [2, 1], [6, 6])
     assert labels["contracts"] == {"better": 1, "worse": 0, "mixed": 1}
+
+
+def label(db, answers, contracts=None):
+    """Store what solc accepts, for the first of the contracts."""
+    labels = json.dumps({SELECTORS[name]: answer for name, answer in answers.items()})
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE verified_ground_truth SET sources_json = "
+            "json_set(sources_json, '$.strictestLabels', json(?)) WHERE codehash IN "
+            "(SELECT codehash FROM verified_ground_truth ORDER BY codehash LIMIT ?)",
+            (labels, -1 if contracts is None else contracts),
+        )
+
+
+@pytest.mark.parametrize(
+    ("answers", "verdict", "right", "wrong"),
+    [
+        # An ABI says `view` for the getter of a constant, so an engine that sees the constant looks worse.
+        ({}, "worse", [3, 2], [0, 1]),
+        ({"alpha": ["pure", ""]}, "better", [2, 3], [1, 0]),
+        # Nobody knows whether the body needs `view` here, so somebody has to look.
+        ({"alpha": ["view", "immutable"]}, "worse", [3, 2], [0, 0]),
+        # This one reads something.
+        ({"alpha": ["view", "check"]}, "worse", [3, 2], [0, 1]),
+    ],
+)
+def test_a_stricter_label_is_judged_by_the_compiler(tmp_path, answers, verdict, right, wrong):
+    dev, _ = catalog(tmp_path / "dev.db", "dev", [1])
+    if answers:
+        label(dev, answers)
+    stricter = functions("alpha", label="pure") + functions("beta", "gamma")
+    before, after = engine(tmp_path / "a", {}), engine(tmp_path / "b", {"*": [stricter, [0, 1]]})
+    report = compare_engines(before, after, [dev])
+    mutability = report["catalogs"]["dev: dev.db"]["metrics"]["mutability"]
+    assert (mutability["right"], mutability["wrong"]) == (right, wrong)
+    assert [verdict for verdict, count in mutability["contracts"].items() if count] == [verdict]
+
+
+def test_labels_of_a_few_blind_contracts_are_not_counted(tmp_path):
+    few, enough = MIN_BLIND_STRATUM - 1, MIN_BLIND_STRATUM
+    for number, contracts in enumerate((few, enough)):
+        db, _ = catalog(tmp_path / f"{number}.db", "holdout", range(1, 2 * MIN_BLIND_STRATUM))
+        label(db, {"alpha": ["pure", ""]}, contracts)
+        with sqlite3.connect(db) as conn:
+            found = [
+                {"selector": SELECTORS["alpha"], "mutability": "view"}
+            ]  # too loose, not unproven
+            conn.execute(
+                "UPDATE bytecodes SET analysis_json = ?",
+                (json.dumps({"dispatch": {"functions": found}}),),
+            )
+        report = evaluate_store(db)
+        text = format_eval_summary(report)
+        assert report["mutability"].get("by_compiler") == (enough if contracts == enough else None)
+        assert (f", {enough} of them judged by the compiler" in text) == (contracts == enough)
+        assert ("and 0 are stricter than anything proves" in text) == (contracts == enough)
 
 
 def test_both_engines_see_the_contracts_of_the_start(tmp_path):

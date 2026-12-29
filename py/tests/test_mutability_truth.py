@@ -20,6 +20,7 @@ from evm_atlas.mutability_truth import (
     _Labels,
     evaluate_mutability,
     load_releases,
+    refine_labels,
     strictest_labels,
 )
 from evm_atlas.split import keccak_hex
@@ -329,11 +330,19 @@ def truth(monkeypatch):
 
 
 REPORTED = {"pays": "nonpayable", "f": "pure", "g": "nonpayable", "h": "pure"}
+SOLC = {(0, 8, 28): "solc"}
+
+
+def refined(tmp_path, split=None):
+    db = verified(tmp_path, REPORTED, split)
+    totals = {"contracts": 2, "judged": 2, "functions": 8}
+    blind = {"blind": True} if split else {}
+    assert refine_labels(db, SOLC, lambda _: given()) == totals | blind
+    return db
 
 
 def test_labels_are_compared_to_the_strictest(tmp_path, truth):
-    db = verified(tmp_path, REPORTED)
-    report = evaluate_mutability(db, {(0, 8, 28): "solc"}, lambda _: given())
+    report = evaluate_mutability(refined(tmp_path))
     assert (report["contracts"], report["judged"], report["functions"]) == (2, 2, 6)
     assert report["reported"] == {
         "strictest": 2,
@@ -345,14 +354,79 @@ def test_labels_are_compared_to_the_strictest(tmp_path, truth):
     assert report["unproven_because"] == {"immutable": 2, "override": 0, "check": 0}
     assert report["confusion"]["view"] == {"nonpayable": 2, "pure": 2}
     assert {d["function"] for d in report["differences"]} == {"g()", "h()"}
-    assert evaluate_mutability(db, {(0, 8, 28): "solc"}, lambda _: given(), contracts=1)[
-        "functions"
-    ] == (3)
+
+
+def stored(db):
+    with sqlite3.connect(db) as conn:
+        rows = conn.execute("SELECT codehash, sources_json FROM verified_ground_truth").fetchall()
+    return {codehash: json.loads(text) if text else None for codehash, text in rows}
+
+
+def test_labels_are_stored_once_and_next_to_what_is_there(tmp_path, truth):
+    db = verified(tmp_path, REPORTED)
+    one, two, vyper = (keccak_hex(code) for code in (b"\x01", b"\x02", b"\x03"))
+    with sqlite3.connect(db) as conn:
+        for codehash, sources in ((one, {"storageLayout": {"storage": []}}), (two, ["a.sol"])):
+            conn.execute(
+                "UPDATE verified_ground_truth SET sources_json = ? WHERE codehash = ?",
+                (json.dumps(sources), codehash),
+            )
+    refine_labels(db, SOLC, lambda _: given())
+    # Old releases tell names only, and the ABI has the selector of `h`.
+    labels = {
+        selector("f()"): ["pure", ""],
+        selector("g()"): ["view", "check"],
+        selector("h()"): ["view", "immutable"],
+        selector("pays()"): ["pure", ""],
+    }
+    assert stored(db) == {
+        one: {"storageLayout": {"storage": []}, "strictestLabels": labels},
+        two: {"files": ["a.sol"], "strictestLabels": labels},
+        vyper: None,
+    }
+
+    def fetch(_):
+        raise AssertionError("everything is known")
+
+    assert refine_labels(db, SOLC, fetch) == {"contracts": 0, "judged": 0}
+
+
+def test_what_is_no_json_stays_as_it_is(tmp_path, truth):
+    db = verified(tmp_path, REPORTED)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE verified_ground_truth SET sources_json = '{'")
+    assert refine_labels(db, SOLC, lambda _: given()) == {"contracts": 0, "judged": 0}
+    assert evaluate_mutability(db)["without_labels"] == 2
+
+
+def test_a_run_that_is_stopped_keeps_what_it_has(tmp_path, truth, monkeypatch):
+    monkeypatch.setattr(mutability_truth, "_STORED_AT_ONCE", 1)
+    db, asked = verified(tmp_path, REPORTED), []
+
+    def fetch(address):
+        asked.append(address)
+        if len(asked) == 2:
+            raise RuntimeError("stopped")
+        return given()
+
+    with pytest.raises(RuntimeError, match="stopped"):
+        refine_labels(db, SOLC, fetch, jobs=1)
+    assert sum(sources is not None for sources in stored(db).values()) == 1
+    assert refine_labels(db, SOLC, lambda _: given())["contracts"] == 1
+
+
+def test_another_address_can_have_the_sources(tmp_path, truth):
+    db = verified(tmp_path, REPORTED)
+    with sqlite3.connect(db) as conn:
+        first = keccak_hex(b"\x01")
+        conn.execute("UPDATE addresses SET codehash = ?", (first,))
+    answers = {A: None, B: given()}
+    totals = {"contracts": 2, "judged": 1, "functions": 4, "no_sources": 1}
+    assert refine_labels(db, SOLC, answers.get) == totals
 
 
 def test_a_blind_holdout_yields_totals_only(tmp_path, truth):
-    db = verified(tmp_path, REPORTED, "holdout")
-    report = evaluate_mutability(db, {(0, 8, 28): "solc"}, lambda _: given())
+    report = evaluate_mutability(refined(tmp_path, "holdout"))
     assert report["blind"] and "differences" not in report
     assert list(report["by_stratum"]) == ["other"]
     text = json.dumps(report)
@@ -361,8 +435,7 @@ def test_a_blind_holdout_yields_totals_only(tmp_path, truth):
 
 def test_strata_of_a_holdout_are_named_from_a_number_of_contracts_on(tmp_path, truth, monkeypatch):
     monkeypatch.setattr(split, "MIN_BLIND_STRATUM", 2)
-    db = verified(tmp_path, REPORTED, "holdout")
-    report = evaluate_mutability(db, {(0, 8, 28): "solc"}, lambda _: given())
+    report = evaluate_mutability(refined(tmp_path, "holdout"))
     assert list(report["by_stratum"]) == ["solidity 0.8"]
 
 
@@ -382,8 +455,10 @@ def test_what_is_not_judged_is_counted(tmp_path, truth, answer, reason):
             raise answer
         return answer
 
-    report = evaluate_mutability(verified(tmp_path, REPORTED), {(0, 8, 28): "solc"}, fetch)
-    assert report["not_judged"] == {reason: 2}
+    db = verified(tmp_path, REPORTED)
+    assert refine_labels(db, SOLC, fetch) == {"contracts": 2, "judged": 0, reason: 2}
+    report = evaluate_mutability(db)
+    assert (report["judged"], report["without_labels"]) == (0, 2)
     assert report["functions"] == 0 and report["reported"]["accuracy"] is None
 
 
@@ -410,6 +485,8 @@ def test_cli(tmp_path, truth, monkeypatch, capsys):
     db = verified(tmp_path, REPORTED)
     path = fake_solc(tmp_path, "Version: 0.8.28+commit.7893614a")
     monkeypatch.setattr(sourcify, "fetch_sourcify_contract", lambda *_, **__: given())
-    assert cli.main(["mutability-eval", "--db", str(db), "--solc", path, "--contracts", "1"]) == 0
-    assert json.loads(capsys.readouterr().out)["functions"] == 3
+    assert cli.main(["refine-labels", "--db", str(db), "--solc", path]) == 0
+    assert json.loads(capsys.readouterr().out) == {"contracts": 2, "judged": 2, "functions": 8}
+    assert cli.main(["mutability-eval", "--db", str(db)]) == 0
+    assert json.loads(capsys.readouterr().out)["functions"] == 6
     assert set(LABELS) == {"pure", "view", "nonpayable"} and Path(path).exists()
