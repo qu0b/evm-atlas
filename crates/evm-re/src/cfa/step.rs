@@ -32,7 +32,8 @@ pub(super) struct Facts {
     has_unknown_length: bool,
     /// Slots in which a number was stored that may be larger than any length.
     pub(super) large_numbers: BTreeSet<Extent>,
-    /// Words loaded from the code: literals that solc keeps behind it.
+    /// Constants that no `PUSH` has: literals that solc keeps behind the code, and what is computed and then stored where a
+    /// key is hashed.
     pub(super) data_words: BTreeSet<Word>,
     pub(super) hash_order: OrderEvidence,
     /// Where call data behind the selector is read, as far as the place is a constant.
@@ -267,6 +268,8 @@ impl<'a> Program<'a> {
 
 /// Where solc keeps the pointer to free memory.
 const FREE_POINTER_SLOT: u64 = 0x40;
+/// More constants than are ever tried as keys.
+const MAX_DATA_WORDS: usize = 1 << 14;
 /// solc has fixed uses for the memory in front of it, and allocates none of it.
 const FIRST_VARIABLE: u16 = 0x80;
 
@@ -455,10 +458,17 @@ pub(super) fn step_insn(
             // Not worth its room in memory.
             let is_loaded = matches!(values.get(val), AbsVal::Loaded(_));
             let val = if is_loaded { ValueId::TOP } else { val };
-            if let Some(facts) = facts
-                && off.as_u64() == Some(FREE_POINTER_SLOT)
-            {
-                facts.free_pointers.extend(values.get(val).as_u64());
+            if let Some(facts) = facts {
+                match off.as_u64() {
+                    Some(FREE_POINTER_SLOT) => {
+                        facts.free_pointers.extend(values.get(val).as_u64());
+                    }
+                    // solc hashes a key here. It writes one like `bytes4(0x01ffc9a7)` as a shift, because that is shorter.
+                    Some(0) if facts.data_words.len() < MAX_DATA_WORDS => {
+                        facts.data_words.extend(values.get(val).as_word32());
+                    }
+                    _ => {}
+                }
             }
             state.store_word(off, val, values, &program.private_memory);
         }

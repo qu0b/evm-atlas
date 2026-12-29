@@ -322,7 +322,7 @@ pub(crate) struct ContractFacts {
     pub(crate) unlisted_logs: BTreeSet<usize>,
     /// Whether somebody can store a number that is no length where the length of a list is expected.
     has_broken_length: bool,
-    /// Literals that are not in a `PUSH`.
+    /// Constants that are not in a `PUSH`, as in [`Facts`].
     pub(crate) data_words: BTreeSet<Word>,
     /// Like those of [`run_rc_cfa`], which has a lower limit on states and misses events of large contracts.
     /// Each with the block from which its `LOG` was reached: PC 0, one that no known path leads to, or a caller
