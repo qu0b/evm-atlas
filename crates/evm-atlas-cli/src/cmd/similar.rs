@@ -136,6 +136,19 @@ fn describe_all(same: &SameCode) -> String {
             count(contracts.len(), "contract"),
             contracts.first().map_or("", |contract| &contract.codehash)
         );
+        // Another release writes the same code with other metadata.
+        let release = known.compiler_version.as_deref().unwrap_or_default();
+        let release = release.split('+').next();
+        let others = contracts.iter().filter(|contract| {
+            let named = contract.compiler_version.as_deref();
+            named.is_some() && named != release
+        });
+        let others = others.count();
+        if others > 0 {
+            out += &format!(
+                "  {others} of these from another release of the compiler, which --json names\n"
+            );
+        }
     }
     if same.more_sources > 0 {
         let more = count(same.more_sources, "more contract");
@@ -211,7 +224,12 @@ fn describe(result: &SimilarContracts, searched: usize) -> String {
     }
     if result.same_code.is_some() {
         out += "The source of the contract with the same code most likely is the source of this one as well. \
-                `evm-atlas new-submission` checks that.\n";
+                `evm-atlas new-submission` checks that";
+        if let Some(version) = &result.compiler_version {
+            // Not always the release that the source was verified with.
+            out += &format!(". The metadata says --compiler-version {version}");
+        }
+        out += ".\n";
     } else if !result.contracts.is_empty() {
         out += "Start with the source of the first one, if its license allows it. `evm-atlas new-submission` \
                 shows what is still different.\n";
@@ -222,6 +240,7 @@ fn describe(result: &SimilarContracts, searched: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evm_store::same_code::ContractWithoutSource;
     use evm_store::similar::KnownContract;
 
     #[test]
@@ -231,6 +250,7 @@ mod tests {
             functions: 6,
             instructions: 200,
             same_code: None,
+            compiler_version: None,
             contracts: vec![
                 SimilarContract {
                     contract: KnownContract {
@@ -288,6 +308,7 @@ mod tests {
             functions: 1,
             instructions: 9,
             same_code: Some(known),
+            compiler_version: Some("0.7.5".into()),
             ..SimilarContracts::default()
         };
         assert_eq!(
@@ -296,7 +317,45 @@ mod tests {
              the same code, but for immutables and metadata, has 0x01 Pool (solc 0.7.6)\n  codehash 0xaa\n\
              1 more function in other contracts with a source, see --limit\n\
              The source of the contract with the same code most likely is the source of this one as well. \
-             `evm-atlas new-submission` checks that.\n"
+             `evm-atlas new-submission` checks that. The metadata says --compiler-version 0.7.5.\n"
         );
+    }
+
+    #[test]
+    fn a_text_about_a_catalog_names_the_sources_and_counts_other_releases() {
+        let contract = |codehash: &str, version: Option<&str>| ContractWithoutSource {
+            codehash: codehash.into(),
+            address: None,
+            compiler_version: version.map(String::from),
+        };
+        let known = KnownContract {
+            codehash: "0xaa".into(),
+            compiler: Some("solc".into()),
+            compiler_version: Some("0.8.28+commit.7893614a".into()),
+            ..KnownContract::default()
+        };
+        let mut same = SameCode {
+            without_source: 9,
+            have_one: 4,
+            sources: vec![SourceOfMany {
+                known,
+                contracts: vec![contract("0x01", Some("0.8.28")), contract("0x02", None)],
+            }],
+            more_sources: 1,
+        };
+        let text = |releases: &str| {
+            format!(
+                "9 contracts without a source, and 4 of them the code of one that has a source, but for \
+                 immutables and metadata\n? ? (solc 0.8.28+commit.7893614a)\n  codehash 0xaa\n  \
+                 has the code of 2 contracts without a source, such as 0x01\n{releases}\
+                 1 more contract with a source, see --limit\n--json lists all of them. With the source of a \
+                 contract above, `evm-atlas new-submission` checks one of them and writes its submission, and \
+                 `verify-submission --siblings-out` those of the others.\n"
+            )
+        };
+        assert_eq!(describe_all(&same), text(""));
+        same.sources[0].contracts[1] = contract("0x02", Some("0.8.29"));
+        let other = "  1 of these from another release of the compiler, which --json names\n";
+        assert_eq!(describe_all(&same), text(other));
     }
 }

@@ -12,10 +12,10 @@ use crate::similar::KnownContract;
 use crate::verify::has_immutables;
 use crate::{AtlasStore, checked_bytecode};
 use anyhow::Result;
-use evm_re::disasm::disassemble;
+use evm_re::opcode::decode_first;
 use rusqlite::Row;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// solc writes an immutable as the operand of this instruction, and zeros until its value is known.
 const PUSH32: u8 = 0x7f;
@@ -24,16 +24,21 @@ const PUSH32: u8 = 0x7f;
 /// if there is no code to run.
 pub(crate) fn code_digest(runtime: &[u8], has_immutables: bool) -> Option<String> {
     let mut code = evm_re::split_executable(runtime).0.to_vec();
-    if has_immutables {
-        for insn in disassemble(&code) {
-            if insn.opcode.byte == PUSH32 {
-                // The last one can be cut off.
-                let end = code.len().min(insn.pc + insn.byte_len());
-                code[insn.pc + 1..end].fill(0);
-            }
+    let mut at = 0;
+    while has_immutables && let Some(opcode) = code.get(at..).and_then(decode_first) {
+        // The last operand can be cut off.
+        let end = code.len().min(at + 1 + usize::from(opcode.immediate_len));
+        if opcode.byte == PUSH32 {
+            code[at + 1..end].fill(0);
         }
+        at = end;
     }
     (!code.is_empty()).then(|| evm_re::keccak256_hex(&code))
+}
+
+/// The release of the compiler that the metadata of a code names, such as `0.8.28`.
+pub(crate) fn compiler_version(runtime: &[u8]) -> Option<String> {
+    evm_re::split_executable(runtime).1?.compiler_version
 }
 
 /// The contracts without a source that have the code of one that has a source.
@@ -63,6 +68,9 @@ pub struct ContractWithoutSource {
     pub codehash: String,
     /// The one that was added first.
     pub address: Option<String>,
+    /// What its metadata names. If the source was verified with another release, this is the one to compile it
+    /// with.
+    pub compiler_version: Option<String>,
 }
 
 impl AtlasStore {
@@ -72,6 +80,9 @@ impl AtlasStore {
         // The first contract with each code, whether its compiler has immutables, and the others.
         let mut known: HashMap<(String, bool), (String, Vec<ContractWithoutSource>)> =
             HashMap::new();
+        // Most of the others are not as long as any of these, which is the fastest thing to find out.
+        let len = |code: &[u8]| evm_re::split_executable(code).0.len();
+        let mut lens = HashSet::new();
         self.each_code(
             "SELECT v.codehash, b.bytecode_zstd, v.compiler, v.compiler_version \
              FROM verified_ground_truth v JOIN bytecodes b ON b.codehash = v.codehash ORDER BY v.codehash",
@@ -81,6 +92,7 @@ impl AtlasStore {
                 if let Some(digest) = code_digest(code, has_immutables) {
                     let first = known.entry((digest, has_immutables));
                     first.or_insert_with(|| (codehash, Vec::new()));
+                    lens.insert(len(code));
                 }
                 Ok(())
             },
@@ -93,13 +105,19 @@ impl AtlasStore {
              (SELECT 1 FROM verified_ground_truth v WHERE v.codehash = b.codehash) ORDER BY b.codehash",
             |codehash, code, row| {
                 without_source += 1;
+                if !lens.contains(&len(code)) {
+                    return Ok(());
+                }
                 // The same numbers are the better sign.
                 for has_immutables in [false, true] {
                     let digest = code_digest(code, has_immutables);
                     let same = digest.and_then(|digest| known.get_mut(&(digest, has_immutables)));
                     if let Some((_, contracts)) = same {
-                        let address = row.get(2)?;
-                        contracts.push(ContractWithoutSource { codehash, address });
+                        contracts.push(ContractWithoutSource {
+                            codehash,
+                            address: row.get(2)?,
+                            compiler_version: compiler_version(code),
+                        });
                         break;
                     }
                 }

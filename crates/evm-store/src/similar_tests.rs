@@ -273,6 +273,10 @@ fn a_contract_with_the_same_code_is_named() {
     }
     let same = search.best(5).same_code.unwrap();
     assert_eq!(same.codehash, "0x2");
+    let mut code = code(ONES);
+    code.extend(b"\xa1\x64solc\x43\x00\x08\x1c\x00\x0a");
+    let version = SimilarSearch::new(&code).best(5).compiler_version;
+    assert_eq!(version.as_deref(), Some("0.8.28"));
     // No code is not the same code.
     let empty = SimilarSearch::new(&[]);
     assert!(!empty.is_same_code(&known("0x1", Vec::new())));

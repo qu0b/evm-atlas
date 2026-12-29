@@ -218,6 +218,15 @@ fn a_catalog_lists_the_contracts_that_need_no_new_source() {
         panic!("{same:?}")
     };
     assert_eq!(source.known.address, Some(address(0)));
+    // Of the contract itself, which can be from another release than the known one.
+    let versions = source
+        .contracts
+        .iter()
+        .map(|c| c.compiler_version.as_deref());
+    assert_eq!(versions.collect::<Vec<_>>(), [Some("0.6.12"); 2]);
+    let same = store.same_code(2).unwrap();
+    let version = same.sources[1].contracts[0].compiler_version.as_deref();
+    assert_eq!(version, Some("0.5.17"));
     assert!(source.contracts[0].codehash < source.contracts[1].codehash);
 }
 

@@ -13,6 +13,10 @@
   differences are immutables in every group from solc 0.6.5 on. The only 13 contracts with another constant were
   of one group from solc 0.5.0, which has no immutables. So an operand is only left out if the compiler of the
   known contract can have put an immutable there.
+  Then the real way: for 27 random groups, the public source of the known contract went to `new-submission` for
+  one without a source. 20 are T1. Four of these only with the release of solc that the contract's own metadata
+  names, not with the one that the known contract was verified with. For three the license does not allow it,
+  and in four the source or its settings do not allow that release.
 - Killed by: this replaced the plan of the day, a program that changes the numbers in a known source until the
   code is the same. The source map names the expression of each number, so that works, but of 40 contracts
   that are at least 90 % known, it was needed for two. 25 were the same without any change.

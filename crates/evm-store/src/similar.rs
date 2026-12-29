@@ -8,7 +8,7 @@
 //!
 //! This is a hint for whoever writes a source, and nothing is accepted because of it.
 
-use crate::same_code::code_digest;
+use crate::same_code::{code_digest, compiler_version};
 use crate::verify::comparison::{Code, ends};
 use crate::verify::has_immutables;
 use crate::{AtlasStore, checked_bytecode};
@@ -69,6 +69,9 @@ pub struct SimilarContracts {
     /// source of this one as well.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub same_code: Option<KnownContract>,
+    /// The release of the compiler that the metadata of the contract names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compiler_version: Option<String>,
     /// The first one has the most code. Each one after it adds functions that those in front of it do not
     /// have, so ten versions of the same contract are listed once.
     pub contracts: Vec<SimilarContract>,
@@ -198,6 +201,7 @@ pub struct SimilarSearch {
     /// Of the whole code, without and with immutables.
     digests: [Option<String>; 2],
     same_code: Option<String>,
+    compiler_version: Option<String>,
     /// For each set of functions that a contract has, the contract with the fewest others. Most sets are
     /// those of many contracts.
     found: BTreeMap<Shared, (usize, String)>,
@@ -214,6 +218,7 @@ impl SimilarSearch {
             is_cut_off: false,
             digests: [false, true].map(|has_immutables| code_digest(runtime, has_immutables)),
             same_code: None,
+            compiler_version: compiler_version(runtime),
             found: BTreeMap::new(),
         };
         let mut steps = 0;
@@ -284,6 +289,7 @@ impl SimilarSearch {
                 codehash,
                 ..KnownContract::default()
             }),
+            compiler_version: self.compiler_version.clone(),
             contracts: Vec::new(),
             unknown_functions: selectors(&mut all.difference(&anywhere).copied()),
             is_cut_off: self.is_cut_off,
