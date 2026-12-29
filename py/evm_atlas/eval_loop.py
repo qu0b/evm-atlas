@@ -201,6 +201,8 @@ class ContractEvalResult:
     mut_exact: int = 0
     # Of these, how many the compiler's own check decides, and not the ABI.
     mut_by_compiler: int = 0
+    # Whether only the ABI says which labels are right, which is often looser than the code.
+    labels_by_abi: bool = True
     # Found functions with a stricter label than anything proves. They are neither right nor wrong.
     unproven_mutability: int = 0
     # Declared functions for which the ABI does not say if they take ether.
@@ -646,6 +648,7 @@ def evaluate_contract(
         mut_checked=len(tp_s & labels.keys()) - unproven,
         mut_exact=exact,
         mut_by_compiler=by_compiler,
+        labels_by_abi=not strictest,
         unproven_mutability=unproven,
         unlabelled_functions=len(gt_fn_map) - len(labels),
         wrong_mutability=wrong_mutability,

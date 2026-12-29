@@ -266,6 +266,51 @@ def test_a_stricter_label_is_judged_by_the_compiler(tmp_path, answers, verdict, 
     assert [verdict for verdict, count in mutability["contracts"].items() if count] == [verdict]
 
 
+FEW, ENOUGH = MIN_BLIND_STRATUM - 1, MIN_BLIND_STRATUM
+
+
+@pytest.mark.parametrize(
+    ("split", "checked", "contracts", "line"),
+    [
+        ("dev", 2, 3, "1 contracts, with 1 of the 3 → 2 of the 6 wrong labels"),
+        ("dev", 0, 2, "2 contracts, with 2 of the 2 → 4 of the 4 wrong labels"),
+        ("dev", 2, 2, None),
+        # The wrong labels of a few blind contracts stay unknown, on either side.
+        ("holdout", FEW, FEW + ENOUGH, f"{ENOUGH} contracts"),
+        ("holdout", ENOUGH, FEW + ENOUGH, f"{FEW} contracts"),
+        (
+            "holdout",
+            ENOUGH,
+            2 * ENOUGH,
+            f"{ENOUGH} contracts, with {ENOUGH} of the {2 * ENOUGH} → {2 * ENOUGH} of the {4 * ENOUGH} wrong labels",
+        ),
+    ],
+)
+def test_the_table_says_how_many_labels_only_the_abi_judges(
+    tmp_path, split, checked, contracts, line
+):
+    """A script had ended early, and nobody saw how much was still judged by the ABI."""
+    db, hashes = catalog(tmp_path / "catalog.db", split, range(contracts))
+    label(db, {name: ["view", "check"] for name in NAMES}, checked)
+    # One without a single label that could be judged, as from before solc 0.4.
+    add(db, 1000, name="Old")
+    old = json.dumps([{"type": "function", "name": "alpha", "inputs": []}])
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE verified_ground_truth SET abi_json = ? WHERE contract_name = 'Old'", (old,)
+        )
+        conn.execute(
+            "UPDATE verified_ground_truth SET compiler_version = '0.2.0' WHERE contract_name = 'Old'"
+        )
+    one = functions("alpha", label="nonpayable") + functions("beta", "gamma")
+    two = functions("alpha", "beta", label="nonpayable") + functions("gamma")
+    before = engine(tmp_path / "before", {"*": [one, [0, 1]]})
+    after = engine(tmp_path / "after", {"*": [two, [0, 1]]})
+    text = format_comparison(compare_engines(before, after, [db]))
+    found = [row for row in text.splitlines() if row.startswith("BY THE ABI ONLY")]
+    assert found == ([f"BY THE ABI ONLY: mutability of {line}"] if line else [])
+
+
 def test_labels_of_a_few_blind_contracts_are_not_counted(tmp_path):
     few, enough = MIN_BLIND_STRATUM - 1, MIN_BLIND_STRATUM
     for number, contracts in enumerate((few, enough)):

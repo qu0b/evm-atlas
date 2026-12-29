@@ -165,6 +165,21 @@ def _pairs(
             yield one, metric, old.get(metric, Facts()), new.get(metric, Facts())
 
 
+def _judged_by_abi(
+    before: Sequence[ScoredContract], after: Sequence[ScoredContract], few: int
+) -> dict[str, Any]:
+    """The contracts whose labels only the ABI can judge, and the wrong labels among them."""
+    pairs = [(a.result, b.result) for a, b in zip(before, after, strict=True)]
+    judged = [(a, b) for a, b in pairs if a.gt_selectors > a.unlabelled_functions]
+    by_abi = [(a, b) for a, b in judged if a.labels_by_abi]
+    report: dict[str, Any] = {"contracts": len(by_abi)}
+    # The wrong labels of a few contracts would not be anonymous, nor would those of the few others.
+    if len(by_abi) >= few and not 0 < len(judged) - len(by_abi) < few:
+        sides = zip(*by_abi, strict=True)
+        report["wrong"] = [sum(r.mut_checked - r.mut_exact for r in side) for side in sides]
+    return report
+
+
 def _compare_catalog(frozen: Path, engines: Sequence[Path]) -> dict[str, Any]:
     with fresh_catalog(frozen, engines[0]) as one, fresh_catalog(frozen, engines[1]) as other:
         reports = _changed_reports(one, other)
@@ -198,6 +213,7 @@ def _compare_catalog(frozen: Path, engines: Sequence[Path]) -> dict[str, Any]:
         "contracts": len(before),
         "reports": reports,
         "metrics": summary.pop(ALL, {}),
+        "labels_by_abi": _judged_by_abi(before, after, few),
         # Most changes touch few families of compilers, and the others would hide them.
         "strata": {
             group: changed
@@ -300,6 +316,13 @@ def format_comparison(report: dict[str, Any]) -> str:
             judged = catalog["metrics"].get(metric, {"judged": 0})["judged"]
             if missing := catalog["contracts"] - judged:
                 lines += ["", f"NOT JUDGED: {name} of {missing:,} contracts"]
+        if (by_abi := catalog["labels_by_abi"])["contracts"]:
+            line = f"BY THE ABI ONLY: mutability of {by_abi['contracts']:,} contracts"
+            if "wrong" in by_abi:
+                each = zip(by_abi["wrong"], catalog["metrics"]["mutability"]["wrong"], strict=True)
+                shares = [f"{part:,} of the {total:,}" for part, total in each]
+                line += f", with {' → '.join(dict.fromkeys(shares))} wrong labels"
+            lines += ["", line]
         if reports["fields"]:
             fields = ", ".join(f"`{field}` {count:,}" for field, count in reports["fields"].items())
             lines += ["", f"Fields that differ, with the number of reports: {fields}"]

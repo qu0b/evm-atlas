@@ -33,6 +33,10 @@ It prints Markdown tables for the description of a PR (`--json`: everything) and
 - **`NOT JUDGED`: how many contracts have no truth for a part of the report.** A catalog has no storage layout for Vyper and
   for solc before 0.5.13 until `refine-layouts` has made one. A lost variable of such a contract is in no count, only in the
   field `symbolic.storage_slots`.
+- **`BY THE ABI ONLY`: how many contracts have no labels from `refine-labels`, and how many of the wrong labels are theirs.**
+  Most of those are the fault of the ABI. Those of Vyper and of solc before 0.4.17 are always among them. If there are
+  clearly more, labels are missing: a run that had ended early left out 16 % of the dev contracts and 18 % of the blind
+  ones, and the table looked complete.
 - Fields that differ are listed with the number of reports. No score reads all of them, so look at those that
   the change should not touch.
 - A finding is a question, not a verdict. Example: two functions of a token from solc 0.3 refuse ether, an engine that
