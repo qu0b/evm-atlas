@@ -130,7 +130,8 @@ impl Values {
             | AbsVal::Region(_)
             | AbsVal::Elements(_)
             | AbsVal::Range(_)
-            | AbsVal::Loaded(_) => {}
+            | AbsVal::Loaded(_)
+            | AbsVal::TableEntry(_) => {}
         }
         if let Some(&id) = self.ids.get(&value) {
             return id;

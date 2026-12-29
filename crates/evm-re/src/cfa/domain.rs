@@ -50,6 +50,8 @@ pub(super) enum AbsVal {
     /// Word that was loaded from a known slot, such as the length of a list. Only explorations with
     /// `StoredBounds::Checked` know it, on the stack.
     Loaded(Loaded),
+    /// One of the numbers in a table that the code contains.
+    TableEntry(TableEntry),
     /// Unknown like `Top`, but one of the values was a constant, or it was computed from such a value.
     /// The variable of a loop over slots looks like this, and it is not an index that starts at zero.
     Varying,
@@ -59,6 +61,30 @@ pub(super) enum AbsVal {
 
 /// Length in bytes of the longest table of jumps that is followed. Solar's has five per entry.
 const MAX_JUMP_TABLE: u128 = 4096;
+
+/// A number of `len` bytes at `first`, or some steps of `stride` behind it, up to `last`. Vyper since 0.3.10 has such a
+/// table with the places where its functions begin, and copies the one that the selector chooses to memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct TableEntry {
+    first: u32,
+    last: u32,
+    stride: u32,
+    pub(super) len: u8,
+}
+
+impl TableEntry {
+    /// Where in the code it can be.
+    pub(super) fn places(self) -> impl Iterator<Item = usize> {
+        (self.first..=self.last)
+            .step_by(self.stride as usize)
+            .map(|at| at as usize)
+    }
+
+    /// The first byte behind the table.
+    pub(super) fn end(self) -> usize {
+        self.last as usize + usize::from(self.len)
+    }
+}
 
 /// Unaligned, so that `AbsVal` is hardly larger than a word and its tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -760,6 +786,32 @@ impl AbsVal {
         Some(usize::try_from(low).ok()?..=usize::try_from(high).ok()?)
     }
 
+    /// What a copy of `len` bytes from this address in the code loads, if the address was computed to choose from a table.
+    pub(super) fn entry_of_table(self, len: u64) -> Option<TableEntry> {
+        let AbsVal::Range(r) = self else {
+            return None;
+        };
+        // A bound that is only assumed could hide where a jump leads.
+        let is_known = r.origin != Origin::Varying && r.trusts == ValueId::TOP;
+        // An address of the code takes no more than four bytes.
+        if !is_known || r.high.0 - r.low.0 > MAX_JUMP_TABLE || !(1..=4).contains(&len) {
+            return None;
+        }
+        // No code is longer than this, and no sum below overflows.
+        let place = |n: Number| u32::try_from(n.0).map(u64::from).ok();
+        let (low, high) = (place(r.low)?, place(r.high)?);
+        let (start, stride) = (place(r.start)?, place(r.stride)?);
+        // The lowest number that is a whole number of steps away from `start`.
+        let first = low + (start % stride + stride - low % stride) % stride;
+        let last = high.checked_sub(first)? / stride * stride + first;
+        Some(TableEntry {
+            first: first as u32,
+            last: last as u32,
+            stride: stride as u32,
+            len: len as u8,
+        })
+    }
+
     /// A number of which `mask` clears some bits.
     pub(super) fn masked(self, mask: Self) -> Option<Self> {
         let limit = mask.as_word32().and(mask.range())?.1;
@@ -959,6 +1011,8 @@ pub(super) struct AbsState {
     pub(super) callvalue_guarded: bool,
     /// Whether no path to this state has made a call or a creation, so that `RETURNDATASIZE` is 0 (EIP-211).
     pub(super) nothing_returned: bool,
+    /// Whether no path to this state has written to memory, so that all of it is 0.
+    pub(super) nothing_written: bool,
     /// A constant slot whose number is not 0 on any path to this state, as after `require(list.length > 0)`. Otherwise
     /// `TOP`.
     pub(super) not_zero: ValueId,
@@ -978,6 +1032,7 @@ impl AbsState {
             last_store_at: None,
             callvalue_guarded: false,
             nothing_returned: false,
+            nothing_written: false,
             not_zero: ValueId::TOP,
             function: None,
         }
@@ -997,6 +1052,7 @@ impl AbsState {
     pub(super) fn at_start() -> Self {
         Self {
             nothing_returned: true,
+            nothing_written: true,
             ..Self::new()
         }
     }
@@ -1045,6 +1101,10 @@ impl AbsState {
             self.nothing_returned = false;
             changed = true;
         }
+        if self.nothing_written && !other.nothing_written {
+            self.nothing_written = false;
+            changed = true;
+        }
         if self.not_zero != ValueId::TOP && self.not_zero != other.not_zero {
             self.not_zero = ValueId::TOP;
             changed = true;
@@ -1079,6 +1139,7 @@ impl AbsState {
             word.is_some() && (a == b || word == values.word(b))
         };
         self.nothing_returned &= other.nothing_returned;
+        self.nothing_written &= other.nothing_written;
         self.callvalue_guarded &= other.callvalue_guarded;
         let extra = self.stack.len().saturating_sub(other.stack.len());
         self.stack.drain(..extra);
@@ -1117,6 +1178,7 @@ impl AbsState {
         if len.as_u64() == Some(0) {
             return;
         }
+        self.nothing_written = false;
         self.last_store = None;
         self.last_store_at = None;
         let limit = MAX_CONST_MEM_ENTRIES;
@@ -1323,6 +1385,13 @@ impl AbsState {
                 })
             }
         }
+    }
+
+    /// Whether the word at `offset` is known to be 0 except for its last `len` bytes.
+    pub(super) fn is_zero_in_front(&self, offset: u64, len: u8, values: &Values) -> bool {
+        let word = || values.word(self.const_mem.get(offset)?);
+        let is_zero = |word: Word| word[..32 - usize::from(len)].iter().all(|&b| b == 0);
+        self.nothing_written || word().is_some_and(is_zero)
     }
 
     /// `MSTORE(offset, value)`: forget what the word overlaps, then track it when possible.
@@ -1787,6 +1856,45 @@ mod tests {
             let narrowed = index(5, 9).at_most(limit);
             assert_eq!(narrowed.range(), Some((5, end)), "{limit}");
         }
+        // Numbers of two bytes, of which an address in the range chooses one.
+        let places = |address: AbsVal, len| {
+            let entry = address.entry_of_table(len)?;
+            Some((entry.places().collect::<Vec<_>>(), entry.end()))
+        };
+        let steps = |low, high, start, stride| {
+            AbsVal::between(low, high, start, Origin::Masked).in_steps_of(stride)
+        };
+        assert_eq!(
+            places(steps(10, 14, 10, 2), 2),
+            Some((vec![10, 12, 14], 16))
+        );
+        assert_eq!(
+            places(steps(10, 15, 10, 2), 2),
+            Some((vec![10, 12, 14], 16))
+        );
+        // The first one is a whole number of steps away from the start, on either side of it.
+        assert_eq!(places(steps(11, 20, 3, 5), 4), Some((vec![13, 18], 22)));
+        assert_eq!(places(steps(11, 20, 33, 5), 1), Some((vec![13, 18], 19)));
+        assert_eq!(places(steps(7, 7, 7, 1), 2), Some((vec![7], 9)));
+        assert_eq!(places(steps(7, 7, 6, 5), 2), None);
+        // Too long, too large, too many bytes, or only one place.
+        assert_eq!(places(steps(0, MAX_JUMP_TABLE + 1, 0, 1), 2), None);
+        for len in [0, 5, 32, u64::MAX] {
+            assert_eq!(places(steps(10, 14, 10, 2), len), None, "{len}");
+        }
+        for large in [1 << 32, 1 << 127, u128::MAX - 1, u128::MAX] {
+            assert_eq!(places(steps(large, large, large, 1), 2), None, "{large}");
+            assert_eq!(places(steps(7, 7, large, 1), 2), None, "{large}");
+            assert_eq!(places(steps(7, 7, 7, large), 2), None, "{large}");
+        }
+        assert_eq!(places(AbsVal::from_u64(7), 2), None);
+        // Somebody could store a larger bound, or the number came from a loop.
+        assert_eq!(
+            places(steps(10, 14, 10, 2).trusting(ValueId::ZERO), 2),
+            None
+        );
+        let varying = AbsVal::between(10, 14, 10, Origin::Varying);
+        assert_eq!(places(varying, 2), None);
         // A table of jumps has a limited length, wherever it is in the code.
         let table = |low, high| index(low, high).jump_table();
         assert_eq!(table(0x100, 0x110), Some(0x100..=0x110));

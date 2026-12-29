@@ -1,8 +1,8 @@
 use super::bounds::{BlockTest, Comparison, MAX_STORED_BOUND, StoredBounds};
 use super::domain::{
     AbsState, AbsVal, Extent, HashOrder, HashedRange, InPlace, Layout, Loaded, LoadedKind,
-    MAX_STACK, OrderEvidence, Position, Region, ResolvedLogTopic, StorageAccess, UNKNOWN_OFFSET,
-    both, gcd, is_likely_bitmask,
+    MAX_STACK, OrderEvidence, Position, Region, ResolvedLogTopic, StorageAccess, TableEntry,
+    UNKNOWN_OFFSET, both, gcd, is_likely_bitmask,
 };
 use super::hash::Seeded;
 use super::hash_end::{Hashed, hash_ends};
@@ -262,6 +262,24 @@ impl<'a> Program<'a> {
         let at = at.as_usize().filter(|_| len.as_u64() == Some(32))?;
         let word = self.code().get(at..at.checked_add(32)?)?;
         word.try_into().ok().map(AbsVal::DeployConst)
+    }
+
+    /// What a `CODECOPY` loads from a table in the code, and the address of the word that ends with it.
+    fn entry_of_table(&self, to: AbsVal, at: AbsVal, len: AbsVal) -> Option<(u64, TableEntry)> {
+        let len = len.as_u64()?;
+        let entry = at.entry_of_table(len)?;
+        let is_in_code = entry.end() <= self.code().len();
+        let word = to.as_u64()?.checked_add(len)?.checked_sub(32)?;
+        is_in_code.then_some((word, entry))
+    }
+
+    /// The numbers that this one can be.
+    pub(super) fn numbers(&self, entry: TableEntry) -> impl Iterator<Item = usize> {
+        let code = self.code();
+        (entry.places()).map(move |at| {
+            let bytes = &code[at..at + usize::from(entry.len)];
+            bytes.iter().fold(0, |n, &byte| n << 8 | usize::from(byte))
+        })
     }
 }
 
@@ -628,7 +646,20 @@ pub(super) fn step_insn(
                         let word = values.id(word);
                         state.store_word(offset, word, values, &program.private_memory);
                     }
-                    None => state.clobber_memory(offset, len, &program.private_memory),
+                    None => {
+                        let entry = (b == 0x39)
+                            .then(|| program.entry_of_table(offset, source, len))
+                            .flatten()
+                            .filter(|&(at, entry)| state.is_zero_in_front(at, entry.len, values));
+                        match entry {
+                            Some((at, entry)) => {
+                                let entry = values.id(AbsVal::TableEntry(entry));
+                                let at = AbsVal::from_u64(at);
+                                state.store_word(at, entry, values, &program.private_memory);
+                            }
+                            None => state.clobber_memory(offset, len, &program.private_memory),
+                        }
+                    }
                 }
             }
             state.nothing_returned &= !returns_data(b);

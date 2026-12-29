@@ -177,6 +177,13 @@ fn explore_function(
                     .filter(|pc| cfg.valid_jumpdests.contains(pc))
                 {
                     frontier.push(block_pc, target_pc, state);
+                } else if let Some(AbsVal::TableEntry(entry)) = exit.target {
+                    for target_pc in program.numbers(entry) {
+                        out.effort.add_successor();
+                        if cfg.valid_jumpdests.contains(&target_pc) {
+                            frontier.push(block_pc, target_pc, state.fork());
+                        }
+                    }
                 } else if blk.has_dynamic_jump {
                     // Also behind a table, because the bound of a number may rest on the assumed
                     // length of an array.
@@ -648,14 +655,16 @@ fn explore(
                 let (values, facts) = (&mut frontier.values, Some(&mut facts));
                 step_insn(&mut state, insn, program, values, &mut exit, facts);
             }
-            unresolved_jump |= exit
-                .target
-                .is_some_and(|target| target.as_word32().is_none());
-
             // Enqueue successor states
             let Some(last_insn) = b_insns.last() else {
                 continue;
             };
+            // Every number in a table is known, and a jump to one that is no `JUMPDEST` fails.
+            let is_listed =
+                |target| matches!(target, AbsVal::TableEntry(_)) && last_insn.opcode.byte == 0x56;
+            unresolved_jump |= exit
+                .target
+                .is_some_and(|target| target.as_word32().is_none() && !is_listed(target));
             match last_insn.opcode.byte {
                 0x56 => {
                     // JUMP
@@ -673,6 +682,15 @@ fn explore(
                                 .insert(target_pc);
                         }
                         frontier.push(block_pc, target_pc, state);
+                    } else if let Some(AbsVal::TableEntry(entry)) = exit.target {
+                        for target_pc in program.numbers(entry) {
+                            effort.add_successor();
+                            if is_jumpdest(&target_pc) {
+                                let targets = result.resolved_dynamic_edges.entry(block_pc);
+                                targets.or_default().insert(target_pc);
+                                frontier.push(block_pc, target_pc, state.fork());
+                            }
+                        }
                     } else if let Some(table) = exit.target.and_then(|t| t.jump_table()) {
                         // Still an unknown target, see `explore_function`.
                         for &target_pc in cfg.valid_jumpdests.range(table) {

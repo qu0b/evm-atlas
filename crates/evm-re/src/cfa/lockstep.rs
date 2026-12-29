@@ -21,6 +21,7 @@ const MAX_STEPS: usize = 300;
 
 /// The first claim about a value that is wrong for the current concrete state.
 fn contradiction(
+    program: &Program<'_>,
     state: &AbsState,
     values: &Values,
     machine: &Machine,
@@ -34,8 +35,15 @@ fn contradiction(
             // The end of a wider range may be assumed, also after a division.
             high >= MAX_STORED_BOUND >> 32 || (number(low)..=number(high)).contains(&actual)
         }),
+        AbsVal::TableEntry(entry) => {
+            let mut numbers = program.numbers(*entry);
+            numbers.any(|n| number(n as u128) == actual)
+        }
         known => known.as_word32().is_none_or(|w| w == actual.to_be()),
     };
+    if state.nothing_written && machine.memory.iter().any(|&byte| byte != 0) {
+        return Some("something was written to memory".to_string());
+    }
     for (depth, &claim) in state.stack.iter().rev().enumerate() {
         let claim = values.get(claim);
         // The abstract stack never holds more items than the real one.
@@ -66,7 +74,7 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> usize {
     let program = Program::new(&insns, HashOrder::default());
     let mut values = Values::with_limit(return_pcs(&jumpdests), BTreeSet::new(), limit);
     let mut machine = Machine::new(code, input);
-    let mut state = AbsState::new();
+    let mut state = AbsState::at_start();
     let mut claims = 0;
     // First instruction of the current block, and what the block compared.
     let mut block_start = 0;
@@ -112,7 +120,7 @@ fn run(code: &[u8], input: &Input, rng: &mut Rng, limit: usize) -> usize {
         if machine.step().is_some() {
             break;
         }
-        if let Some(wrong) = contradiction(&state, &values, &machine, input) {
+        if let Some(wrong) = contradiction(&program, &state, &values, &machine, input) {
             let (name, pc) = (insn.opcode.name, insn.pc);
             panic!("{name} at {pc:#x}: {wrong}\n{}", hex::encode(code));
         }
@@ -137,9 +145,11 @@ fn abstract_values_match_the_execution_of_generated_programs() {
 
 #[test]
 fn abstract_values_match_the_execution_of_compiled_contracts() {
-    let matrix = include_str!("../../tests/fixtures/const_prop/matrix.txt");
+    let probes = include_str!("../../tests/fixtures/const_prop/matrix.txt");
+    let tokens = include_str!("../../tests/fixtures/tables_of_jumps/matrix.txt");
     let pool = interesting_words();
-    for row in matrix.lines().filter(|row| !row.starts_with('#')) {
+    let rows = probes.lines().chain(tokens.lines());
+    for row in rows.filter(|row| !row.starts_with('#')) {
         let (label, runtime) = row.rsplit_once(' ').expect("matrix row");
         let code = hex::decode(runtime).expect("runtime hex");
         let insns = disassemble(&code);
