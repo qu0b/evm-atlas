@@ -18,9 +18,13 @@ use std::collections::BTreeMap;
 
 /// No block has the gas for a call with more bytes.
 const MAX_SIZE: i128 = 1 << 25;
-/// Numbers from here on have nothing to do with sizes, and factors that are larger are not followed.
+/// Numbers from here on have nothing to do with sizes, and factors that are larger are not followed. No sum in a
+/// [`Mark`] gets here for any call, see [`Layout::mark`].
 const HUGE: u128 = 1 << 100;
 const MAX_FACTOR: i128 = 1 << 40;
+/// Choices in one sum, and sums that are divided. Compilers need about two for each argument.
+const MAX_PARTS: usize = 32;
+const MAX_DIVIDED: usize = 64;
 /// Parts of memory that are kept apart.
 const MAX_REGIONS: usize = 512;
 /// Bytes of the selector, and of a word.
@@ -70,7 +74,8 @@ impl Sum {
             *parts.entry(*choice).or_default() += by.checked_mul(factor)?;
         }
         parts.retain(|_, factor| *factor != 0);
-        let is_small = parts.values().all(|factor| factor.abs() <= MAX_FACTOR);
+        let is_small =
+            parts.len() <= MAX_PARTS && parts.values().all(|factor| factor.abs() <= MAX_FACTOR);
         let parts = parts.into_iter().collect();
         is_small.then_some(Self { constant, parts })
     }
@@ -96,12 +101,6 @@ impl Sum {
         part.map_or(0, |(_, factor)| *factor)
     }
 
-    /// The sum with another one instead of `choice`.
-    fn with(&self, choice: Choice, instead: &Self) -> Option<Self> {
-        let factor = self.factor(choice);
-        self.plus(&Self::of(choice), -factor)?.plus(instead, factor)
-    }
-
     /// An exact part of it.
     fn divided_by(&self, by: i128) -> Option<Self> {
         let mut factors = self.parts.iter().map(|(_, factor)| factor);
@@ -124,17 +123,6 @@ pub(super) enum Mark {
     Unclear,
 }
 
-impl Mark {
-    fn sum(sum: Sum) -> Option<Self> {
-        (sum.as_number().is_none()).then_some(Self::Sum(sum))
-    }
-
-    /// The mark of a sum that may not have been found.
-    fn found(sum: Option<Sum>) -> Option<Self> {
-        sum.map_or(Some(Self::Unclear), Self::sum)
-    }
-}
-
 /// An argument whose data lies somewhere else.
 #[derive(Debug, Clone, Copy)]
 struct Argument {
@@ -147,14 +135,22 @@ struct Argument {
     least: i128,
 }
 
+/// A sum that was divided by `2**bits`.
+#[derive(Debug, Clone)]
+struct Division {
+    sum: Sum,
+    bits: u32,
+    /// What the quotient is at least, and at most.
+    bounds: (i128, i128),
+}
+
 /// What the ABI says about calls of one function.
 #[derive(Debug, Default)]
 pub(super) struct Layout {
     /// Bytes behind the selector that every call has.
     head: i128,
     arguments: Vec<Argument>,
-    /// Sums that were divided by a power of two, with the logarithm of that.
-    divided: Vec<(Sum, u32)>,
+    divided: Vec<Division>,
 }
 
 /// Bytes that a type without a length takes, if a call can have that many.
@@ -221,30 +217,18 @@ impl Layout {
         if let Some(number) = sum.as_number() {
             return Some(number);
         }
-        let mut sum = sum.clone();
-        // What follows from the choices first, the latest first.
-        while let Some(&(choice, factor)) = (sum.parts.iter())
-            .rfind(|(choice, _)| matches!(choice, Choice::Rest(_) | Choice::Quotient(_)))
-        {
-            let instead = match choice {
-                Choice::Rest(number) if factor > 0 => {
-                    Sum::number((1 << self.divided[number].1) - 1)
-                }
-                Choice::Quotient(number) => {
-                    let (divided, bits) = &self.divided[number];
-                    let bound = match factor > 0 {
-                        true => self.most(divided)?,
-                        false => self.least(divided)?,
-                    };
-                    Sum::number(bound >> bits)
-                }
-                _ => Sum::default(),
+        let mut most = sum.constant;
+        for (choice, factor) in &sum.parts {
+            let (low, high) = match *choice {
+                Choice::Rest(number) => (0, (1 << self.divided[number].bits) - 1),
+                Choice::Quotient(number) => self.divided[number].bounds,
+                _ => continue,
             };
-            sum = sum.with(choice, &instead)?;
+            let bound = if *factor > 0 { high } else { low };
+            most = most.checked_add(bound.checked_mul(*factor)?)?;
         }
         // The data of an argument ends before the call does.
         let mut left = -sum.factor(Choice::Size);
-        let mut most = sum.constant;
         for argument in &self.arguments {
             let offset = sum.factor(Choice::Offset(argument.number)).max(0);
             let length = sum.factor(Choice::Length(argument.number)).max(0);
@@ -254,7 +238,7 @@ impl Layout {
             };
             if times <= left {
                 left -= times;
-                most -= times * (SELECTOR + argument.least);
+                most = most.checked_sub(times * (SELECTOR + argument.least))?;
             } else {
                 most = most.checked_add((offset + length).checked_mul(MAX_SIZE)?)?;
             }
@@ -286,18 +270,22 @@ impl Layout {
         let is_below = self.least(&rest)? >= 0 && self.most(&rest)? < by;
         Some(match is_below {
             true => rest,
-            false => Sum::of(Choice::Rest(self.division(rest, bits))),
+            false => Sum::of(Choice::Rest(self.division(rest, bits)?)),
         })
     }
 
-    /// The number of a sum in [`Self::divided`].
-    fn division(&mut self, sum: Sum, bits: u32) -> usize {
-        let division = (sum, bits);
-        let known = self.divided.iter().position(|known| *known == division);
-        known.unwrap_or_else(|| {
-            self.divided.push(division);
-            self.divided.len() - 1
-        })
+    /// The number of a sum in [`Self::divided`], which may not become long.
+    fn division(&mut self, sum: Sum, bits: u32) -> Option<usize> {
+        let is_known = |known: &Division| known.bits == bits && known.sum == sum;
+        if let Some(number) = self.divided.iter().position(is_known) {
+            return Some(number);
+        }
+        if self.divided.len() == MAX_DIVIDED {
+            return None;
+        }
+        let bounds = (self.least(&sum)? >> bits, self.most(&sum)? >> bits);
+        self.divided.push(Division { sum, bits, bounds });
+        Some(self.divided.len() - 1)
     }
 
     /// `sum / 2**bits`, rounded down.
@@ -305,8 +293,11 @@ impl Layout {
         if self.least(sum)? < 0 {
             return None;
         }
-        (sum.divided_by(1 << bits))
-            .or_else(|| Some(Sum::of(Choice::Quotient(self.division(sum.clone(), bits)))))
+        if let Some(exact) = sum.divided_by(1 << bits) {
+            return Some(exact);
+        }
+        let number = self.division(sum.clone(), bits)?;
+        Some(Sum::of(Choice::Quotient(number)))
     }
 
     /// `sum * factor`. A quotient that is multiplied again is what was divided, without the rest.
@@ -316,14 +307,35 @@ impl Layout {
             let Choice::Quotient(number) = choice else {
                 continue;
             };
-            let (divided, bits) = self.divided[number].clone();
+            let Division { sum, bits, .. } = self.divided[number].clone();
             if factor % (1 << bits) == 0 {
-                let rest = self.rest(&divided, bits)?;
-                let whole = divided.minus(&rest)?.times(factor >> bits)?;
+                let rest = self.rest(&sum, bits)?;
+                let whole = sum.minus(&rest)?.times(factor >> bits)?;
                 product = product.plus(&Sum::of(choice), -factor)?.plus(&whole, 1)?;
             }
         }
         Some(product)
+    }
+
+    /// The mark of a word that is `sum`, if that is known. All that is said about a mark holds because its word is this
+    /// number for every call. One that may reach [`HUGE`] could be equal to a constant from there on, or wrap.
+    fn mark(&self, sum: Option<Sum>) -> Option<Mark> {
+        let most = |choice: Choice| match choice {
+            Choice::Rest(number) => 1 << self.divided[number].bits,
+            Choice::Quotient(number) => self.divided[number].bounds.1,
+            Choice::Offset(_) | Choice::Length(_) | Choice::Size => MAX_SIZE,
+        };
+        let add = |size: i128, (choice, factor): &(Choice, i128)| {
+            size.checked_add(most(*choice).checked_mul(factor.abs())?)
+        };
+        let is_small = |sum: &Sum| {
+            let size = sum.parts.iter().try_fold(sum.constant.abs(), add);
+            size.is_some_and(|size| size < HUGE as i128)
+        };
+        match sum.filter(is_small) {
+            Some(sum) => (sum.as_number().is_none()).then_some(Mark::Sum(sum)),
+            None => Some(Mark::Unclear),
+        }
     }
 
     /// Whether a word with this mark is zero for every call, or for none.
@@ -711,58 +723,58 @@ fn computed(
         return (!is_selector).then_some(Mark::Unclear);
     }
     match op {
-        0x01 => Mark::found((|| a.as_ref()?.plus(b.as_ref()?, 1))()),
-        0x03 => Mark::found((|| a.as_ref()?.minus(b.as_ref()?))()),
-        0x02 | 0x16 if is_zero(0) || is_zero(1) => None,
-        0x02 => Mark::found(match (constant(0), constant(1)) {
-            (Some(factor), _) => (b.as_ref()).and_then(|sum| layout.product(sum, factor)),
-            (_, Some(factor)) => (a.as_ref()).and_then(|sum| layout.product(sum, factor)),
-            _ => None,
-        }),
-        0x1b => Mark::found((|| {
-            let by = constant(0).filter(|by| (0..40).contains(by))?;
-            layout.product(b.as_ref()?, 1 << by)
-        })()),
-        0x04 => Mark::found((|| {
-            let bits = logarithm(constant(1)?).filter(|&bits| bits < 40)?;
-            layout.quotient(a.as_ref()?, bits)
-        })()),
-        0x1c => Mark::found((|| {
-            let bits = constant(0).filter(|bits| (0..40).contains(bits))? as u32;
-            layout.quotient(b.as_ref()?, bits)
-        })()),
-        0x06 => Mark::found((|| {
-            let bits = logarithm(constant(1)?).filter(|&bits| bits < 40)?;
-            layout.rest(a.as_ref()?, bits)
-        })()),
-        0x16 => Mark::found((|| {
-            let (mask, sum) = match (marks[0], marks[1]) {
-                (None, _) => (x?, b.as_ref()?),
-                (_, None) => (y?, a.as_ref()?),
-                _ => return None,
-            };
-            masked(layout, mask, sum)
-        })()),
-        0x17 | 0x18 if is_zero(0) => marks[1].clone(),
-        0x17 | 0x18 if is_zero(1) => marks[0].clone(),
-        0x19 => Mark::found((|| a.as_ref()?.times(-1)?.plus_number(-1))()),
-        0x15 => match marks[0] {
-            Some(mark) if layout.has_one_truth(mark) => None,
-            _ => Some(Mark::Unclear),
-        },
+        0x02 | 0x16 if is_zero(0) || is_zero(1) => return None,
+        0x17 | 0x18 if is_zero(0) => return marks[1].clone(),
+        0x17 | 0x18 if is_zero(1) => return marks[0].clone(),
+        0x15 => {
+            let is_settled = (marks[0].as_ref()).is_some_and(|mark| layout.has_one_truth(mark));
+            return (!is_settled).then_some(Mark::Unclear);
+        }
         0x10..=0x14 => {
             // A number that is no size, or nothing that is known.
             let is_number = |i: usize| match marks[i] {
                 Some(mark) => matches!(mark, Mark::Sum(_)),
                 None => words[i].is_some(),
             };
-            if !is_number(0) || !is_number(1) {
-                return Some(Mark::Unclear);
-            }
-            (!layout.is_settled(op, [a.as_ref(), b.as_ref()])).then_some(Mark::Unclear)
+            let is_settled =
+                is_number(0) && is_number(1) && layout.is_settled(op, [a.as_ref(), b.as_ref()]);
+            return (!is_settled).then_some(Mark::Unclear);
         }
-        _ => Some(Mark::Unclear),
+        _ => {}
     }
+    let sum = (|| match op {
+        0x01 => a.as_ref()?.plus(b.as_ref()?, 1),
+        0x03 => a.as_ref()?.minus(b.as_ref()?),
+        0x02 => match (constant(0), constant(1)) {
+            (Some(factor), _) => layout.product(b.as_ref()?, factor),
+            (_, Some(factor)) => layout.product(a.as_ref()?, factor),
+            _ => None,
+        },
+        0x1b => {
+            let by = constant(0).filter(|by| (0..40).contains(by))?;
+            layout.product(b.as_ref()?, 1 << by)
+        }
+        0x04 => {
+            let bits = logarithm(constant(1)?).filter(|&bits| bits < 40)?;
+            layout.quotient(a.as_ref()?, bits)
+        }
+        0x1c => {
+            let bits = constant(0).filter(|bits| (0..40).contains(bits))? as u32;
+            layout.quotient(b.as_ref()?, bits)
+        }
+        0x06 => {
+            let bits = logarithm(constant(1)?).filter(|&bits| bits < 40)?;
+            layout.rest(a.as_ref()?, bits)
+        }
+        0x16 => match (marks[0], marks[1]) {
+            (None, _) => masked(layout, x?, b.as_ref()?),
+            (_, None) => masked(layout, y?, a.as_ref()?),
+            _ => None,
+        },
+        0x19 => a.as_ref()?.times(-1)?.plus_number(-1),
+        _ => None,
+    })();
+    layout.mark(sum)
 }
 
 /// `sum & mask` for a mask whose ones are all next to each other.
@@ -792,6 +804,7 @@ fn masked(layout: &mut Layout, mask: Word, sum: &Sum) -> Option<Sum> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::follow::literal;
     use super::*;
     use crate::emit::{SigKind, parse_signature};
 
@@ -855,7 +868,7 @@ mod tests {
     fn value(layout: &Layout, sum: &Sum, call: &Choices) -> i128 {
         let parts = sum.parts.iter().map(|(choice, factor)| {
             let divided = |number: usize| {
-                let (sum, bits) = &layout.divided[number];
+                let Division { sum, bits, .. } = &layout.divided[number];
                 (value(layout, sum, call), 1 << bits)
             };
             factor
@@ -971,7 +984,7 @@ mod tests {
                 {
                     operands[at] = Sum::number(constant);
                 }
-                let of = |sum: &Sum| Mark::sum(sum.clone());
+                let of = |sum: &Sum| layout.mark(Some(sum.clone()));
                 let marks = [of(&operands[0]), of(&operands[1])];
                 if marks == [None, None] {
                     continue;
@@ -1019,6 +1032,141 @@ mod tests {
             settled > 1000 && sums > 4000 && open > 500,
             "{settled} {sums} {open}"
         );
+    }
+
+    /// The same for what a program makes of its own results, with constants around the places where sums end or words
+    /// wrap. Its author can choose them so that a sum gets there for some calls only.
+    #[test]
+    fn marks_hold_through_long_computations() {
+        let mut dice = Dice(11);
+        let huge = HUGE as i128;
+        let far = [Word::new(HUGE << 27), word(-(1 << 126))];
+        let (mut settled, mut sums) = (0, 0);
+        for round in 0..6000 {
+            let mut layout = layout(["f(bytes)", "f(bytes,uint256[])"][round % 2]);
+            let calls: Vec<Choices> = (0..24).map(|_| call(&layout, &mut dice)).collect();
+            let choices = [Choice::Offset(0), Choice::Length(0), Choice::Size];
+            let mut words: Vec<(Option<Mark>, Vec<Word>)> = (choices.iter())
+                .map(|choice| {
+                    let word_of = |call: &Choices| word(call[choice]);
+                    let mark = Mark::Sum(Sum::of(*choice));
+                    (Some(mark), calls.iter().map(word_of).collect())
+                })
+                .collect();
+            for _ in 0..10 {
+                let op = dice.one_of(&[
+                    0x01, 0x01, 0x01, 0x02, 0x03, 0x04, 0x06, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+                    0x16, 0x19, 0x1b, 0x1c,
+                ]);
+                let near = dice.one_of(&[0, 1, 31, 32, 36, 200, 1000]);
+                let constant = match op {
+                    0x04 | 0x06 => word(dice.one_of(&[1, 2, 32, 1 << 32])),
+                    0x1b | 0x1c => word(dice.one_of(&[1, 5, 32, 39])),
+                    0x02 => word(dice.one_of(&[3, 32, (1 << 40) - 1])),
+                    0x16 => word(dice.one_of(&[-32, 31, huge - 1, 2 * huge - 1, (1 << 64) - 1])),
+                    _ => match dice.below(4) {
+                        0 => dice.one_of(&far),
+                        1 => word(near),
+                        _ => word(dice.one_of(&[1, -1]) * (huge + dice.one_of(&[1, -1]) * near)),
+                    },
+                };
+                let marked = words[dice.below(words.len())].clone();
+                let other = match dice.below(4) {
+                    0 if !matches!(op, 0x02 | 0x04 | 0x06 | 0x16 | 0x1b | 0x1c) => {
+                        words[dice.below(words.len())].clone()
+                    }
+                    _ => (None, vec![constant; calls.len()]),
+                };
+                // The number of bits comes first, and the divisor last.
+                let is_first = matches!(op, 0x04 | 0x06 | 0x15 | 0x19)
+                    || !matches!(op, 0x1b | 0x1c) && dice.below(2) == 0;
+                let [a, b] = if is_first {
+                    [marked, other]
+                } else {
+                    [other, marked]
+                };
+                if a.0.is_none() && b.0.is_none() {
+                    continue;
+                }
+                let sign = Word::apply(0x1b, Word::new(255), Word::ONE).unwrap();
+                let compute = |a: Word, b: Word| match op {
+                    // Numbers with a sign are in the same order as those without one if that bit is the other way.
+                    0x12 | 0x13 => {
+                        let [a, b] = [a, b].map(|word| Word::apply(0x18, word, sign).unwrap());
+                        Word::apply(op - 2, a, b)
+                    }
+                    0x15 | 0x19 => Word::apply_unary(op, a),
+                    _ => Word::apply(op, a, b),
+                };
+                let results: Vec<Word> = (a.1.iter().zip(&b.1))
+                    .map(|(a, b)| compute(*a, *b).unwrap())
+                    .collect();
+                // Only a word without a mark is known.
+                let known = [&a, &b].map(|(mark, words)| mark.is_none().then_some(words[0]));
+                let sides = [&a, &b].map(|(mark, words)| match mark {
+                    Some(Mark::Sum(sum)) => Some(sum.clone()),
+                    Some(_) => None,
+                    None => number_of(&literal(words[0])),
+                });
+                let context = format!("{op:x} {:?} {:?} {known:?}", a.0, b.0);
+                let mark = computed(&mut layout, op, known, [&a.0, &b.0], sides);
+                match &mark {
+                    None => {
+                        settled += 1;
+                        let is_same = results.iter().all(|result| *result == results[0]);
+                        assert!(is_same, "{context} has no mark");
+                    }
+                    Some(Mark::Sum(sum)) => {
+                        sums += 1;
+                        for (call, result) in calls.iter().zip(&results) {
+                            let value = value(&layout, sum, call);
+                            assert!(value.unsigned_abs() < HUGE, "{context} -> {sum:?} {call:?}");
+                            assert_eq!(word(value), *result, "{context} -> {sum:?} {call:?}");
+                        }
+                    }
+                    Some(_) => {}
+                }
+                words.push((mark, results));
+            }
+        }
+        assert!(settled > 5_000 && sums > 10_000, "{settled} {sums}");
+    }
+
+    /// The bounds of a quotient are looked up in the next one that is computed from it, not computed again. Each round
+    /// here uses the last quotients twice.
+    #[test]
+    fn quotients_of_quotients_take_no_time() {
+        let mut layout = layout("f(bytes)");
+        let mut sum = Sum::of(Choice::Offset(0)).plus_number(3).unwrap();
+        for round in 0.. {
+            let next = (|| {
+                let half = layout.quotient(&sum, 1)?;
+                let quarter = layout.quotient(&sum, 2)?;
+                half.plus(&quarter, 1)?.plus_number(5)
+            })();
+            match next {
+                Some(next) => sum = next,
+                None => {
+                    assert_eq!(round, MAX_DIVIDED / 2);
+                    break;
+                }
+            }
+        }
+        // Those that are known can still be used, and no other one is added.
+        assert!(layout.quotient(&Sum::of(Choice::Size), 1).is_none());
+        assert_eq!(layout.divided.len(), MAX_DIVIDED);
+        let first = layout.divided[0].sum.clone();
+        assert!(layout.quotient(&first, 1).is_some());
+    }
+
+    #[test]
+    fn a_sum_has_a_limited_number_of_choices() {
+        let sum = |parts: std::ops::Range<usize>| {
+            let one = |sum: Sum, number| sum.plus(&Sum::of(Choice::Length(number)), 1);
+            parts.into_iter().try_fold(Sum::default(), one)
+        };
+        assert!(sum(0..MAX_PARTS).is_some());
+        assert!(sum(0..MAX_PARTS + 1).is_none());
     }
 
     /// What solc checks holds for every call, and one byte more does not.
