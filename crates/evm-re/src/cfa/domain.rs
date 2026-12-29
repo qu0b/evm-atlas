@@ -1647,8 +1647,8 @@ pub struct ResolvedLogTopic {
 pub struct CfaResult {
     /// Dynamic `JUMP`/`JUMPI` edges resolved by `RC-CFA`: `from_block_pc -> {target_pc, ...}`.
     pub resolved_dynamic_edges: BTreeMap<usize, BTreeSet<usize>>,
-    /// Block PCs where EVERY reaching path from PC 0 has enforced `CALLVALUE == 0`, as far as the targets of
-    /// its jumps are known. Paths that were not explored count, too.
+    /// Block PCs where EVERY reaching path from PC 0 has enforced `CALLVALUE == 0`. Paths that were not explored
+    /// count, too. There is none if a path can jump to an unknown target without that check.
     pub callvalue_guarded_blocks: BTreeSet<usize>,
     /// Exact `LOG1..LOG4` `topic0` values recovered from `stack[top - 2]` across basic blocks.
     pub resolved_log_topics: Vec<ResolvedLogTopic>,
