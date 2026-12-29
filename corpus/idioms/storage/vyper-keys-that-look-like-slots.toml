@@ -1,0 +1,123 @@
+# Three ways in which a Vyper contract looks as if solc had hashed its mappings. A table of functions is better evidence, but no proof.
+id = "vyper-keys-that-look-like-slots"
+license = "MIT"
+compilers = ["vyper"]
+
+mechanism = """
+Vyper hashes `slot . key`, solc `key . slot` (see `slot-first-mapping-keys`). An engine that votes on the order by looking at the
+hashes is misled in Vyper code by
+
+- a key that is a hash itself: `self.d[keccak256(_abi_encode(x, 5))]`, or `concat(a, b)` of two words. Two words of which the
+  second is a small constant look like an element of solc's mapping at slot 5. One such key speaks against all others.
+- keys that are all constants, as in a loop of a few rounds that is followed round by round: `for i in range(3): self.a[i] = v`.
+  Each hash of two small constants fits both orders, so the keys 0, 1, and 2 become mappings.
+- the same loop around a mapping in a mapping, `self.d[i][who] += v`: the outer hash fits both orders, so the inner one has no known
+  address. Nothing shows that something was ambiguous there.
+"""
+
+rule = """
+Since 0.3.10 the dispatcher takes the place of a function from a table in the code, `CODECOPY(0x1e, table + 2 * (selector % n), 2)`,
+`MLOAD(0)`, `JUMP`. That is strong evidence for Vyper, and it lies in front of every function: of 83,477 random mainnet codes 55 have
+such a jump, and 54 of these are from Vyper. It is no proof, see the counterexample. Contracts of older releases, with few functions,
+or built with `--optimize none` have no table.
+"""
+
+counterexamples = [
+  "Huff writes packed tables of jumps with the same 2-byte `CODECOPY`, and its mappings usually hash `key . slot` like solc's. An engine that takes the table for a proof loses all of them.",
+  "Without a table, the same sources are read in the wrong order by the merge of 2026-12-29: with `--optimize none` every loop of one to three rounds.",
+  "A loop of four rounds was right all along, because the fourth round joins the others and its key is unknown. Trials with 4, 8, and 14 rounds showed nothing.",
+]
+
+# Slots from the compiler's layout: a 20, b 21, c 22, d 23, in each of the three contracts. `main` of 2026-12-29 lists one mapping at
+# slot 5 for `hashed` and has three writes to unknown slots. All 1,322 mappings of 587 verified dev contracts are right all the same,
+# so generated contracts found this, not samples. Vyper 0.4 wants `for i: uint256 in range(3)` and `abi_encode`.
+[reproduction]
+vyper = ["0.3.10", "0.4.3"]
+optimize = "gas"
+mappings = [20, 21, 22, 23]
+values = []
+source_rounds = """
+# SPDX-License-Identifier: MIT
+pad: uint256[20]
+a: HashMap[uint256, uint256]
+b: HashMap[uint256, uint256]
+c: HashMap[uint256, uint256]
+d: HashMap[uint256, uint256]
+
+@external
+def fill_a(v: uint256):
+    for i in range(3):
+        self.a[i] = v
+
+@external
+def fill_b(v: uint256):
+    for i in range(3):
+        self.b[i] = v
+
+@external
+def fill_c(v: uint256):
+    for i in range(3):
+        self.c[i] = v
+
+@external
+def fill_d(v: uint256):
+    for i in range(3):
+        self.d[i] = v
+"""
+source_hashed = """
+# SPDX-License-Identifier: MIT
+FIVE: constant(uint256) = 5
+
+pad: uint256[20]
+a: HashMap[address, uint256]
+b: HashMap[uint256, uint256]
+c: HashMap[address, HashMap[address, uint256]]
+d: HashMap[bytes32, uint256]
+
+@external
+def set_a(v: uint256):
+    self.a[msg.sender] = v
+
+@external
+def set_b(k: uint256, v: uint256):
+    self.b[k] = v
+
+@external
+def set_c(who: address, v: uint256):
+    self.c[msg.sender][who] = v
+
+@external
+def set_d(k: uint256, v: uint256):
+    self.d[keccak256(_abi_encode(k, FIVE))] = v
+"""
+source_nested = """
+# SPDX-License-Identifier: MIT
+pad: uint256[20]
+a: HashMap[address, uint256]
+b: HashMap[uint256, uint256]
+c: HashMap[address, HashMap[address, uint256]]
+d: HashMap[uint256, HashMap[address, uint256]]
+
+@external
+def set_a(v: uint256):
+    self.a[msg.sender] = v
+
+@external
+def set_b(k: uint256, v: uint256):
+    self.b[k] = v
+
+@external
+def set_c(who: address, v: uint256):
+    self.c[msg.sender][who] = v
+
+@external
+def add_d(who: address, v: uint256):
+    for i in range(3):
+        self.d[i][who] += v
+"""
+runtime_rounds_0310 = "0x5f3560e01c60026003821660011b61012401601e395f51565b638e24b765811861011c57602436103417610120575f6003905b8060405260043560146040516020525f5260405f20556001018181186100325750500061011c565b6323e43eff811861011c57602436103417610120575f6003905b8060405260043560156040516020525f5260405f20556001018181186100745750500061011c565b63dbe63ef6811861011c57602436103417610120575f6003905b8060405260043560166040516020525f5260405f20556001018181186100b65750500061011c565b633e5c0510811861011c57602436103417610120575f6003905b8060405260043560176040516020525f5260405f20556001018181186100f8575050005b5f5ffd5b5f80fd00de0018009c005a"
+runtime_rounds_043 = "0x5f3560e01c60026003821660011b61011801601e395f51565b638e24b765811861011057602436103417610114575f6003905b8060405260043560146040516020525f5260405f2055600101818118610032575050005b6323e43eff811861011057602436103417610114575f6003905b8060405260043560156040516020525f5260405f2055600101818118610070575050005b63dbe63ef6811861011057602436103417610114575f6003905b8060405260043560166040516020525f5260405f20556001018181186100ae575050005b633e5c0510811861011057602436103417610114575f6003905b8060405260043560176040516020525f5260405f20556001018181186100ec575050005b5f5ffd5b5f80fd00d2001800940056"
+runtime_hashed_0310 = "0x5f3560e01c60026003820660011b6100fd01601e395f51565b636d871c44811861003f576024361034176100f9576004356014336020525f5260405f2055005b637d4e153581186100f5576044361034176100f95760243560156004356020525f5260405f2055006100f5565b63dfaeba6181186100f5576044361034176100f9576004358060a01c6100f9576040526024356016336020525f5260405f20806040516020525f5260405f20905055006100f5565b63a03fe2a981186100f5576044361034176100f95760243560176004356060526005608052604060405260408051602082012090506020525f5260405f2055005b5f5ffd5b5f80fd00b40018006c"
+runtime_hashed_043 = "0x5f3560e01c60026003820660011b6100f501601e395f51565b636d871c44811861003f576024361034176100f1576004356014336020525f5260405f2055005b637d4e153581186100ed576044361034176100f15760243560156004356020525f5260405f2055005b63dfaeba6181186100ed576044361034176100f1576004358060a01c6100f1576040526024356016336020525f5260405f20806040516020525f5260405f20905055005b63a03fe2a981186100ed576044361034176100f15760243560176004356060526005608052604060405260408051602082012090506020525f5260405f2055005b5f5ffd5b5f80fd00ac00180068"
+runtime_nested_0310 = "0x5f3560e01c60026003820660011b61012501601e395f51565b636d871c44811861003f57602436103417610121576004356014336020525f5260405f2055005b637d4e1535811861011d576044361034176101215760243560156004356020525f5260405f20550061011d565b63dfaeba6181186100b057604436103417610121576004358060a01c610121576040526024356016336020525f5260405f20806040516020525f5260405f20905055005b6306d22033811861011d57604436103417610121576004358060a01c610121576040525f6003905b8060605260176060516020525f5260405f20806040516020525f5260405f209050805460243580820182811061012157905090508155506001018181186100d8575050005b5f5ffd5b5f80fd011d0018006c"
+runtime_nested_043 = "0x5f3560e01c60026003820660011b61012101601e395f51565b636d871c44811861003f5760243610341761011d576004356014336020525f5260405f2055005b637d4e153581186101195760443610341761011d5760243560156004356020525f5260405f2055005b63dfaeba6181186100ac5760443610341761011d576004358060a01c61011d576040526024356016336020525f5260405f20806040516020525f5260405f20905055005b6306d2203381186101195760443610341761011d576004358060a01c61011d576040525f6003905b8060605260176060516020525f5260405f20806040516020525f5260405f209050805460243580820182811061011d57905090508155506001018181186100d4575050005b5f5ffd5b5f80fd011900180068"
