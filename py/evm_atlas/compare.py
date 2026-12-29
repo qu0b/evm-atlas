@@ -15,7 +15,7 @@ import sqlite3
 import tempfile
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
-from math import comb
+from math import exp, lgamma, log
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -96,7 +96,13 @@ def chance_of_so_few(dev: int, dev_contracts: int, blind: int, blind_contracts: 
     frequent the change is. That matters: one that only helps 3 contracts often misses the holdout.
     """
     n, share = dev + blind, blind_contracts / (dev_contracts + blind_contracts)
-    return sum(comb(n, k) * share**k * (1 - share) ** (n - k) for k in range(blind + 1))
+
+    def chance(k: int) -> float:
+        # By logarithms, because thousands of contracts can get better at once.
+        ways = lgamma(n + 1) - lgamma(k + 1) - lgamma(n - k + 1)
+        return exp(ways + k * log(share) + (n - k) * log(1 - share))
+
+    return min(1.0, sum(map(chance, range(blind + 1))))
 
 
 def _fields(report: Any, at: str = "", depth: int = 2) -> Iterator[tuple[str, Any]]:

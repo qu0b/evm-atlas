@@ -251,6 +251,13 @@ def test_chance_of_a_gain_that_only_dev_has(dev, blind, chance):
     assert chance_of_so_few(dev, 100, blind, 100) == pytest.approx(chance)
 
 
+def test_a_change_can_make_every_contract_better():
+    """The number of ways to split 12,000 contracts has 3,600 digits and fits into no float."""
+    assert 0.5 < chance_of_so_few(6000, 6000, 6000, 6000) < 0.51
+    assert chance_of_so_few(6000, 6000, 5700, 6000) < 0.01
+    assert chance_of_so_few(6000, 6000, 0, 6000) == 0.0
+
+
 def test_a_small_holdout_misses_more_by_chance():
     assert chance_of_so_few(5, 1000, 0, 100) == pytest.approx((10 / 11) ** 5)
 
