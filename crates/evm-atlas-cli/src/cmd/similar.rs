@@ -155,8 +155,9 @@ fn describe_all(same: &SameCode) -> String {
         out += &format!("{more} with a source, see --limit\n");
     }
     if same.have_one > 0 {
-        out += "--json lists all of them. With the source of a contract above, `evm-atlas new-submission` checks \
-                one of them and writes its submission, and `verify-submission --siblings-out` those of the others.\n";
+        out += "--json lists all of them. With the source of a contract above, if its license allows it, \
+                `evm-atlas new-submission` checks one of them and writes its submission, and \
+                `verify-submission --siblings-out` those of the others.\n";
     }
     out
 }
@@ -349,7 +350,7 @@ mod tests {
                  immutables and metadata\n? ? (solc 0.8.28+commit.7893614a)\n  codehash 0xaa\n  \
                  has the code of 2 contracts without a source, such as 0x01\n{releases}\
                  1 more contract with a source, see --limit\n--json lists all of them. With the source of a \
-                 contract above, `evm-atlas new-submission` checks one of them and writes its submission, and \
+                 contract above, if its license allows it, `evm-atlas new-submission` checks one of them and writes its submission, and \
                  `verify-submission --siblings-out` those of the others.\n"
             )
         };

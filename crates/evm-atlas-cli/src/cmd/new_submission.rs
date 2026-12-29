@@ -7,7 +7,7 @@ use evm_store::dataset::{read_bundle_json, write_atomic};
 use evm_store::verify::{
     CodeComparison, Compilers, Metadata, OtherMetadata, OtherName, SubmissionBundle,
     VerificationReport, VerificationTier, compare_submission, compile_submission_with_solc,
-    is_source_path, verify_project,
+    is_source_path, names_license, verify_project,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -230,6 +230,16 @@ struct Verified<'a> {
     report: &'a VerificationReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     comparison: Option<&'a CodeComparison>,
+    /// How many files name no license. Only the submitter can know if those may be published.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files_without_license: Option<usize>,
+}
+
+/// How many files do not name a license, if there are some.
+fn without_license(submission: &SubmissionBundle) -> Option<usize> {
+    let files = submission.sources.values();
+    let without = files.filter(|source| !names_license(source)).count();
+    (without > 0).then_some(without)
 }
 
 /// If fewer instructions than this are the same, in percent, the settings may be wrong. Another number or
@@ -443,8 +453,14 @@ pub fn run(args: Args) -> Result<()> {
         let compared = (!is_same).then(|| compare_submission(submission, &target, &compilers));
         compared.transpose()
     };
-    let as_json = |report: &VerificationReport, comparison: Option<&CodeComparison>| {
-        let json = serde_json::to_string_pretty(&Verified { report, comparison })?;
+    let as_json = |submission: &SubmissionBundle,
+                   report: &VerificationReport,
+                   comparison: Option<&CodeComparison>| {
+        let json = serde_json::to_string_pretty(&Verified {
+            report,
+            comparison,
+            files_without_license: without_license(submission),
+        })?;
         print(&format!("{json}\n"))
     };
     let (submission, report) = loop {
@@ -452,7 +468,7 @@ pub fn run(args: Args) -> Result<()> {
         if !report.accepted {
             let comparison = compare(&used, &report)?;
             if args.json {
-                as_json(&report, comparison.as_ref())?;
+                as_json(&used, &report, comparison.as_ref())?;
             } else if let Some(comparison) = &comparison {
                 print(&explain(&used, comparison))?;
             }
@@ -473,7 +489,7 @@ pub fn run(args: Args) -> Result<()> {
 
     let comparison = compare(&submission, &report)?;
     if args.json {
-        return as_json(&report, comparison.as_ref());
+        return as_json(&submission, &report, comparison.as_ref());
     }
     let mut out = format!(
         "wrote {}\n  {}\n  files: {} of {given}\n",
@@ -489,6 +505,13 @@ pub fn run(args: Args) -> Result<()> {
     }
     for part in &report.not_checked {
         out += &format!("  not checked: {}\n", part.explain());
+    }
+    if let Some(without) = without_license(&submission) {
+        out += &format!(
+            "  not checked: whether you may publish this as {}, because {without} of {} files name no license\n",
+            submission.license,
+            submission.sources.len()
+        );
     }
     if let Some(comparison) = &comparison {
         out += &explain(&submission, comparison);

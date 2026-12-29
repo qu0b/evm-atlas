@@ -507,36 +507,42 @@ fn is_permissive_name(text: &str) -> bool {
             .any(|allowed| name(allowed) == name(text))
 }
 
+/// What a source file states about its license: the mark that introduces it, and the text behind that.
+fn stated_licenses(source: &str) -> impl Iterator<Item = (&'static str, &str)> {
+    let after = |mark: &'static str| {
+        source.split(mark).skip(1).map(move |rest| {
+            // Not `lines()`: for the compilers, a line can also end with `\r` alone.
+            let line = rest.split(['\n', '\r']).next().unwrap_or_default();
+            (mark, line.split("*/").next().unwrap_or_default())
+        })
+    };
+    let spdx = after(SPDX_LINE).map(|(mark, rest)| (mark, rest.trim()));
+    let tags = after(LICENSE_TAG)
+        .filter(|(_, rest)| rest.is_empty() || rest.starts_with([' ', '\t', ':']))
+        .map(|(mark, rest)| (mark, rest.trim_start_matches([' ', '\t', ':']).trim_end()));
+    spdx.chain(tags)
+}
+
+/// Whether a source file says under which license it is published. If not, only whoever submits it can know
+/// that they may.
+pub fn names_license(source: &str) -> bool {
+    stated_licenses(source).next().is_some()
+}
+
 /// The license that a source file states about itself, if it is not a permissive one, after the mark
 /// that introduces it.
 ///
 /// This finds mistakes, such as a verified contract of somebody else among the sources. Whoever wants
 /// to hide a license can delete it.
 fn contradicting_license(source: &str) -> Option<(&'static str, &str)> {
-    let after = |mark: &'static str| {
-        source.split(mark).skip(1).map(|rest| {
-            // Not `lines()`: for the compilers, a line can also end with `\r` alone.
-            let line = rest.split(['\n', '\r']).next().unwrap_or_default();
-            line.split("*/").next().unwrap_or_default()
-        })
-    };
-    let mut spdx = after(SPDX_LINE).map(str::trim).peekable();
-    let mut tags = after(LICENSE_TAG)
-        .filter(|rest| rest.is_empty() || rest.starts_with([' ', '\t', ':']))
-        .map(|rest| rest.trim_start_matches([' ', '\t', ':']).trim_end())
-        .peekable();
-    if spdx.peek().is_none() && tags.peek().is_none() {
-        let words = plain_words(source);
-        let mut notices = NOTICES.iter();
-        return notices
-            .find(|notice| words.contains(&notice.to_lowercase()))
-            .map(|notice| ("", *notice));
+    if names_license(source) {
+        return stated_licenses(source).find(|(_, text)| !is_permissive_name(text));
     }
-    if let Some(license) = spdx.find(|text| !is_permissive_name(text)) {
-        return Some((SPDX_LINE, license));
-    }
-    tags.find(|text| !is_permissive_name(text))
-        .map(|license| (LICENSE_TAG, license))
+    let words = plain_words(source);
+    let mut notices = NOTICES.iter();
+    notices
+        .find(|notice| words.contains(&notice.to_lowercase()))
+        .map(|notice| ("", *notice))
 }
 
 /// Decode `0x`-prefixed or bare hex bytecode string.
@@ -1839,6 +1845,28 @@ mod tests {
     }
 
     /// Cutting a source anywhere, also inside of the marks, must not panic.
+    #[test]
+    fn a_file_names_its_license_or_not() {
+        for named in [
+            "// SPDX-License-Identifier: MIT\ncontract A {}",
+            "/* SPDX-License-Identifier: GPL-3.0 */",
+            "# @license MIT",
+            "/// @license: MIT",
+        ] {
+            assert!(names_license(named), "{named}");
+        }
+        // Words about a license say nothing about this file.
+        for silent in [
+            "",
+            "contract A {}",
+            "// You need a license from Alice.",
+            "// @licensee Alice",
+            "// SPDX: MIT",
+        ] {
+            assert!(!names_license(silent), "{silent}");
+        }
+    }
+
     #[test]
     fn a_license_statement_can_be_cut_off_anywhere() {
         let source =

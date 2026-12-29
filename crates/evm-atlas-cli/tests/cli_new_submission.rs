@@ -240,6 +240,35 @@ fn a_candidate_has_no_other_files_either() {
     assert_eq!(names(&submission), [TOKEN.0]);
 }
 
+/// Whoever submits the source of somebody else has to know that they may. `--license` is what they say, and a
+/// file without a license does not confirm it.
+#[test]
+fn files_without_a_license_are_counted() {
+    let output = solc_output(CODE, &[TOKEN.0, MATH.0]);
+    let dir = TempDir::new("no-license", &output, &output);
+    for (of_token, of_math, without) in [("", "", 2), ("MIT", "", 1), ("MIT", "CC0-1.0", 0)] {
+        let [token, math] = [(TOKEN, of_token), (MATH, of_math)].map(|((_, text), license)| {
+            let line = format!("// SPDX-License-Identifier: {license}\n");
+            format!("{}{text}", if license.is_empty() { "" } else { &line })
+        });
+        let input = input(&[(TOKEN.0, &token), (MATH.0, &math)]);
+        let build = json!({"solcLongVersion": "0.8.28", "input": input});
+        dir.write("build.json", &build.to_string());
+        let (_, shown) = dir.submit("build.json", &[]).unwrap();
+        let notice = format!("publish this as MIT, because {without} of 2 files name no license");
+        assert_eq!(shown.contains(&notice), without > 0, "{shown}");
+        assert_eq!(shown.contains("no license"), without > 0, "{shown}");
+        let (_, json) = dir.submit("build.json", &["--json"]).unwrap();
+        let json: Value = serde_json::from_str(&json).unwrap();
+        let expected = if without > 0 {
+            json!(without)
+        } else {
+            Value::Null
+        };
+        assert_eq!(json["files_without_license"], expected);
+    }
+}
+
 /// Two functions that return a number: `totalSupply()` and `decimals()`.
 fn two_functions(supply: u8, decimals: u8) -> String {
     format!(
