@@ -537,9 +537,8 @@ fn all_values_of_a_computed_target_are_looked_at() {
             "610309901a600202600101".to_string(),
             vec![1, 7, 19],
         ),
-        // As many as are looked at, and one more, so that nothing is known.
         ("x & 255", "60ff16".to_string(), up_to(255)),
-        ("x & 256", "61010016".to_string(), up_to(300)),
+        ("x & 256", "61010016".to_string(), vec![0, 256]),
         // The caller chooses these.
         ("x * 5", "600502".to_string(), up_to(300)),
         ("4 % x", "600406".to_string(), up_to(300)),
@@ -547,19 +546,26 @@ fn all_values_of_a_computed_target_are_looked_at() {
         ("1 << x", "6001901b".to_string(), up_to(300)),
         ("(x & 3) + x", "6003165f3501".to_string(), up_to(300)),
     ];
-    let to = 402u16;
+    let lands = |code: &str, value: u16| {
+        // CODECOPY(0, 400, 5); PUSH0; CALLDATALOAD; `code`; PUSH2 (402 - value); ADD; JUMP
+        let [a, b] = (402 - value).to_be_bytes();
+        let code = hex::decode(code).unwrap();
+        let mut head = [&[0x60, 5, 0x61, 1, 144, 0x5f, 0x39, 0x5f, 0x35], &code[..]].concat();
+        head.extend([0x61, a, b, 0x01, 0x56]);
+        head.resize(400, 0x00);
+        tail_is_reported(&head, &[])
+    };
     for (name, code, values) in expressions {
         for value in 0..=300u16 {
-            // CODECOPY(0, 400, 5); PUSH0; CALLDATALOAD; `code`; PUSH2 (to - value); ADD; JUMP
-            let [a, b] = (to - value).to_be_bytes();
-            let code = hex::decode(&code).unwrap();
-            let mut head = [&[0x60, 5, 0x61, 1, 144, 0x5f, 0x39, 0x5f, 0x35], &code[..]].concat();
-            head.extend([0x61, a, b, 0x01, 0x56]);
-            head.resize(400, 0x00);
             let can_be = values.contains(&usize::from(value));
-            assert_eq!(tail_is_reported(&head, &[]), can_be, "{name}: {value}");
+            assert_eq!(lands(&code, value), can_be, "{name}: {value}");
         }
     }
+    // (x & 0x3fff) * 2: as many values as are looked at. With 0x4000 there is one more, and nothing is known.
+    assert!(lands("613fff16600202", 300) && !lands("613fff16600202", 299));
+    assert!(lands("61400016600202", 300) && lands("61400016600202", 299));
+    // (x & 2**32) >> 30 is 0 or 4. Where `usize` has 32 bits, the mask does not fit, and its low half is zero.
+    assert!(lands("64010000000016601e1c", 4));
 }
 
 /// For few functions, Solar puts the table into a word: `JUMP(BYTE(selector % 3, word))`. The entries can also be
@@ -751,6 +757,8 @@ fn only_a_word_that_deployment_may_have_written_decides_no_branch() {
     ] {
         assert_eq!(slots(&value), expected, "{value}");
     }
+    // 2**32. Where `usize` has 32 bits, it does not fit, and its low half is zero.
+    assert!(slots("640100000000").contains(&"0x2".into()));
 }
 
 /// A function pointer can be an `immutable`. The jump lands where it points in this copy.
@@ -768,7 +776,7 @@ fn a_word_that_deployment_may_have_written_names_the_target_of_a_jump() {
 /// A stack that so many paths lead to that not all of them are followed. Then the target may be anything.
 #[test]
 fn copied_code_behind_too_many_paths_is_kept() {
-    let code = |forks: usize, target: usize| {
+    let code = |forks: usize, size: usize, target: usize| {
         // PUSH2 target; PUSH1 5; PUSH2 tail; PUSH0; CODECOPY
         let start = 10;
         let tail = start + 7 * forks + forks / 2 + 1;
@@ -783,18 +791,110 @@ fn copied_code_behind_too_many_paths_is_kept() {
         code.push(0x56);
         assert_eq!(code.len(), tail);
         code.extend([0x60, 0x00, 0x5b, 0x33, 0xff]);
+        code.resize(code.len().max(size), 0x7f);
         (code, tail + 2)
     };
     // The constant is the address of the JUMPDEST in the tail plus `off`.
-    let reported = |forks, off| {
-        let (_, jumpdest) = code(forks, 0);
-        let (code, _) = code(forks, jumpdest + off);
+    let reported = |forks, size, off| {
+        let (_, jumpdest) = code(forks, size, 0);
+        let (code, _) = code(forks, size, jumpdest + off);
         analyze_bytecode(&code).0.symbolic.selfdestruct_count == 1
     };
-    assert!(reported(10, 0));
-    assert!(!reported(10, 1));
-    assert!(reported(300, 0));
-    assert!(reported(300, 1));
+    // The work grows with the fourth power of the number of forks: 0.2 million units for 30 of them, 1.5 million for 55.
+    // Code of more than 24,576 bytes gets more in proportion, up to 65,536 bytes.
+    for (forks, size, is_too_many) in [
+        (10, 0, false),
+        (30, 0, false),
+        (55, 0, true),
+        (300, 0, true),
+        (55, 24_576, true),
+        (55, 65_536, false),
+        (80, 65_536, true),
+        (55, 1 << 20, false),
+        (80, 1 << 20, true),
+    ] {
+        assert!(reported(forks, size, 0), "{forks} {size}");
+        assert_eq!(reported(forks, size, 1), is_too_many, "{forks} {size}");
+    }
+}
+
+/// Many places call the same function, and each has other values on the stack. The walk follows the function once for
+/// all of them, and then goes back to each one. Otherwise it would have to give up for a large contract.
+#[test]
+fn a_function_is_followed_once_for_all_its_callers() {
+    // CODECOPY(0, tail, 5); `callers` times: ADDRESS; PUSH2 back; CALLVALUE; PUSH2 f; JUMP; back: JUMPDEST; POP; POP
+    // f: `blocks` times JUMPDEST; SWAP1; JUMP. The last caller wants to go back to `last`.
+    let code = |callers: usize, blocks: usize, last: Option<usize>| {
+        let f = 7 + 12 * callers + 1;
+        let tail = f + blocks + 2;
+        let word = |to: usize| [0x61, (to >> 8) as u8, to as u8];
+        let mut code = [&[0x60, 5][..], &word(tail), &[0x5f, 0x39]].concat();
+        for caller in 0..callers {
+            let back = code.len() + 9;
+            let back = last.filter(|_| caller + 1 == callers).unwrap_or(back);
+            code.push(0x30);
+            code.extend(word(back));
+            code.push(0x34);
+            code.extend(word(f));
+            code.extend([0x56, 0x5b, 0x50, 0x50]);
+        }
+        code.push(0x00);
+        code.resize(code.len() + blocks, 0x5b);
+        code.extend([0x90, 0x56]);
+        assert_eq!(code.len(), tail);
+        code.extend([0x60, 0x00, 0x5b, 0x33, 0xff]);
+        (code, tail + 2)
+    };
+    for (callers, blocks) in [(3, 1), (300, 150), (1500, 1)] {
+        let reported = |last| {
+            let (code, _) = code(callers, blocks, last);
+            analyze_bytecode(&code).0.symbolic.selfdestruct_count == 1
+        };
+        let (_, copied) = code(callers, blocks, None);
+        assert!(!reported(None), "{callers} {blocks}");
+        assert!(reported(Some(copied)), "{callers} {blocks}");
+        // One byte further is no JUMPDEST, and the jump fails.
+        assert!(!reported(Some(copied + 1)), "{callers} {blocks}");
+    }
+}
+
+/// The walk enters `late` last, when it knows all callers. Each of them has another address there.
+#[test]
+fn a_block_goes_on_for_each_caller_that_is_known_already() {
+    // CODECOPY(0, tail, 7); `callers` times: PUSH2 x; PUSH2 back; CALLVALUE; PUSH2 f; JUMP; back: JUMPDEST; POP; POP
+    // f: JUMPDEST; CALLVALUE; PUSH2 late; JUMPI; SWAP1; JUMP; late: JUMPDEST; POP; POP; JUMP; stop: JUMPDEST; STOP
+    let reported = |callers: usize, special: usize, off: usize| {
+        let word = |to: usize| [0x61, (to >> 8) as u8, to as u8];
+        let f = 7 + 14 * callers + 1;
+        let (late, stop, tail) = (f + 8, f + 12, f + 14);
+        let mut code = [&[0x60, 7][..], &word(tail), &[0x5f, 0x39]].concat();
+        for caller in 0..callers {
+            let back = code.len() + 11;
+            code.extend(word(if caller == special {
+                tail + 2 + off
+            } else {
+                stop
+            }));
+            code.extend(word(back));
+            code.push(0x34);
+            code.extend(word(f));
+            code.extend([0x56, 0x5b, 0x50, 0x50]);
+        }
+        code.extend([0x00, 0x5b, 0x34]);
+        code.extend(word(late));
+        code.extend([0x57, 0x90, 0x56, 0x5b, 0x50, 0x50, 0x56, 0x5b, 0x00]);
+        assert_eq!(code.len(), tail);
+        // Nothing names the last JUMPDEST, so the engine has to follow the stack.
+        code.extend([0x60, 0x00, 0x5b, 0x33, 0xff, 0x5b, 0x00]);
+        analyze_bytecode(&code).0.symbolic.selfdestruct_count == 1
+    };
+    for callers in [1, 2, 40] {
+        for special in [0, callers / 2, callers - 1] {
+            assert!(reported(callers, special, 0), "{callers} {special}");
+            // One byte further is no JUMPDEST, and the jump fails.
+            assert!(!reported(callers, special, 1), "{callers} {special}");
+        }
+    }
 }
 
 /// One constant can be the source of a copy and the target of a jump.
@@ -1074,8 +1174,8 @@ fn data_behind_a_truncated_push_is_no_panic() {
     }
 }
 
-/// Thousands of stacks lead to thousands of jumps each. The walk goes from the back of the code to the front, so
-/// all of them would wait for their turn. It has to give up before that, and then nothing counts as data.
+/// Thousands of stacks lead to thousands of jumps each, and all of them would wait for their turn. The walk has to
+/// give up before that, and then nothing counts as data.
 #[test]
 fn many_jumps_with_many_stacks_are_too_many_paths() {
     // CODECOPY(0, 0x5ff0, 5); PUSH2 x; JUMP; 4000 times JUMPDEST; STOP
