@@ -755,7 +755,7 @@ fn a_piece_goes_on_to_the_next_instruction_that_ends_it() {
 
 /// The result of `run`, and the CPU time that it took, because others use the machine as well. Where the system
 /// does not tell that, all of the time that passed.
-fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
+pub(crate) fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
     let used = || {
         let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
         stat.split_whitespace().next()?.parse().ok()
@@ -806,4 +806,4 @@ fn hostile_code_has_no_cost_that_is_not_counted() {
 }
 
 /// Much more than either of these takes in a debug build, and much less than it took before.
-const TIME_LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const TIME_LIMIT: Duration = Duration::from_secs(10);
