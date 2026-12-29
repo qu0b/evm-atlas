@@ -274,9 +274,8 @@ fn scaled(distance: i64, factor: u32) -> Option<i64> {
 /// The largest and the smallest `decimal` of Vyper before 0.3.4: that of an `int128`, with ten decimal places.
 fn is_decimal_limit(word: &Word) -> bool {
     const LARGEST: i128 = i128::MAX;
-    let Value::Const(places) = number(10_000_000_000) else {
-        return false;
-    };
+    let mut places = [0; 32];
+    places[24..].copy_from_slice(&10_000_000_000_u64.to_be_bytes());
     [LARGEST, i128::MIN].into_iter().any(|limit| {
         let mut wide = [if limit < 0 { 0xff } else { 0 }; 32];
         wide[16..].copy_from_slice(&limit.to_be_bytes());
@@ -1347,7 +1346,7 @@ impl Calldata {
                 let largest = Cleanup::from_limit(&limit);
                 let evidence = self.evidence(word);
                 evidence.limit = evidence.limit.or(largest);
-                let count = offset(&limit).map(|last| last + 1);
+                let count = offset(&limit).and_then(|last| last.checked_add(1));
                 return match (self.compare_member(word, count, true), largest) {
                     (Value::Unknown, Some(largest)) => Value::Above(word, largest),
                     (member, _) => member,
