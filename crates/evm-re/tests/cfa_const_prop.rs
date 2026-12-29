@@ -1095,3 +1095,120 @@ fn diverging_memory_joins_stay_bounded() {
     assert!(!cfa.hit_state_cap, "joins must converge");
     assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
 }
+
+/// `for (i = n; ; ) { i--; if (i < list.length) list[i] }` with `n = 0` on one path has `MAX < list.length` there.
+#[test]
+fn a_comparison_that_no_number_meets_is_not_followed() {
+    // 2^255, the lowest number if the sign counts
+    let lowest = [0x60, 1, 0x60, 0xff, 0x1b];
+    let next = [&lowest[..], &[0x60, 1, 0x17]].concat();
+    let not = |code: &[u8]| [code, &[0x19]].concat();
+    let number = |first: u8, between: u8, last: u8| {
+        let mut word = [between; 32];
+        (word[0], word[31]) = (first, last);
+        word
+    };
+    // Both ends of each order, and the numbers next to them.
+    let constants = [
+        (number(0, 0, 0), vec![0x60, 0]),
+        (number(0, 0, 1), vec![0x60, 1]),
+        (number(0xff, 0xff, 0xff), vec![0x60, 0, 0x19]),
+        (number(0xff, 0xff, 0xfe), vec![0x60, 1, 0x19]),
+        (number(0x80, 0, 0), lowest.to_vec()),
+        (number(0x80, 0, 1), next.clone()),
+        (number(0x7f, 0xff, 0xff), not(&lowest)),
+        (number(0x7f, 0xff, 0xfe), not(&next)),
+    ];
+    let mut followed = 0;
+    for (op, is_signed, is_greater) in [
+        (0x10, false, false),
+        (0x11, false, true),
+        (0x12, true, false),
+        (0x13, true, true),
+    ] {
+        // With the first bit flipped, signed numbers are in the order of unsigned ones.
+        let order = |mut word: [u8; 32]| {
+            word[0] ^= if is_signed { 0x80 } else { 0 };
+            word
+        };
+        for ((constant, push), is_first) in constants.iter().flat_map(|c| [(c, false), (c, true)]) {
+            // One of these numbers meets the condition if any does.
+            let can_be_met = constants
+                .iter()
+                .any(|&(x, _)| match is_first != is_greater {
+                    true => order(*constant) < order(x),
+                    false => order(x) < order(*constant),
+                });
+            // SLOAD, CALLDATALOAD, and CALLVALUE. The first operand is pushed last.
+            for unknown in [&[0x60, 0, 0x54][..], &[0x60, 4, 0x35], &[0x34]] {
+                let compare = |constant: &[u8]| match is_first {
+                    true => [unknown, constant, &[op]].concat(),
+                    false => [constant, unknown, &[op]].concat(),
+                };
+                let is_followed = |condition: &[u8]| {
+                    let (code, sink) = with_target(condition, &[0x57]);
+                    reaches(&code, sink)
+                };
+                let condition = compare(push);
+                let name = hex::encode(&condition);
+                assert_eq!(is_followed(&condition), can_be_met, "{name}");
+                let opposite = [&condition[..], &[0x15]].concat();
+                assert!(is_followed(&opposite), "{name}");
+                followed += usize::from(can_be_met);
+            }
+        }
+    }
+    // Of the eight constants on either side of a comparison, one is at the end that cannot be passed.
+    assert_eq!(followed, 3 * 4 * 2 * 7);
+}
+
+/// `if (block.timestamp > cap)` with an `immutable cap`: the next deployment can have another number there, also if this
+/// one has 0 or the largest number, which means "no limit".
+#[test]
+fn an_immutable_decides_no_branch_whatever_its_value_is() {
+    for value in [[0; 32], [0xff; 32], low_word(7)] {
+        let immutable = push32(value);
+        for op in [0x10, 0x11, 0x12, 0x13, 0x14] {
+            // TIMESTAMP, and the same immutable once more. The largest number is also what a search returns for "not
+            // found", so that is not asked for here, see `wide_immutables.rs`.
+            let is_not_found = value == [0xff; 32] && op == 0x14;
+            let itself = (!is_not_found).then(|| immutable.clone());
+            for other in [Some(vec![0x42]), itself].into_iter().flatten() {
+                for condition in [
+                    [&immutable[..], &other, &[op]].concat(),
+                    [&other[..], &immutable, &[op]].concat(),
+                ] {
+                    let opposite = [&condition[..], &[0x15]].concat();
+                    for condition in [condition, opposite] {
+                        let (code, sink) = with_target(&condition, &[0x57]);
+                        assert!(reaches(&code, sink), "{}", hex::encode(&condition));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// solc writes `i - 1` as `i + (2^256 - 1)`, and as a `PUSH32` if that is cheaper for the runs that it was told.
+#[test]
+fn a_loop_that_counts_down_ends_whatever_way_one_is_subtracted() {
+    let largest = push32([0xff; 32]);
+    let ways = [
+        // SUB(i, 1), ADD(NOT(0), i), ADD(largest, i), ADD(i, largest)
+        vec![0x60, 1, 0x90, 0x03],
+        vec![0x5f, 0x19, 0x01],
+        [&largest[..], &[0x01]].concat(),
+        [&largest[..], &[0x90, 0x01]].concat(),
+    ];
+    for minus_one in ways {
+        for start in [1, 5] {
+            // for (i = start; i != 0; i--) {}  if (i != 0) sink();
+            let mut code = vec![0x60, start, 0x5b, 0x80, 0x15, 0x60, 0, 0x57];
+            code.extend([&minus_one[..], &[0x60, 2, 0x56]].concat());
+            code[6] = code.len() as u8;
+            code.push(0x5b);
+            let (code, sink) = with_target(&code, &[0x57]);
+            assert!(!reaches(&code, sink), "{}", hex::encode(&code));
+        }
+    }
+}

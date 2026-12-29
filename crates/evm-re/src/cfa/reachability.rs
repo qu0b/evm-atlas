@@ -64,9 +64,37 @@ impl CfaResult {
         entry_pc: usize,
         max_states: usize,
     ) -> (BTreeSet<usize>, bool) {
+        Functions::new(insns, cfg).reachable_from(entry_pc, max_states)
+    }
+}
+
+/// Explores the functions of one contract, each on its own. What is worked out about the code serves all of them,
+/// because it takes a look at the whole code, and hostile code has thousands of functions.
+pub struct Functions<'a> {
+    insns: &'a [Instruction],
+    cfg: &'a ControlFlowGraph,
+    program: Program<'a>,
+}
+
+impl<'a> Functions<'a> {
+    pub fn new(insns: &'a [Instruction], cfg: &'a ControlFlowGraph) -> Self {
         let program = Program::new(insns, HashOrder::default());
+        Self {
+            insns,
+            cfg,
+            program,
+        }
+    }
+
+    /// See [`CfaResult::reachable_from_context_sensitive`].
+    pub fn reachable_from(&self, entry_pc: usize, max_states: usize) -> (BTreeSet<usize>, bool) {
+        let Self {
+            insns,
+            cfg,
+            program,
+        } = self;
         let explore = |max_states, visits| {
-            explore_function(insns, cfg, &program, entry_pc, max_states, visits, None)
+            explore_function(insns, cfg, program, entry_pc, max_states, visits, None)
         };
         let mut explored = explore(max_states, PRECISE_VISITS_PER_FUNCTION_KEY);
         if explored.unresolved_jump {
@@ -313,6 +341,9 @@ pub(crate) struct Constants {
 
 /// What is known about a contract over every path from PC 0.
 pub(crate) struct ContractFacts {
+    /// Whether the states ran out before every way was followed. Blocks that were not reached are still read, but
+    /// without what the code in front of them knows, so facts may be missing.
+    pub(crate) is_cut_off: bool,
     /// Those that hold for any code, and for a contract with private memory those that rest on it.
     pub(crate) constants: Vec<Constants>,
     pub(crate) storage: BTreeSet<StorageAccess>,
@@ -362,6 +393,7 @@ impl ContractFacts {
     /// Add findings that rest on an assumption. Where jumps lead does not, and data is copied from literal
     /// addresses, which both explorations know.
     fn extend(&mut self, assumed: Self) {
+        self.is_cut_off |= assumed.is_cut_off;
         self.constants.extend(assumed.constants);
         self.storage.extend(assumed.storage);
         self.calldata_offsets.extend(assumed.calldata_offsets);
@@ -450,6 +482,7 @@ fn facts_in_order(
     facts.unknown_writes.extend(facts.writes_beyond_arrays());
     let has_broken_length = facts.has_broken_length();
     let known = ContractFacts {
+        is_cut_off: result.hit_state_cap,
         has_broken_length,
         constants: vec![Constants {
             at_entry,
@@ -571,6 +604,8 @@ fn explore(
     let mut places = Place::all(cfg);
     let mut unresolved_jump = false;
     let mut unguarded_later = BTreeSet::new();
+    // Whether a call that has not checked its value may jump to any `JUMPDEST`.
+    let mut goes_anywhere_unguarded = false;
 
     // Seed PC 0 (captures global pre-dispatch CALLVALUE guards & full dispatcher -> body flow).
     frontier.push(0, 0, AbsState::at_start());
@@ -615,9 +650,11 @@ fn explore(
                 let (values, facts) = (&mut frontier.values, Some(&mut facts));
                 step_insn(&mut state, insn, program, values, &mut exit, facts);
             }
-            unresolved_jump |= exit
+            let is_open = exit
                 .target
                 .is_some_and(|target| target.as_word32().is_none());
+            unresolved_jump |= is_open;
+            goes_anywhere_unguarded |= is_open && seeded_from_zero && !state.callvalue_guarded;
 
             // Enqueue successor states
             let Some(last_insn) = b_insns.last() else {
@@ -752,9 +789,11 @@ fn explore(
         }
     }
 
-    let guarded = (cfg.blocks.keys()).filter(|&&pc| places[pc].is_guarded == Some(true));
-    let guarded = guarded.filter(|pc| !unguarded_later.contains(pc));
-    result.callvalue_guarded_blocks = guarded.copied().collect();
+    if !goes_anywhere_unguarded {
+        let guarded = (cfg.blocks.keys()).filter(|&&pc| places[pc].is_guarded == Some(true));
+        let guarded = guarded.filter(|pc| !unguarded_later.contains(pc));
+        result.callvalue_guarded_blocks = guarded.copied().collect();
+    }
 
     result.states_explored = effort.states;
     result.resolved_log_topics = std::mem::take(&mut facts.log_topics);

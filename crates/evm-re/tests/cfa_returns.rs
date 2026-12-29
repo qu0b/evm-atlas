@@ -2,7 +2,7 @@
 
 mod timing;
 
-use evm_re::cfa::{CfaResult, ResolvedLogTopic, run_rc_cfa};
+use evm_re::cfa::{CfaResult, Functions, ResolvedLogTopic, run_rc_cfa};
 use evm_re::cfg::ControlFlowGraph;
 use evm_re::disasm::disassemble;
 use std::collections::HashMap;
@@ -499,6 +499,37 @@ fn malformed_and_truncated_bytecode_never_panics() {
             }
         }
     }
+}
+
+/// What is known about the code serves all functions, so none may leave anything behind for the next one.
+#[test]
+fn functions_explored_together_are_explored_like_each_on_its_own() {
+    let matrix = include_str!("fixtures/internal_functions/matrix.txt");
+    let mut found = 0;
+    for row in matrix.lines().filter(|line| !line.starts_with('#')) {
+        let code = hex::decode(row.rsplit(' ').next().unwrap()).unwrap();
+        let insns = disassemble(&code);
+        let cfg = ControlFlowGraph::build(&insns);
+        let functions = Functions::new(&insns, &cfg);
+        // Each block with a `JUMPDEST` can be the start of one. The low limit cuts some of them short.
+        let starts = cfg
+            .blocks
+            .values()
+            .filter(|b| insns[b.insn_start].opcode.byte == 0x5b);
+        for start in starts.step_by(7).map(|block| block.start_pc) {
+            for max_states in [20, 1_024] {
+                let alone =
+                    CfaResult::reachable_from_context_sensitive(&insns, &cfg, start, max_states);
+                assert_eq!(
+                    functions.reachable_from(start, max_states),
+                    alone,
+                    "{start}"
+                );
+                found += usize::from(alone.0.len() > 1);
+            }
+        }
+    }
+    assert!(found > 100, "{found}");
 }
 
 #[test]
