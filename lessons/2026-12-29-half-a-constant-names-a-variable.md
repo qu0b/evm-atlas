@@ -15,6 +15,11 @@ key, so they name the variable: `0x87a211a2` for balances, `0x389a75e1` for a pe
   an element of the mapping at slot 2. The program for it was found by asking which other variable hashes the same bytes,
   not by any contract. The seed has to be within these 32 bytes, and then they are no number of a variable.
 
+- The second version compared what a store behind a seed can reach, but only for one hash and in one direction. The audit
+  hid a write behind a second hash, and behind the end of a hash: the caller tries keys of an outer mapping until the hash
+  ends with a seed of four bytes. The repair showed the other direction, a mapping whose author chose a slot that ends with
+  the seed. Whoever compares two addresses has to ask at every depth, and which of the two is written.
+
 **Refuted before it was written:** the namespaces of ERC-7201 looked like the next cause of such stores. Without any doubt
 about them, 3 of 507 contracts would have changed. Counting the reasons took one build with switches and four minutes.
 

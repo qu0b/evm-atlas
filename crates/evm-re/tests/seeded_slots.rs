@@ -317,6 +317,103 @@ fn a_store_behind_one_seed_can_be_one_behind_another() {
     assert_eq!(storage(&[at_the_same_place, store].concat()), (apart, 0));
 }
 
+/// `h = keccak256(..); sstore(keccak256(h), 7)` and a read of the same kind behind another seed.
+#[test]
+fn a_second_hash_does_not_hide_what_the_first_one_can_be() {
+    let again = [PUSH1, 0, MSTORE, PUSH1, 0x20, PUSH1, 0, KECCAK256];
+    let access = |words: Stores, times: usize, what: &[u8]| {
+        let hash = [PUSH1, 0x28, PUSH1, 0x0c, KECCAK256];
+        [&stores(words)[..], &hash, &again.repeat(times), what].concat()
+    };
+    let other = Word::Constant(&[0xbb; 4]);
+    let at_the_end = [(0x14, other), (0x10, KEY)];
+    let at_the_same_place = [(0x0c, other), (0, KEY), (0x2c, Word::Input(0x20))];
+    let written = [seed_in(0x0c), (0, KEY), (0x2c, Word::Input(0x20))];
+    for times in [1, 2, 3] {
+        for (words, kind) in [(&at_the_end[..], "rw"), (&at_the_same_place, "r")] {
+            let code = [access(words, times, READ), access(&written, times, WRITE)].concat();
+            let expected = [
+                "map 0x87a211a2 w".to_string(),
+                format!("map 0xbbbbbbbb {kind}"),
+            ];
+            assert_eq!(
+                storage(&[code, vec![STOP]].concat()),
+                (expected.to_vec(), 0)
+            );
+        }
+    }
+}
+
+const READ: &[u8] = &[SLOAD, POP];
+const WRITE: &[u8] = &[PUSH1, 7, SWAP1, SSTORE];
+
+/// An element of the mapping at `slot`, or of one in as many others.
+fn element(slot: &[u8], hashes: usize, what: &[u8]) -> Vec<u8> {
+    let hash = [PUSH1, 0x40, PUSH1, 0, KECCAK256];
+    let mut code = stores(&[(0, KEY), (0x20, Word::Constant(slot))]);
+    code.extend(hash);
+    for _ in 1..hashes {
+        code.extend([PUSH1, 0x20, MSTORE]);
+        code.extend(stores(&[(0, Word::Input(0x20))]));
+        code.extend(hash);
+    }
+    [&code, what].concat()
+}
+
+/// `mstore(0x20, seed); mstore(at, b); mstore(0, a)`, and the first 64 bytes are hashed. The bytes behind `at + 32` are
+/// those of the seed, with zeros in front of it.
+fn seeded_element(at: u8, what: &[u8]) -> Vec<u8> {
+    let seed = (0x20, Word::Constant(&SEED));
+    let words = stores(&[seed, (at, Word::Input(0x20)), (0, KEY)]);
+    [&words[..], &[PUSH1, 0x40, PUSH1, 0, KECCAK256], what].concat()
+}
+
+/// How the first of two variables is accessed if it is only read, and the other one is written.
+fn kind_of(name: &str, code: &[&[u8]]) -> String {
+    let (found, unknown) = storage(&[&code.concat()[..], &[STOP]].concat());
+    assert_eq!((found.len(), unknown), (2, 0), "{found:?}");
+    let line = found
+        .iter()
+        .find_map(|line| line.strip_prefix("map ")?.strip_prefix(name));
+    line.unwrap_or_else(|| panic!("{found:?}"))
+        .trim()
+        .to_string()
+}
+
+/// `keccak256(b . keccak256(a . 2))` is the element of a mapping in another one. The caller can try `a` until the inner
+/// hash ends with a short seed, but not until it ends with twelve given bytes, as those of Solady are.
+#[test]
+fn a_short_seed_can_be_the_end_of_a_hash() {
+    let (short, long) = (0x1c, 0x14);
+    for (hashes, at, kind) in [
+        (1, short, "r"),
+        (2, short, "rw"),
+        (3, short, "rw"),
+        (1, long, "r"),
+        (2, long, "r"),
+    ] {
+        let written = [&element(&[2], hashes, READ)[..], &seeded_element(at, WRITE)];
+        assert_eq!(kind_of("0x2 ", &written), kind, "{hashes} {at}");
+        // The same address, if the other one is written.
+        let read = [&element(&[2], hashes, WRITE)[..], &seeded_element(at, READ)];
+        assert_eq!(kind_of("0x87a211a2 ", &read), kind, "{hashes} {at}");
+    }
+}
+
+/// The author can give a mapping any slot, also one that ends with a seed. Then the caller can choose the bytes in front.
+#[test]
+fn a_slot_that_ends_with_a_seed_is_reached_from_it() {
+    let slot = |end: [u8; 4]| [&[0x11; 28][..], &end].concat();
+    for (end, kind) in [(SEED, "rw"), ([0x87, 0xa2, 0x11, 0xa3], "r")] {
+        let slot = slot(end);
+        let name = format!("0x{} ", hex::encode(&slot));
+        let written = [&element(&slot, 1, READ)[..], &seeded_element(0x1c, WRITE)];
+        assert_eq!(kind_of(&name, &written), kind);
+        let read = [&element(&slot, 1, WRITE)[..], &seeded_element(0x1c, READ)];
+        assert_eq!(kind_of("0x87a211a2 ", &read), kind);
+    }
+}
+
 /// `require(index < sload(slot)); sstore(keccak256(slot) + index, 1)` next to a store with a seed.
 #[test]
 fn only_the_length_of_a_list_at_a_hash_can_be_what_a_seeded_store_writes() {

@@ -33,6 +33,9 @@ const SCRATCH_SPACE: u16 = 0x80;
 
 /// Length in bytes of the longest seed. Solady's have four or eight.
 const MAX_SEED: usize = 8;
+/// So many bytes of a hash that nobody finds a key for them by trying. Solady's seeds have as many, with the zeros next to
+/// them.
+const HOPELESS: u8 = 12;
 /// Known stack items per state.
 pub(super) const MAX_STACK: usize = 128;
 
@@ -436,8 +439,10 @@ pub(crate) struct StorageAccess {
     /// Whether it is behind the hash of the slot alone, where the elements of a list are.
     pub(crate) is_element: bool,
     pub(crate) is_write: bool,
-    /// If a seed names it, which of the hashed bytes `slot` has.
+    /// If a seed names it, which of the bytes that were hashed first `slot` has.
     pub(crate) seed: Option<Seed>,
+    /// That hash was hashed again, as for an element of a mapping in another one.
+    pub(crate) is_nested: bool,
 }
 
 impl StorageAccess {
@@ -461,36 +466,56 @@ impl StorageAccess {
             seed: match address {
                 AbsVal::Region(Region {
                     layout: Layout::Seeded(seed),
-                    depth: 1,
                     ..
                 }) => Some(seed),
                 _ => None,
             },
+            is_nested: matches!(address, AbsVal::Region(r) if r.depth != 1),
         })
     }
 
-    /// Whether what was hashed for this, which has a seed, can be what is hashed for `other`: it is as long, and no byte
-    /// that is known in both differs. An element of a list or of a mapping has the slot of it at the end.
+    /// Whether both can have the same address if a seed names one of them at least. What was hashed first for them has to
+    /// be as long, and no byte that is known in both may differ. An element of a list or of a mapping has the slot of it at
+    /// the end. Then the caller can also make all that is hashed from it equal.
     pub(super) fn may_be_hashed_like(&self, other: &Self) -> bool {
-        let Some(seed) = self.seed else { return false };
-        let whole = Seed {
-            len: if other.is_element { 32 } else { seed.len },
-            known: 32,
-            behind: 0,
+        // Behind the first hash, the last 32 bytes are a hash as well. The caller can try keys until it ends with a seed.
+        let is_found = |access: &Self| {
+            (access.seed).is_some_and(|seed| seed.len >= 32 && seed.known < HOPELESS)
         };
-        let theirs = other.seed.unwrap_or(whole);
+        let is_tried = |nested: &Self, seeded: &Self| {
+            nested.is_nested && nested.is_hashed() && is_found(seeded)
+        };
+        if is_tried(self, other) || is_tried(other, self) {
+            return true;
+        }
+        // Without a seed, the last 32 bytes are known, and as many of those in front of them as the other one has.
+        let shape = |access: &Self, seed: Option<Seed>| {
+            let seed = seed.filter(|seed| access.is_hashed() && seed.len >= 32);
+            access.seed.or(seed.map(|seed| Seed {
+                len: if access.is_element { 32 } else { seed.len },
+                known: 32,
+                behind: 0,
+            }))
+        };
+        let shapes = (shape(self, other.seed), shape(other, self.seed));
+        let (Some(mine), Some(theirs)) = shapes else {
+            return false;
+        };
         // The distance from the end of what was hashed.
         let byte = |access: &Self, seed: Seed, at: u8| {
             let at = at.checked_sub(seed.behind).filter(|&at| at < seed.known)?;
             Some(access.slot[31 - usize::from(at)])
         };
-        let is_same = |at| match (byte(self, seed, at), byte(other, theirs, at)) {
+        let is_same = |at| match (byte(self, mine, at), byte(other, theirs, at)) {
             (Some(mine), Some(theirs)) => mine == theirs,
             _ => true,
         };
-        let is_hashed = other.is_mapping || other.is_element;
-        let is_long_enough = other.seed.is_some() || seed.len >= 32;
-        is_hashed && is_long_enough && theirs.len == seed.len && (0..seed.len).all(is_same)
+        mine.len == theirs.len && (0..mine.len).all(is_same)
+    }
+
+    /// Whether the slot is only a part of what was hashed for the address.
+    pub(super) fn is_hashed(&self) -> bool {
+        self.is_mapping || self.is_element
     }
 }
 
