@@ -2132,6 +2132,100 @@ fn a_loop_that_was_left_early_hides_parameters() {
     assert_eq!(self::types(&code), types);
 }
 
+/// Like [`vyper_function`], but without a question for the size of the calldata, as before 0.3.4. `body` begins at byte 16.
+fn old_vyper_function(body: &[&[u8]]) -> String {
+    let [a, b, c, d] = SELECTOR;
+    let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR, PUSH4, a, b, c, d];
+    code.extend([EQ, ISZERO, PUSH2, FAIL[0], FAIL[1], JUMPI]);
+    code.extend(body.concat());
+    code.push(STOP);
+    code.resize(256, INVALID);
+    code.extend([JUMPDEST, PUSH0, PUSH0, REVERT]);
+    types(&code)
+}
+
+/// for (i = 0; i != rounds; i++) { if (gasleft() != 0) { `then` } if (gasleft() == 0) revert }, with `i` on the stack.
+/// Each round doubles the number of paths, and the path that is followed first ends in it. `start` is the first byte.
+fn rounds_with_a_choice(start: usize, rounds: u16, then: &[u8]) -> Vec<u8> {
+    let [high, low] = rounds.to_be_bytes();
+    let next = start + 8 + then.len();
+    let mut code = vec![PUSH0, JUMPDEST, GAS, ISZERO];
+    code.extend(label(next, true));
+    code.push(JUMPI);
+    code.extend(then);
+    code.extend([JUMPDEST, GAS]);
+    code.extend(label(next + 9, true));
+    code.extend([JUMPI, PUSH0, PUSH0, REVERT, JUMPDEST]);
+    code.extend([PUSH1, 1, ADD, DUP1, PUSH2, high, low, EQ, ISZERO]);
+    code.extend(label(start + 1, true));
+    code.extend([JUMPI, POP]);
+    for at in [1, next - start, next + 9 - start] {
+        assert_eq!(code[at], JUMPDEST);
+    }
+    code
+}
+
+#[test]
+fn paths_that_meet_in_the_same_state_go_on_as_one() {
+    // The choice in each round changes nothing. Behind the loop, an address is checked, as only the experimental pipeline
+    // does. The code asks for the size of the calldata, so that no path is followed again.
+    for rounds in [1, 3, 6, 11] {
+        let body = [&rounds_with_a_choice(24, rounds, &[])[..], &checked(4, 160)];
+        let types = vyper_function(EXPERIMENTAL, 1, &body);
+        assert_eq!(types, "address", "{rounds} rounds");
+    }
+}
+
+#[test]
+fn parameters_behind_many_paths_through_a_loop_are_found() {
+    // Each round may store its number, so that all paths differ: `memory[32 * i] = i`.
+    let store = [DUP1, DUP1, PUSH1, 5, SHL, MSTORE];
+    for rounds in [1, 3, 5, 6] {
+        let body = [
+            &rounds_with_a_choice(16, rounds, &store)[..],
+            &checked(4, 160),
+        ];
+        assert_eq!(old_vyper_function(&body), "address", "{rounds} rounds");
+    }
+}
+
+#[test]
+fn a_loop_without_end_takes_nothing_back() {
+    // A checked address, a word that is loaded later, and one in between that is not. Vyper checks each value that is
+    // narrower than a word, so the one in between uses all bits, however much of the loop was run.
+    let head = [
+        &checked(4, 160)[..],
+        &[PUSH1, 68, CALLDATALOAD, PUSH0, SSTORE],
+    ]
+    .concat();
+    for rounds in [1, 20, 60_000] {
+        for then in [&[][..], &[DUP1, DUP1, PUSH1, 5, SHL, MSTORE]] {
+            let body = [
+                &head[..],
+                &rounds_with_a_choice(16 + head.len(), rounds, then),
+            ];
+            let types = old_vyper_function(&body);
+            assert_eq!(types, "address uint256 uint256", "{rounds} rounds");
+        }
+    }
+}
+
+/// `pragma abicoder v1; function f(T x) external pure returns (bool)`, solc 0.8.28 with the optimizer: `return x != 0`
+/// with a `uint256`, and `return x` with a `bool`. The code is the same, except for the selector and the metadata.
+#[test]
+fn a_function_in_front_of_its_jump_does_not_show_a_flag() {
+    let number = "6080604052348015600e575f5ffd5b50600436106026575f3560e01c8063b3de648b14602a575b5f5ffd5b604460048036036020811015603d575f5ffd5b5035151590565b604080519115158252519081900360200190f3fea26469706673582212200507e0f5fb9fb19783336cd73adeddd2f3e6a991592b2f49a1104362e7d0894764736f6c634300081c0033";
+    let flag = "6080604052348015600e575f5ffd5b50600436106026575f3560e01c806398c3a6c114602a575b5f5ffd5b604460048036036020811015603d575f5ffd5b5035151590565b604080519115158252519081900360200190f3fea26469706673582212208d16b46050fdd93c146f3dcc3377267aa5ba16460f6af6f3978fe3a2315c8be064736f6c634300081c0033";
+    for (code, selector) in [(number, "0xb3de648b"), (flag, "0x98c3a6c1")] {
+        let code = hex::decode(code).expect("hex");
+        assert_eq!(
+            types_of(&code, &[selector.to_string()]),
+            ["?"],
+            "{selector}"
+        );
+    }
+}
+
 #[test]
 fn many_offsets_inside_of_offsets_are_counted_once() {
     // if (calldatasize < 0xff04) revert, then each parameter is an offset to offsets that are followed.

@@ -32,13 +32,14 @@
 //! an array of constant size among the parameters.
 //!
 //! Compilers that do not compare the size of the calldata, such as Vyper before 0.3.4, leave no trace of
-//! parameters at the end that the function never reads. They are missing from the list.
+//! parameters at the end that the function never reads. They are missing from the list, and so are those that it reads
+//! behind loops with more rounds than the run has steps for.
 //! Before 0.3.0 it checks neither the members of a struct nor a `decimal`, which look like a `uint256` then.
 
 use crate::ContractAnalysis;
 use crate::cfa::word::{Word, fold_binary, fold_unary, keccak};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 
 /// Stands for a type that the code does not show, also inside of others: `?[]`.
@@ -48,7 +49,7 @@ pub const UNKNOWN_TYPE: &str = "?";
 /// counts as several.
 const MAX_FUNCTION_STEPS: usize = 20_000;
 const MAX_CONTRACT_STEPS: usize = 1_000_000;
-/// Visits of one block with the same return addresses, so that loops end.
+/// Visits of one block with the same return addresses, so that loops end. See [`Pending::late`].
 const MAX_VISITS: usize = 12;
 const MAX_PENDING: usize = 256;
 const MAX_MEMORY_WORDS: usize = 128;
@@ -79,7 +80,7 @@ const MAX_DEPTH: usize = 6;
 const SELECTOR_LEN: i64 = 4;
 
 /// How the code cuts a word down to its type, or checks that this changes nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Cleanup {
     Bool,
     Uint(u16),
@@ -134,7 +135,7 @@ impl Cleanup {
 /// Index into [`Calldata::words`].
 type WordId = u16;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Value {
     Const(Word),
     Unknown,
@@ -179,7 +180,7 @@ enum Value {
 
 /// A place in memory. solc puts each array behind the one before, so that all but the first are at an
 /// unknown distance from the start. Each unknown distance begins a new region.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Place {
     /// 0 counts from the start of the memory.
     region: u16,
@@ -189,7 +190,7 @@ struct Place {
 }
 
 /// Elements behind an offset in the calldata that were copied to memory.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash)]
 struct Copied {
     source: WordId,
     /// Where they start in the calldata, counted like [`Value::Pointer`], and in memory.
@@ -542,7 +543,9 @@ impl Evidence {
             && self.is_flag
             && !self.uses.is_passed_on
             && !self.uses.ambiguous;
+        let is_bit = |cleanup: &Cleanup| matches!(cleanup, Cleanup::Bool | Cleanup::Uint(1));
         (cleanup.or(is_flag.then_some(Cleanup::Bool)))
+            .filter(|cleanup| !compiler.inlines || compiler.checks || !is_bit(cleanup))
             .map_or_else(|| UNKNOWN_TYPE.to_string(), Cleanup::name)
     }
 }
@@ -556,6 +559,9 @@ struct Compiler {
     cleans: bool,
     /// The same instructions that load a value clear them, as in ABI coder v1. The functions of v2 jump in between.
     cleans_at_once: bool,
+    /// The optimizer of solc can put a small function in front of the jump to it, since 0.8.2. Then a number that the
+    /// source compares with zero is cleared there like a `bool`, and the code of both can be the same.
+    inlines: bool,
     /// This is done by comparison with a power of two.
     compares: bool,
     /// The code asks for as much calldata as the parameters take, without what is behind an offset.
@@ -591,7 +597,7 @@ struct Loaded {
 }
 
 /// How far a path has come in a function of Vyper, see [`Evidence::is_converted`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Hash)]
 struct Progress {
     /// It has done something that no decoder does.
     is_in_body: bool,
@@ -1805,13 +1811,13 @@ fn byte_at(at: &Word, word: &Word) -> Word {
 }
 
 /// A word in memory, of which the first `len` bytes are left.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash)]
 struct Stored {
     value: Value,
     len: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 struct Machine {
     pc: usize,
     stack: Vec<Value>,
@@ -1995,22 +2001,63 @@ impl Machine {
         }
         hasher.finish()
     }
+
+    /// Stands for everything that decides how this path goes on.
+    fn state(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// What it takes to copy it or to look at all of it, in instructions.
+    fn cost(&self) -> usize {
+        (self.stack.len() + self.memory.len() + self.copied.len()) / ITEMS_PER_STEP
+    }
 }
 
 /// The paths that are left to follow. Those that lead to code that has not run go first. The exits of one loop would
 /// otherwise use up the visits of the next loop, all at its start, and nothing behind it would run.
-#[derive(Default)]
 struct Pending {
     fresh: VecDeque<(Visit, Machine)>,
     others: VecDeque<Machine>,
+    /// Those that came to a block after `max_visits` others. They wait until nothing else is left.
+    late: VecDeque<Machine>,
+    max_visits: usize,
 }
 
 /// A block and the return addresses that it was reached with.
 type Visit = (usize, u64);
 
 impl Pending {
+    fn new(first: Machine) -> Self {
+        Self {
+            fresh: VecDeque::new(),
+            others: VecDeque::from([first]),
+            late: VecDeque::new(),
+            max_visits: MAX_VISITS,
+        }
+    }
+
     fn len(&self) -> usize {
         self.fresh.len() + self.others.len()
+    }
+
+    /// Whether only paths are left that were cut before.
+    fn is_late(&self) -> bool {
+        self.max_visits > MAX_VISITS
+    }
+
+    fn postpone(&mut self, machine: Machine) {
+        // They come back all at once, and those that they lead to need room, too.
+        if self.late.len() < MAX_PENDING / 2 {
+            self.late.push_back(machine);
+        }
+    }
+
+    /// Let the paths go on that were cut.
+    fn resume(&mut self) {
+        self.max_visits *= 2;
+        self.others = std::mem::take(&mut self.late);
     }
 
     fn push(&mut self, visit: Visit, machine: Machine, visits: &HashMap<Visit, usize>) {
@@ -2070,13 +2117,15 @@ impl<'a> Runner<'a> {
         false
     }
 
-    fn run(&mut self, selector: [u8; 4]) -> Calldata {
+    /// `loads_late` if the compiler loads a parameter where the source uses it, as Vyper before 0.3.0 does. That can be
+    /// behind many loops. solc loads all of them first.
+    fn run(&mut self, selector: [u8; 4], loads_late: bool) -> Calldata {
         let mut head = [0; 32];
         head[..4].copy_from_slice(&selector);
         let mut calldata = Calldata::default();
         let mut visits: HashMap<Visit, usize> = HashMap::new();
-        let mut pending = Pending::default();
-        pending.others.push_back(Machine {
+        let mut seen = HashSet::new();
+        let mut pending = Pending::new(Machine {
             pc: 0,
             stack: Vec::new(),
             memory: BTreeMap::new(),
@@ -2092,40 +2141,57 @@ impl<'a> Runner<'a> {
         let mut steps = MAX_FUNCTION_STEPS.min(self.steps);
         self.steps -= steps;
         let is_full = steps == MAX_FUNCTION_STEPS;
-        while let Some(mut machine) = pending.pop(&visits) {
+        loop {
+            let Some(mut machine) = pending.pop(&visits) else {
+                // The size of the parameters shows how many there are.
+                let is_done = !loads_late || calldata.size.is_some() || pending.late.is_empty();
+                if is_done || steps == 0 {
+                    break;
+                }
+                pending.resume();
+                continue;
+            };
             while steps > 0 && machine.stack.len() <= MAX_STACK {
                 steps -= 1;
                 if self.targets.get(machine.pc) == Some(&true) {
-                    steps = steps.saturating_sub(machine.stack.len() / ITEMS_PER_STEP);
+                    steps = steps.saturating_sub(machine.cost());
+                    let state = machine.state();
+                    // The same state shows the same again.
+                    if seen.contains(&state) {
+                        break;
+                    }
                     let key = (machine.pc, machine.context(&self.targets));
                     let count = visits.entry(key).or_default();
-                    *count += 1;
-                    if *count > MAX_VISITS {
+                    if *count >= pending.max_visits {
                         // What this path would have shown.
                         if let Some((word, _)) = machine.decided_by {
                             calldata.evidence(word).is_open = true;
                         }
+                        pending.postpone(machine);
                         break;
                     }
+                    *count += 1;
+                    seen.insert(state);
                 }
                 let words = self.copied_words(&machine);
                 steps = steps.saturating_sub(words * (1 + calldata.words.len() / KNOWN_PER_STEP));
                 let Some(branch) = self.step_on_path(&mut machine, &mut calldata, head) else {
                     break;
                 };
-                is_complete &= branch.is_none() || pending.len() < MAX_PENDING;
+                is_complete &= branch.is_none() || pending.len() < MAX_PENDING || pending.is_late();
                 if let Some(pc) = branch
                     && pending.len() < MAX_PENDING
                 {
-                    let size = machine.stack.len() + machine.memory.len() + machine.copied.len();
-                    steps = steps.saturating_sub(size / ITEMS_PER_STEP);
+                    steps = steps.saturating_sub(machine.cost());
                     let mut other = machine.clone();
                     other.pc = pc;
                     pending.push((pc, other.context(&self.targets)), other, &visits);
                 }
             }
         }
-        if steps == 0 || !is_complete {
+        // Paths that were cut can only add to what the others have shown.
+        let is_unfinished = steps == 0 && !pending.is_late();
+        if is_unfinished || !is_complete {
             for word in &mut calldata.words {
                 word.evidence.is_open = true;
             }
@@ -2133,8 +2199,8 @@ impl<'a> Runner<'a> {
         self.steps += steps;
         calldata.use_stored_elements();
         calldata.forget_counters();
-        calldata.is_cut_off = steps == 0 && !is_full;
-        calldata.is_unfinished = steps == 0;
+        calldata.is_cut_off = is_unfinished && !is_full;
+        calldata.is_unfinished = is_unfinished;
         calldata
     }
 
@@ -2646,7 +2712,7 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
         .filter_map(|function| {
             let digits = function.selector.strip_prefix("0x")?;
             let selector = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
-            Some((function.selector.clone(), runner.run(selector)))
+            Some((function.selector.clone(), runner.run(selector, !is_solc)))
         })
         .collect();
     let count = |test: fn(&Evidence) -> bool| {
@@ -2681,6 +2747,7 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
         },
         cleans,
         cleans_at_once: is_solc && cleans && !has_coder_v2,
+        inlines: is_solc && has_checking_default(analysis),
         compares,
         asks_for_heads: false,
         is_solar,
