@@ -87,8 +87,6 @@ const LOOKALIKES: &[&str] = &[
     "size(address)",
     "halfError(address)",
     "changedError(address)",
-    "codeOfAnother(address,address)",
-    "codeIsRefused(address)",
     "recovered(bytes32,uint8,bytes32,bytes32)",
 ];
 
@@ -182,6 +180,7 @@ fn calls_that_are_treated_in_another_way_have_no_body() {
     assert_eq!(builds.len(), 3);
     let mut signatures = LOOKALIKES.to_vec();
     signatures.extend(["same(address)", "emptyError(address)"]);
+    signatures.extend(["codeOfAnother(address,address)", "codeIsRefused(address)"]);
     for (build, code) in builds {
         let skeleton = skeleton(&code, &signatures);
         for signature in LOOKALIKES {
@@ -192,6 +191,17 @@ fn calls_that_are_treated_in_another_way_have_no_body() {
             body(&skeleton, "emptyError(address)").contains("= _askSilently(arg0, "),
             "{build}"
         );
+        // Looking for the code of an account belongs to a call only if it is the account that is called, and has to have
+        // code. Otherwise it is a check of its own.
+        let answer =
+            "uint256 answer0 = _ask(arg0, abi.encodeWithSelector(0x8381f58a)); return answer0;";
+        for (signature, check) in [
+            ("codeOfAnother(address,address)", "arg1.code.length != 0"),
+            ("codeIsRefused(address)", "arg0.code.length == 0"),
+        ] {
+            let told = format!("require({check}); {answer}");
+            assert_eq!(body(&skeleton, signature), told, "{build} {signature}");
+        }
         // The same assembly without the difference.
         assert!(
             body(&skeleton, "same(address)").contains("= _ask(arg0, "),

@@ -139,6 +139,9 @@ fn alone(code: &str) -> String {
 }
 
 const SILENT: &str = "5f 5f fd";
+/// A `CALL` whose answer has a name.
+const TOLD: &str =
+    "(bool sent0, bytes memory data0) = msg.sender.call(abi.encodeWithSelector(0x18160ddd));";
 const PASS_ON: &str = "3d 5f 5f 3e 3d 5f fd";
 
 #[test]
@@ -157,22 +160,54 @@ fn only_a_failure_without_any_data_is_silent() {
         assert_eq!(asking(op, false, PASS_ON, SILENT), body(ask), "{op}");
         let silent = ask.replacen('(', "Silently(", 1);
         assert_eq!(asking(op, false, SILENT, SILENT), body(&silent), "{op}");
-        for (failed, short) in [
-            ("6001 5f fd", SILENT),            // a byte that is zero
-            ("6001 5f 52 6020 5f fd", SILENT), // other data
-            ("5f 5f f3", SILENT),              // no failure at all
-            ("00", SILENT),
-            ("fe", SILENT),                // all gas is lost
-            ("6001 5f 55 5f 5f fd", "00"), // a short answer is no failure
-            (SILENT, "00"),
-            (SILENT, "fe"),
-            (SILENT, "6001 5f fd"),
-            (SILENT, PASS_ON),
-            ("3d 6001 57 5f 5f fd", SILENT), // it depends on the size of the data
+        // What a `CALL` does then is not silent, but the body can say it. These were compiled and run against the code.
+        let word = "slot_0 = abi.decode(data0, (uint256));";
+        let whole = format!("require(data0.length >= 32); {word}");
+        let goes_on = format!("if (sent0) {{ {whole} }}");
+        let invalid = "{ assembly { invalid() } }";
+        for (failed, short, told) in [
+            ("6001 5f fd", SILENT, String::new()), // a byte that is zero
+            ("6001 5f 52 6020 5f fd", SILENT, String::new()), // other data
+            ("5f 5f f3", SILENT, goes_on.clone()), // no failure at all
+            ("00", SILENT, goes_on),
+            // All gas is lost.
+            ("fe", SILENT, format!("if (!sent0) {invalid} {whole}")),
+            // A short answer is no failure.
+            (
+                "6001 5f 55 5f 5f fd",
+                "00",
+                format!(
+                    "if (!sent0) {{ slot_0 = 1; revert(); }} if (data0.length >= 32) {{ {word} }}"
+                ),
+            ),
+            (
+                SILENT,
+                "00",
+                format!("require(sent0); if (data0.length >= 32) {{ {word} }}"),
+            ),
+            (
+                SILENT,
+                "fe",
+                format!("require(sent0); if (data0.length < 32) {invalid} {word}"),
+            ),
+            (SILENT, "6001 5f fd", String::new()),
+            (SILENT, PASS_ON, String::new()),
+            // It depends on the size of the data.
+            (
+                "3d 6001 57 5f 5f fd",
+                SILENT,
+                format!(
+                    "if (!sent0) {{ require(data0.length != 0); assembly {{ invalid() }} }} {whole}"
+                ),
+            ),
         ] {
+            let told = match told.is_empty() || op != "call" {
+                true => String::new(),
+                false => format!("{TOLD} {told}"),
+            };
             assert_eq!(
                 asking(op, false, failed, short),
-                "",
+                told,
                 "{op} {failed} | {short}"
             );
         }
@@ -203,8 +238,26 @@ fn a_check_for_code_belongs_to_a_silent_call_as_well() {
         "fe",
         "3d 5f fd",
     ] {
-        assert_eq!(telling(failed), "", "{failed}");
-        assert_eq!(asking("call", true, failed, SILENT), "", "{failed}");
+        // If the end is one that the body can say, it looks for the code itself.
+        let check = "require(msg.sender.code.length != 0);";
+        let told = r#"(bool sent0, ) = msg.sender.call("");"#;
+        let whole = "require(data0.length >= 32); slot_0 = abi.decode(data0, (uint256));";
+        let (tells, asks) = match failed {
+            "5f 5f f3" => (
+                format!("{check} {told} if (sent0) {{ slot_0 = 1; }}"),
+                format!("{check} {TOLD} if (sent0) {{ {whole} }}"),
+            ),
+            "fe" => {
+                let fails = "if (!sent0) { assembly { invalid() } }";
+                (
+                    format!("{check} {told} {fails} slot_0 = 1;"),
+                    format!("{check} {TOLD} {fails} {whole}"),
+                )
+            }
+            _ => (String::new(), String::new()),
+        };
+        assert_eq!(telling(failed), tells, "{failed}");
+        assert_eq!(asking("call", true, failed, SILENT), asks, "{failed}");
     }
 }
 

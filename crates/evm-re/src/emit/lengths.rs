@@ -620,10 +620,12 @@ fn distance(decision: Decision) -> Option<(u8, i128)> {
 }
 
 /// How much closer together and how much further apart than for `usual` the numbers of each comparison can be if one
-/// size is another one. `lines` holds three calls each whose size leaves the same rest, and `others` single ones.
+/// size is another one, but not below the `least`. `lines` holds three calls each whose size leaves the same rest, and
+/// `others` single ones.
 pub(super) fn spread(
     usual: &Decided,
     lines: &[(Lengths, [Log; 3])],
+    least: usize,
     others: &[Log],
 ) -> Option<Vec<(i128, i128)>> {
     let of = |(at, (_, decision)): (usize, &(usize, Decision))| {
@@ -643,7 +645,7 @@ pub(super) fn spread(
             let (a, b, c) = (a?.1, b?.1, c?.1);
             let values = [distance(a)?.1, distance(b)?.1, distance(c)?.1];
             let line = Line::through(*lengths, values)?;
-            include(line.at(0)?);
+            include(line.at(least as i128)?);
             include(line.at(MAX_LENGTH)?);
         }
         Some((low, high))

@@ -99,13 +99,7 @@ const SMALL: (&str, &str) = (
 );
 
 /// These ask for something that has no name in every release of solc 0.8 or that is not the same twice.
-const LOOKALIKES: &[&str] = &[
-    "baseFee()",
-    "random()",
-    "transient(uint256)",
-    "sizeOf(address)",
-    "gasBefore()",
-];
+const LOOKALIKES: &[&str] = &["baseFee()", "random()", "transient(uint256)", "gasBefore()"];
 
 /// Builds of `contract`: the compiler and its settings, and the runtime.
 fn builds(contract: &str) -> Vec<(&'static str, Vec<u8>)> {
@@ -177,7 +171,8 @@ fn what_no_expression_says_has_no_body() {
     let builds = builds("Lookalikes");
     assert_eq!(builds.len(), 3);
     for (build, code) in builds {
-        let known = (LOOKALIKES.iter().copied()).chain(["numberAt(uint256)", SMALL.0]);
+        let known =
+            (LOOKALIKES.iter().copied()).chain(["numberAt(uint256)", "sizeOf(address)", SMALL.0]);
         let skeleton = skeleton(&code, known);
         for signature in LOOKALIKES {
             assert_eq!(body(&skeleton, signature), "", "{build} {signature}");
@@ -188,6 +183,9 @@ fn what_no_expression_says_has_no_body() {
             SMALL.1
         };
         assert_eq!(body(&skeleton, SMALL.0), small, "{build}");
+        // The size of the code of an account can be said.
+        let size = body(&skeleton, "sizeOf(address)");
+        assert_eq!(size, "return arg0.code.length;", "{build}");
         // The one without the difference.
         assert!(
             body(&skeleton, "numberAt(uint256)").contains("return _load("),

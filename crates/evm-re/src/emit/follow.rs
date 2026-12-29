@@ -18,7 +18,8 @@
 //! The contract that a `CALL` runs can do anything, also call this one. So a `CALL` begins a new state in which
 //! every slot, balance, and code may be another one. If the code asks for words, it has to treat them as solc
 //! does. Otherwise it gets a flag that says whether the call succeeded, and data of unknown size, on which
-//! nothing may depend but a `REVERT` with all of it.
+//! nothing may depend but a `REVERT` with all of it. If something does, the call is followed for an answer of no bytes,
+//! of less than a word, and of a word or more: tokens return a flag or nothing, and code for both looks at that.
 //!
 //! A loop whose number of rounds is not known would never end. So where one begins, each word that a round changes
 //! becomes [some word](Source::Carried), and the storage some storage. What is followed from there is any round, and it
@@ -43,6 +44,8 @@ const MAX_MEMORY: usize = 1 << 14;
 /// Sources nested in one another that are kept apart. Deeper ones are just some word.
 const MAX_DEPTH: u8 = 8;
 const MAX_STACK: usize = 1024;
+/// Bytes of a word.
+const WORD: usize = 32;
 /// Bytes that are hashed at once and kept. Nobody could read an expression for more.
 const MAX_HASHED: usize = 512;
 /// Writes and events of one call, and bytes of data in one event.
@@ -119,6 +122,10 @@ pub(super) enum Source {
     /// A word that this one of [`Sources::calls`] returns, and the size of the data that it fails with.
     Returned(u32, u32),
     FailureSize(u32),
+    /// How many bytes this one of [`Sources::calls`] returns, or fails with, if it does not have to return any.
+    AnswerSize(u32),
+    /// Those bytes if they are less than a word.
+    Cut(u32),
     /// A value of the call with this number as the caller writes it, see [`Sources::given`].
     Given(u32),
     /// What the loop with this number has at a place when a round begins, and whether that is zero or one.
@@ -294,6 +301,10 @@ pub(super) struct Sources {
     found: Option<Head>,
     /// What a round of the loop with this number has changed although it was thought to stay the same.
     missed: Option<(u32, Changed)>,
+    /// Whether the last call that asked for a word may go on without one, or tells its failure in a way of its own.
+    is_optional: bool,
+    /// The addresses of such calls.
+    pub(super) optional: BTreeSet<usize>,
     /// Whether a walk ended because it had no forks left.
     pub(super) lacks_forks: bool,
     /// What the ABI says about the call, if it is to be found out what depends on more than that.
@@ -589,6 +600,7 @@ impl Sources {
                 Outcome::Words(call, _) if word < words => {
                     self.word(Source::Returned(*call, word as u32), 32)
                 }
+                Outcome::Any(call, size) if *size < 32 => self.word(Source::Cut(*call), 32),
                 Outcome::Any(call, _) => self.word(Source::Returned(*call, word as u32), 32),
                 _ => self.other(false),
             };
@@ -598,9 +610,61 @@ impl Sources {
         data
     }
 
+    /// How a call ends if this one of [`Self::calls`] returns nothing, less than a word, or more.
+    fn by_size(&mut self, call: u32, ends: [End; 3]) -> End {
+        // Code asks first whether it has succeeded.
+        let flag = self.word(Source::Sent(call), 1);
+        let is_about_flag = |end: &End| matches!(end, End::Either(either) if either.0 == flag);
+        if ends.iter().all(is_about_flag) {
+            let mut ways = [Vec::new(), Vec::new()];
+            for end in ends {
+                if let End::Either(either) = end {
+                    let [yes, no] = either.1;
+                    ways[0].push(yes);
+                    ways[1].push(no);
+                }
+            }
+            let [yes, no] = ways.map(|ends| match <[End; 3]>::try_from(ends) {
+                Ok(ends) => self.by_size(call, ends),
+                Err(_) => End::Invalid,
+            });
+            return Self::either(flag, yes, no);
+        }
+        let size = self.word(Source::AnswerSize(call), 32);
+        let is_none = self.is_zero(&size);
+        let is_short = self.binary(0x10, &size, &literal(Word::new(32)));
+        let [none, short, word] = ends;
+        if none == short {
+            return Self::either(is_short, short, word);
+        }
+        let longer = Self::either(is_short, short, word);
+        match none.is_without_data(&longer, call) {
+            true => longer,
+            false => Self::either(is_none, none, longer),
+        }
+    }
+
+    fn either(question: Bytes, yes: End, no: End) -> End {
+        match yes == no {
+            true => yes,
+            false => End::Either(Box::new((question, [yes, no]))),
+        }
+    }
+
     /// Numbers of words that the calls have to return.
     pub(super) fn answers(&self) -> Vec<usize> {
         self.calls.iter().map(|(call, _)| call.words).collect()
+    }
+
+    /// Whether another contract was called that does not have to return anything, see [`Call::optional`].
+    pub(super) fn has_optional(&self) -> bool {
+        let is_optional = |call: &Request| call.kind == Kind::Call && call.words == 0;
+        !self.optional.is_empty() || self.calls.iter().any(|(call, _)| is_optional(call))
+    }
+
+    /// Whether the call that is made now is at one of the [places](Call::optional) where the word may be missing.
+    fn asks_optionally(&self) -> bool {
+        (self.layout.as_ref()).is_some_and(|layout| layout.is_optional)
     }
 
     pub(super) fn called(&self, call: u32) -> &Request {
@@ -649,9 +713,11 @@ impl Sources {
             | Source::Extended(a, _)
             | Source::About(_, a, _) => 1 + self.depth(a),
             Source::Packed(number) => 1 + self.hashed[number as usize].1,
-            Source::Returned(call, _) | Source::FailureSize(call) | Source::Sent(call) => {
-                1 + self.calls[call as usize].1
-            }
+            Source::Returned(call, _)
+            | Source::FailureSize(call)
+            | Source::AnswerSize(call)
+            | Source::Cut(call)
+            | Source::Sent(call) => 1 + self.calls[call as usize].1,
             Source::Hash(a, b)
             | Source::Compared(_, a, b)
             | Source::Difference(_, a, b)
@@ -716,8 +782,8 @@ impl Sources {
             },
             0x02 => [uneven(a, b), None],
             0x03 | 0x10..=0x14 | 0x18 => between(a, b),
-            0x15 => between(a, &zero),
-            0x57 => [between(b, &zero)[0], uneven(a, &zero)],
+            0x15 => between(&size_of(a), &zero),
+            0x57 => [between(&size_of(b), &zero)[0], uneven(a, &zero)],
             0x56 => [uneven(a, &zero), None],
             0x04..=0x0b | 0x16 | 0x17 | 0x19..=0x1d => [uneven(a, b), None],
             0x20 | 0xa0..=0xa4 | 0xf3 | 0xfd => [memory(a, b), None],
@@ -1235,6 +1301,15 @@ fn negated(word: Word) -> Bytes {
     literal(Word::apply(0x03, Word::ZERO, word).unwrap_or(Word::ZERO))
 }
 
+/// A word that is zero if `word` is, and only then: its negative if it is negative. solc jumps on `0 - size` to ask whether
+/// a size is not zero, and that would be a huge number.
+fn size_of(word: &Bytes) -> Bytes {
+    match known(word).filter(|&word| is_negative(word)) {
+        Some(word) => negated(word),
+        None => *word,
+    }
+}
+
 /// `2**(8 * n)` as `n`.
 fn byte_shift(word: Word) -> Option<usize> {
     let bytes = word.to_be_bytes();
@@ -1325,7 +1400,7 @@ impl End {
     }
 
     /// Whether nothing is left of a call that ends like this.
-    fn is_refusal(&self) -> bool {
+    pub(super) fn is_refusal(&self) -> bool {
         match self {
             Self::Revert(_) | Self::Forwarded(_) | Self::Invalid => true,
             Self::Return(_) | Self::Loop(_) | Self::Again(..) => false,
@@ -1523,7 +1598,11 @@ impl Words<'_> {
                     self.add(sources.hashed(number));
                     continue;
                 }
-                Source::Sent(call) | Source::Returned(call, _) | Source::FailureSize(call) => {
+                Source::Sent(call)
+                | Source::Returned(call, _)
+                | Source::FailureSize(call)
+                | Source::AnswerSize(call)
+                | Source::Cut(call) => {
                     self.add_call(call);
                     continue;
                 }
@@ -1595,11 +1674,18 @@ impl Effect {
 #[derive(Debug)]
 enum Stop {
     End(End),
-    /// A call that returns `size` bytes to this place in memory, if it succeeds.
+    /// A call at this address that returns `size` bytes to this place in memory, if it succeeds.
     Asked {
+        pc: usize,
         asked: u32,
         to: usize,
         size: usize,
+    },
+    /// A call that does not have to return anything, but what it returns may matter. The first word of that is in memory
+    /// if there is a place for it.
+    Any {
+        asked: u32,
+        to: Option<usize>,
     },
     /// A jump to this instruction, unless the answer to the question is the one to go on.
     Question {
@@ -1854,6 +1940,10 @@ pub(super) struct Call<'a> {
     pub(super) behind: &'a [usize],
     /// Whether all sizes of answers that are too short are looked at, and not only some.
     pub(super) tries_short: bool,
+    /// If this is given, the end may depend on what a `CALL` returns that does not have to return anything: nothing, less
+    /// than a word, or more. Which size it is among those of one kind still must not matter. Such a call asks for no
+    /// bytes, or it is at one of these [places](Sources::optional) and asks for a word.
+    pub(super) optional: Option<&'a BTreeSet<usize>>,
     /// Where to write down what may depend on the length of the calldata.
     pub(super) log: Option<&'a Log>,
 }
@@ -2025,15 +2115,22 @@ impl Program<'_> {
             done.append(&mut path.done);
             path = match stop {
                 Stop::End(end) => break end,
-                Stop::Asked { asked, to, size } => {
-                    break self.answer(
-                        &mut path,
-                        (asked, to, size),
-                        call,
-                        sources,
-                        budget,
-                        forks,
-                    )?;
+                Stop::Asked {
+                    pc,
+                    asked,
+                    to,
+                    size,
+                } => {
+                    let end =
+                        self.answer(&mut path, (asked, to, size), call, sources, budget, forks);
+                    let is_optional = std::mem::take(&mut sources.is_optional);
+                    if is_optional && sources.called(asked).kind == Kind::Call {
+                        sources.optional.insert(pc);
+                    }
+                    break end?;
+                }
+                Stop::Any { asked, to } => {
+                    break self.any_answer(&mut path, (asked, to), call, sources, budget, forks)?;
                 }
                 Stop::Head => {
                     *budget = budget.checked_sub(path.stack.len() + path.memory.len() / 32)?;
@@ -2178,13 +2275,16 @@ impl Program<'_> {
         let failed = after(sources, Outcome::Failed(asked), Word::ZERO, size)?;
         let is_silent = failed == End::Revert(Vec::new());
         if !is_silent && failed != End::Forwarded(asked) {
+            sources.is_optional = size == WORD;
             return None;
         }
         let mut refuses = |sources: &mut Sources, len: usize| -> Option<Vec<_>> {
             let start = log.map_or(0, |log| log.borrow().len());
             let short = after(sources, Outcome::Short(len), Word::ONE, len)?;
             let decided = log.map_or(Vec::new(), |log| log.borrow()[start..].to_vec());
-            (short == End::Revert(Vec::new())).then_some(decided)
+            let is_refused = short == End::Revert(Vec::new());
+            sources.is_optional |= !is_refused && (len, size) == (0, WORD);
+            is_refused.then_some(decided)
         };
         for word in (0..size).step_by(32) {
             if word == 0 || call.tries_short {
@@ -2204,6 +2304,47 @@ impl Program<'_> {
         let outcome = Outcome::Words(asked, size + call.behind(asked));
         let end = after(sources, outcome, Word::ONE, size)?;
         Some(End::Called(asked, is_silent, Box::new(end)))
+    }
+
+    /// How the call goes on after another contract was `asked` that does not have to return anything, for each kind of
+    /// [answer](Call::optional).
+    fn any_answer(
+        &self,
+        path: &mut Path,
+        (asked, to): (u32, Option<usize>),
+        call: &Call<'_>,
+        sources: &mut Sources,
+        budget: &mut usize,
+        forks: &mut usize,
+    ) -> Option<End> {
+        path.split(forks)?;
+        *forks = forks.checked_sub(1)?;
+        *budget = budget.checked_sub(3 * (path.stack.len() + path.memory.len() / 32))?;
+        let some = some_behind(asked as usize);
+        let mut sizes = [0, WORD - 1, WORD + some];
+        let chosen = call.behind.get(asked as usize);
+        if let Some(&size) = chosen.filter(|&&size| size != some) {
+            sizes[usize::from(size > 0) + usize::from(size >= WORD)] = size;
+        }
+        let mut after = |size: usize| {
+            let mut path = path.clone();
+            path.outcome = Outcome::Any(asked, size);
+            if let Some(to) = to.filter(|_| size > 0) {
+                // Less than a word leaves the last byte as it was, and the others can be anything.
+                let (word, len) = match size >= WORD {
+                    true => (sources.word(Source::Returned(asked, 0), WORD), WORD),
+                    false => (sources.other(false), WORD - 1),
+                };
+                let first = word.into_iter().rev().take(len);
+                for (byte, written) in path.memory[to..].iter_mut().zip(first) {
+                    *byte = written;
+                }
+                path.marks.overwrite(to, len);
+            }
+            self.go_on(path, call, sources, budget, forks)
+        };
+        let ends = [after(sizes[0])?, after(sizes[1])?, after(sizes[2])?];
+        Some(sources.by_size(asked, ends))
     }
 
     /// Follows `path` until it ends or can go on in several ways.
@@ -2283,13 +2424,21 @@ impl Program<'_> {
                 if matches!(op.byte, 0x3d | 0x3e) {
                     // One that returns nothing at all is followed by itself.
                     layout.ask(match *outcome {
-                        Outcome::Words(call, 1..) | Outcome::Any(call, 1..) => {
-                            let words = sources.calls[call as usize].0.words;
-                            Some((call, (32 * words).max(1)))
+                        Outcome::Words(asked, 1..) | Outcome::Any(asked, 1..) => {
+                            let Request { kind, words, .. } = sources.calls[asked as usize].0;
+                            let is_optional =
+                                call.optional.is_some() && kind == Kind::Call && words == 0;
+                            Some(match *outcome {
+                                Outcome::Any(_, WORD..) if is_optional => (asked, WORD, false),
+                                Outcome::Any(..) if is_optional => (asked, 1, true),
+                                _ => (asked, (WORD * words).max(1), false),
+                            })
                         }
                         _ => None,
                     });
                 }
+                layout.is_optional = op.byte == 0xf1
+                    && (call.optional).is_some_and(|places| places.contains(&insn.pc));
                 let words = &inputs[..op.inputs.into()];
                 mark = marks.step(layout, op.byte, stack.len(), words)?;
                 // The same way for every call.
@@ -2501,6 +2650,13 @@ impl Program<'_> {
                     if !(is_all_gas || kind == Kind::Send) || !size.is_multiple_of(32) {
                         return None;
                     }
+                    let is_optional = kind == Kind::Call
+                        && (size == 0 && call.optional.is_some()
+                            || size == WORD && sources.asks_optionally());
+                    // Then the marks do not know what is written.
+                    if !is_optional && sources.asks_optionally() {
+                        return None;
+                    }
                     let len = small(d)?;
                     let from = room(c, len)?;
                     let to = room(e, size)?;
@@ -2511,7 +2667,7 @@ impl Program<'_> {
                         target: address(b),
                         value,
                         data: memory[from..from + len].to_vec(),
-                        words: size / 32,
+                        words: if is_optional { 0 } else { size / WORD },
                     };
                     *calls += 1;
                     *budget = budget.checked_sub(len / 4)?;
@@ -2523,12 +2679,24 @@ impl Program<'_> {
                         }
                         *state = sources.state_behind(asked);
                     }
-                    if kind != Kind::Static && size == 0 {
-                        *outcome = Outcome::Any(asked, call.behind(asked));
+                    if kind != Kind::Static && (size == 0 || is_optional) {
                         done.push(Effect::Sent(asked));
-                        sources.word(Source::Sent(asked), 1)
+                        let flag = sources.word(Source::Sent(asked), 1);
+                        if is_optional {
+                            stack.push(flag);
+                            let to = (size > 0).then_some(to);
+                            return Some(Stop::Any { asked, to });
+                        }
+                        *outcome = Outcome::Any(asked, call.behind(asked));
+                        flag
                     } else {
-                        return Some(Stop::Asked { asked, to, size });
+                        let pc = insn.pc;
+                        return Some(Stop::Asked {
+                            pc,
+                            asked,
+                            to,
+                            size,
+                        });
                     }
                 }
                 0x30 | 0x32 | 0x33 | 0x41 => sources.word(Source::Environment(op.byte), 20),
@@ -2673,6 +2841,7 @@ mod tests {
             storage: &[],
             behind: &[],
             tries_short: false,
+            optional: None,
             log: None,
         };
         let mut sources = Sources::default();
@@ -2782,6 +2951,7 @@ mod tests {
             storage: &[],
             behind: &[],
             tries_short: false,
+            optional: None,
             log: None,
         };
         let end = program.follow(&call, &mut sources, &mut 1000, 0);
@@ -3010,6 +3180,69 @@ mod tests {
         ));
     }
 
+    /// The end of a call only asks for what makes a difference, and first of all whether the other contract has failed.
+    #[test]
+    fn an_optional_answer_is_one_of_three_kinds() {
+        let mut sources = Sources::default();
+        let call = sources.call(Request {
+            nth: 0,
+            kind: Kind::Call,
+            state: 0,
+            target: [ZERO; 32],
+            value: [ZERO; 32],
+            data: Vec::new(),
+            words: 0,
+        });
+        assert!(sources.has_optional());
+        let size = sources.word(Source::AnswerSize(call), 32);
+        let is_none = sources.is_zero(&size);
+        let is_short = sources.binary(0x10, &size, &literal(Word::new(32)));
+        let flag = sources.word(Source::Sent(call), 1);
+        let either = |question: Bytes, yes: &End, no: &End| {
+            End::Either(Box::new((question, [yes.clone(), no.clone()])))
+        };
+        let [a, b] = [1, 2].map(|n| End::Return(vec![Byte::Literal(n)]));
+        let (fails, passed_on) = (End::Revert(Vec::new()), End::Forwarded(call));
+        let mut by_size = |none: &End, short: &End, word: &End| {
+            sources.by_size(call, [none, short, word].map(End::clone))
+        };
+        assert_eq!(by_size(&a, &a, &a), a);
+        assert_eq!(by_size(&fails, &fails, &b), either(is_short, &fails, &b));
+        assert_eq!(by_size(&a, &b, &b), either(is_none, &a, &b));
+        let longer = either(is_short, &fails, &b);
+        assert_eq!(by_size(&a, &fails, &b), either(is_none, &a, &longer));
+        // Without data, a `REVERT` with all of it is one without any.
+        assert_eq!(by_size(&fails, &passed_on, &passed_on), passed_on);
+        assert_ne!(by_size(&passed_on, &fails, &fails), passed_on);
+        assert_eq!(
+            by_size(
+                &either(flag, &a, &fails),
+                &either(flag, &fails, &passed_on),
+                &either(flag, &b, &passed_on),
+            ),
+            either(flag, &either(is_none, &a, &longer), &passed_on)
+        );
+    }
+
+    /// Optimized code asks with a difference from zero whether something is zero.
+    #[test]
+    fn a_jump_on_a_negative_size_is_about_the_size() {
+        let sources = Sources::default();
+        let of = |op: u8, word: Word| {
+            let mut inputs = NO_INPUTS;
+            inputs[usize::from(op == 0x57)] = literal(word);
+            sources.decisions(op, &inputs)[0]
+        };
+        let minus = |n: u128| Word::apply(0x03, Word::ZERO, Word::new(n)).unwrap();
+        for op in [0x15, 0x57] {
+            let is_zero = |n: u128| Some(Decision::Between(op, Word::new(n), Word::ZERO));
+            for n in [0, 1, 32, 4096] {
+                assert_eq!(of(op, minus(n)), is_zero(n), "{op:#x} {n}");
+                assert_eq!(of(op, Word::new(n)), is_zero(n), "{op:#x} {n}");
+            }
+        }
+    }
+
     /// The same words about the chain are the same source, and others are not.
     #[test]
     fn what_is_asked_about_a_word_depends_on_the_word() {
@@ -3117,6 +3350,7 @@ mod tests {
             storage: &[],
             behind: &[],
             tries_short: false,
+            optional: None,
             log: None,
         };
         program.follow(&call, &mut Sources::default(), budget, forks)

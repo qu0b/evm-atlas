@@ -96,8 +96,6 @@ const LOOKALIKES: &[&str] = &[
     "limitedPing(address)",
     "data(address)",
     "size(address)",
-    "empty(address)",
-    "maybe(address)",
     "one(address)",
     "part(address)",
     "first(address,address)",
@@ -192,14 +190,28 @@ fn what_depends_on_more_than_the_flag_has_no_body() {
     let builds = builds("Lookalikes");
     assert_eq!(builds.len(), 5);
     for (build, code) in builds {
-        let known = LOOKALIKES.iter().copied().chain(["plain(address)"]);
-        let skeleton = skeleton(&code, known);
+        let others = ["plain(address)", "empty(address)", "maybe(address)"];
+        let skeleton = skeleton(&code, LOOKALIKES.iter().copied().chain(others));
         for signature in LOOKALIKES {
             assert_eq!(body(&skeleton, signature), "", "{build} {signature}");
         }
         // The one without the difference.
         let plain = r#"(bool sent0, ) = arg0.call(""); require(sent0);"#;
         assert_eq!(body(&skeleton, "plain(address)"), plain, "{build}");
+        // Those that ask whether there is an answer at all.
+        let start = r#"(bool sent0, bytes memory data0) = arg0.call("");"#;
+        let empty = format!("{start} if (data0.length == 0) {{ slot_0 = 1; }}");
+        assert_eq!(body(&skeleton, "empty(address)"), empty, "{build}");
+        let check = if build.starts_with("0.8") {
+            "require(abi.decode(data0, (uint256)) < 2); "
+        } else {
+            ""
+        };
+        let maybe = format!(
+            "{start} require(sent0); if (data0.length != 0) {{ require(data0.length >= 32); \
+             {check}require(abi.decode(data0, (uint256)) != 0); }}"
+        );
+        assert_eq!(body(&skeleton, "maybe(address)"), maybe, "{build}");
     }
 }
 

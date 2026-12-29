@@ -31,6 +31,8 @@ const MAX_REGIONS: usize = 512;
 /// Bytes of the selector, and of a word.
 const SELECTOR: i128 = 4;
 const WORD: i128 = 32;
+/// Bytes behind the first one of an answer that is shorter than a word.
+const MAX_SHORT: i128 = WORD - 2;
 
 /// Something that the caller chooses, or that follows from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,6 +45,8 @@ enum Choice {
     Size,
     /// How many bytes the call of another contract with this number returns behind the least, see [`Layout::ask`].
     Answer(u32),
+    /// The same if it returns something that is shorter than a word.
+    Short(u32),
     /// The rest and the quotient of this one of [`Layout::divided`].
     Rest(usize),
     Quotient(usize),
@@ -156,6 +160,8 @@ pub(super) struct Layout {
     divided: Vec<Division>,
     /// How many bytes the last call of another contract has returned, if it chooses that.
     answer: Option<Sum>,
+    /// Whether the next call does not have to return the word that it asks for. What it writes is noted with the answer.
+    pub(super) is_optional: bool,
 }
 
 /// Bytes that a type without a length takes, if a call can have that many.
@@ -217,11 +223,15 @@ impl Layout {
         Some(layout)
     }
 
-    /// The last call of another contract was the one with this number and returned at least so many bytes. `None` if
-    /// the size is one that is not chosen, or not known.
-    pub(super) fn ask(&mut self, answer: Option<(u32, usize)>) {
-        self.answer = answer.and_then(|(call, least)| {
-            Sum::of(Choice::Answer(call)).plus_number(i128::try_from(least).ok()?)
+    /// The last call of another contract was the one with this number and returned at least so many bytes, and less than
+    /// a word if the flag is set. `None` if the size is one that is not chosen, or not known.
+    pub(super) fn ask(&mut self, answer: Option<(u32, usize, bool)>) {
+        self.answer = answer.and_then(|(call, least, is_short)| {
+            let choice = match is_short {
+                true => Choice::Short(call),
+                false => Choice::Answer(call),
+            };
+            Sum::of(choice).plus_number(i128::try_from(least).ok()?)
         });
     }
 
@@ -236,6 +246,7 @@ impl Layout {
                 Choice::Rest(number) => (0, (1 << self.divided[number].bits) - 1),
                 Choice::Quotient(number) => self.divided[number].bounds,
                 Choice::Answer(_) => (0, MAX_SIZE),
+                Choice::Short(_) => (0, MAX_SHORT),
                 Choice::Offset(_) | Choice::Length(_) | Choice::Size => continue,
             };
             let bound = if *factor > 0 { high } else { low };
@@ -337,6 +348,7 @@ impl Layout {
         let most = |choice: Choice| match choice {
             Choice::Rest(number) => 1 << self.divided[number].bits,
             Choice::Quotient(number) => self.divided[number].bounds.1,
+            Choice::Short(_) => MAX_SHORT,
             Choice::Offset(_) | Choice::Length(_) | Choice::Size | Choice::Answer(_) => MAX_SIZE,
         };
         let add = |size: i128, (choice, factor): &(Choice, i128)| {
@@ -695,6 +707,7 @@ impl Marks {
                 }
                 match number_of(&inputs[5 + at])?.as_number()? {
                     0 => {}
+                    _ if layout.is_optional => return is_free(4 + at..5 + at).then_some(None),
                     len => self.write(sum(4 + at)?, Sum::number(len), None)?,
                 }
                 Some(None)
@@ -1285,6 +1298,34 @@ mod tests {
         for place in [0, 1, 64, 96, 5000] {
             assert!(!is_settled(0x14, &offset, &number(place)));
             assert!(!is_settled(0x10, &offset, &number(place + 1)));
+        }
+    }
+
+    /// What is the same for one answer that is shorter than a word is the same for all of them, and so it is for others.
+    #[test]
+    fn the_size_of_an_answer_has_bounds() {
+        let mut layout = layout("f(uint256)");
+        let mut size = |least: usize, is_short: bool| {
+            layout.ask(Some((0, least, is_short)));
+            layout.answer.clone().unwrap()
+        };
+        let (short, long) = (size(1, true), size(32, false));
+        let is_settled = |op: u8, size: &Sum, number: i128| {
+            layout.is_settled(op, [Some(size), Some(&Sum::number(number))])
+        };
+        // 1 to 31 bytes: `size < 32`, `size < 1`, `size == 0`, `size == 32`.
+        for (op, number) in [(0x10, 32), (0x10, 1), (0x14, 0), (0x14, 32), (0x12, 32)] {
+            assert!(is_settled(op, &short, number), "{op:#x} {number}");
+        }
+        for (op, number) in [(0x10, 31), (0x10, 2), (0x14, 1), (0x14, 20), (0x14, 31)] {
+            assert!(!is_settled(op, &short, number), "{op:#x} {number}");
+        }
+        // 32 bytes and more.
+        for (op, number) in [(0x10, 32), (0x14, 31), (0x14, 0), (0x12, 32)] {
+            assert!(is_settled(op, &long, number), "{op:#x} {number}");
+        }
+        for (op, number) in [(0x10, 33), (0x14, 32), (0x14, 64), (0x14, 4096)] {
+            assert!(!is_settled(op, &long, number), "{op:#x} {number}");
         }
     }
 

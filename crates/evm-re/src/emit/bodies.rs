@@ -71,8 +71,8 @@ const MAX_CALL_WORK: usize = 20_000;
 /// So many of those per contract may go into the first call of each function. It shows whether the function can be
 /// followed to its end. Code made to be slow never gets further, while most work for other contracts comes after that.
 const MAX_FIRST_WORK: usize = 200_000;
-/// And so many per contract for functions with more than [`USUAL_FORKS`] jumps. Otherwise a few of them would take
-/// what all others need.
+/// And so many per contract for functions with more than [`USUAL_FORKS`] jumps, and as many again for those that call
+/// contracts whose answer is optional. Otherwise a few of them would take what all others need.
 const MAX_WIDE_WORK: usize = 500_000;
 /// Texts longer than this are not repeated in the skeleton.
 const MAX_TEXT: usize = 1024;
@@ -113,6 +113,8 @@ const ASKED: usize = 3;
 const CALLED: usize = 2;
 /// The selector below the arguments of an error.
 const SELECTOR: usize = 1;
+/// Words above the data that `abi.decode` reads: the way back, and where the data ends.
+const DECODED: usize = 2;
 /// Arguments of a call or an error without a declaration.
 const MAX_ASKED: usize = 5;
 /// Values in one call of `abi.encodePacked`, and words in one of `abi.encode`.
@@ -139,6 +141,8 @@ const ANSWER: &str = "answer";
 const KEPT: &str = "before";
 /// Whether a call succeeded is called this, with its number.
 const SENT: &str = "sent";
+/// And what it has returned, if it does not have to return anything.
+const DATA: &str = "data";
 /// And of the variables that a loop changes.
 const LOOP: &str = "loop";
 /// Fails with the data that the last call has returned.
@@ -178,11 +182,14 @@ pub(super) struct Bodies<'a> {
     budget: usize,
     /// What is left of [`MAX_FIRST_WORK`].
     first_budget: usize,
-    /// What is left of [`MAX_WIDE_WORK`].
-    wide_budget: usize,
+    /// What is left of [`MAX_WIDE_WORK`] for each of the two.
+    wide_budgets: [usize; 2],
     /// The jumps that a function may have now, and whether it has more.
     forks: usize,
     lacks_forks: bool,
+    /// Whether it makes a call that does not have to return anything, and the places of those that ask for a word.
+    has_optional: bool,
+    optional: BTreeSet<usize>,
 }
 
 /// Something whose size others choose: a part of the arguments, the bytes in front of its data, the data behind all
@@ -205,6 +212,8 @@ struct Sizes {
     answers: Vec<usize>,
     /// Whether the bits that a type does not have can be anything, see [`Sources::given`].
     are_given: bool,
+    /// Whether an answer may be missing, see [`Call::optional`].
+    are_optional: bool,
 }
 
 impl Sizes {
@@ -249,11 +258,11 @@ pub(super) struct Body {
     pub(super) returns: Option<Vec<AbiType>>,
 }
 
-/// A statement, and the variable that it declares for those behind it.
+/// A statement, and the variables that it declares for those behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Statement {
     text: String,
-    declares: Option<String>,
+    declares: Vec<String>,
 }
 
 impl Statement {
@@ -261,14 +270,14 @@ impl Statement {
         let text = text.into();
         Self {
             text,
-            declares: None,
+            declares: Vec::new(),
         }
     }
 
     fn declaring(name: String, text: String) -> Self {
         Self {
             text,
-            declares: Some(name),
+            declares: vec![name],
         }
     }
 
@@ -295,7 +304,7 @@ fn shared_end(yes: &[Statement], no: &[Statement]) -> usize {
     while shared > 0 {
         let (first, rest) = yes.split_at(yes.len() - shared);
         let other = &no[..no.len() - shared];
-        let names = (first.iter().chain(other)).filter_map(|one| one.declares.as_deref());
+        let names = first.iter().chain(other).flat_map(|one| &one.declares);
         // Without the statement that uses it, all that come before are left out, too.
         let used = names.filter_map(|name| rest.iter().rposition(|one| one.has(name)));
         let Some(last) = used.max() else {
@@ -411,6 +420,8 @@ struct Speller<'a> {
     /// Calls whose results have a name where the expression is that is written now, and the number of words
     /// that waited on the stack before each.
     answers: Vec<(u32, usize)>,
+    /// Those of them whose data has a name as well.
+    with_data: Vec<u32>,
     /// The variables of loops: the number of the loop, the place that its code has them at, their type, and the number
     /// of words that waited on the stack before each.
     carried: Vec<(u32, Place, String, usize)>,
@@ -453,6 +464,7 @@ impl Speller<'_> {
         self.kept.clear();
         (self.asks, self.divides) = ([false; 16], [false; 2]);
         self.answers.clear();
+        self.with_data.clear();
         (self.reach, self.waiting) = (0, 0);
         (self.is_checked, self.may_divide, self.can_wrap) = (is_checked, may_divide, false);
         self.pending.clear();
@@ -516,9 +528,11 @@ impl<'a> Bodies<'a> {
             signatures,
             budget: MAX_CONTRACT_WORK,
             first_budget: MAX_FIRST_WORK,
-            wide_budget: MAX_WIDE_WORK,
+            wide_budgets: [MAX_WIDE_WORK; 2],
             forks: USUAL_FORKS,
             lacks_forks: false,
+            has_optional: false,
+            optional: BTreeSet::new(),
         }
     }
 
@@ -684,15 +698,25 @@ impl<'a> Bodies<'a> {
         let logger = std::mem::take(&mut self.logger);
         let functions = (&divide, &ask, &logger);
         let declared = (&errors, &events);
-        self.lacks_forks = false;
-        let mut body = self.body_with(declared, &names, functions, function, params, returns);
-        if body.is_none() && self.lacks_forks {
+        (self.lacks_forks, self.has_optional) = (false, false);
+        self.optional.clear();
+        let types = (params, returns);
+        let mut body = self.body_with(declared, &names, functions, function, types, false);
+        for are_optional in [false, true] {
+            let is_tried = match are_optional {
+                true => self.has_optional,
+                false => self.lacks_forks,
+            };
+            if body.is_some() || !is_tried {
+                continue;
+            }
             let usual = (self.budget, self.first_budget);
-            (self.budget, self.first_budget) = (self.wide_budget, self.wide_budget);
+            let wide = self.wide_budgets[usize::from(are_optional)];
+            (self.budget, self.first_budget) = (wide, wide);
             self.forks = MAX_FORKS;
-            body = self.body_with(declared, &names, functions, function, params, returns);
+            body = self.body_with(declared, &names, functions, function, types, are_optional);
             self.forks = USUAL_FORKS;
-            self.wide_budget = self.budget;
+            self.wide_budgets[usize::from(are_optional)] = self.budget;
             (self.budget, self.first_budget) = usual;
         }
         self.divide = divide;
@@ -710,8 +734,8 @@ impl<'a> Bodies<'a> {
         [loader, panic, writer]: &[String; 3],
         (divide, ask, logger): (&[String; 2], &[String; 16], &[String; 5]),
         function: &FunctionEntry,
-        params: Option<&[AbiType]>,
-        returns: Option<&[Option<AbiType>]>,
+        (params, returns): (Option<&[AbiType]>, Option<&[Option<AbiType>]>),
+        are_optional: bool,
     ) -> Option<Body> {
         let mut speller = Speller {
             variables: self.variables,
@@ -743,6 +767,7 @@ impl<'a> Bodies<'a> {
             divides: [false; 2],
             asks: [false; 16],
             answers: Vec::new(),
+            with_data: Vec::new(),
             carried: Vec::new(),
             blocks: Vec::new(),
             can_wrap: false,
@@ -771,6 +796,7 @@ impl<'a> Bodies<'a> {
             tail: SOME_TAIL,
             answers: Vec::new(),
             are_given: false,
+            are_optional,
         };
         let other_bits = have_unused_bits(speller.params).then(|| Sizes {
             are_given: true,
@@ -921,6 +947,11 @@ impl<'a> Bodies<'a> {
         speller: &mut Speller<'_>,
     ) -> Option<()> {
         let answers = speller.sources.answers();
+        let is_optional = |call: usize| {
+            let kind = speller.sources.called(call as u32).kind;
+            usual.are_optional && answers[call] == 0 && kind == Kind::Call
+        };
+        let are_optional: Vec<bool> = (0..answers.len()).map(is_optional).collect();
         if answers.iter().any(|&words| words > 0) {
             let (found, _) = self.run(function, usual, &[], (self.forks, true), speller)?;
             if found != *end {
@@ -970,7 +1001,16 @@ impl<'a> Bodies<'a> {
                 let is_same = found == *end && log.iter().map(|(place, _)| *place).eq(places);
                 is_same.then_some(Some(log))
             };
-            let samples: &[[usize; 3]] = if are_bytes { &SIZES } else { &COUNTS };
+            // An answer that is shorter than a word leads to an end of its own, see [`Call::optional`]. The marks have
+            // shown for each kind of answer that its size does not matter, and each call follows all kinds, so a few
+            // sizes have to do.
+            let is_optional = matches!(size, Size::Answer(call) if are_optional[call]);
+            let least = if is_optional { SIZES[0][0] } else { 0 };
+            let samples: &[[usize; 3]] = match are_bytes {
+                true if is_optional => &SIZES[..1],
+                true => &SIZES,
+                false => &COUNTS,
+            };
             // No length is shorter, and without any data solc does not copy an answer.
             let mut others = BTreeSet::from([0]);
             let mut lines: Vec<([usize; 3], [Decided; 3])> = Vec::new();
@@ -981,7 +1021,7 @@ impl<'a> Bodies<'a> {
                 // If nothing uneven is done with a number that grows, all numbers grow evenly from one byte to the
                 // next, and the rest cannot matter.
                 let rounds = are_bytes && (!lines.is_empty() || depends_on_rest(a, b));
-                others.extend(turning_points(*lengths, rounds, 0, [a, b, c])?);
+                others.extend(turning_points(*lengths, rounds, least, [a, b, c])?);
                 if (lines.last()).is_some_and(|(_, before)| depends_on_rest(&before[0], a)) {
                     others.extend(32..64);
                 }
@@ -991,11 +1031,14 @@ impl<'a> Bodies<'a> {
                 }
                 others.insert(1);
             }
+            if is_optional {
+                others.extend([1, 16, 31]);
+            }
             let mut tried = Vec::new();
             for length in others {
                 tried.extend(run(length)?);
             }
-            spreads.push(spread(decided, &lines, &tried)?);
+            spreads.push(spread(decided, &lines, least, &tried)?);
         }
         (!turns_together(decided, &spreads)).then_some(())
     }
@@ -1021,16 +1064,20 @@ impl<'a> Bodies<'a> {
         calldata.truncate(len);
         self.budget = self.budget.checked_sub(len / 8)?;
         let log = Log::default();
+        let optional = sizes.are_optional.then(|| self.optional.clone());
         let call = Call {
             calldata: &calldata,
             may_have_value: !function.has_nonpayable_guard,
             storage,
             behind: &sizes.answers,
             tries_short,
+            optional: optional.as_ref(),
             log: Some(&log),
         };
-        let end = self.follow_call(&call, &mut speller.sources, forks)?;
-        Some((end, log.into_inner()))
+        let end = self.follow_call(&call, &mut speller.sources, forks);
+        self.has_optional |= speller.sources.has_optional();
+        self.optional.extend(&speller.sources.optional);
+        Some((end?, log.into_inner()))
     }
 
     /// `Some` if `run` gives something for each length of a text in storage, and each size of the data behind the
@@ -1604,6 +1651,8 @@ impl<'a> Speller<'a> {
                 if yes == no {
                     return (!were_checked).then_some(yes);
                 }
+                let asked = self.sources.run(question).map(|run| run.source);
+                let is_about_success = matches!(asked, Some(Source::Sent(_)));
                 let mut is = |answer| self.answered(question, answer);
                 let all = |condition: String, rest: String| {
                     format!("{} && {}", operand_of_and(condition), operand_of_and(rest))
@@ -1645,13 +1694,19 @@ impl<'a> Speller<'a> {
                     }
                     (yes, no) => {
                         let (mut yes, mut no) = (yes.statements(), no.statements());
+                        let block =
+                            |statements: &[Statement]| format!("{{ {} }}", text_of(statements));
+                        // What happens if another contract has failed comes first, as in most sources.
+                        if is_about_success && ends[1].is_refusal() && !ends[0].is_refusal() {
+                            let first =
+                                format!("if ({}) {}", self.answered(question, false)?, block(&no));
+                            return Some(Ending::Other(yes).behind(vec![Statement::new(first)]));
+                        }
                         let shared = shared_end(&yes, &no);
                         yes.truncate(yes.len() - shared);
                         let rest = no.split_off(no.len() - shared);
                         // Named results are assigned, and that does not leave the function.
                         let is_left = shared == 0 && !returns.are_named();
-                        let block =
-                            |statements: &[Statement]| format!("{{ {} }}", text_of(statements));
                         if yes.is_empty() {
                             let first = format!("if ({}) {}", is(false)?, block(&no));
                             return Some(Ending::Other(rest).behind(vec![Statement::new(first)]));
@@ -1852,11 +1907,37 @@ impl<'a> Speller<'a> {
         let (question, ends) = &**either;
         let flag = self.sources.word(Source::Sent(call), 1);
         match ends {
+            // What it has returned needs a name then.
+            [end, _] if self.asks_for_size(end, call) => None,
             [end, End::Forwarded(known)] if *question == flag && *known == call => {
                 Some((end, false))
             }
             [end, End::Revert(data)] if *question == flag && data.is_empty() => Some((end, true)),
             _ => None,
+        }
+    }
+
+    /// Whether something behind `call` depends on how many bytes it returns, see [`Call::optional`].
+    fn asks_for_size(&self, end: &End, call: u32) -> bool {
+        match end {
+            End::Either(either) => {
+                let asked = match self.sources.run(&either.0).map(|run| run.source) {
+                    Some(Source::IsZero(word) | Source::Compared(0x10, word, _)) => {
+                        self.sources.run(&self.sources.bytes(word))
+                    }
+                    _ => None,
+                };
+                asked.is_some_and(|run| run.source == Source::AnswerSize(call))
+                    || either.1.iter().any(|end| self.asks_for_size(end, call))
+            }
+            End::Loop(repeated) => self.asks_for_size(&repeated.end, call),
+            End::Sent(_, end)
+            | End::Called(_, _, end)
+            | End::Wrote(_, end)
+            | End::Logged(_, end) => self.asks_for_size(end, call),
+            End::Return(_) | End::Revert(_) | End::Forwarded(_) | End::Invalid | End::Again(..) => {
+                false
+            }
         }
     }
 
@@ -1889,7 +1970,8 @@ impl<'a> Speller<'a> {
             return None;
         }
         let number = self.answers.len();
-        let declared = usize::from(on_success.is_none());
+        let has_data = self.asks_for_size(end, call);
+        let declared = usize::from(on_success.is_none()) + usize::from(has_data);
         let call_it = |speller: &mut Self| {
             let mut to = speller.inside(declared, |speller| speller.spell(&target, "address"))?;
             if to.starts_with("0x") {
@@ -1916,16 +1998,32 @@ impl<'a> Speller<'a> {
                 Some(Word::ZERO) => String::new(),
                 _ => format!("{{value: {amount}}}"),
             };
-            let text = format!("(bool {name}, ) = {to}.call{value}({data});");
-            Some(vec![Statement::declaring(name, text)])
+            let returned = format!("{DATA}{number}");
+            let (names, returned) = match has_data {
+                true => (
+                    vec![name.clone(), returned.clone()],
+                    format!("bytes memory {returned}"),
+                ),
+                false => (vec![name.clone()], String::new()),
+            };
+            let text = format!("(bool {name}, {returned}) = {to}.call{value}({data});");
+            Some(vec![Statement {
+                text,
+                declares: names,
+            }])
         };
         let behind = self.sources.state_behind(call);
         self.changed(state, behind, call_it, |speller| {
             speller.uses_state = true;
             let Some(end) = on_success else {
                 speller.answers.push((call, speller.waiting));
-                let ending =
-                    speller.inside(1, |speller| speller.ending(end, has_signature, returns));
+                speller.with_data.extend(has_data.then_some(call));
+                let ending = speller.inside(declared, |speller| {
+                    speller.ending(end, has_signature, returns)
+                });
+                if has_data {
+                    speller.with_data.pop();
+                }
                 speller.answers.pop();
                 return ending;
             };
@@ -2065,8 +2163,8 @@ impl<'a> Speller<'a> {
         let statements = rest?.behind(written?).statements();
         // Not every way through the code needs all of them.
         let is_used = |kept: &Statement| {
-            let name = kept.declares.as_deref();
-            name.is_some_and(|name| statements.iter().any(|one| one.has(name)))
+            let mut names = kept.declares.iter();
+            names.any(|name| statements.iter().any(|one| one.has(name)))
         };
         declarations.retain(is_used);
         Some(Ending::Other(statements).behind(declarations))
@@ -2080,7 +2178,9 @@ impl<'a> Speller<'a> {
         let slot = match run.source {
             Source::Load(slot) | Source::Reload(slot, _) => slot,
             Source::About(0x40, ..) => return true,
-            Source::About(_, _, since) => return self.sources.last_call(state) == since,
+            Source::About(_, _, since) | Source::CodeSize(_, since) => {
+                return self.sources.last_call(state) == since;
+            }
             _ => return false,
         };
         let slot = self.sources.bytes(slot);
@@ -2701,7 +2801,8 @@ impl<'a> Speller<'a> {
                 | Source::Signed(..)
                 | Source::Environment(_)
                 | Source::Carried(..)
-                | Source::Returned(..),
+                | Source::Returned(..)
+                | Source::AnswerSize(_),
             ) => true,
             Some(Source::Load(_) | Source::Reload(..)) => self.is_current(word, now),
             _ => known(word).is_some(),
@@ -2958,17 +3059,18 @@ impl<'a> Speller<'a> {
                 (run.at == 0 && run.from == 0 && run.len == 20)
                     .then(|| (expression.to_string(), ty.to_string()))
             }
-            Source::About(op, about, _) if run.at == 0 && run.len == 32 => {
+            Source::About(_, about, _) | Source::CodeSize(about, _)
+                if run.at == 0 && run.len == 32 =>
+            {
                 self.uses_state = true;
                 if let Some(state) = self.state
                     && !self.is_current(word, state)
                 {
                     return self.kept(word);
                 }
-                let word = about;
-                let word = self.sources.bytes(word);
-                Some(match op {
-                    0x40 => {
+                let word = self.sources.bytes(about);
+                Some(match run.source {
+                    Source::About(0x40, ..) => {
                         let number = self.spell(&word, "uint256")?;
                         (format!("blockhash({number})"), "bytes32".to_string())
                     }
@@ -2977,8 +3079,13 @@ impl<'a> Speller<'a> {
                         if target.starts_with("0x") {
                             target = format!("address({target})");
                         }
-                        match op {
-                            0x31 => (format!("{target}.balance"), "uint256".to_string()),
+                        match run.source {
+                            Source::About(0x31, ..) => {
+                                (format!("{target}.balance"), "uint256".to_string())
+                            }
+                            Source::CodeSize(..) => {
+                                (format!("{target}.code.length"), "uint256".to_string())
+                            }
                             _ => (format!("{target}.codehash"), "bytes32".to_string()),
                         }
                     }
@@ -2990,7 +3097,20 @@ impl<'a> Speller<'a> {
                 Some((format!("{SENT}{number}"), "bool".to_string()))
             }
             Source::Sent(_) => None,
-            // What is returned with a flag is not looked at.
+            // The first word of what is returned with a flag. It is only known where there is a whole one.
+            Source::Returned(call, 0) if self.with_data.contains(&call) => {
+                let number = (self.answers.iter()).position(|(known, _)| *known == call)?;
+                let depth = self.waiting - self.answers[number].1;
+                self.reach =
+                    (self.reach).max(depth + DECODED + CONSTANT * usize::from(run.from > 0));
+                part(run, format!("abi.decode({DATA}{number}, (uint256))"))
+            }
+            Source::AnswerSize(call) if self.with_data.contains(&call) && run.len == 32 => {
+                let number = (self.answers.iter()).position(|(known, _)| *known == call)?;
+                self.reach = self.reach.max(self.waiting - self.answers[number].1);
+                Some((format!("{DATA}{number}.length"), "uint256".to_string()))
+            }
+            Source::AnswerSize(_) | Source::Cut(_) => None,
             Source::Returned(call, word) if word as usize >= self.sources.called(call).words => {
                 None
             }
@@ -3007,8 +3127,8 @@ impl<'a> Speller<'a> {
                     },
                 )
             }
-            Source::Gas(_) | Source::CodeSize(..) | Source::FailureSize(_) => None,
-            Source::About(..) => None,
+            Source::Gas(_) | Source::FailureSize(_) => None,
+            Source::About(..) | Source::CodeSize(..) => None,
             Source::Extended(low, len) => {
                 let low = self.sources.bytes(low);
                 let (value, ty) = self.with_sign(&low, len)?;
@@ -3551,6 +3671,7 @@ mod tests {
             ask: &NO_ASKERS,
             asks: [false; 16],
             answers: Vec::new(),
+            with_data: Vec::new(),
             carried: Vec::new(),
             blocks: Vec::new(),
             signatures: &NO_SIGNATURES,
