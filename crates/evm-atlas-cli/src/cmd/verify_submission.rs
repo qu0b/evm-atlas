@@ -23,8 +23,9 @@ pub struct Args {
     pub bytecode: Option<String>,
     /// Also check the constructor, which runtime bytecode does not show: the code that created the
     /// contract with the arguments behind it, as hex (0x...) or @path/to/file.hex. This is the
-    /// `input` of the transaction, or what a factory gave to CREATE or CREATE2. If it does not match,
-    /// the submission is rejected. That it created this contract is not checked: compare the arguments
+    /// `input` of the transaction, or what a factory gave to CREATE or CREATE2;
+    /// scripts/dev/creation_code.py gets either from public files. If it does not match, the
+    /// submission is rejected. That it created this contract is not checked: compare the arguments
     /// with the immutables in the report.
     #[arg(long)]
     pub creation_bytecode: Option<String>,
