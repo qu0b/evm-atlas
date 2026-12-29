@@ -611,6 +611,8 @@ fn explore(
     let mut places = Place::all(cfg);
     let mut unresolved_jump = false;
     let mut unguarded_later = BTreeSet::new();
+    // Whether a call that has not checked its value may jump to any `JUMPDEST`.
+    let mut goes_anywhere_unguarded = false;
 
     // Seed PC 0 (captures global pre-dispatch CALLVALUE guards & full dispatcher -> body flow).
     frontier.push(0, 0, AbsState::at_start());
@@ -662,9 +664,11 @@ fn explore(
             // Every number in a table is known, and a jump to one that is no `JUMPDEST` fails.
             let is_listed =
                 |target| matches!(target, AbsVal::TableEntry(_)) && last_insn.opcode.byte == 0x56;
-            unresolved_jump |= exit
+            let is_open = exit
                 .target
                 .is_some_and(|target| target.as_word32().is_none() && !is_listed(target));
+            unresolved_jump |= is_open;
+            goes_anywhere_unguarded |= is_open && seeded_from_zero && !state.callvalue_guarded;
             match last_insn.opcode.byte {
                 0x56 => {
                     // JUMP
@@ -803,9 +807,11 @@ fn explore(
         }
     }
 
-    let guarded = (cfg.blocks.keys()).filter(|&&pc| places[pc].is_guarded == Some(true));
-    let guarded = guarded.filter(|pc| !unguarded_later.contains(pc));
-    result.callvalue_guarded_blocks = guarded.copied().collect();
+    if !goes_anywhere_unguarded {
+        let guarded = (cfg.blocks.keys()).filter(|&&pc| places[pc].is_guarded == Some(true));
+        let guarded = guarded.filter(|pc| !unguarded_later.contains(pc));
+        result.callvalue_guarded_blocks = guarded.copied().collect();
+    }
 
     result.states_explored = effort.states;
     result.resolved_log_topics = std::mem::take(&mut facts.log_topics);
