@@ -930,7 +930,7 @@ impl LowBits {
 
     /// The number, if all of it is known and it is not too large to count with.
     fn known(&self) -> Option<usize> {
-        (self.bits == 256 && self.word[..24] == [0; 24]).then(|| self.low())
+        (self.bits == 256 && fits_usize(&self.word)).then(|| self.low())
     }
 
     fn low(&self) -> usize {
@@ -1071,7 +1071,7 @@ fn constants(
                     _ => None,
                 }
             }),
-            _ => low_word(&block[at]).map(|low| (low, block[at].imm_as_u64().is_some())),
+            _ => low_word(&block[at]).zip(block[at].imm_as_word32().map(|word| fits_usize(&word))),
         };
         values[at] = value.map(|(low, _)| low);
         exact[at] = value.is_some_and(|(_, exact)| exact);
@@ -1091,7 +1091,14 @@ fn constants(
     }
 }
 
-/// The low 64 bits of a constant.
+/// Whether [`low_word`] is all of a word. `usize` has 64 bits, or 32.
+fn fits_usize(word: &Word) -> bool {
+    word[..32 - size_of::<usize>()]
+        .iter()
+        .all(|&byte| byte == 0)
+}
+
+/// The low bits of a constant, as many as a `usize` has.
 fn low_word(insn: &Instruction) -> Option<usize> {
     let word = insn.imm_as_word32()?;
     Some((word[24..].iter()).fold(0, |low, &byte| low << 8 | usize::from(byte)))

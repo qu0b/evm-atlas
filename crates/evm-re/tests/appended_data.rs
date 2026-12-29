@@ -564,6 +564,8 @@ fn all_values_of_a_computed_target_are_looked_at() {
     // (x & 0x3fff) * 2: as many values as are looked at. With 0x4000 there is one more, and nothing is known.
     assert!(lands("613fff16600202", 300) && !lands("613fff16600202", 299));
     assert!(lands("61400016600202", 300) && lands("61400016600202", 299));
+    // (x & 2**32) >> 30 is 0 or 4. Where `usize` has 32 bits, the mask does not fit, and its low half is zero.
+    assert!(lands("64010000000016601e1c", 4));
 }
 
 /// For few functions, Solar puts the table into a word: `JUMP(BYTE(selector % 3, word))`. The entries can also be
@@ -755,6 +757,8 @@ fn only_a_word_that_deployment_may_have_written_decides_no_branch() {
     ] {
         assert_eq!(slots(&value), expected, "{value}");
     }
+    // 2**32. Where `usize` has 32 bits, it does not fit, and its low half is zero.
+    assert!(slots("640100000000").contains(&"0x2".into()));
 }
 
 /// A function pointer can be an `immutable`. The jump lands where it points in this copy.
