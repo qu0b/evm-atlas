@@ -307,6 +307,8 @@ pub(super) struct OrderEvidence {
     slot_first: bool,
     /// Some access has another address, or none that is known, in the other order.
     ambiguous: bool,
+    /// Some way went through a table of jumps in the code, as Vyper has one for its functions.
+    pub(super) has_table: bool,
 }
 
 impl OrderEvidence {
@@ -329,7 +331,15 @@ impl OrderEvidence {
     ///
     /// A constant key next to a slot that is not known looks like Vyper, so one mapping in Solidity's order settles
     /// it, and Vyper's order takes unanimity. A hash that fits both, see `hash_region`, settles nothing.
+    ///
+    /// Vyper has a table of jumps in front of its functions. Behind one, a slot next to an unknown key is enough, because
+    /// in Solidity's order the slot is no unknown word. Hand-written code can have such a table and hash like Solidity,
+    /// and then an address shows that. If none shows anything, all keys are constants, as in a loop of a few rounds: such
+    /// a hash fits both orders, and may leave the one that contains it without an address.
     pub(super) fn conclusion(self) -> Option<HashOrder> {
+        if self.has_table && (self.slot_first || !self.key_first) {
+            return Some(HashOrder::SlotFirst);
+        }
         match (self.key_first, self.slot_first) {
             (true, true) => Some(HashOrder::KeyFirst),
             (false, true) if self.ambiguous => Some(HashOrder::SlotFirst),
