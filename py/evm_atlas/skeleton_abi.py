@@ -22,6 +22,7 @@ from .eval_loop import (
     keccak256_hex,
     normalize_abi_mutability,
     precision_recall_f1,
+    says_payable,
 )
 from .storage_truth import FIRST_HASHED_SLOT, declared_variables, recovered_slots
 
@@ -198,13 +199,16 @@ def is_mostly_wrong(right: int, judged: int) -> bool:
     return judged >= _FEWEST_JUDGED and 2 * right < judged
 
 
-def score_interface(truth_abi: Any, skeleton_abi: Any, fallbacks: bool = True) -> Counter[str]:
+def score_interface(
+    truth_abi: Any, skeleton_abi: Any, fallbacks: bool = True, labels: bool = True
+) -> Counter[str]:
     """Count the declarations of one skeleton that match the verified ABI.
 
     Pass an empty `skeleton_abi` if the skeleton does not compile: it then declares nothing. Without
-    `fallbacks` they are not judged, for ABIs that cannot list them.
+    `fallbacks` they are not judged, for ABIs that cannot list them. Without `labels` a mutability is only
+    judged where the ABI says if the function takes ether.
     """
-    counts: Counter[str] = Counter()
+    counts = Counter[str](labelled_contracts=int(labels))
     if fallbacks:
         accepted, declared = _fallbacks(truth_abi), _fallbacks(skeleton_abi)
         counts["gt_fallbacks"], counts["pred_fallbacks"] = len(accepted), len(declared)
@@ -237,10 +241,11 @@ def score_interface(truth_abi: Any, skeleton_abi: Any, fallbacks: bool = True) -
             elif sig not in truth:
                 counts["wrong_name"] += 1
             _score_types(counts, "returns", expected, item, "outputs")
-            counts["mutability_checked"] += 1
-            counts["mutability_exact"] += normalize_abi_mutability(
-                expected
-            ) == normalize_abi_mutability(item)
+            if labels or says_payable(expected):
+                counts["mutability_checked"] += 1
+                counts["mutability_exact"] += normalize_abi_mutability(
+                    expected
+                ) == normalize_abi_mutability(item)
         judged = counts["pred_returns"] - unjudged
         counts["mostly_wrong_returns"] = is_mostly_wrong(counts["same_encoding_returns"], judged)
     return counts
@@ -278,7 +283,8 @@ def score_consistency(analysis: Any, skeleton_abi: Any, skeleton_layout: Any) ->
     return counts
 
 
-def summarize_interface(counts: Counter[str]) -> dict[str, Any]:
+def summarize_interface(counts: Counter[str], min_judged: int = 0) -> dict[str, Any]:
+    """Turn summed counts into scores, without the labels if fewer than `min_judged` contracts have any."""
     summary: dict[str, Any] = {}
     for name in _SCORES:
         tp, pred, gt = (counts[f"{count}_{name}"] for count in ("tp", "pred", "gt"))
@@ -291,9 +297,10 @@ def summarize_interface(counts: Counter[str]) -> dict[str, Any]:
     summary["functions"]["unnamed"] = counts["unnamed"]
     summary["functions"]["wrong_name"] = counts["wrong_name"]
     summary["events"]["indexed_exact"] = counts["indexed_exact"]
+    is_judged = counts["labelled_contracts"] >= min_judged
     summary["mutability"] = {
-        "exact": counts["mutability_exact"],
-        "checked": counts["mutability_checked"],
+        "exact": counts["mutability_exact"] if is_judged else 0,
+        "checked": counts["mutability_checked"] if is_judged else 0,
     }
     return summary
 

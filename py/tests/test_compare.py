@@ -384,3 +384,24 @@ def test_only_judged_contracts_can_show_that_a_gain_does_not_transfer(dev, blind
 
     findings = list(_untransferred([catalog(False, dev), catalog(True, blind)]))
     assert [f["metric"] for f in findings] == ([] if transfers else ["values"])
+
+
+def test_labels_that_an_abi_does_not_have_are_not_judged():
+    get = {"type": "function", "name": "get", "inputs": [], "outputs": [], "constant": True}
+    said = {**get, "name": "refuse", "payable": False}
+
+    def labels(abi, code):
+        selectors = [keccak256_hex(f"{item['name']}()")[:10] for item in abi]
+        functions = [{"selector": selector, "mutability": "view"} for selector in selectors]
+        result, _ = evaluate_contract(
+            abi, {"dispatch": {"functions": functions}}, compiler_version="0.3.6", code=code
+        )
+        return contract_facts(result).get("mutability")
+
+    # This code asks for the value, so `get` may refuse it.
+    asks, asks_not = b"\x34\x00", b"\x33\x00"
+    assert labels([get], asks) is None
+    assert labels([get, said], asks) == Facts(1, 0, 1)
+    wrong = frozenset({f"{keccak256_hex('get()')[:10]} view for payable"})
+    assert labels([get, said], asks_not) == Facts(1, 1, 2, wrong)
+    assert labels([], asks) == Facts()

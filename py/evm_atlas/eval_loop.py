@@ -38,6 +38,7 @@ from .split import (
     is_blind,
     push_constants,
     require_not_blind,
+    split_instructions,
     strip_trailing_zero_bits,
 )
 from .storage_truth import declared_variables, score_storage, summarize_storage
@@ -50,6 +51,7 @@ _LEGACY_TYPE_ALIASES = {
     "ufixed": "ufixed128x18",
     "fixed": "fixed128x18",
 }
+_CALLVALUE = b"\x34"
 # `Error(string)` and `Panic(uint256)` are built in and never listed in an ABI.
 _BUILTIN_ERRORS = {"0x08c379a0", "0x4e487b71"}
 _COMPILER_FAMILY_TOKENS = (
@@ -177,6 +179,8 @@ class ContractEvalResult:
     tp_version: int = 0
     mut_checked: int = 0
     mut_exact: int = 0
+    # Declared functions for which the ABI does not say if they take ether.
+    unlabelled_functions: int = 0
     # Found functions whose label is not the declared one.
     wrong_mutability: list[str] = field(default_factory=list)
     # None if the compiler's storage layout is unknown.
@@ -259,23 +263,37 @@ def _abi_can_list_errors(compiler_version: Any, compiler: Any = None) -> bool:
 
 
 def predates_payable(compiler_version: Any, compiler: Any = None) -> bool:
-    """True for solc before 0.4.0. Every function accepted ether there, and so did a call that matches no
-    function if there was no fallback. Its ABIs say neither, and do not list a declared fallback."""
+    """True for solc before 0.4.0. Every function accepted ether there unless its own code refused it, and so
+    did a call that matches no function if there was no fallback. Its ABIs say neither, and do not list a
+    declared fallback."""
     if not _compiler_group(compiler_version, compiler).startswith("solidity"):
         return False
     match = _SEMVER_RE.search(compiler_version) if isinstance(compiler_version, str) else None
     return match is not None and (int(match[1]), int(match[2])) < (0, 4)
 
 
+def says_payable(item: dict[str, Any]) -> bool:
+    """Whether an entry of an ABI tells if the function takes ether."""
+    return not item.keys().isdisjoint(("payable", "stateMutability"))
+
+
+def lacks_labels(code: bytes | None, compiler_version: Any, compiler: Any = None) -> bool:
+    """Whether functions may refuse ether although their ABI is silent about it.
+
+    `if (msg.value > 0) throw;` was the way to do so before solc 0.4.0. Code that never asks for the value
+    cannot, and without the code nobody knows.
+    """
+    may_ask = code is None or _CALLVALUE in split_instructions(code)
+    return may_ask and predates_payable(compiler_version, compiler)
+
+
 def with_implied_payable(abi: Any, compiler_version: Any, compiler: Any = None) -> Any:
-    """Return an ABI that says `payable` where solc before 0.4.0 implied it."""
+    """Return an ABI that says `payable` where solc before 0.4.0 implied it, see `lacks_labels`."""
     if not isinstance(abi, list) or not predates_payable(compiler_version, compiler):
         return abi
     return [
         {**item, "payable": True}
-        if isinstance(item, dict)
-        and item.get("type") == "function"
-        and not item.keys() & {"payable", "stateMutability"}
+        if isinstance(item, dict) and item.get("type") == "function" and not says_payable(item)
         else item
         for item in abi
     ]
@@ -438,12 +456,15 @@ def evaluate_contract(
     Returns the per-contract result and a mutability confusion matrix mapping
     `expected_mutability -> {predicted_mutability: count}` over matched selectors.
     """
-    gt_fn_map: dict[str, tuple[str, str]] = {}
+    gt_fn_map: dict[str, tuple[str, str | None]] = {}
     gt_ev_map: dict[str, str] = {}
     gt_err_map: dict[str, str] = {}
     gt_fallback = False
 
-    abi = with_implied_payable(as_hashed(abi, code), compiler_version, compiler)
+    abi = as_hashed(abi, code)
+    unlabelled = lacks_labels(code, compiler_version, compiler)
+    if not unlabelled:
+        abi = with_implied_payable(abi, compiler_version, compiler)
     if isinstance(abi, list):
         for item in abi:
             if not isinstance(item, dict):
@@ -456,7 +477,8 @@ def evaluate_contract(
                     continue
                 sig = abi_signature(item)
                 sel = keccak256_hex(sig)[:10]
-                gt_fn_map[sel] = (sig, normalize_abi_mutability(item))
+                is_known = says_payable(item) or not unlabelled
+                gt_fn_map[sel] = (sig, normalize_abi_mutability(item) if is_known else None)
             elif kind == "event" and not item.get("anonymous", False):
                 name = item.get("name")
                 inputs = item.get("inputs", [])
@@ -531,9 +553,9 @@ def evaluate_contract(
 
     mut_confusion: dict[str, dict[str, int]] = {}
     wrong_mutability = []
-    for sel in sorted(tp_s):
-        expected = gt_fn_map[sel][1]
-        predicted = pred_fn_map[sel]
+    labels = {sel: label for sel, (_, label) in gt_fn_map.items() if label is not None}
+    for sel in sorted(tp_s & labels.keys()):
+        expected, predicted = labels[sel], pred_fn_map[sel]
         if predicted != expected:
             wrong_mutability.append(f"{sel} {predicted} for {expected}")
         _increment_confusion(mut_confusion, expected, predicted)
@@ -569,8 +591,9 @@ def evaluate_contract(
         pred_fallback=int(pred_fallback),
         tp_fallback=int(gt_fallback and pred_fallback),
         **score_compiler(analysis, compiler_version, compiler),
-        mut_checked=len(tp_s),
-        mut_exact=len(tp_s) - len(wrong_mutability),
+        mut_checked=len(tp_s & labels.keys()),
+        mut_exact=len(tp_s & labels.keys()) - len(wrong_mutability),
+        unlabelled_functions=len(gt_fn_map) - len(labels),
         wrong_mutability=wrong_mutability,
         storage=score_storage(storage_layout, analysis, code),
         without_layout=declared_variables(storage_layout) is None,
@@ -599,6 +622,9 @@ def _add_to_group(
     counts["contracts"] += 1
     counts["mut_checked"] += result.mut_checked
     counts["mut_exact"] += result.mut_exact
+    counts["unlabelled_functions"] += result.unlabelled_functions
+    counts["with_unlabelled"] += result.unlabelled_functions > 0
+    counts["without_labels"] += 0 < result.unlabelled_functions == result.gt_selectors
     for kind in _COUNTERS:
         for count in ("tp", "pred", "gt"):
             counts[f"{count}_{kind}"] += getattr(result, f"{count}_{kind}")
@@ -639,13 +665,18 @@ def _summarize(bucket: dict[str, Any], min_known: int) -> dict[str, Any]:
     errors, unlistable = summary["errors"], counts["unlistable_errors"]
     judged = precision_recall_f1(errors["tp"], errors["pred"] - unlistable, errors["gt"])
     errors.update(unlistable=unlistable, listable_precision=judged["precision"])
-    exact, checked = counts["mut_exact"], counts["mut_checked"]
+    exact, checked, confusion = counts["mut_exact"], counts["mut_checked"], bucket["confusion"]
+    # The labels of a few contracts would not be anonymous in a large group either.
+    if counts["without_labels"] and counts["contracts"] - counts["without_labels"] < min_known:
+        exact, checked, confusion = 0, 0, {}
     summary["mutability"] = {
         "exact": exact,
         "checked": checked,
         "accuracy": round(exact / checked, 4) if checked else 0.0,
     }
-    summary["mutability_confusion"] = _sorted_confusion(bucket["confusion"])
+    if counts["with_unlabelled"] >= min_known:
+        summary["mutability"]["unlabelled"] = counts["unlabelled_functions"]
+    summary["mutability_confusion"] = _sorted_confusion(confusion)
     # A group without any layout has no `storage`, and nobody misses it. So say how many it leaves out.
     if not 0 < counts["without_layout"] < min_known:
         summary["without_layout"] = counts["without_layout"]

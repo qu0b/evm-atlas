@@ -17,6 +17,7 @@ from .eval_loop import (
     VIA_IR_SQL,
     as_hashed,
     compiler_stratum,
+    lacks_labels,
     predates_payable,
     with_implied_payable,
 )
@@ -196,12 +197,17 @@ def measure_compile_rate(
     storage_differences: Counter[str] = Counter()
     for row, stratum, skeleton in zip(rows, strata, skeletons, strict=True):
         outcome = skeleton.error
-        abi = as_hashed(json.loads(row[4]), decompress_code(row[7]) if row[7] else None)
-        abi = with_implied_payable(abi, *row[1:3])
+        code = decompress_code(row[7]) if row[7] else None
+        abi = as_hashed(json.loads(row[4]), code)
+        labels = not lacks_labels(code, *row[1:3])
+        if labels:
+            abi = with_implied_payable(abi, *row[1:3])
         analysis = json.loads(row[5])
         layouts = json.loads(row[6] or "null"), skeleton.storage_layout, analysis
         interfaces.setdefault(published[stratum], Counter()).update(
-            score_interface(abi, skeleton.abi, fallbacks=not predates_payable(*row[1:3]))
+            score_interface(
+                abi, skeleton.abi, fallbacks=not predates_payable(*row[1:3]), labels=labels
+            )
         )
         storage.setdefault(published[stratum], Counter()).update(score_storage_types(*layouts))
         differences.update(type_differences(abi, skeleton.abi))
@@ -223,7 +229,7 @@ def measure_compile_rate(
         "rate": round(compiled / len(rows), 4) if rows else 0.0,
         "need_via_ir": via_ir,
         "errors": dict(errors.most_common()),
-        "interface": summarize_interface(sum(interfaces.values(), Counter())),
+        "interface": summarize_interface(sum(interfaces.values(), Counter()), min_judged),
         "storage_types": summarize_storage_types(sum(storage.values(), Counter())),
         "consistency": summarize_consistency(consistency),
         "by_stratum": {
@@ -231,7 +237,7 @@ def measure_compile_rate(
                 "contracts": bucket["contracts"],
                 "compiled": bucket["compiled"],
                 "rate": round(bucket["compiled"] / bucket["contracts"], 4),
-                "interface": summarize_interface(interfaces[stratum]),
+                "interface": summarize_interface(interfaces[stratum], min_judged),
                 # A few judged contracts would not be anonymous in a large stratum either.
                 **(
                     {"storage_types": summarize_storage_types(storage[stratum])}

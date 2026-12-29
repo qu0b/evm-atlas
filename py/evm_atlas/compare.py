@@ -57,9 +57,10 @@ def contract_facts(result: ContractEvalResult) -> dict[str, Facts]:
         facts[kind] = Facts(right, pred - right, total, _faults(fields, kind))
     if result.unlistable_errors:  # The ABI cannot list any, so none is known to be wrong.
         facts["errors"] = Facts()
-    labels = result.mut_checked - result.mut_exact
-    names = frozenset(result.wrong_mutability)
-    facts["mutability"] = Facts(result.mut_exact, labels, result.gt_selectors, names)
+    labels = result.gt_selectors - result.unlabelled_functions
+    if labels or not result.gt_selectors:
+        wrong, names = result.mut_checked - result.mut_exact, frozenset(result.wrong_mutability)
+        facts["mutability"] = Facts(result.mut_exact, wrong, labels, names)
     if result.storage is not None:
         counts = Counter(result.storage["counts"])
         for kind in (*KINDS, "namespaces"):
@@ -294,7 +295,8 @@ def format_comparison(report: dict[str, Any]) -> str:
                 if any(s["total"] + s["wrong"]):  # no namespaces in a real catalog, for example
                     lines.append(_row(f"{stratum}: {metric}" if stratum else metric, s))
         # Nobody misses a row that is not there, so say what the findings do not cover.
-        for metric, name in (("values", "storage"), ("operations", "operations")):
+        for metric in ("mutability", "values", "operations"):
+            name = {"values": "storage"}.get(metric, metric)
             judged = catalog["metrics"].get(metric, {"judged": 0})["judged"]
             if missing := catalog["contracts"] - judged:
                 lines += ["", f"NOT JUDGED: {name} of {missing:,} contracts"]

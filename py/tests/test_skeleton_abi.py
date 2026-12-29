@@ -329,3 +329,17 @@ def test_counts_of_several_contracts_add_up():
         counts.update(skeleton_abi.score_interface([TRANSFER], skeleton))
     report = skeleton_abi.summarize_interface(counts)
     assert pick(report["functions"], "tp", "pred", "gt", "recall") == (1, 1, 2, 0.5)
+
+
+def test_only_labels_that_an_abi_has_are_summarized():
+    old = {"type": "function", "name": "f", "inputs": [], "outputs": [], "constant": True}
+    skeleton = [{**old, "stateMutability": "view"}]
+    known = skeleton_abi.score_interface([old], skeleton)
+    unknown = skeleton_abi.score_interface([old], skeleton, labels=False)
+    counts = known + unknown + unknown
+    assert counts["tp_functions"] == 3
+    # One contract has labels, which would not be anonymous if a group needs two.
+    assert skeleton_abi.summarize_interface(counts, 1)["mutability"] == {"exact": 1, "checked": 1}
+    assert skeleton_abi.summarize_interface(counts, 2)["mutability"] == {"exact": 0, "checked": 0}
+    said = skeleton_abi.score_interface([{**old, "payable": False}], skeleton, labels=False)
+    assert said["mutability_exact"] == said["mutability_checked"] == 1

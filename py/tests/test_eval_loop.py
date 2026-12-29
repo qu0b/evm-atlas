@@ -21,7 +21,7 @@ from evm_atlas.eval_loop import (
     true_compiler,
     with_implied_payable,
 )
-from evm_atlas.split import instructions, parse_code
+from evm_atlas.split import instructions, mark_split, parse_code
 
 
 def test_erc20_transfer_selector():
@@ -1205,7 +1205,7 @@ def test_compilers_are_not_mixed_up(compiler, version, stratum):
         ("solar", "0.3.0", False),
     ],
 )
-def test_solc_before_0_4_accepted_ether_everywhere(compiler, version, implied):
+def test_solc_before_0_4_accepted_ether_by_default(compiler, version, implied):
     old = {"type": "function", "name": "get", "inputs": [], "outputs": [], "constant": True}
     said = {**old, "name": "refuse", "payable": False}
     event = {"type": "event", "name": "E", "inputs": []}
@@ -1219,11 +1219,12 @@ def test_solc_before_0_4_accepted_ether_everywhere(compiler, version, implied):
             ],
         }
     }
+    # `PUSH1 0x34` has the byte of `CALLVALUE`, and does not ask for the value.
     result, confusion = evaluate_contract(
-        abi, analysis, compiler=compiler, compiler_version=version
+        abi, analysis, compiler=compiler, compiler_version=version, code=bytes.fromhex("603400")
     )
     assert confusion["view"] == ({"view": 1} if implied else {"payable": 1, "view": 1})
-    assert result.mut_exact == 1 + implied
+    assert (result.mut_exact, result.unlabelled_functions) == (1 + implied, 0)
     # Its ABI cannot list a fallback, so a reported one is neither right nor wrong.
     assert (result.gt_fallback, result.pred_fallback) == (0, int(not implied))
     assert "payable" not in old
@@ -1231,3 +1232,61 @@ def test_solc_before_0_4_accepted_ether_everywhere(compiler, version, implied):
     assert [with_implied_payable(abi, version, compiler) is abi] == [not implied]
     assert with_implied_payable(None, version, compiler) is None
     assert with_implied_payable([None, old], version, compiler)[0] is None
+
+
+@pytest.mark.parametrize("label", ["payable", "nonpayable", "view"])
+@pytest.mark.parametrize("code", [bytes.fromhex("3415600557005b00"), None])
+def test_an_old_abi_does_not_say_which_functions_refuse_ether(code, label):
+    old = {"type": "function", "name": "get", "inputs": [], "outputs": [], "constant": True}
+    said = {**old, "name": "refuse", "payable": False}
+    labels = {"get()": label, "refuse()": "payable"}
+    functions = [{"selector": _selector(sig), "mutability": m} for sig, m in labels.items()]
+
+    def score(version):
+        return evaluate_contract(
+            [old, said], {"dispatch": {"functions": functions}}, compiler_version=version, code=code
+        )
+
+    result, confusion = score("0.3.6")
+    # Whatever the engine says is neither right nor wrong. It still is where the ABI tells.
+    assert confusion == {"view": {"payable": 1}}
+    assert (result.mut_checked, result.mut_exact, result.unlabelled_functions) == (1, 0, 1)
+    assert result.wrong_mutability == [f"{_selector('refuse()')} payable for view"]
+    assert (result.tp_selectors, result.gt_selectors) == (2, 2)
+    # Since 0.4.0 a function has to say that it takes ether.
+    result, _ = score("0.4.0")
+    assert (result.mut_checked, result.mut_exact) == (2, label == "view")
+    assert result.unlabelled_functions == 0
+
+
+@pytest.mark.parametrize(
+    ("silent", "labelled", "is_published", "is_counted"),
+    [(6, 4, False, True), (6, 5, True, True), (4, 6, True, False), (0, 6, True, False)],
+)
+def test_blind_eval_hides_the_labels_of_few_contracts(
+    tmp_path, silent, labelled, is_published, is_counted
+):
+    db = tmp_path / "holdout.db"
+    mark_split(db, "holdout")
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE bytecodes (codehash, analysis_json, bytecode_zstd)")
+    conn.execute(
+        "CREATE TABLE verified_ground_truth"
+        " (codehash, contract_name, compiler, compiler_version, abi_json)"
+    )
+    abi = [{"type": "function", "name": "get", "inputs": [], "outputs": [], "constant": True}]
+    functions = [{"selector": _selector("get()"), "mutability": "payable"}]
+    for n in range(silent + labelled):
+        code = zstandard.compress(b"\x34\x00" if n < silent else b"\x33\x00")
+        analysis = json.dumps({"dispatch": {"functions": functions}})
+        conn.execute("INSERT INTO bytecodes VALUES (?, ?, ?)", (hex(n), analysis, code))
+        truth = (hex(n), "Name", "solc", "0.3.6", json.dumps(abi))
+        conn.execute("INSERT INTO verified_ground_truth VALUES (?, ?, ?, ?, ?)", truth)
+    conn.commit()
+    conn.close()
+    report = evaluate_store(db)
+    for scores in (report, report["by_stratum"]["solidity 0.3"]):
+        labels = scores["mutability"]
+        assert labels["checked"] == labels["exact"] == (labelled if is_published else 0)
+        assert bool(scores["mutability_confusion"]) is is_published
+        assert labels.get("unlabelled") == (silent if is_counted else None)

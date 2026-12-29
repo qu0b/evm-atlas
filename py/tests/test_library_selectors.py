@@ -10,7 +10,7 @@ import pytest
 import zstandard
 from test_abi_calls import verified_catalog
 
-from evm_atlas import behavior_truth, compile_rate, dispatch_truth
+from evm_atlas import behavior_truth, cli, compile_rate, dispatch_truth
 from evm_atlas.abi_calls import make_calls
 from evm_atlas.call_truth import shape
 from evm_atlas.eval_loop import (
@@ -171,9 +171,10 @@ def test_every_score_uses_these_selectors(catalog, tmp_path, monkeypatch):
     assert asked.value.args == ({TOTAL, ASK},)
 
 
+@pytest.mark.parametrize("asks", [False, True])
 @pytest.mark.parametrize(("version", "implied"), [("0.3.6", True), ("0.4.11", False)])
 def test_every_score_knows_that_old_functions_accept_ether(
-    catalog, tmp_path, monkeypatch, version, implied
+    catalog, tmp_path, monkeypatch, version, implied, asks
 ):
     get = {"type": "function", "name": "get", "inputs": [], "outputs": [], "constant": True}
     [selector] = selectors([get])
@@ -185,10 +186,18 @@ def test_every_score_knows_that_old_functions_accept_ether(
     )
     analysis = {"dispatch": {"functions": functions, "has_fallback_or_receive": True}}
     conn.execute("UPDATE bytecodes SET analysis_json = ?", (json.dumps(analysis),))
+    # Code that looks at the value may refuse it, `if (msg.value > 0) throw;`, and the ABI does not say so.
+    code = zstandard.compress(bytes.fromhex("3400" if asks else "3300"))
+    conn.execute("UPDATE bytecodes SET bytecode_zstd = ?", (code,))
     conn.commit()
     conn.close()
+    is_open = asks and implied
     report = evaluate_store(catalog)
-    assert (report["mutability"]["exact"], report["fallback"]["pred"]) == (implied, not implied)
+    labels = report["mutability"]
+    assert (labels["checked"], labels.get("unlabelled")) == (not is_open, is_open or None)
+    assert ("does not say if they take ether" in cli.format_eval_summary(report)) == is_open
+    exact = implied and not is_open
+    assert (labels["exact"], report["fallback"]["pred"]) == (exact, not implied)
 
     skeleton = [
         {**get, "stateMutability": "payable"},
@@ -199,7 +208,8 @@ def test_every_score_knows_that_old_functions_accept_ether(
         compile_rate, "compile_skeleton", lambda *_: compile_rate.Compiled(None, abi=skeleton)
     )
     report = compile_rate.measure_compile_rate(catalog, tmp_path, sys.executable)["interface"]
-    assert (report["mutability"]["exact"], report["fallbacks"]["pred"]) == (implied, not implied)
+    assert report["mutability"]["checked"] == (not is_open)
+    assert (report["mutability"]["exact"], report["fallbacks"]["pred"]) == (exact, not implied)
 
     asked = []
 

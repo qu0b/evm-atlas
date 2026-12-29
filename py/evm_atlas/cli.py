@@ -497,6 +497,8 @@ def format_eval_summary(report: dict[str, Any]) -> str:
             )
     m = report["mutability"]
     lines.append(f"  Mutability: acc={m['accuracy']:.4f} ({m['exact']}/{m['checked']})")
+    if m.get("unlabelled"):
+        lines[-1] += f", and {m['unlabelled']} functions whose ABI does not say if they take ether"
     f = report["fallback"]
     lines.append(
         f"  Fallback  : P={f['precision']:.4f}  R={f['recall']:.4f}  F1={f['f1']:.4f} "
