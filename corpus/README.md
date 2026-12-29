@@ -174,6 +174,14 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     were sampled before stores were recorded.
   - `fallbacks`: contracts that accepted a call without a selector, or with one that is not in their code,
     although the analysis says that they accept no such call.
+  - `logs`, `stores`, `calls`: every log, every slot that was stored to, and every kind of call, by what the
+    analysis says about it. `listed`: it names it. `admitted`: it does not, but it counts something of the kind that it
+    could not follow (`unlisted_logs`, `unresolved_storage_writes`). **`denied` has to be 0:** the analysis neither
+    names nor admits it, so what it says about the whole contract is false. `unclear` is a small slot behind a listed
+    one of the same kind. No analysis says how long a fixed-size array is, so it can be an element of one, as in the
+    pools of Uniswap v3. If the code has the slot as a constant, `values` or `mappings` counts it as missed as well. The
+    scores above leave out what no constant of the code explains, such as computed topics and slots, and only these
+    three count that. All are zero in catalogs that were traced before this was recorded.
   - There is no precision, because functions nobody called are unknown. A selector that the code uses
     for an outgoing call or an expected callback can be counted as missed by mistake.
   - **`trace-activity` gives other catalogs such facts,** also those from `sample-created`, where nothing else says

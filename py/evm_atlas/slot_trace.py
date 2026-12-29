@@ -30,6 +30,8 @@ _MAX_NESTING = 16
 _NAMESPACE_SIZE = 256
 # `fold_precomputed` hashes each slot with every constant, so of the small ones it tries only these.
 _MAX_FOLDED_SLOT = 1024
+Place = tuple[str, int]
+"""A variable: `mappings` or `values`, and its slot."""
 _PROXY_SLOTS = {
     int(slot, 16)
     for slot in (
@@ -132,6 +134,11 @@ def _is_text(word: bytes) -> bool:
     return all(0x20 <= byte < 0x7F for byte in word)
 
 
+def _kind_of(preimage: bytes) -> str:
+    """An array starts at the hash of its slot alone, and a mapping hashes a key as well."""
+    return "values" if len(preimage) == 32 else "mappings"
+
+
 class SlotResolver:
     """Attributes the slots that one call frame accessed to variables of the code it ran."""
 
@@ -147,15 +154,19 @@ class SlotResolver:
             return None
         return self._preimages[self._hashes[at]]
 
-    def _mapping_slot(self, raw: bytes) -> int | None:
-        """The slot word of a mapping hash: solc hashes `key . slot`, Vyper `slot . key`."""
+    def _words(self, raw: bytes) -> list[int]:
+        """The words of a preimage that can be the slot of a mapping or array."""
         words = [raw[:32], raw[-32:]]
         if len(raw) != 64:
             words = words[1:]  # solc does not pad `string` and `bytes` keys
         elif self._vyper is not None:
             words = words[:1] if self._vyper else words[1:]
         # A word of text such as "org.example.storage.position" is a key or part of a name, not a slot.
-        slots = [int.from_bytes(word, "big") for word in words if not _is_text(word)]
+        return [int.from_bytes(word, "big") for word in words if not _is_text(word)]
+
+    def _mapping_slot(self, raw: bytes) -> int | None:
+        """The slot word of a mapping hash: solc hashes `key . slot`, Vyper `slot . key`."""
+        slots = self._words(raw)
         if len(raw) == 64:
             slots = [
                 slot
@@ -163,6 +174,24 @@ class SlotResolver:
                 if slot < _MAX_OFFSET or self._origin(slot) or _is_named(slot, self._code)
             ]
         return slots[0] if len(slots) == 1 else None
+
+    def places(self, slot: int) -> set[Place]:
+        """Return the variables that `slot` can belong to, each as its kind and its slot.
+
+        Unlike `resolve`, this gives both words of a hash if nothing tells which of them is the slot, and it
+        does not ask for a constant: a slot can also be computed, such as `9 << 128`.
+        """
+        found, pending = set(), {("values", slot)}
+        for _ in range(_MAX_NESTING):
+            found |= pending
+            hashed = {raw for _, place in pending if (raw := self._origin(place))}
+            pending = {(_kind_of(raw), word) for raw in hashed for word in self._words(raw)}
+        named = {(k, p) for k, p in found if p < _MAX_OFFSET or _is_named(p, self._code)}
+        if named and self._vyper is None:
+            return (
+                named  # one of two words is a key then, and there can be as many as there are users
+            )
+        return named | {(k, p) for k, p in found if not self._origin(p)} or {("values", slot)}
 
     def resolve(self, slot: int) -> tuple[str, int] | None:
         """Return the kind and slot of the variable, or None if the code does not determine it."""
@@ -203,6 +232,12 @@ def used_variables(trace: dict[str, Any], code: bytes, calldata: str) -> dict[st
     return found
 
 
+def stored_places(trace: dict[str, Any], code: bytes) -> set[frozenset[Place]]:
+    """For each slot that one frame of a `TRACER` result stored to, the variables it can belong to."""
+    resolver = SlotResolver(code, (bytes.fromhex(raw[2:]) for raw in trace["hashed"]))
+    return {frozenset(resolver.places(int(slot, 16))) for slot in trace["written"]}
+
+
 def only_computed(places: Iterable[Iterable[int]]) -> set[int]:
     """Return the slots that say nothing about variables, given those that each instruction accessed.
 
@@ -224,6 +259,15 @@ def _constant_bases(code: bytes) -> set[int]:
     return {base for base in literals | moved if base < _MAX_FOLDED_SLOT or base >> 192}
 
 
+def _evaluated(code: bytes, lengths: Iterable[int]) -> SlotResolver:
+    """Resolve the hashes that the compiler can have evaluated: of a constant, or of two."""
+    keys = [key.to_bytes(32, "big") for key in _literals(code)]
+    slots = [slot.to_bytes(32, "big") for slot in _constant_bases(code)]
+    # Whoever reads an element of an array mostly reads its length too, which is at the array's slot.
+    lengths = [slot.to_bytes(32, "big") for slot in lengths]
+    return SlotResolver(code, [*slots, *lengths, *(k + slot for slot in slots for k in keys)])
+
+
 def fold_precomputed(found: dict[str, set[int]], code: bytes) -> dict[str, set[int]]:
     """Attribute slots whose hash the compiler evaluated to the variable they belong to.
 
@@ -236,11 +280,7 @@ def fold_precomputed(found: dict[str, set[int]], code: bytes) -> dict[str, set[i
     }
     if not hashes:
         return found
-    keys = [key.to_bytes(32, "big") for key in _literals(code)]
-    slots = [slot.to_bytes(32, "big") for slot in _constant_bases(code)]
-    # Whoever reads an element of an array mostly reads its length too, which is at the array's slot.
-    lengths = [slot.to_bytes(32, "big") for slot in found["values"]]
-    resolver = SlotResolver(code, [*slots, *lengths, *(k + slot for slot in slots for k in keys)])
+    resolver = _evaluated(code, found["values"])
     folded: dict[str, set[int]] = {kind: set() for kind in found}
     for kind, used in found.items():
         for slot in used:
@@ -249,3 +289,18 @@ def fold_precomputed(found: dict[str, set[int]], code: bytes) -> dict[str, set[i
                 # Unresolved slots keep the kind the execution showed.
                 folded[variable[0] if variable[1] != slot else kind].add(variable[1])
     return folded
+
+
+def fold_places(
+    stored: Iterable[frozenset[Place]], lengths: Iterable[int], code: bytes
+) -> set[frozenset[Place]]:
+    """The same for `stored_places`: a constant there can be a hash that the compiler evaluated."""
+    known, large = set(), set()
+    for places in stored:
+        slots = {slot for _, slot in places}
+        is_large = min(slots) >= _MAX_OFFSET and not slots & _PROXY_SLOTS
+        (large if is_large else known).add(places)
+    if not large:
+        return known
+    resolver = _evaluated(code, lengths)
+    return known | {places.union(*(resolver.places(s) for _, s in places)) for places in large}

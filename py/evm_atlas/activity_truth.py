@@ -25,8 +25,8 @@ from __future__ import annotations
 import json
 import random
 import sqlite3
-from collections import Counter
-from collections.abc import Callable, Iterator
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,7 +34,15 @@ from typing import Any
 
 from .eval_loop import attainable_hashes
 from .rpc import ArchiveRpcClient
-from .slot_trace import TRACER, can_declare, fold_precomputed, used_variables
+from .slot_trace import (
+    TRACER,
+    Place,
+    can_declare,
+    fold_places,
+    fold_precomputed,
+    stored_places,
+    used_variables,
+)
 from .sourcify import find_rust_cli, ingest_verified_contracts
 from .split import (
     SPLITS,
@@ -60,6 +68,18 @@ CALLS = {"CALL", "CALLCODE", "STATICCALL", "DELEGATECALL"}
 _CREATES = {"CREATE", "CREATE2", "SELFDESTRUCT"}
 _BUILTIN_ERRORS = {"0x08c379a0", "0x4e487b71"}
 _EIP7702_PREFIX = b"\xef\x01\x00"
+CLAIMS = ("logs", "stores", "calls")
+_VERDICTS = ("listed", "admitted", "unclear", "denied")
+# Where an analysis counts the opcodes that a call frame can come from.
+_COUNTED_AS = {
+    "CALL": "external_call_count",
+    "CALLCODE": "callcode_count",
+    "STATICCALL": "staticcall_count",
+    "DELEGATECALL": "delegatecall_count",
+    "CREATE": "create_count",
+    "CREATE2": "create_count",
+    "SELFDESTRUCT": "selfdestruct_count",
+}
 _KINDS = ("selectors", "events", "errors", *STORAGE_KINDS)
 # What functions were seen doing, and the labels that rule it out.
 _CALLED_AS = {
@@ -68,6 +88,15 @@ _CALLED_AS = {
     "paid": "called_not_payable",
 }
 _CONTRADICTED = {**_CALLED_AS, "stored": "called_read_only"}
+
+
+def join_places(places: Iterable[Place]) -> str:
+    return "|".join(f"{kind}:{slot:#x}" for kind, slot in sorted(places))
+
+
+def split_places(raw: str) -> frozenset[Place]:
+    pairs = (place.split(":") for place in raw.split("|"))
+    return frozenset((kind, int(slot, 16)) for kind, slot in pairs)
 
 
 @dataclass
@@ -90,6 +119,13 @@ class Activity:
     forwarded: set[str] = field(default_factory=set)
     # Accepted calldata that is too short to name a function, usually empty.
     short: set[str] = field(default_factory=set)
+    # What an analysis has to list, or to admit that something is missing. Older catalogs have none of it.
+    # The first topic and the number of topics of each log, such as `0xddf2..:3`, or `:0`.
+    logs: set[str] = field(default_factory=set)
+    # For each slot that was stored to, the variables it can belong to, such as `mappings:0x3|mappings:0x5`.
+    stored_at: set[str] = field(default_factory=set)
+    # Opcodes that called, created, or ended a contract.
+    made: set[str] = field(default_factory=set)
 
     def update(self, other: Activity) -> None:
         for name, values in vars(self).items():
@@ -102,6 +138,9 @@ class Activity:
             used = {kind: {int(s, 16) for s in getattr(self, name)} for kind, name in names.items()}
             for kind, slots in fold_precomputed(used, code).items():
                 setattr(self, names[kind], set(map(hex, slots)))
+        stored = map(split_places, self.stored_at)
+        values = {int(slot, 16) for slot in self.values}
+        self.stored_at = set(map(join_places, fold_places(stored, values, code)))
 
     def __bool__(self) -> bool:
         return any(vars(self).values())
@@ -160,17 +199,23 @@ def observe_transaction(
         calls = frame.get("calls") or []
         output = frame.get("output") or "0x"
         slots, code = frame.get("slots"), codes.get(frame["to"].lower())
+        activity.made.update(call["type"] for call in calls)
         if slots and code:
             for kind, used in used_variables(slots, code, data).items():
                 getattr(activity, kind).update(map(hex, used))
             for kind, used in used_variables({**slots, "read": []}, code, data).items():
                 getattr(activity, f"stored_{kind}").update(map(hex, used))
+            activity.stored_at.update(map(join_places, stored_places(slots, code)))
         if "error" in frame:
             own = not any(call.get("output") == output for call in calls)
             is_error = len(output) >= 10 and (len(output) - 10) % 64 == 0
             if frame["error"] == "execution reverted" and own and is_error:
                 activity.errors.update({output[:10].lower()} - _BUILTIN_ERRORS)
             continue
+        activity.logs.update(
+            f"{topics[0].lower() if topics else ''}:{len(topics)}"
+            for topics in (log.get("topics") or [] for log in frame.get("logs") or [])
+        )
         activity.events.update(
             log["topics"][0].lower()
             for log in frame.get("logs") or []
@@ -401,14 +446,47 @@ def score_activity(activity: Activity, analysis: dict[str, Any], code: bytes) ->
     accepts = dispatch.get("has_fallback_or_receive") is True
     counts["fallbacks"] = int(bool(unmatched))
     counts["fallbacks_found"] = int(bool(unmatched) and accepts)
+    claims = judge_claims(activity, analysis)
+    counts.update({f"{kind}_{v}": len(what) for kind in claims for v, what in claims[kind].items()})
     missed = {kind: sorted(attainable[kind] - found[kind]) for kind in _KINDS}
     missed |= {f"{name}_wrong": sorted(wrong) for name, wrong in contradicted.items()}
     missed |= {f"stored_{kind}_wrong": sorted(wrong) for kind, wrong in read_only.items()}
+    missed |= {f"{kind}_denied": sorted(verdicts["denied"]) for kind, verdicts in claims.items()}
     if forwards and not proxy:
         missed["proxy"] = sorted(activity.forwarded)
     if not accepts:
         missed["fallback"] = sorted(unmatched)
     return {"counts": counts, "errors": {k: v for k, v in missed.items() if v}}
+
+
+def judge_claims(activity: Activity, analysis: dict[str, Any]) -> dict[str, dict[str, set[str]]]:
+    """Sort what the code was seen doing by what the analysis says about it.
+
+    Something can be missing for a good reason, and then the analysis counts what it could not follow. If it neither
+    lists nor admits it, it claims that nothing of the kind happens, and what happened has `denied` that.
+    """
+    dispatch, symbolic = analysis.get("dispatch") or {}, analysis.get("symbolic") or {}
+    events = {f"{e['topic0'].lower()}:{e.get('log_arity')}" for e in dispatch.get("events") or []}
+    written = recovered_slots(analysis, written=True)
+    claims: dict[str, dict[str, set[str]]] = {kind: defaultdict(set) for kind in CLAIMS}
+    for log in activity.logs:
+        admits = symbolic.get("unlisted_logs")
+        claims["logs"]["listed" if log in events else "admitted" if admits else "denied"].add(log)
+    for raw in activity.stored_at:
+        places = split_places(raw)
+        if any(slot in written[kind] for kind, slot in places):
+            verdict = "listed"
+        elif symbolic.get("unresolved_storage_writes"):
+            verdict = "admitted"
+        else:
+            # No analysis says how long a fixed-size array is, so this can be an element of one. If the code has
+            # the slot as a constant, `values` or `mappings` counts it as missed, too.
+            is_behind = any(s < slot < 1 << 64 for kind, slot in places for s in written[kind])
+            verdict = "unclear" if is_behind else "denied"
+        claims["stores"][verdict].add(raw)
+    for op in activity.made:
+        claims["calls"]["listed" if symbolic.get(_COUNTED_AS.get(op, "")) else "denied"].add(op)
+    return claims
 
 
 def _ratio(part: int, whole: int) -> float | None:
@@ -428,6 +506,8 @@ def _summarize(counts: Counter[str]) -> dict[str, Any]:
     for name, key in _CONTRADICTED.items():
         wrong, total = counts[f"{name}_wrong"], counts[name]
         summary[name] = {key: wrong, "total": total, "accuracy": _ratio(total - wrong, total)}
+    for kind in CLAIMS:
+        summary[kind] = {verdict: counts[f"{kind}_{verdict}"] for verdict in _VERDICTS}
     for name in ("proxies", "fallbacks"):
         found, total = counts[f"{name}_found"], counts[name]
         summary[name] = {"found": found, "total": total, "recall": _ratio(found, total)}

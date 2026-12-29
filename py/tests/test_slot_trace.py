@@ -14,6 +14,7 @@ from evm_atlas.slot_trace import (
     fold_precomputed,
     is_library,
     only_computed,
+    stored_places,
     used_variables,
 )
 from evm_atlas.split import keccak_hex
@@ -263,3 +264,49 @@ def test_constants_that_are_not_such_a_hash_stay_as_they_are():
         assert fold(code, values=[slot, 2]) == {"mappings": set(), "values": {slot, 2}}
         assert fold(code, mappings=[slot]) == {"mappings": {slot}, "values": set()}
     assert fold(b"", values=[unexplained]) == {"mappings": set(), "values": set()}
+
+
+def _hash(raw: bytes) -> int:
+    return int(keccak_hex(raw), 16)
+
+
+def test_places_of_a_stored_slot():
+    solc, vyper = b"\x60\x05\x64solcC\x00\x08\x1c", b"\x60\x05\xa1\x65vyper\x83\x00\x03\x0a"
+    inner = word(7) + word(5)
+    outer = word(9) + word(_hash(inner))
+    text = b"a key that is longer than a word, and not padded" + word(4)
+    trace = {
+        "written": [f"{slot:x}" for slot in (3, _hash(outer) + 2, _hash(text), _hash(word(6)) + 4)],
+        "hashed": [f"0x{raw.hex()}" for raw in (inner, outer, text, word(6))],
+    }
+    assert stored_places(trace, solc) == {
+        frozenset({("values", 3)}),
+        frozenset({("mappings", 5)}),
+        frozenset({("mappings", 4)}),
+        frozenset({("values", 6)}),
+    }
+    # Without the name of the compiler, either word can be the slot.
+    unknown = frozenset({("mappings", 5), ("mappings", 7), ("mappings", 9)})
+    assert unknown in stored_places(trace, b"\x60\x05")
+    swapped = {"written": [f"{_hash(inner):x}"], "hashed": [f"0x{inner.hex()}"]}
+    assert stored_places(swapped, vyper) == {frozenset({("mappings", 7)})}
+
+
+def test_a_computed_slot_is_its_own_place():
+    text = b"org.example.storage.position.one"  # 32 bytes, but no slot
+    slots = {_hash(text), 1 << 200}
+    trace = {"written": [f"{slot:x}" for slot in slots], "hashed": [f"0x{text.hex()}"]}
+    found = stored_places(trace, b"\x60\x05")
+    assert found == {frozenset({("values", slot)}) for slot in slots}
+
+
+def test_a_mapping_at_a_computed_slot_is_found_without_a_constant():
+    base = 9 << 128
+    inner = word(7) + word(base)
+    outer = word(8) + word(_hash(inner))
+    trace = {
+        "written": [f"{_hash(outer):x}"],
+        "hashed": [f"0x{raw.hex()}" for raw in (inner, outer)],
+    }
+    solc = b"\x60\x09\x60\x80\x1b\x64solcC\x00\x06\x0c"
+    assert stored_places(trace, solc) == {frozenset({("mappings", base)})}

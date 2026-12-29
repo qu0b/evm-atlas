@@ -14,6 +14,7 @@ from evm_atlas.activity_truth import (
     Activity,
     embedded_compiler,
     evaluate_activity,
+    judge_claims,
     observe_transaction,
     sample_active,
     score_activity,
@@ -181,6 +182,37 @@ def test_accepted_calldata_that_names_no_function():
     assert not observe_transaction(reverted("0x", data="0x"))[A]
 
 
+def test_every_log_is_recorded_with_its_number_of_topics():
+    computed = SEL + "00" * 28
+    root = frame(topics=[TOPIC, computed])
+    root["logs"] += [{"address": A, "topics": []}, {"address": A, "topics": [TOPIC, computed]}]
+    assert observe_transaction(root)[A].logs == {f"{TOPIC}:1", f"{computed}:1", ":0", f"{TOPIC}:2"}
+    assert observe_transaction({**root, "error": "execution reverted"})[A].logs == set()
+
+
+def test_calls_belong_to_the_code_that_made_them():
+    inner = frame(to=B, kind="DELEGATECALL", calls=[frame(to=C, kind="STATICCALL")])
+    seen = observe_transaction(frame(calls=[inner, {"type": "SELFDESTRUCT", "from": A, "to": C}]))
+    assert (seen[A].made, seen[B].made, seen[C].made) == (
+        {"DELEGATECALL", "SELFDESTRUCT"},
+        {"STATICCALL"},
+        set(),
+    )
+
+
+def test_stored_slots_are_recorded_even_if_no_variable_explains_them():
+    codes = {A: bytes.fromhex("6005")}
+    computed = f"{1 << 200:x}"
+    root = frame(slots=slots(read=["9"], written=["5", "77", computed]))
+    seen = observe_transaction(root, codes)[A]
+    assert seen.stored_values == {"0x5"}
+    assert seen.stored_at == {"values:0x5", "values:0x77", "values:0x" + computed}
+    # A call that failed later stored as well.
+    assert (
+        observe_transaction({**root, "error": "out of gas"}, codes)[A].stored_at == seen.stored_at
+    )
+
+
 def test_creations_are_not_calls_to_a_function():
     assert observe_transaction(frame(kind="CREATE")) == {}
     assert observe_transaction({"type": "CREATE", "from": C}) == {}  # failed creation
@@ -195,7 +227,7 @@ def analysis(selector=SEL, mutability="payable", topic=TOPIC, proxy="none"):
     return {
         "dispatch": {
             "functions": [{"selector": selector, "mutability": mutability}],
-            "events": [{"topic0": topic}],
+            "events": [{"topic0": topic, "log_arity": 1}],
         },
         "proxy": {"kind": proxy},
     }
@@ -252,6 +284,67 @@ def test_a_variable_seen_stored_to_is_not_read_only():
     # 0x7 is missed altogether, which `values` already counts.
     assert score["errors"] == {"values": ["0x7"], "stored_values_wrong": ["0x5"]}
     assert (score["counts"]["stored"], score["counts"]["stored_wrong"]) == (3, 1)
+
+
+def test_a_stored_slot_whose_hash_the_compiler_evaluated_belongs_to_its_variable():
+    """`list[i][j] = v` for a list of lists at slot 5: the first hash is a constant, the second is computed."""
+
+    def word(value):
+        return value.to_bytes(32, "big")
+
+    first = int(keccak_hex(word(5)), 16)
+    code = b"\x60\x05\x7f" + word(first)
+    element = int(keccak_hex(word(first + 2)), 16) + 1
+    used = slots(written=[f"{element:x}"], hashed=[f"0x{word(first + 2).hex()}"])
+    activity = observe_transaction(frame(slots=used), {A: code})[A]
+    assert activity.stored_at == {f"values:{first + 2:#x}"}
+    activity.fold_slots(code)
+    assert activity.stored_at == {f"values:0x5|values:{first + 2:#x}"}
+
+
+def claims(activity, **symbolic):
+    events = [{"topic0": TOPIC, "log_arity": 2}]
+    verdicts = judge_claims(activity, {"dispatch": {"events": events}, "symbolic": symbolic})
+    return {kind: {k: v for k, v in found.items() if v} for kind, found in verdicts.items()}
+
+
+def test_a_log_is_listed_admitted_or_denied():
+    listed, other = f"{TOPIC}:2", {f"{TOPIC}:3", ":0", OTHER + "00" * 28 + ":1"}
+    activity = Activity(logs={listed} | other)
+    assert claims(activity)["logs"] == {"listed": {listed}, "denied": other}
+    assert claims(activity, unlisted_logs=1)["logs"] == {"listed": {listed}, "admitted": other}
+
+
+def test_a_stored_slot_is_listed_admitted_or_denied():
+    large = 1 << 200
+    entries = [
+        ("0x5", True, "write"),
+        ("0x3", False, "write"),
+        ("0x4", False, "read"),
+        (hex(large), False, "read_write"),
+    ]
+    recovered = [{"slot": s, "is_mapping": m, "access": a} for s, m, a in entries]
+    listed = {"mappings:0x5", "mappings:0x5|mappings:0x7", "values:0x3", f"values:{large:#x}"}
+    # For all that the analysis says, these are elements of arrays that begin at the slots 3 and 5.
+    unclear = {"values:0x4", "values:0x9", "mappings:0x7"}
+    denied = {
+        "mappings:0x3",  # an element of a mapping whose key is the slot of a listed variable
+        "values:0x2",
+        f"values:{large + 5:#x}",  # members of a struct are listed one by one
+    }
+    activity = Activity(stored_at=listed | unclear | denied)
+    found = claims(activity, storage_slots=recovered)["stores"]
+    assert found == {"listed": listed, "unclear": unclear, "denied": denied}
+    found = claims(activity, storage_slots=recovered, unresolved_storage_writes=2)["stores"]
+    assert found == {"listed": listed, "admitted": unclear | denied}
+
+
+@pytest.mark.parametrize("op", sorted(activity_truth._COUNTED_AS))
+def test_a_call_that_no_opcode_can_make_is_denied(op):
+    counts = {activity_truth._COUNTED_AS[op]: 1}
+    assert claims(Activity(made={op}), **counts)["calls"] == {"listed": {op}}
+    others = {name: 1 for name in activity_truth._COUNTED_AS.values() if name not in counts}
+    assert claims(Activity(made={op}), **others)["calls"] == {"denied": {op}}
 
 
 def test_activity_recorded_before_stores_is_still_readable():
@@ -475,7 +568,7 @@ def add(db, code, activity, predicted):
 def test_blind_reports_contain_aggregates_only(tmp_path, capsys):
     dev, holdout = tmp_path / "dev.db", tmp_path / "holdout.db"
     mark_split(holdout, "holdout")
-    activity = Activity(selectors={SEL}, writers={SEL}, events={TOPIC})
+    activity = Activity(selectors={SEL}, writers={SEL}, events={TOPIC}, logs={f"{TOPIC}:1"})
     solc = b"\x64solc\x43\x00\x08\x1c\x00\x33"
     for db in (dev, holdout):
         for n in range(6):
@@ -490,11 +583,14 @@ def test_blind_reports_contain_aggregates_only(tmp_path, capsys):
         "solidity 0.8": 6,
     }
     assert [f["selectors"] for f in report["failures"]] == [[SEL], [SEL]]
+    assert [f["logs_denied"] for f in report["failures"]] == [[f"{TOPIC}:1"]] * 2
+    assert report["logs"] == {"listed": 5, "admitted": 0, "unclear": 0, "denied": 2}
 
     assert cli.main(["activity-eval", "--db", str(holdout)]) == 0
     out = capsys.readouterr().out
     blind = json.loads(out)
-    assert blind["blind"] is True and blind["selectors"] == report["selectors"]
+    assert blind["blind"] is True
+    assert (blind["selectors"], blind["logs"]) == (report["selectors"], report["logs"])
     assert set(blind["by_stratum"]) == {"other"}
     assert "0x" not in out and "failures" not in blind
 

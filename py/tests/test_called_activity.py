@@ -122,6 +122,8 @@ def test_what_calls_show_is_stored_for_activity_eval(world, tmp_path):
         errors={ERROR},
         values={"0x0", "0x1"},
         stored_values={"0x1"},
+        logs={f"{EVENT}:1"},
+        stored_at={"values:0x1", f"values:0x1|values:{ELEMENTS}"},
     )
     assert not seen[keccak_hex(b"\x02")]
     # Both rounds are traced twice, and the empty slots are looked up in between.
@@ -225,6 +227,9 @@ def test_steered_calls_show_what_is_behind_conditions():
         errors={ERROR, NO_PRICE},
         values={"0x1"},
         stored_values={"0x1"},
+        logs={f"{EVENT}:1"},
+        stored_at={"values:0x1"},
+        made={"STATICCALL"},
     )
 
 
