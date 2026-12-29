@@ -32,7 +32,6 @@ const JUMPDEST: u8 = 0x5b;
 const DUP1: u8 = 0x80;
 const DUP3: u8 = 0x82;
 const SWAP1: u8 = 0x90;
-const DUP2: u8 = 0x81;
 const LOG1: u8 = 0xa1;
 const STOP: u8 = 0x00;
 const REVERT: u8 = 0xfd;

@@ -1,8 +1,9 @@
 # 2026-12-29: a turn costs gas
 
 - Tried: give the slot of a loop a limit, because a loop over `string`, `bytes`, or a list counted as a write to any slot.
-- Scope: `cfa/`; 32 compiled programs, 2,700 random loops against an interpreter, dev and blind before and after.
-- Yield: RESULTLINE
+- Scope: `cfa/`; 32 compiled programs, 2,700 random loops against an interpreter, all of dev before and after.
+- Yield: of 5,782 dev contracts, 712 admitted writes to unknown slots before and 591 do now (4,700 and 3,960 such writes). The
+  exploration also follows more: a loop that fills an array no longer "overwrites" the return address in front of it.
 - Killed by: -
 - Worth retrying: the packed copy of solc before 0.8.32 (`uint128[]`), which computes the next slot from a byte offset.
 
@@ -25,3 +26,7 @@ would never come to an end. So the state of the turn before comes first, and onl
 **Two tests demanded that the engine does not know something.** Both kept a return address in memory in front of an array that a
 loop fills from its first element on, and asked for an unknown jump, "because nothing bounds the index". Nothing has to: the index
 counts up from 0. They ask for the right target now, and have a twin whose index is a word of the caller or doubles.
+
+**What disappears has to be executed, not explained.** Two contracts of solc 0.1.6 lost a write. It looked like a bug of the new
+rule, because the store is the purpose of the contract. In 6,000 runs, none gets there: the function writes into a `bytes` in memory
+that never got a length, and always fails. The old engine had forgotten that length in a loop.
