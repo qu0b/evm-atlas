@@ -13,6 +13,7 @@
 mod peak;
 mod timing;
 
+use evm_re::analysis::DiagnosticKind;
 use evm_re::disasm::disassemble;
 use evm_re::emit::emit_solidity_skeleton_with_code;
 use evm_re::ir::parameter_types;
@@ -285,7 +286,10 @@ impl Changer {
                     program.splice(end..end, around[1..].iter().cloned());
                     program.insert(at, around[0].clone());
                 }
-                _ => program.swap(at, to(0) - 1),
+                _ => {
+                    let other = self.below(len);
+                    program.swap(at, other);
+                }
             }
             if program.is_empty() {
                 program.push(Item::default());
@@ -323,20 +327,28 @@ fn lift(code: &[u8], labels: &mut usize) -> Vec<Item> {
     items.collect()
 }
 
+/// The bytes of `program`, without what lies behind the first [`MAX_LEN`] of them.
 fn assemble(program: &[Item]) -> Vec<u8> {
     let mut address = BTreeMap::new();
     let mut pc = 0;
+    let mut items = 0;
     for item in program {
+        let end = pc + item.target.map_or(1 + item.operand.len(), |_| 3);
+        if end > MAX_LEN {
+            break;
+        }
         if let Some(label) = item.label {
             address.insert(label, pc);
         }
-        pc += item.target.map_or(1 + item.operand.len(), |_| 3);
+        pc = end;
+        items += 1;
     }
     let mut code = Vec::with_capacity(pc);
-    for item in program {
+    for item in &program[..items] {
         if let Some(label) = item.target {
-            // A change may have taken the label away.
-            let pc = address.get(&label).copied().unwrap_or(0);
+            // If the label is gone, because of a change or because it lies too far behind, the jump goes to another one.
+            let label = address.range(..=label).next_back();
+            let pc = label.map_or(0, |(_, &pc)| pc);
             code.push(PUSH2);
             code.extend((pc as u16).to_be_bytes());
         } else {
@@ -344,7 +356,6 @@ fn assemble(program: &[Item]) -> Vec<u8> {
             code.extend(&item.operand);
         }
     }
-    code.truncate(MAX_LEN);
     code
 }
 
@@ -394,6 +405,12 @@ fn output(code: &[u8]) -> String {
         "bytes4,uint256[3]",
     ];
     let analysis = analyze_bytecode(code).0;
+    // If a pass that only adds a section fails, a release build notes that in the report and goes on.
+    let failed = analysis.diagnostics.iter().find(|note| {
+        use DiagnosticKind::{Error, Panic, SkippedDependency};
+        matches!(note.kind, Error | Panic | SkippedDependency)
+    });
+    assert!(failed.is_none(), "{failed:?}");
     let functions = analysis.dispatch.functions.iter().enumerate();
     let signatures = functions.map(|(i, function)| {
         let signature = format!("f{i}({})", PARAMETERS[i % PARAMETERS.len()]);

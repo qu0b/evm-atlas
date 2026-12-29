@@ -23,4 +23,6 @@
 - **An abort is no panic.** `catch_unwind` does not see a stack that overflows or memory that is refused. Write the
   program to a file before it runs, and let the allocator refuse what no program may need, or the fault takes the
   machine down first.
+- **A release build hides the failure of a new pass.** The report notes it, and the analysis goes on. So the test looks
+  for such a note, or the long search would pass for a pass that panics.
 - **Let each program depend on its own seed only,** or a new fixture changes all of them, and an unrelated PR turns red.
