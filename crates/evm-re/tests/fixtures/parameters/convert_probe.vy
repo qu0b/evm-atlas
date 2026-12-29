@@ -5,6 +5,7 @@
 owner: address
 total: uint256
 last: address
+marks: HashMap[address, uint256]
 
 @internal
 def _keep(x: uint256):
@@ -29,6 +30,11 @@ def twice(a: uint256):
 @external
 def passed(a: uint256):
     self._keep(a)
+
+# A key goes to memory as well, but to the words in front of all variables.
+@external
+def marked(a: uint256):
+    self.marks[convert(a, address)] = 1
 
 @external
 def sent(a: bytes32) -> uint256:

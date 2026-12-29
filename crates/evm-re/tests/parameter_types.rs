@@ -48,6 +48,7 @@ const SLOAD: u8 = 0x54;
 const SSTORE: u8 = 0x55;
 const JUMP: u8 = 0x56;
 const JUMPI: u8 = 0x57;
+const PC: u8 = 0x58;
 const JUMPDEST: u8 = 0x5b;
 const GAS: u8 = 0x5a;
 const PUSH0: u8 = 0x5f;
@@ -110,6 +111,38 @@ const SOLC_MEMBERS: &[(&str, &str)] = &[
         "uint256[] bytes16 bytes16 bytes",
     ),
     ("narrow(uint256,address)", "uint256 address"),
+];
+const SOLC_FIXED: &[(&str, &str)] = &[
+    (
+        "behind((bytes,uint256[2],address))",
+        "(bytes,uint256,uint256,address)",
+    ),
+    (
+        "inside(((bytes,uint256[4]),uint256))",
+        "((bytes,uint256,uint256,uint256,uint256),uint256)",
+    ),
+    (
+        "listed(((bytes,uint256[4]),uint256)[])",
+        "((bytes,uint256,uint256,uint256,uint256),uint256)[]",
+    ),
+    (
+        "named((string,uint256[4]))",
+        "(bytes,uint256,uint256,uint256,uint256)",
+    ),
+    ("ends(string)", "bytes"),
+];
+const SOLC_EARLY: &[(&str, &str)] = &[
+    ("declared(uint64,address)", "uint64 address"),
+    ("converted(uint256,uint256)", "uint256 uint256"),
+    ("tagged(bytes4,uint8)", "bytes4 uint8"),
+    ("cut(bytes32,uint256)", "uint256 uint256"),
+    ("twice(uint256)", "uint256"),
+    ("paid(address[],uint256)", "address[] uint256"),
+];
+const VYPER_INNER: &[(&str, &str)] = &[
+    ("withdraw(uint256)", "uint256"),
+    ("approve(address,uint256)", "address uint256"),
+    ("split(uint256,address,uint256)", "uint256 address uint256"),
 ];
 const SOLC_PASSED: &[(&str, &str)] = &[
     ("payAll(address[],uint256)", "address[] uint256"),
@@ -248,6 +281,7 @@ const VYPER_CONVERTED: &[(&str, &str)] = &[
     ("stored(uint256,address)", "uint256 address"),
     ("twice(uint256)", "uint256"),
     ("passed(uint256)", "uint256"),
+    ("marked(uint256)", "uint256"),
     ("sent(bytes32)", "uint256"),
     ("plain(uint256)", "uint256"),
     (
@@ -326,7 +360,7 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         {
             Some("address address")
         }
-        ("passed(uint256)" | "sent(bytes32)", "ConvertProbe")
+        ("passed(uint256)" | "marked(uint256)" | "sent(bytes32)", "ConvertProbe")
             if mode.starts_with("venom") && minor == 4 =>
         {
             Some("address")
@@ -374,6 +408,9 @@ fn compiled_functions_have_the_types_of_their_source() {
             "MemberProbe" => SOLC_MEMBERS,
             "NoteProbe" => SOLC_NOTES,
             "CastProbe" => SOLC_CASTS,
+            "FixedProbe" => SOLC_FIXED,
+            "InnerProbe" => VYPER_INNER,
+            "EarlyProbe" => SOLC_EARLY,
             "PassedProbe" => SOLC_PASSED,
             "StoredProbe" => SOLC_STORED,
             "UnreadProbe" => SOLC_UNREAD,
@@ -400,7 +437,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 188);
+    assert_eq!(rows, 205);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -673,6 +710,91 @@ fn a_check_can_load_the_value_twice() {
     body.extend([PUSH1, end, JUMPI, PUSH0, PUSH0, REVERT, JUMPDEST]);
     body.extend([&first_parameter()[..], &KEEP].concat());
     assert_eq!(types(&dispatch(0, &body)), "address");
+}
+
+/// ABI coder v1 cleans a value where it loads it, and then jumps to the function. What is cleaned behind that jump was
+/// converted in the source, as in `uint64(x)`.
+#[test]
+fn what_is_cleaned_behind_a_jump_is_converted_in_the_source() {
+    let jump = |before: &[u8]| {
+        // `solc` puts 21 bytes in front of this.
+        let to = 21 + before.len() as u8 + 3;
+        [before, &[PUSH1, to, JUMP, JUMPDEST]].concat()
+    };
+    let load = first_parameter();
+    let mask = [&address_mask()[..], &[AND]].concat();
+    let decoded = [jump(&[&load[..], &mask].concat()), KEEP.to_vec()].concat();
+    assert_eq!(types(&solc(&decoded)), "address");
+    let converted = [&jump(&load)[..], &mask, &KEEP].concat();
+    assert_eq!(types(&solc(&converted)), "uint256");
+    // The EVM takes the low bytes of a word for an address, so this needs no mask.
+    let balance = [&jump(&load)[..], &[0x31], &KEEP].concat();
+    assert_eq!(types(&solc(&balance)), "uint256");
+    // A condition ends no decoder, and neither does a value that is loaded behind the jump.
+    let end = 21 + load.len() as u8 + 4;
+    let asked = [&load[..], &[GAS, PUSH1, end, JUMPI, JUMPDEST], &mask, &KEEP].concat();
+    assert_eq!(types(&solc(&asked)), "address");
+    let later = [&jump(&[])[..], &load, &mask, &KEEP].concat();
+    assert_eq!(types(&solc(&later)), "address");
+    // Other compilers can do as they like.
+    let to = 16 + load.len() as u8 + 3;
+    let other = [&load[..], &[PUSH1, to, JUMP, JUMPDEST], &mask, &KEEP].concat();
+    assert_eq!(types(&dispatch(0, &other)), "address");
+    // What is loaded from a list in memory is only cleaned where it matters, as in `transfer(to[i], amount)`.
+    let before = [&copy_list()[..], &FIRST_ELEMENT].concat();
+    let element = [&jump(&before)[..], &mask, &KEEP].concat();
+    assert_eq!(types(&solc(&element)), "address[]");
+    // solc before 0.4.7 cleans a value only where that matters.
+    let to = old_solc(&[]).len() as u8 - 1 + load.len() as u8 + 3;
+    let old = [
+        &load[..],
+        &[PUSH1, to, JUMP, JUMPDEST],
+        &mask,
+        &[PUSH1, 0, SSTORE],
+    ]
+    .concat();
+    assert_eq!(types(&old_solc(&old)), "address");
+}
+
+/// Two places in the same data are compared by their distance, so a loop over an array of constant size ends. Nothing is
+/// known about places in different data.
+#[test]
+fn places_in_the_same_data_are_in_order() {
+    let third = [
+        &[PUSH1, 68, CALLDATALOAD][..],
+        &address_mask(),
+        &[AND],
+        &KEEP,
+    ]
+    .concat();
+    // `if (offset(first) + 68 < offset(second) + 36) third`
+    let read = |first: u8, second: u8| {
+        let ask = [
+            &[PUSH1, second, CALLDATALOAD, PUSH1, 36, ADD][..],
+            &[PUSH1, first, CALLDATALOAD, PUSH1, 68, ADD, LT],
+        ]
+        .concat();
+        let to = 21 + ask.len() as u8 + 4;
+        types(&solc(
+            &[&ask[..], &[PUSH1, to, JUMPI, STOP, JUMPDEST], &third].concat(),
+        ))
+    };
+    assert_eq!(read(4, 36), "uint256 uint256 address");
+    assert_eq!(read(4, 4), "uint256");
+}
+
+/// Vyper before 0.3.0 computes where an internal function returns to from the place of the call.
+#[test]
+fn the_place_of_an_instruction_is_known() {
+    let load = first_parameter();
+    let account = [&load[..], &address_mask(), &[AND], &KEEP, &[STOP]].concat();
+    let small = [&load[..], &[PUSH1, 0xff, AND], &KEEP, &[STOP]].concat();
+    let behind = 6 + account.len() as u8;
+    for (to, expected) in [(5, "address"), (behind, "uint8")] {
+        let jump = [PC, PUSH1, to, ADD, JUMP, JUMPDEST];
+        let body = [&jump[..], &account, &[JUMPDEST], &small].concat();
+        assert_eq!(types(&solc(&body)), expected);
+    }
 }
 
 /// The same as [`solc`], without an instruction that solc before 0.4.7 did not know.
