@@ -64,9 +64,37 @@ impl CfaResult {
         entry_pc: usize,
         max_states: usize,
     ) -> (BTreeSet<usize>, bool) {
+        Functions::new(insns, cfg).reachable_from(entry_pc, max_states)
+    }
+}
+
+/// Explores the functions of one contract, each on its own. What is worked out about the code serves all of them,
+/// because it takes a look at the whole code, and hostile code has thousands of functions.
+pub struct Functions<'a> {
+    insns: &'a [Instruction],
+    cfg: &'a ControlFlowGraph,
+    program: Program<'a>,
+}
+
+impl<'a> Functions<'a> {
+    pub fn new(insns: &'a [Instruction], cfg: &'a ControlFlowGraph) -> Self {
         let program = Program::new(insns, HashOrder::default());
+        Self {
+            insns,
+            cfg,
+            program,
+        }
+    }
+
+    /// See [`CfaResult::reachable_from_context_sensitive`].
+    pub fn reachable_from(&self, entry_pc: usize, max_states: usize) -> (BTreeSet<usize>, bool) {
+        let Self {
+            insns,
+            cfg,
+            program,
+        } = self;
         let explore = |max_states, visits| {
-            explore_function(insns, cfg, &program, entry_pc, max_states, visits, None)
+            explore_function(insns, cfg, program, entry_pc, max_states, visits, None)
         };
         let mut explored = explore(max_states, PRECISE_VISITS_PER_FUNCTION_KEY);
         if explored.unresolved_jump {
