@@ -36,19 +36,24 @@ fn cautions(skeleton: &str) -> usize {
 #[test]
 fn the_notes_of_a_report_are_in_the_skeleton() {
     let others = cautions(&skeleton(Vec::new()));
-    let kinds = [
-        DiagnosticKind::Error,
-        DiagnosticKind::ExplorationCap,
-        DiagnosticKind::Panic,
-        DiagnosticKind::SkippedDependency,
-    ];
-    for kind in kinds {
+    let kinds = || {
+        [
+            DiagnosticKind::Error,
+            DiagnosticKind::ExplorationCap,
+            DiagnosticKind::Panic,
+            DiagnosticKind::SkippedDependency,
+        ]
+    };
+    for kind in kinds() {
         let source = skeleton(vec![note(kind, "0x0c at 0x0007 is unknown")]);
         let line = "/// @dev CAUTION: 0x0c at 0x0007 is unknown (symbolic)\n";
         assert!(source.contains(line), "{source}");
         assert_eq!(cautions(&source), others + 1, "{source}");
     }
-    let all = kinds.map(|kind| note(kind, &format!("{kind:?}")));
+    let all = kinds().map(|kind| {
+        let message = format!("{kind:?}");
+        note(kind, &message)
+    });
     assert_eq!(cautions(&skeleton(all.to_vec())), others + 4);
 }
 
