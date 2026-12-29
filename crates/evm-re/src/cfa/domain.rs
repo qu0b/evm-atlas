@@ -2076,8 +2076,10 @@ mod tests {
             known.store_word(AbsVal::from_u64(at), word, values, &nowhere);
         }
         known.enter_function(0x50);
+        assert!(!known.nothing_written);
+        known.nothing_written = true;
         let word = values.id(AbsVal::from_u64(8));
-        let changes: [&dyn Fn(&mut AbsState); 11] = [
+        let changes: [&dyn Fn(&mut AbsState); 12] = [
             &|s| s.stack[0] = word,
             &|s| s.stack[1] = ValueId::TOP,
             &|s| s.stack = s.stack[1..].into(),
@@ -2092,6 +2094,7 @@ mod tests {
             &|s| s.last_store_at = None,
             &|s| s.function = NonZeroU32::new(0x51),
             &|s| s.nothing_returned = false,
+            &|s| s.nothing_written = false,
         ];
         let changed = changes.map(|change| {
             let mut state = known.clone();
@@ -2141,6 +2144,11 @@ mod tests {
                     theirs.nothing_returned,
                     joined.nothing_returned,
                 );
+                agree(
+                    mine.nothing_written,
+                    theirs.nothing_written,
+                    joined.nothing_written,
+                );
                 for (at, word) in mine.const_mem.iter() {
                     let equal = theirs.const_mem.get(at.into()) == Some(word);
                     let kept = joined.const_mem.get(at.into()) == Some(word);
@@ -2152,7 +2160,7 @@ mod tests {
                 }
                 // What is lost is all that has to be explored again.
                 let knows_less = !std::ptr::eq(mine, &known);
-                let forgot = [1, 2, 3, 6, 8, 10].contains(&i);
+                let forgot = [1, 2, 3, 6, 8, 10, 11].contains(&i);
                 assert_eq!(lost, !(knows_less && forgot), "{i}");
             }
         }
