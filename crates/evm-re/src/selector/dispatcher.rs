@@ -24,12 +24,14 @@
 
 use super::Effects;
 use super::word::Word;
+use crate::cfa::hash::Seeded;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::ops::RangeInclusive;
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 /// Total instructions evaluated and table indices enumerated per contract. A dispatcher costs
 /// about ten per selector, or a few dozen when it hashes.
@@ -149,10 +151,8 @@ struct SelectorHash {
 impl FromIterator<HashStep> for SelectorHash {
     fn from_iter<I: IntoIterator<Item = HashStep>>(steps: I) -> Self {
         let steps: Rc<[HashStep]> = steps.into_iter().collect();
-        let mut hasher = DefaultHasher::new();
-        steps.hash(&mut hasher);
         Self {
-            digest: hasher.finish(),
+            digest: keyed_hash(&steps),
             steps,
         }
     }
@@ -170,6 +170,15 @@ impl std::ops::Deref for SelectorHash {
     fn deref(&self) -> &[HashStep] {
         &self.steps
     }
+}
+
+/// A hash that stands for `value`. Every process draws the key. Whoever knew it could write a contract with two states of
+/// the same digest, and the walks would take the second for the first, and not see what it leads to.
+///
+/// [`Seeded`] is cheaper, but not good enough: in an XOR of its hashes, two bytes at two addresses often cancel out.
+fn keyed_hash(value: impl Hash) -> u64 {
+    static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    KEY.hash_one(value)
 }
 
 /// The four selector bytes at the top of a word.
@@ -808,22 +817,16 @@ struct Contents {
 }
 
 impl Contents {
-    fn entry_hash(at: usize, byte: &Byte) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        (at, byte).hash(&mut hasher);
-        hasher.finish()
-    }
-
     fn set(&mut self, at: usize, byte: Option<Byte>) {
         let old = match byte {
             Some(byte) => {
-                self.digest ^= Self::entry_hash(at, &byte);
+                self.digest ^= keyed_hash((at, &byte));
                 self.bytes.insert(at, byte)
             }
             None => self.bytes.remove(&at),
         };
         if let Some(old) = old {
-            self.digest ^= Self::entry_hash(at, &old);
+            self.digest ^= keyed_hash((at, &old));
         }
     }
 
@@ -832,7 +835,7 @@ impl Contents {
         self.bytes.retain(|&at, byte| {
             let kept = keep(at, byte);
             if !kept {
-                *digest ^= Self::entry_hash(at, byte);
+                *digest ^= keyed_hash((at, byte));
             }
             kept
         });
@@ -1666,11 +1669,11 @@ pub(super) fn follow_all_paths(
 ) -> Result<Body, Unfollowed> {
     let mut body = Body::default();
     let mut other_calls = BTreeSet::new();
-    let mut states: HashMap<(usize, CallSite), Vec<Value>> = HashMap::new();
+    let mut states: HashMap<(usize, CallSite), Vec<Value>, Seeded> = HashMap::default();
     // The first frame is the function itself. Nothing is known about the stack below it.
     let mut frames = vec![Frame::default()];
-    let mut entered: HashMap<CallSite, Variants> = HashMap::new();
-    let mut known_callers = HashSet::new();
+    let mut entered: HashMap<CallSite, Variants, Seeded> = HashMap::default();
+    let mut known_callers = HashSet::<_, Seeded>::default();
     let mut work: Vec<(usize, usize, Vec<Value>)> = vec![(0, entry_pc, Vec::new())];
     let mut budget = max_work;
     let mut pay = |cost| {
@@ -2074,14 +2077,12 @@ impl Behavior {
 /// Only a hash of each state is kept, since a state can hold a kilobyte of memory and a walk can
 /// enter thousands. If two of them ever had the same hash, one path would not be followed.
 #[derive(Default)]
-struct Visits(HashMap<u64, u8>);
+struct Visits(HashMap<u64, u8, Seeded>);
 
 impl Visits {
     /// Count this visit and return the number so far.
     fn count(&mut self, pc: usize, machine: &Machine) -> u8 {
-        let mut hasher = DefaultHasher::new();
-        (pc, machine).hash(&mut hasher);
-        let seen = self.0.entry(hasher.finish()).or_default();
+        let seen = self.0.entry(keyed_hash((pc, machine))).or_default();
         *seen = seen.saturating_add(1);
         *seen
     }
