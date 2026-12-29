@@ -655,6 +655,29 @@ def test_steered_calls_notice_wrong_conditions(monkeypatch, original, skeleton, 
     assert node.requests <= 4 * 4
 
 
+@pytest.mark.parametrize(("most", "batches"), [(4, 1 + 3 + 1), (2, 1 + 3 * 3 + 1)])
+def test_a_round_is_one_request_unless_that_is_too_much_for_the_node(monkeypatch, most, batches):
+    """Nodes limit how often they are asked, whatever is in a request.
+
+    First the given calls are traced, then each round is made and traced, and the last one only made.
+    """
+    monkeypatch.setattr(behavior_truth, "_MAX_STATES", 4)
+    sizes = []
+
+    class Limited(Chain):
+        def call_batch(self, requests):
+            sizes.append(len(requests))
+            if len(requests) > most:
+                raise RpcError("debug_traceCall", "timeout", -32000)
+            return super().call_batch(requests)
+
+    calls = [Execution(9, A, OWNER, 0, bytes(4) + value.to_bytes(32, "big")) for value in (77, 78)]
+    node, members = Limited(nested, nested_wrong), [shape({"type": "uint256"})]
+    pairs = replay_steered(node, calls, members, ONE_CODE, OTHER_CODE)
+    assert judge(pair for _, pair in pairs) == "wrong"
+    assert len(sizes) == batches, sizes
+
+
 def test_the_same_place_is_not_steered_again_and_again(monkeypatch):
     monkeypatch.setattr(behavior_truth, "_MAX_STATES", 100)
     node = Chain(nested, nested)
