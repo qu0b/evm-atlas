@@ -1664,6 +1664,13 @@ pub fn return_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<String
     return_types_within(code, analysis, &mut budget)
 }
 
+fn selectors_of(analysis: &ContractAnalysis) -> impl Iterator<Item = u32> {
+    let digits = |f: &crate::selector::FunctionEntry| {
+        u32::from_str_radix(f.selector.trim_start_matches("0x"), 16).ok()
+    };
+    analysis.dispatch.functions.iter().filter_map(digits)
+}
+
 /// Functions that `budget` does not cover are left out.
 fn return_types_within(
     code: &[u8],
@@ -1679,7 +1686,7 @@ fn return_types_within(
         cfg: &cfg,
         is_solar: false,
         is_solc: compiler_name(analysis) == Some("solc"),
-        filled: RefCell::new(Filled::of(&insns)),
+        filled: RefCell::new(Filled::of(&insns).without(selectors_of(analysis))),
     };
     let Some(compiler) = Compiler::detect(analysis, &program) else {
         return vyper::types(code, analysis).map_or(types, |found| found.returns);
