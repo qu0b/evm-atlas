@@ -431,6 +431,54 @@ fn only_excess_calldata_slices_move_to_memory() {
     );
 }
 
+/// With the optimizer, solc puts the decoder of a list into the function if nothing else calls it. If the elements are
+/// lists, texts, or structs, it refuses the function in memory (0.8.0 to 0.8.39, from 7 to 10 parameters on), and
+/// without the optimizer it refuses more than 11 slots in calldata. So only the other pipeline is left.
+#[test]
+fn nested_lists_never_move_to_memory_with_the_default_coder() {
+    let nested = [
+        "(address,uint256)[]",
+        "(address,string)[]",
+        "string[]",
+        "bytes[]",
+        "uint256[][]",
+        "uint256[][3][]",
+        "(address,uint256)[2][]",
+    ];
+    for list in nested {
+        for sig in [
+            format!("f({},{list})", params("uint256", 10)),
+            format!("f({list},{})", params("uint256", 10)),
+            format!("f({})", params(list, 6)),
+            format!("f({list},{list},{})", params("bool", 8)),
+        ] {
+            let out = Skeleton::new().function("g(bytes)").function(&sig).emit();
+            assert_has(&out, "// Compile with `solc --via-ir`");
+            assert_has(&out, "\n// 0.8.21 need `--optimize`, too.");
+            assert_lacks(&out, " memory");
+        }
+        // The twins: one slot less, and a text that can move instead of the lists.
+        for fits in [
+            format!("f({list},{})", params("uint256", 9)),
+            format!("f({})", params(list, 5)),
+        ] {
+            let out = Skeleton::new().function(&fits).emit();
+            assert_lacks(&out, "via-ir");
+            assert_lacks(&out, " memory");
+        }
+        let instead = format!("f({list},{},bytes,uint256[])", params("uint256", 6));
+        let out = Skeleton::new().function(&instead).emit();
+        assert_lacks(&out, "via-ir");
+        assert_has(&out, "[] calldata,uint256,uint256,");
+        assert_has(&out, "uint256,bytes memory,uint256[] calldata) external");
+    }
+    // The other coder has no such decoder.
+    let sig = format!("f(uint256[2][],{})", params("uint256", 10));
+    let out = Skeleton::new().function(&sig).emit();
+    assert_has(&out, "\npragma abicoder v1;\n");
+    assert_has(&out, "function f(uint256[2][] calldata,uint256,");
+}
+
 #[test]
 fn hostile_type_nesting_is_bounded() {
     let deep = |n: usize| format!("f({}uint256{})", "(".repeat(n), ")".repeat(n));

@@ -2,7 +2,12 @@
 //!
 //! solc's legacy code generator keeps every decoded parameter on the stack, so a signature that is
 //! valid ABI can still fail with "Stack too deep". The limits below are the same across solc
-//! 0.8.0-0.8.28 and do not depend on the function body, which is empty in a skeleton.
+//! 0.8.0-0.8.39 and do not depend on the function body, which is empty in a skeleton.
+//!
+//! With the optimizer, a decoder that is called once stands in the place of the call, and less fits if it writes to
+//! memory. For a list of lists, texts, or structs, solc refuses more than 6 to 9 parameters then, so no such list
+//! moves to memory. For one text or one list of words, some releases up to 0.8.20 refuse more than 10. Nothing is
+//! done about that, because only the other pipeline would help, and that needs the optimizer there.
 
 use super::types::AbiType;
 
@@ -30,14 +35,17 @@ impl AbiCoder {
     /// Pick the coder for a contract. `functions` are its external parameter lists and `others` its
     /// event and error parameter lists, which the coder must support but never decodes.
     pub(crate) fn select(functions: &[&[AbiType]], others: &[&[AbiType]]) -> Self {
-        // Every parameter can be reduced to one slot by `data_locations`.
         let widest = functions.iter().map(|params| params.len()).max();
         let widest = widest.unwrap_or(0);
+        let v2_fits = |params: &&[AbiType]| {
+            let nested = |ty: &&AbiType| ty.is_calldata_slice() && !ty.is_flat_slice();
+            params.len() + params.iter().filter(nested).count() <= V2_MAX_SLOTS
+        };
         let v1_supports_all = || {
             let mut types = functions.iter().chain(others).flat_map(|params| *params);
             types.all(AbiType::abicoder_v1_supports)
         };
-        if widest <= V2_MAX_SLOTS {
+        if functions.iter().all(v2_fits) {
             Self::V2
         } else if widest <= V1_MAX_SLOTS && v1_supports_all() {
             Self::V1
@@ -47,8 +55,9 @@ impl AbiCoder {
     }
 
     /// Data location suffix for each parameter. Reference types stay in `calldata` unless the
-    /// signature is too wide; then calldata slices (two slots) move to `memory` (one slot). The
-    /// location is not part of the ABI, so the selector is unaffected.
+    /// signature is too wide; then calldata slices (two slots) move to `memory` (one slot), for V2 only
+    /// the flat ones, which is enough by [`Self::select`]. The location is not part of the ABI, so the
+    /// selector is unaffected.
     pub(crate) fn data_locations(self, params: &[AbiType]) -> Vec<&'static str> {
         let budget = match self {
             Self::V2 => V2_MAX_SLOTS,
@@ -60,7 +69,11 @@ impl AbiCoder {
         params
             .iter()
             .map(|ty| {
-                if excess > 0 && ty.is_calldata_slice() {
+                let can_move = match self {
+                    Self::V2 => ty.is_flat_slice(),
+                    Self::V1 | Self::ViaIr => ty.is_calldata_slice(),
+                };
+                if excess > 0 && can_move {
                     excess -= 1;
                     " memory"
                 } else if ty.is_reference() {

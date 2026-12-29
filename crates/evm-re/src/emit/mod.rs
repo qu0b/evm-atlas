@@ -131,7 +131,8 @@ fn emit(
         AbiCoder::ViaIr => {
             let _ = writeln!(
                 out,
-                "// Compile with `solc --via-ir`: a signature is too wide for the legacy code generator."
+                "// Compile with `solc --via-ir`: a signature is too wide for the legacy code generator. Releases before
+// 0.8.21 need `--optimize`, too."
             );
         }
     }

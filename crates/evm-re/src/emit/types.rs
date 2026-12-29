@@ -72,6 +72,15 @@ impl AbiType {
         }
     }
 
+    /// Whether this is a text, or a list whose elements are single words.
+    pub(crate) fn is_flat_slice(&self) -> bool {
+        match self.dims.as_slice() {
+            [] => self.is_bytes_or_string(),
+            [None] => matches!(self.base, TypeBase::Elementary(_)) && !self.is_bytes_or_string(),
+            _ => false,
+        }
+    }
+
     /// Whether solc's ABI coder v1 can decode this type: no structs, and no arrays whose elements
     /// are themselves dynamically encoded.
     pub(crate) fn abicoder_v1_supports(&self) -> bool {
