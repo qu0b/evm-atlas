@@ -363,6 +363,14 @@ pub(super) fn write_storage(
              // variable, also one with `access=read`."
         );
     }
+    let foreign_code = analysis.symbolic.delegatecall_count + analysis.symbolic.callcode_count;
+    if foreign_code > 0 {
+        let _ = writeln!(
+            out,
+            "    // Calls that run the code of another contract, such as a library, on this storage: {foreign_code}. It can write any\n    \
+             // variable, also one with `access=read`."
+        );
+    }
     if !(types.values.is_empty() && types.mappings.is_empty()) {
         let _ = writeln!(
             out,
