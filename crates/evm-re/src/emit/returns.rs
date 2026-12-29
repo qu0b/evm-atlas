@@ -1025,7 +1025,17 @@ impl Machine {
         let value = |i: usize| self.memory.cells.get(&(region, start + 32 * i));
         let values = (0..size).map(|i| Some(value(i)?.evidence()));
         let (behind, rest) = (start + 32 * size, len.map(|len| len - 32 * size));
-        let data = if self.offsets_from(region, behind, rest).next().is_some() {
+        // Another text or list begins where this one ends. With a constant length, its offset is a constant as well.
+        let number = |i: usize| value(i).and_then(|value| value.word()).and_then(small);
+        let is_next = |i: usize| {
+            let end = |words: usize| words.checked_add(size + 1)?.checked_mul(32);
+            number(size).zip(number(i)).is_some_and(|(length, offset)| {
+                let ends = [length.div_ceil(32), length].map(end);
+                i != at && ends.contains(&Some(offset)) && len.is_none_or(|len| offset < len)
+            })
+        };
+        let has_nested = self.offsets_from(region, behind, rest).next().is_some();
+        let data = if has_nested || (0..size).any(is_next) {
             Returned::Nested
         } else {
             // It reads the offset of an only result in front of the length.

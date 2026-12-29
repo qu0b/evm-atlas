@@ -1144,6 +1144,32 @@ fn a_struct_with_a_list_in_it_is_no_list() {
     assert_eq!((structs, without_type), (6, 27));
 }
 
+/// `two_data.sol` in builds of solc 0.4.26 to 0.8.28: two texts or lists in one result. The second one begins where the
+/// first one ends, so its offset is a constant if the first one has a constant length.
+#[test]
+fn a_constant_can_be_the_offset_of_a_second_text_or_list() {
+    let builds = parse(include_str!("fixtures/return_types/two_data.txt"));
+    assert_eq!(builds.len(), 8);
+    let mut with_type = BTreeMap::new();
+    for row in builds {
+        let types = found(&row.runtime);
+        assert_eq!(row.functions.len(), 10, "{}", row.compiler);
+        for function in &row.functions {
+            let label = format!("{} ({})", function.name, row.compiler);
+            if let Some(types) = types.get(&function.selector) {
+                // Both are encoded in the same way.
+                let declared = function.returns.replace("bytes", "string");
+                assert_eq!(same_words(types, &declared), Ok(()), "{label}");
+                *with_type.entry(function.name.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    // The numbers are as large as such an offset would be, and nothing is there.
+    let expected = [("number", 8), ("numbers", 6), ("without", 6)];
+    let expected = expected.map(|(name, count)| (name.to_string(), count));
+    assert_eq!(with_type, BTreeMap::from(expected));
+}
+
 /// The word behind the first offset is the length of a list or a text, or the first member of a struct.
 #[test]
 fn a_length_fits_the_size_on_every_path() {
