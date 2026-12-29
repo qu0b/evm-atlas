@@ -262,6 +262,41 @@ fn an_index_in_place_may_reach_another_variable() {
     }
 }
 
+/// `n <= list.length` bounds nothing if a caller can store any length, and then a mask is the only limit of the index: the
+/// array reaches slot 9 with it, and not without such a store.
+#[test]
+fn an_index_reaches_more_if_the_length_is_broken() {
+    use StorageAccessKind::{Read, ReadWrite};
+    // calldata[4] <= sload(0), or it ends at the last JUMPDEST. Then sstore(5 + (calldata[4] >> 95 & 15), 7).
+    let write = "600435 6000 54 8111 60END 57 605f 1c 600f 16 6007 90 6005 01 55 5b 00";
+    let code = |store: &str, start: usize| {
+        let write = write.replace("END", &format!("{:02x}", start + 24));
+        format!("{READ_NINE} {store} {write}")
+    };
+    let head = READ_NINE.replace(' ', "").len() / 2;
+    let fixed = summary(&code("", head));
+    assert_eq!(fixed, (0, Some(Read)));
+    // Another way stores what the caller sends at slot 0, behind the first one.
+    let start = head + 6;
+    let store = format!("602435 60{:02x} 57", start + 26);
+    let code = format!("{} 5b 600435 6000 55 00", code(&store, start));
+    assert_eq!(summary(&code), (0, Some(ReadWrite)));
+}
+
+/// A jump to an address of the caller can enter a block with any stack. Its write is known on the other way, and has only the
+/// limit of its mask on this one.
+#[test]
+fn a_block_that_can_be_entered_with_any_stack_reaches_more() {
+    use StorageAccessKind::{Read, ReadWrite};
+    let head = READ_NINE.replace(' ', "").len() / 2;
+    let block = "5b 6007 16 6005 01 55 00";
+    let (free, at) = (head + 22, head + 13);
+    let known = format!("{READ_NINE} 602435 60{free:02x} 57 6007 6001 60{at:02x} 56 {block}");
+    assert_eq!(summary(&format!("{known} 5b 00")), (0, Some(Read)));
+    let open = format!("{known} 5b 6007 600435 604435 56");
+    assert_eq!(summary(&open), (0, Some(ReadWrite)));
+}
+
 /// The optimizer writes `keccak256(8)` as a literal, behind which a list at slot 8 has its elements. `list[k]` and `list[1]`
 /// are the same variable then, but not if there is no list, and not what is farther away than any element.
 #[test]

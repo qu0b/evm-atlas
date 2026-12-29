@@ -18,6 +18,9 @@
 - **A bound is only as good as the number it comes from.** `n <= list.length` is assumed to make `n` small, as long as nobody can
   store a large length. The first version took the end of a loop without that condition, and two transactions could change a
   variable that the report called `read`. The auditor found it by asking for each number what it trusts.
+- **A fact that moves to another field has to be read there by everybody.** A contract is explored several times: with honest
+  lengths, without them, and from every block with any stack. The last two handed over their unknown writes and nothing else,
+  so what an index reaches there was noted and thrown away. Two programs on a node showed it, both found by the auditor.
 - Five older tests counted a write that may reach another variable. They name that variable as written now, which says more, and
   each of these programs has a twin whose index has nine bytes and still counts.
 - Retry of: 2026-12-29-a-turn-costs-gas.md

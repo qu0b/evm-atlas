@@ -391,6 +391,9 @@ pub(crate) fn contract_facts(insns: &[Instruction], cfg: &ControlFlowGraph) -> C
         // Only this one question depends on it.
         let unknown = explore(order.unwrap_or_default(), 0..0, StoredBounds::Unknown).0;
         facts.unknown_writes = unknown.unknown_writes;
+        // An array in place may reach more variables then, and they are noted as written.
+        let writes = unknown.storage.into_iter().filter(|a| a.is_write);
+        facts.storage.extend(writes);
     }
     let private = private_memory(insns);
     // Without constants, the budget was used up, and hostile code should not get another one.
@@ -477,6 +480,11 @@ fn facts_in_order(
         let anywhere = writes_from_anywhere(insns, cfg, &program);
         facts.unknown_writes.extend(anywhere.unknown_writes);
         facts.large_numbers.extend(anywhere.large_numbers);
+        // A write with a limit reaches more of an array in place than on the paths that are known.
+        (facts.storage).extend(anywhere.storage.into_iter().filter(|a| a.is_write));
+        for (array, writes) in anywhere.in_place {
+            facts.in_place.entry(array).or_default().extend(writes);
+        }
     }
     facts.settle_writes_to_arrays();
     let has_broken_length = facts.has_broken_length();
