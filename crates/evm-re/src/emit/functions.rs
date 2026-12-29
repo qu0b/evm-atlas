@@ -180,8 +180,16 @@ fn standard_of(
         .sig
         .as_ref()
         .filter(|_| row.is_named && shown.has_code)?;
-    let returned = shown.returns.get(&row.func.selector).map(Vec::as_slice);
-    standards::completed(&sig.canonical, returned, shown.is_vyper)
+    let (returns, selector) = (&shown.returns, &row.func.selector);
+    if returns.contradictory.contains(selector) {
+        return None;
+    }
+    let types = returns.types.get(selector).map(Vec::as_slice);
+    let constants = returns
+        .constants
+        .get(selector)
+        .map_or(&[][..], Vec::as_slice);
+    standards::completed(&sig.canonical, types, constants, shown.is_vyper)
 }
 
 pub(crate) fn write_functions(
@@ -192,7 +200,7 @@ pub(crate) fn write_functions(
     structs: &mut StructRegistry,
     mut bodies: Option<Bodies>,
 ) {
-    let returns = &shown.returns;
+    let returns = &shown.returns.types;
     if !rows.is_empty() {
         let _ = writeln!(out, "    // --- Recovered External Functions ---");
     }
@@ -432,11 +440,15 @@ fn render_returns(types: &[AbiType], are_named: bool, structs: &mut StructRegist
 
 #[cfg(test)]
 mod tests {
+    use super::super::returns::Results;
     use super::*;
 
-    fn with_returns(returns: BTreeMap<String, Vec<String>>) -> Shown {
+    fn with_returns(types: BTreeMap<String, Vec<String>>) -> Shown {
         Shown {
-            returns,
+            returns: Results {
+                types,
+                ..Results::default()
+            },
             has_code: true,
             ..Shown::default()
         }

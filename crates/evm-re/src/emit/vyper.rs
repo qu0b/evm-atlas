@@ -16,7 +16,7 @@
 //! is checked is collected for the whole contract, and the types are worked out at the end. A type
 //! that the code does not show, such as that of a constant, is not claimed.
 
-use super::returns::{UNKNOWN, needs_a_word};
+use super::returns::{Results, UNKNOWN, needs_a_word};
 use super::storage_types::{Field, StorageType, StorageTypes};
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
@@ -582,8 +582,7 @@ fn explore<'a>(
 
 /// What [`types`] finds.
 pub(super) struct Types {
-    /// See [`super::return_types`].
-    pub(super) returns: BTreeMap<String, Vec<String>>,
+    pub(super) returns: Results,
     pub(super) storage: StorageTypes,
 }
 
@@ -598,21 +597,26 @@ pub(super) fn types(code: &[u8], analysis: &ContractAnalysis) -> Option<Types> {
     let (program, returned) = explore(&insns, &cfg, functions);
     let known = program.solve();
     Some(Types {
-        returns: return_types(&program, functions, returned, &known),
+        returns: results(&program, functions, returned, &known),
         storage: storage_types(&program, &known),
     })
 }
 
 /// The types that each function returns, with [`UNKNOWN`] for a word of unknown type. Functions whose
 /// result is not understood are left out.
-fn return_types(
+fn results(
     program: &Program,
     functions: &[FunctionEntry],
     returned: Vec<(Option<Shape>, bool)>,
     known: &BTreeMap<Origin, Finding>,
-) -> BTreeMap<String, Vec<String>> {
-    let mut types = BTreeMap::new();
+) -> Results {
+    let mut results = Results::default();
     for (function, (returned, has_effects)) in functions.iter().zip(returned) {
+        let selector = &function.selector;
+        if let Some(Shape::Words(words)) = &returned {
+            let bits = words.iter().map(|origins| constant_bits(origins));
+            (results.constants).insert(selector.clone(), bits.collect());
+        }
         let names = match returned {
             // Nothing else than success is left to tell if a function has effects and always returns 1.
             Some(Shape::Words(words))
@@ -628,9 +632,20 @@ fn return_types(
             None => continue,
         };
         let names = (names.into_iter()).map(|name| name.unwrap_or(UNKNOWN.to_string()));
-        types.insert(function.selector.clone(), names.collect());
+        results.types.insert(selector.clone(), names.collect());
     }
-    types
+    results
+}
+
+/// The bits that constants among `origins` use.
+fn constant_bits(origins: &[Origin]) -> Word {
+    let constants = origins.iter().filter_map(|origin| match origin {
+        Origin::Literal(word) => Some(*word),
+        _ => None,
+    });
+    constants.fold(Word::ZERO, |bits, word| {
+        Word::apply(0x17, bits, word).unwrap_or(bits)
+    })
 }
 
 /// The types of the storage variables. Slots about which nothing is known are left out.

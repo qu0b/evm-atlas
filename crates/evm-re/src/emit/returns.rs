@@ -788,6 +788,12 @@ enum Returned {
     Unclear,
 }
 
+impl Returned {
+    fn is_understood(&self) -> bool {
+        !matches!(self, Self::Ambiguous(_) | Self::NoText(_) | Self::Unclear)
+    }
+}
+
 impl Machine {
     fn pop(&mut self) -> Value {
         self.stack.pop().unwrap_or(Value::FULL)
@@ -1238,6 +1244,22 @@ fn always_says_yes_or_no(observed: &[Returned]) -> bool {
     observed.iter().all(is_answer) && observed.iter().any(|one| returns(one, Word::ONE))
 }
 
+/// The bits that constants use in each of the returned words. Whatever the type of a word is, it holds them.
+fn constant_bits(observed: &[Returned]) -> Vec<Word> {
+    let mut bits = Vec::new();
+    for returned in observed {
+        let Returned::Words(words) = returned else {
+            continue;
+        };
+        bits.resize(words.len().max(bits.len()), Word::ZERO);
+        // The bits of a narrow value are those that it may use.
+        for (bits, word) in bits.iter_mut().zip(words).filter(|(_, word)| !word.narrow) {
+            *bits = Word::apply(0x17, *bits, word.uncleaned).unwrap_or(*bits);
+        }
+    }
+    bits
+}
+
 fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
@@ -1621,22 +1643,33 @@ enum Step {
 /// Stands for a word whose type the code does not show.
 pub(super) const UNKNOWN: &str = "?";
 
+/// What the code shows about the results of each selector.
+#[derive(Debug, Default)]
+pub(super) struct Results {
+    /// As [`return_types`] has them.
+    pub(super) types: BTreeMap<String, Vec<String>>,
+    /// As in [`constant_bits`].
+    pub(super) constants: BTreeMap<String, Vec<Word>>,
+    /// Selectors without types that were seen to return something, but not the same on every path.
+    pub(super) contradictory: BTreeSet<String>,
+}
+
 /// The return types of each selector of `analysis`, as far as `code` shows them.
 ///
 /// `code` is the runtime that `analysis` describes. Selectors whose result is not understood are left
 /// out. An empty list means that nothing is returned, and `?` is a word of unknown type.
 pub fn return_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<String, Vec<String>> {
+    results(code, analysis).types
+}
+
+pub(super) fn results(code: &[u8], analysis: &ContractAnalysis) -> Results {
     let mut budget = MAX_CONTRACT_WORK;
-    return_types_within(code, analysis, &mut budget)
+    results_within(code, analysis, &mut budget)
 }
 
 /// Functions that `budget` does not cover are left out.
-fn return_types_within(
-    code: &[u8],
-    analysis: &ContractAnalysis,
-    budget: &mut usize,
-) -> BTreeMap<String, Vec<String>> {
-    let mut types = BTreeMap::new();
+fn results_within(code: &[u8], analysis: &ContractAnalysis, budget: &mut usize) -> Results {
+    let mut results = Results::default();
     let insns = disassemble(code.get(..analysis.exec_len).unwrap_or(code));
     let cfg = ControlFlowGraph::build(&insns);
     let mut program = Program {
@@ -1648,7 +1681,7 @@ fn return_types_within(
         filled: RefCell::new(Filled::of(&insns)),
     };
     let Some(compiler) = Compiler::detect(analysis, &program) else {
-        return vyper::types(code, analysis).map_or(types, |found| found.returns);
+        return vyper::types(code, analysis).map_or(results, |found| found.returns);
     };
     program.is_solar = compiler.is_solar;
     for function in &analysis.dispatch.functions {
@@ -1677,10 +1710,14 @@ fn return_types_within(
             {
                 found = vec!["bool".to_string()];
             }
-            types.insert(function.selector.clone(), found);
+            let constants = constant_bits(&observed);
+            (results.constants).insert(function.selector.clone(), constants);
+            results.types.insert(function.selector.clone(), found);
+        } else if observed.iter().any(Returned::is_understood) {
+            results.contradictory.insert(function.selector.clone());
         }
     }
-    types
+    results
 }
 
 #[cfg(test)]
@@ -1955,7 +1992,7 @@ mod tests {
         assert_eq!(return_types(&code, &analysis).len(), 60);
 
         let mut budget = 2_000;
-        let found = return_types_within(&code, &analysis, &mut budget);
+        let found = results_within(&code, &analysis, &mut budget).types;
         assert!((1..60).contains(&found.len()), "{}", found.len());
         assert!(found.values().all(|types| types == &["uint256"]));
     }
@@ -1985,7 +2022,7 @@ mod tests {
         });
         let analysis = analyze_bytecode(&code).0;
         let mut budget = MAX_CONTRACT_WORK;
-        return_types_within(&code, &analysis, &mut budget);
+        results_within(&code, &analysis, &mut budget);
         let spent = MAX_CONTRACT_WORK - budget;
         let limits = MAX_FUNCTION_WORK / 2..=2 * MAX_FUNCTION_WORK;
         assert!(limits.contains(&spent), "{spent}");
@@ -2020,7 +2057,7 @@ mod tests {
                 let code = on_a_deep_stack(copies, &look.repeat(1_000));
                 let analysis = analyze_bytecode(&code).0;
                 let mut budget = MAX_CONTRACT_WORK;
-                let found = return_types_within(&code, &analysis, &mut budget);
+                let found = results_within(&code, &analysis, &mut budget).types;
                 assert!(found.values().eq([&["uint256"]]), "{found:?}");
                 MAX_CONTRACT_WORK - budget
             };
@@ -2050,7 +2087,7 @@ mod tests {
             let analysis = analyze_bytecode(&code).0;
             assert_eq!(analysis.dispatch.functions.len(), 1);
             let mut budget = MAX_CONTRACT_WORK;
-            return_types_within(&code, &analysis, &mut budget);
+            results_within(&code, &analysis, &mut budget);
             MAX_CONTRACT_WORK - budget
         };
         let (few, many) = (spent(1), spent(200));

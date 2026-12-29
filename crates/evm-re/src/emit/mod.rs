@@ -42,6 +42,7 @@ use crate::ir::parameter_types;
 use crate::selector::{dispatcher::UnmatchedCalls, unmatched_calls};
 use abicoder::AbiCoder;
 use bodies::Bodies;
+use returns::Results;
 pub use returns::return_types;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,8 +74,7 @@ pub fn emit_solidity_skeleton(
 struct Shown {
     /// Without the code, nothing is known about any type.
     has_code: bool,
-    /// Functions whose results are not understood are missing.
-    returns: BTreeMap<String, Vec<String>>,
+    returns: Results,
     storage: StorageTypes,
     is_vyper: bool,
 }
@@ -97,7 +97,7 @@ pub fn emit_solidity_skeleton_with_code(
         },
         None => Shown {
             has_code: true,
-            returns: return_types(code, analysis),
+            returns: returns::results(code, analysis),
             storage: storage_types(code, analysis),
             is_vyper: false,
         },

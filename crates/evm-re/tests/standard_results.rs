@@ -1,7 +1,8 @@
 //! Results whose type the code leaves open: what an ERC says about them, and a function that always returns a one.
 //!
 //! `fixtures/return_types/tokens.txt` holds runtimes compiled from `tokens.sol`, in the format of `matrix.txt` next to
-//! it: a token as ERC-20 wants it, and one from before its final text.
+//! it: a token as ERC-20 wants it, and one from before its final text. `strange_tokens.txt` has two contracts with the
+//! same functions, which return something else in one of them.
 
 use evm_re::analyze_bytecode;
 use evm_re::emit::{emit_solidity_skeleton_with_code, return_types};
@@ -9,6 +10,7 @@ use std::collections::BTreeMap;
 
 struct Token {
     is_old: bool,
+    is_strange: bool,
     is_ir: bool,
     /// Selector and signature.
     functions: Vec<(String, String)>,
@@ -16,7 +18,11 @@ struct Token {
 }
 
 fn tokens() -> Vec<Token> {
-    let rows = include_str!("fixtures/return_types/tokens.txt").lines();
+    parse(include_str!("fixtures/return_types/tokens.txt"))
+}
+
+fn parse(matrix: &str) -> Vec<Token> {
+    let rows = matrix.lines();
     let rows = rows.filter(|line| !line.starts_with('#')).map(|line| {
         let fields: Vec<&str> = line.split('|').collect();
         let functions = fields[2].split(';').map(|function| {
@@ -26,6 +32,7 @@ fn tokens() -> Vec<Token> {
         });
         Token {
             is_old: fields[0] == "OldToken",
+            is_strange: fields[0] == "StrangeToken",
             is_ir: fields[1].ends_with("via-ir"),
             functions: functions.collect(),
             runtime: hex::decode(fields[3]).expect("hex runtime"),
@@ -94,6 +101,72 @@ fn what_the_code_shows_wins_over_the_standard() {
         };
         assert!(decimals.contains(expected), "{decimals}");
         assert_eq!(decimals.contains("ERC-20"), token.is_ir, "{decimals}");
+    }
+}
+
+/// `(signature, results in the ERC, results in the other contract)`. Nothing cleans a constant in via-IR, so the types
+/// are open there, and in some builds of the older pipeline as well.
+#[test]
+fn a_standard_is_not_asked_about_values_that_its_type_cannot_hold() {
+    let functions = [
+        ("decimals()", "uint8", "uint16"),
+        ("owner()", "address", "uint256"),
+        ("supportsInterface(bytes4)", "bool", "uint256"),
+        ("isValidSignature(bytes32,bytes)", "bytes4", "uint256"),
+        (
+            "royaltyInfo(uint256,uint256)",
+            "address,uint256",
+            "uint256,uint256",
+        ),
+        ("transfer(address,uint256)", "bool", "uint256"),
+    ];
+    let tokens = parse(include_str!("fixtures/return_types/strange_tokens.txt"));
+    assert_eq!(tokens.len(), 8);
+    let (mut filled_in, mut open) = (0, 0);
+    for token in &tokens {
+        for (signature, usual, strange) in functions {
+            let (line, is_open) = token.line(signature);
+            if token.is_strange {
+                assert!(!line.contains("ERC-"), "{line}");
+                assert_eq!(
+                    line.contains(&format!(" returns ({strange}) {{")),
+                    !is_open,
+                    "{line}"
+                );
+                open += usize::from(is_open);
+            } else {
+                assert!(line.contains(&format!(" returns ({usual}) {{")), "{line}");
+                assert_eq!(line.contains(" returns=ERC-"), is_open, "{line}");
+                filled_in += usize::from(is_open);
+            }
+        }
+    }
+    assert!(filled_in >= 10 && open >= 10, "{filled_in}, {open}");
+}
+
+/// `approve` always fails here, so nothing shows if it is the one of ERC-20 or that of ERC-721. The `name()` of the
+/// strange token returns a list of texts, which has no declaration in the skeleton.
+#[test]
+fn a_standard_is_not_asked_about_a_function_that_may_be_another_one() {
+    let strange = parse(include_str!("fixtures/return_types/strange_tokens.txt"));
+    for token in &strange {
+        let mut signatures = vec!["approve(address,uint256)"];
+        signatures.extend(token.is_strange.then_some("name()"));
+        for signature in signatures {
+            let selector = &(token.functions.iter())
+                .find(|(_, name)| name == signature)
+                .expect("a function of the token")
+                .0;
+            let source = skeleton(&token.runtime, &token.functions);
+            let line = source
+                .lines()
+                .find(|line| line.contains(&format!("selector={selector} ")));
+            let line = line.expect("the function");
+            assert!(
+                !line.contains(" returns (") && !line.contains("ERC-"),
+                "{line}"
+            );
+        }
     }
 }
 
