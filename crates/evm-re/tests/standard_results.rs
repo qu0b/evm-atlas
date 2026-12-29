@@ -226,6 +226,37 @@ fn a_one_on_some_paths_is_no_yes() {
     assert_eq!(lost.as_deref(), Some("?"));
 }
 
+/// `assembly { mstore(0, VALUE) return(0, 32) }` in code of solc 0.4. Its encoder would have cleaned the result, so a word
+/// without a mask was a `uint256`, and nobody asked the ERC.
+#[test]
+fn what_old_inline_assembly_returns_is_open() {
+    let metadata = format!("fea165627a7a72305820{}0029", "11".repeat(32));
+    let of = |selector: &str, change: &str, value: &str| {
+        let start = format!("60806040525f3560e01c63{selector}146016575f5ffd5b3415601f575f5ffd5b");
+        hex::decode(format!("{start}{change}{value}5f5260205ff3{metadata}")).expect("hex")
+    };
+    let types = |code: &[u8]| return_types(code, &analyze_bytecode(code).0);
+    let (writes, one, slot) = ("335f55", "6001", "5f54");
+    for (change, value, expected) in [
+        (writes, one, "bool"),
+        ("", one, "?"),
+        (writes, slot, "?"),
+        ("", slot, "?"),
+    ] {
+        let found = types(&of("aabbccdd", change, value));
+        assert_eq!(found["0xaabbccdd"], [expected], "{change} {value}");
+    }
+    // `owner()` and `decimals()`.
+    for (selector, name, declared) in [
+        ("8da5cb5b", "owner()", " returns (address) {"),
+        ("313ce567", "decimals()", " returns (uint8) {"),
+    ] {
+        let names = [(format!("0x{selector}"), name.to_string())];
+        let source = skeleton(&of(selector, "", slot), &names);
+        assert!(source.contains(declared), "{source}");
+    }
+}
+
 #[test]
 fn damaged_tokens_do_not_panic() {
     let token = &tokens()[7];
