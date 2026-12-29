@@ -517,6 +517,7 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
         "ingested": 2,
         "no_code": 1,
         "no_ground_truth": 1,
+        "without_layout": 1,
     }
     published = json.dumps(result) + "".join(lines)
     assert lines and "0x" not in published and "Fresh" not in published
@@ -542,6 +543,24 @@ def test_sampler_rejects_clones_and_respects_strata(tmp_path, ingest_engine):
     assert check["disjoint"] is True
     # Negative: a catalog is never disjoint from itself.
     assert sampling.check_split(dev, [dev], GOLDEN)["disjoint"] is False
+
+
+def test_sampler_counts_contracts_whose_storage_no_score_can_judge(tmp_path, ingest_engine):
+    layouts = [
+        # No variable is something to know, too.
+        {"storage": [], "types": {}},
+        # Vyper's own format
+        {"vaults": {"slot": 0, "type": "HashMap[address, Vault]", "n_slots": 1}},
+        None,
+    ]
+    chain = FakeChain(
+        {
+            f"0x{n:040x}": contract(f"60016002{op}", name=f"C{n}", layout=layout)
+            for n, (op, layout) in enumerate(zip(("01", "02", "03"), layouts, strict=True), start=1)
+        }
+    )
+    result = sample(tmp_path / "dev.db", chain, [], {"solidity 0.8": 3}, split="dev")
+    assert result["stats"]["ingested"] == 3 and result["stats"]["without_layout"] == 2
 
 
 def test_sampler_stops_at_quota_and_resumes(tmp_path, ingest_engine):

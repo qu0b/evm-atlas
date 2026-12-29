@@ -28,6 +28,7 @@ from .split import (
     interface_fingerprint,
     mark_split,
 )
+from .storage_truth import declared_variables
 
 EXPORT_URL = "s3://sourcify-production-parquet-export/v2"
 # Candidates kept per compiler release and pipeline. The common ones have hundreds of thousands.
@@ -332,6 +333,9 @@ def sample_catalog(
             }
             seen.add(code, info.name, info.abi)
             counts[candidate.stratum] += 1
+            # Old releases of solc print none, and Vyper has another format. No score of storage has these contracts
+            # until `refine-layouts` has made one.
+            stats["without_layout"] += declared_variables(info.storage_layout) is None
         if rows:
             ingest_verified_contracts(rows, ground_truth, db_path, cli_bin)
             stats["ingested"] += len(rows)
