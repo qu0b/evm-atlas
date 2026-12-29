@@ -62,15 +62,36 @@ impl Drop for TempDir {
     }
 }
 
+/// A way in which a node or what is in front of it fails for a moment.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// This status, with `Retry-After: 0`.
+    Http(u16),
+    Disconnect,
+    /// A response that ends in the middle.
+    CutOff,
+    RpcCode(i64),
+}
+
 #[derive(Default)]
 struct MockState {
     codes: HashMap<String, String>,
     storage: HashMap<(String, String), String>,
     call_results: HashMap<(String, String), String>,
     failing_calls: HashSet<(String, String)>,
+    /// Calls made by a traced contract. `DATA` in their input is the calldata it received.
+    traced_calls: HashMap<String, Vec<Value>>,
     unreadable_slots: HashSet<String>,
     method_errors: HashMap<String, String>,
     http_errors: HashMap<String, u16>,
+    /// The first requests of each method fail.
+    fault: Option<(Fault, usize)>,
+    /// The only method with that fault, if set.
+    fault_only_in: Option<&'static str>,
+    /// Addresses whose code cannot be read.
+    broken: HashSet<String>,
+    /// Requests of each method, with those that failed.
+    attempts: HashMap<String, usize>,
     eth_call_requests: Vec<(String, String)>,
     requests: Vec<(String, Value)>,
     request_count: usize,
@@ -151,6 +172,12 @@ impl MockState {
         self
     }
 
+    fn with_traced_calls(mut self, addr: &str, calls: &[Value]) -> Self {
+        self.traced_calls
+            .insert(addr.to_ascii_lowercase(), calls.to_vec());
+        self
+    }
+
     fn with_unreadable_slot(mut self, slot: &str) -> Self {
         self.unreadable_slots.insert(slot.to_ascii_lowercase());
         self
@@ -159,6 +186,21 @@ impl MockState {
     fn with_method_error(mut self, method: &str, message: &str) -> Self {
         self.method_errors
             .insert(method.to_string(), message.to_string());
+        self
+    }
+
+    fn with_fault(mut self, fault: Fault, times: usize) -> Self {
+        self.fault = Some((fault, times));
+        self
+    }
+
+    fn only_in(mut self, method: &'static str) -> Self {
+        self.fault_only_in = Some(method);
+        self
+    }
+
+    fn with_broken(mut self, addr: &str) -> Self {
+        self.broken.insert(addr.to_ascii_lowercase());
         self
     }
 
@@ -217,6 +259,11 @@ impl MockRpc {
             .expect("mock state lock")
             .eth_call_requests
             .clone()
+    }
+
+    fn attempts(&self, method: &str) -> usize {
+        let state = self.state.lock().expect("mock state lock");
+        state.attempts.get(method).copied().unwrap_or(0)
     }
 
     fn request_count(&self) -> usize {
@@ -288,10 +335,39 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<MockState>>) -> st
     let id = request.get("id").cloned().unwrap_or(json!(1));
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let params = request.get("params").cloned().unwrap_or(json!([]));
-    let http_error = {
-        let guard = state.lock().expect("mock state lock");
-        guard.http_errors.get(method).copied()
+    let (http_error, fault) = {
+        let mut guard = state.lock().expect("mock state lock");
+        let attempts = guard.attempts.entry(method.to_string()).or_default();
+        *attempts += 1;
+        let attempts = *attempts;
+        let applies = guard.fault_only_in.is_none_or(|only| only == method);
+        let fault = guard
+            .fault
+            .filter(|(_, times)| applies && attempts <= *times);
+        (guard.http_errors.get(method).copied(), fault)
     };
+    if let Some((fault, _)) = fault {
+        let response = match fault {
+            Fault::Disconnect => return Ok(()),
+            Fault::Http(status) => format!(
+                "HTTP/1.1 {status} Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            Fault::CutOff => {
+                "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nConnection: close\r\n\r\n{\"id\""
+                    .to_string()
+            }
+            Fault::RpcCode(code) => {
+                let body =
+                    format!(r#"{{"id":1,"error":{{"code":{code},"message":"limit exceeded"}}}}"#);
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }
+        };
+        stream.write_all(response.as_bytes())?;
+        return stream.flush();
+    }
     if let Some(status) = http_error {
         let body =
             br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"mock http error"}}"#;
@@ -358,6 +434,9 @@ fn dispatch(state: &Arc<Mutex<MockState>>, method: &str, params: &Value) -> Resu
             .ok_or_else(|| "unknown block".to_string()),
         "eth_getCode" => {
             let addr = param_str(params, 0).to_ascii_lowercase();
+            if state.broken.contains(&addr) {
+                return Err(format!("no code for {addr}"));
+            }
             let code = state
                 .codes
                 .get(&addr)
@@ -403,6 +482,16 @@ fn dispatch(state: &Arc<Mutex<MockState>>, method: &str, params: &Value) -> Resu
                 .cloned()
                 .unwrap_or_else(|| "0x".to_string());
             Ok(json!(result))
+        }
+        "debug_traceCall" if !state.traced_calls.is_empty() => {
+            let field = |key: &str| params[0][key].as_str().unwrap_or("").to_ascii_lowercase();
+            let (to, data) = (field("to"), field("data"));
+            let mut calls = state.traced_calls.get(&to).cloned().unwrap_or_default();
+            for call in &mut calls {
+                let input = call["input"].as_str().unwrap_or("");
+                call["input"] = json!(input.replace("DATA", &data));
+            }
+            Ok(json!({"type": "CALL", "to": to, "input": data, "calls": calls}))
         }
         _ => Err(format!("unsupported method {method}")),
     }
@@ -697,6 +786,68 @@ fn fetch_follow_proxy_is_cycle_safe() {
     assert_eq!(a_row.proxy_impl_addr, Some(proxy_b.clone()));
     let b_row = persisted_address(&db, &proxy_b).expect("proxy b row");
     assert_eq!(b_row.proxy_impl_addr, Some(proxy_a.clone()));
+}
+
+/// The rest of the list goes on after a failure, and an address that failed may be in it again.
+#[test]
+fn an_implementation_that_failed_counts_for_everyone_who_needs_it() {
+    let [first, second] = ["f0121", "f0122"].map(pad_address);
+    let implementation = pad_address("f0123");
+    let proxy_code = slot_bytecode(EIP1967_IMPL_SLOT);
+    let word = word(&implementation[2..]);
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&first, &proxy_code)
+            .with_storage(&first, EIP1967_IMPL_SLOT, &word)
+            .with_code(&second, &proxy_code)
+            .with_storage(&second, EIP1967_IMPL_SLOT, &word)
+            .with_broken(&implementation),
+    );
+    let dir = TempDir::new("failed-implementation");
+    let lists = [
+        [&first, &second, &implementation],
+        [&implementation, &first, &second],
+    ];
+    for list in lists {
+        let args = [&["--follow-proxy"][..], &list.map(String::as_str)].concat();
+        let output = run_fetch(mock.url(), &dir.db(), &args);
+        assert!(!output.status.success());
+        let stderr = stderr(&output);
+        assert!(stderr.contains("3 of 3 addresses failed"), "{stderr}");
+        for addr in list {
+            assert!(stderr.contains(&format!("error: {addr}: ")), "{stderr}");
+        }
+    }
+    // The proxies are fine and stay, and only what is there is fetched once.
+    assert_eq!(address_count(&dir.db()), 2);
+}
+
+/// Two clones of a proxy whose implementation fails: neither of them is complete, nor is the proxy.
+#[test]
+fn an_implementation_that_failed_counts_through_a_proxy_in_between() {
+    let [first, second, proxy] = ["f0131", "f0132", "f0133"].map(pad_address);
+    let implementation = pad_address("f0134");
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&first, &clone_bytecode(&proxy))
+            .with_code(&second, &clone_bytecode(&proxy))
+            .with_code(&proxy, &slot_bytecode(EIP1967_IMPL_SLOT))
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, &word(&implementation[2..]))
+            .with_broken(&implementation),
+    );
+    let dir = TempDir::new("failed-behind-a-proxy");
+    for list in [[&first, &second, &proxy], [&proxy, &first, &second]] {
+        let args = [&["--follow-proxy"][..], &list.map(String::as_str)].concat();
+        let output = run_fetch(mock.url(), &dir.db(), &args);
+        assert!(!output.status.success());
+        let stderr = stderr(&output);
+        assert!(stderr.contains("3 of 3 addresses failed"), "{stderr}");
+        for addr in list {
+            let named = format!("error: {addr}: implementation {implementation}: ");
+            assert!(stderr.contains(&named), "{stderr}");
+        }
+    }
+    assert_eq!(address_count(&dir.db()), 3);
 }
 
 #[test]
@@ -1381,11 +1532,12 @@ fn an_unreadable_slot_does_not_lead_to_an_older_implementation() {
     assert_eq!(implementation(&dir.db()), None);
     assert_eq!(address_count(&dir.db()), 1);
     let said = stderr(&output);
-    assert!(said.contains("implementation is not known"), "{said}");
+    assert!(said.contains("failed to read slot"), "{said}");
     assert!(said.contains("state is not available"), "{said}");
 
     // Nor does it replace what the catalog knows.
-    let working = MockRpc::start(node());
+    let forwarded = traced("DELEGATECALL", &proxy, &new, "DATA");
+    let working = MockRpc::start(node().with_traced_calls(&proxy, &[forwarded]));
     let output = run_fetch(working.url(), &dir.db(), &[&proxy]);
     assert_eq!(stderr(&output), "");
     assert_eq!(implementation(&dir.db()), Some(new.clone()));
@@ -1408,7 +1560,10 @@ fn a_beacon_that_could_not_be_asked_is_not_the_implementation() {
         let output = run_fetch(mock.url(), &dir.db(), &[&proxy]);
         assert!(output.status.success(), "{}", stderr(&output));
         let row = persisted_address(&dir.db(), &proxy).unwrap();
-        (row.proxy_impl_addr, stderr(&output).contains("not known"))
+        (
+            row.proxy_impl_addr,
+            stderr(&output).contains("failed to ask the beacon"),
+        )
     };
     for refusal in ["execution reverted", "Execution reverted: no such function"] {
         assert_eq!(stored(refusal), (Some(beacon.clone()), false), "{refusal}");
@@ -1443,4 +1598,436 @@ fn fetch_ignores_admin_slot_as_implementation() {
         assert_eq!(mock.requests_for("eth_getCode").len(), 1);
         assert!(mock.requests_for("eth_getStorageAt").is_empty(), "{tag}");
     }
+}
+
+/// Forwards every call to the address in slot 9, which starts at the second byte of the word.
+const PACKED_SLOT_PROXY: &str = "0x365f5f375f5f365f60095460081c5af43d5f5f3e3d5ff3";
+
+fn traced(kind: &str, from: &str, to: &str, input: &str) -> Value {
+    json!({"type": kind, "from": from, "to": to, "input": input})
+}
+
+/// Fetch one contract, and return the recorded implementation and what was printed as a warning.
+fn fetch_implementation(mock: &MockRpc, tag: &str, proxy: &str) -> (Option<String>, String) {
+    let dir = TempDir::new(tag);
+    let db = dir.db();
+    let output = run_fetch(mock.url(), &db, &[proxy, "--block", "100"]);
+    assert!(output.status.success(), "fetch failed: {}", stderr(&output));
+    let row = persisted_address(&db, proxy).expect("proxy row");
+    (row.proxy_impl_addr, stderr(&output))
+}
+
+#[test]
+fn fetch_asks_the_node_where_a_proxy_without_a_known_slot_forwards() {
+    let proxy = pad_address("7ace1");
+    let registry = pad_address("7ace2");
+    let implementation = pad_address("7ace3");
+    for (tag, input) in [
+        ("trace", "DATA"),
+        (
+            "trace-appended",
+            "DATA00000000000000000000000000000000000000ff0014",
+        ),
+    ] {
+        let mock = MockRpc::start(
+            MockState::new()
+                .with_code(&proxy, PACKED_SLOT_PROXY)
+                .with_traced_calls(
+                    &proxy,
+                    &[
+                        traced("STATICCALL", &proxy, &registry, "0xbf40fac1"),
+                        traced("DELEGATECALL", &proxy, &implementation, input),
+                    ],
+                ),
+        );
+        let (found, warnings) = fetch_implementation(&mock, tag, &proxy);
+        assert_eq!(found.as_ref(), Some(&implementation), "{tag}");
+        assert_eq!(warnings, "");
+        let requests = mock.requests_for("debug_traceCall");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0][1], "0x64", "same block as the code");
+        assert_eq!(requests[0][2]["tracer"], "callTracer");
+    }
+}
+
+#[test]
+fn fetch_takes_no_other_call_for_a_forwarded_one() {
+    let proxy = pad_address("7ace4");
+    let other = pad_address("7ace5");
+    let library = pad_address("7ace6");
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&proxy, PACKED_SLOT_PROXY)
+            .with_traced_calls(
+                &proxy,
+                &[
+                    traced("DELEGATECALL", &proxy, &library, "0x5266c492"),
+                    traced("CALL", &proxy, &other, "DATA"),
+                    traced("STATICCALL", &proxy, &other, "DATA"),
+                    traced("CALLCODE", &proxy, &other, "DATA"),
+                    traced("DELEGATECALL", &other, &library, "DATA"),
+                ],
+            ),
+    );
+    let (found, warnings) = fetch_implementation(&mock, "trace-negative", &proxy);
+    assert_eq!(found, None);
+    assert_eq!(warnings, "", "the node answered, so nothing is unknown");
+}
+
+/// Seen on mainnet: the implementation calls itself until the gas runs out.
+#[test]
+fn fetch_reads_a_trace_of_any_depth() {
+    let proxy = pad_address("7acef");
+    let implementation = pad_address("7acf0");
+    let mut nested = json!([]);
+    for _ in 0..500 {
+        nested = json!([{"type": "CALL", "calls": nested}]);
+    }
+    let mut call = traced("DELEGATECALL", &proxy, &implementation, "DATA");
+    call["calls"] = nested;
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&proxy, PACKED_SLOT_PROXY)
+            .with_traced_calls(&proxy, &[call]),
+    );
+    let (found, warnings) = fetch_implementation(&mock, "trace-deep", &proxy);
+    assert_eq!(found, Some(implementation));
+    assert_eq!(warnings, "");
+}
+
+#[test]
+fn fetch_traces_only_when_storage_gives_no_answer() {
+    let plain = pad_address("7ace7");
+    let proxy = pad_address("7ace8");
+    let implementation = pad_address("7ace9");
+    let wrong = traced("DELEGATECALL", &proxy, &pad_address("bad"), "DATA");
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&plain, STANDARD_CODE)
+            .with_code(&proxy, &slot_bytecode(EIP1967_IMPL_SLOT))
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, &word(&implementation[2..]))
+            .with_traced_calls(&proxy, &[wrong]),
+    );
+    assert_eq!(fetch_implementation(&mock, "no-proxy", &plain).0, None);
+    assert_eq!(
+        fetch_implementation(&mock, "known-slot", &proxy).0,
+        Some(implementation)
+    );
+    assert!(mock.requests_for("debug_traceCall").is_empty());
+}
+
+/// Seen on mainnet: a proxy with one implementation for its admin and another for everybody else.
+#[test]
+fn fetch_asks_the_node_if_two_slots_name_an_implementation() {
+    let (proxy, first, second) = (
+        pad_address("2511"),
+        pad_address("2512"),
+        pad_address("2513"),
+    );
+    let code = [EIP1967_IMPL_SLOT, ZEPPELINOS_IMPL_SLOT]
+        .map(slot_bytecode)
+        .concat();
+    let node = |other: &str| {
+        MockState::new()
+            .with_code(&proxy, &code.replace("0x", ""))
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, &word(&first[2..]))
+            .with_storage(&proxy, ZEPPELINOS_IMPL_SLOT, &word(&other[2..]))
+    };
+    let forwards_to = |target: &str| traced("DELEGATECALL", &proxy, target, "DATA");
+
+    // The one that gets the call, whichever slot it is in.
+    for target in [&first, &second] {
+        let mock = MockRpc::start(node(&second).with_traced_calls(&proxy, &[forwards_to(target)]));
+        let (found, warnings) = fetch_implementation(&mock, "two-slots", &proxy);
+        assert_eq!(found.as_ref(), Some(target));
+        assert_eq!(warnings, "");
+    }
+    // Neither, if the proxy stops this call. The first one is as good an answer as before then.
+    let library = traced("DELEGATECALL", &proxy, &pad_address("bad"), "0x5266c492");
+    let mock = MockRpc::start(node(&second).with_traced_calls(&proxy, &[library]));
+    let answer = fetch_implementation(&mock, "two-slots-stopped", &proxy);
+    assert_eq!(answer, (Some(first.clone()), String::new()));
+
+    // A node that cannot trace.
+    let mock = MockRpc::start(node(&second));
+    let (found, warnings) = fetch_implementation(&mock, "two-slots-no-trace", &proxy);
+    assert_eq!(found.as_ref(), Some(&first));
+    assert!(warnings.contains("more than one"), "{warnings}");
+    // A slot that cannot be read may have another one.
+    let unread = || node(&second).with_unreadable_slot(ZEPPELINOS_IMPL_SLOT);
+    let mock = MockRpc::start(unread().with_traced_calls(&proxy, &[forwards_to(&second)]));
+    let (found, warnings) = fetch_implementation(&mock, "second-unread", &proxy);
+    assert_eq!(found.as_ref(), Some(&second));
+    assert!(warnings.contains("failed to read slot"), "{warnings}");
+
+    // Twice the same address leaves nothing to ask.
+    let mock = MockRpc::start(node(&first));
+    let answer = fetch_implementation(&mock, "two-slots-same", &proxy);
+    assert_eq!(answer, (Some(first.clone()), String::new()));
+    assert!(mock.requests_for("debug_traceCall").is_empty());
+}
+
+#[test]
+fn fetch_reports_an_implementation_that_it_could_not_find() {
+    let proxy = pad_address("7acea");
+    let mock = MockRpc::start(MockState::new().with_code(&proxy, PACKED_SLOT_PROXY));
+    let (found, warnings) = fetch_implementation(&mock, "trace-unsupported", &proxy);
+    assert_eq!(found, None);
+    assert!(warnings.contains(&proxy), "{warnings}");
+    assert!(warnings.contains("implementation not found"), "{warnings}");
+    assert!(warnings.contains("unsupported method"), "{warnings}");
+}
+
+#[test]
+fn fetch_finds_the_implementation_when_storage_or_beacon_give_none() {
+    let proxy = pad_address("7aceb");
+    let beacon = pad_address("7acec");
+    let implementation = pad_address("7aced");
+    let state = |slot: &str| {
+        // Reads the slot and forwards every call to the address in it.
+        let code = format!("0x365f5f375f5f365f7f{}545af43d5f5f3e3d5ff3", &slot[2..]);
+        MockState::new().with_code(&proxy, &code).with_traced_calls(
+            &proxy,
+            &[traced("DELEGATECALL", &proxy, &implementation, "DATA")],
+        )
+    };
+    let mock = MockRpc::start(
+        state(EIP1967_IMPL_SLOT).with_method_error("eth_getStorageAt", "storage unavailable"),
+    );
+    let (found, warnings) = fetch_implementation(&mock, "trace-storage-error", &proxy);
+    assert_eq!(found.as_ref(), Some(&implementation));
+    assert!(warnings.contains("storage unavailable"), "{warnings}");
+
+    let mock = MockRpc::start(
+        state(EIP1967_BEACON_SLOT)
+            .with_storage(&proxy, EIP1967_BEACON_SLOT, &word(&beacon[2..]))
+            .with_failing_call(&beacon, IMPLEMENTATION_SELECTOR),
+    );
+    let (found, _) = fetch_implementation(&mock, "trace-beacon", &proxy);
+    assert_eq!(found, Some(implementation));
+}
+
+#[test]
+fn a_request_that_fails_for_a_moment_is_sent_again() {
+    let proxy = pad_address("a11");
+    let implementation = pad_address("b22");
+    thread::scope(|scope| {
+        for fault in [
+            Fault::Http(429),
+            Fault::Http(502),
+            Fault::Http(503),
+            Fault::Http(504),
+            Fault::Disconnect,
+            Fault::CutOff,
+            Fault::RpcCode(-32005),
+            Fault::RpcCode(429),
+        ] {
+            let (proxy, implementation) = (&proxy, &implementation);
+            scope.spawn(move || {
+                let mock = MockRpc::start(
+                    MockState::new()
+                        .with_code(proxy, &slot_bytecode(EIP1967_IMPL_SLOT))
+                        .with_storage(proxy, EIP1967_IMPL_SLOT, &word(&implementation[2..]))
+                        .with_fault(fault, 1),
+                );
+                let dir = TempDir::new(&format!("fault-{fault:?}"));
+                let output = run_fetch(mock.url(), &dir.db(), &[proxy]);
+                let err = stderr(&output);
+                assert!(output.status.success(), "{fault:?}: {err}");
+                assert_eq!(err, "", "{fault:?}");
+                let row = persisted_address(&dir.db(), proxy).expect("proxy row");
+                assert_eq!(row.block_number, Some(100), "{fault:?}");
+                assert_eq!(
+                    row.proxy_impl_addr.as_ref(),
+                    Some(implementation),
+                    "{fault:?}"
+                );
+                for method in [
+                    "eth_chainId",
+                    "eth_blockNumber",
+                    "eth_getCode",
+                    "eth_getStorageAt",
+                ] {
+                    assert_eq!(mock.attempts(method), 2, "{fault:?} {method}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_request_is_not_sent_again_without_a_reason_or_without_end() {
+    let contract = pad_address("c33");
+    for (fault, attempts) in [
+        (Fault::Http(503), 5),
+        (Fault::Http(400), 1),
+        (Fault::Http(401), 1),
+        (Fault::Http(500), 1),
+        (Fault::RpcCode(-32000), 1),
+        (Fault::RpcCode(-32602), 1),
+    ] {
+        for method in ["eth_chainId", "eth_getCode"] {
+            let mock = MockRpc::start(
+                MockState::new()
+                    .with_code(&contract, STANDARD_CODE)
+                    .with_fault(fault, usize::MAX)
+                    .only_in(method),
+            );
+            let dir = TempDir::new(&format!("no-retry-{fault:?}-{method}"));
+            let output = run_fetch(mock.url(), &dir.db(), &["--block", "7", &contract]);
+            assert!(!output.status.success(), "{fault:?} {method}");
+            assert_eq!(mock.attempts(method), attempts, "{fault:?} {method}");
+            // Without the chain, no catalog is created either.
+            assert_eq!(dir.db().exists(), method == "eth_getCode", "{fault:?}");
+            if dir.db().exists() {
+                assert_eq!(address_count(&dir.db()), 0, "{fault:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn one_failure_does_not_end_the_list() {
+    let addr = |n: usize| pad_address(&format!("d{n:02}"));
+    let args: Vec<String> = (0..16).map(addr).collect();
+    let fetch = |broken: &[usize]| {
+        let mut state = MockState::new();
+        for addr in &args {
+            state = state.with_code(addr, STANDARD_CODE);
+        }
+        for &n in broken {
+            state = state.with_broken(&args[n]);
+        }
+        let mock = MockRpc::start(state);
+        let dir = TempDir::new(&format!("list-{}", broken.len()));
+        let mut list: Vec<&str> = args.iter().map(String::as_str).collect();
+        list.extend(["--block", "7"]);
+        let output = run_fetch(mock.url(), &dir.db(), &list);
+        let stored: Vec<usize> = (0..args.len())
+            .filter(|&n| persisted_address(&dir.db(), &args[n]).is_some())
+            .collect();
+        (output, stored, mock.attempts("eth_getCode"))
+    };
+
+    // Four in a row twice, and the last one.
+    let broken = [1, 2, 3, 4, 6, 7, 8, 9, 15];
+    let (output, stored, requests) = fetch(&broken);
+    let err = stderr(&output);
+    assert!(!output.status.success());
+    assert_eq!(stored, [0, 5, 10, 11, 12, 13, 14]);
+    assert_eq!(requests, 16);
+    assert!(err.contains("9 of 16 addresses failed"), "got: {err}");
+    for n in 0..args.len() {
+        let named = err.contains(&format!("error: {}: RPC error for eth_getCode", args[n]));
+        assert_eq!(named, broken.contains(&n), "{n}: {err}");
+    }
+
+    // Five in a row: the node is gone, and asking it for the rest takes hours.
+    let (output, stored, requests) = fetch(&[2, 3, 4, 5, 6]);
+    let err = stderr(&output);
+    assert!(!output.status.success());
+    assert_eq!(stored, [0, 1]);
+    assert_eq!(requests, 7);
+    assert!(
+        err.contains(&format!("was not tried, from {} on", args[7])),
+        "got: {err}"
+    );
+}
+
+/// The first chain ends at the limit, so it says nothing about what is behind the proxies in it.
+#[test]
+fn a_proxy_within_a_long_chain_is_followed_on_its_own() {
+    let chain: Vec<String> = (0..8).map(|n| pad_address(&format!("c4a1{n}"))).collect();
+    let mut state = MockState::new().with_code(&chain[7], STANDARD_CODE);
+    for pair in chain.windows(2) {
+        state = state.with_code(&pair[0], &clone_bytecode(&pair[1]));
+    }
+    let mock = MockRpc::start(state);
+    let dir = TempDir::new("long-chain");
+    let args = ["--follow-proxy", &chain[0], &chain[4]];
+    let output = run_fetch(mock.url(), &dir.db(), &args);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(address_count(&dir.db()), 8);
+}
+
+/// Clones of one contract often lie next to each other in a list, and the node answers for each of them.
+#[test]
+fn clones_of_an_implementation_that_fails_do_not_end_the_list() {
+    let implementation = pad_address("f0200");
+    let clones: Vec<String> = (1..=7).map(|n| pad_address(&format!("f021{n}"))).collect();
+    let broken: Vec<String> = (1..=4).map(|n| pad_address(&format!("f022{n}"))).collect();
+    let [other, last] = ["f0231", "f0232"].map(pad_address);
+    let mut state = MockState::new().with_broken(&implementation);
+    for clone in &clones {
+        state = state.with_code(clone, &clone_bytecode(&implementation));
+    }
+    for addr in &broken {
+        state = state.with_broken(addr);
+    }
+    let state = state.with_code(&other, STANDARD_CODE);
+    let mock = MockRpc::start(state.with_code(&last, STANDARD_CODE));
+    let fetch = |list: Vec<&String>| {
+        let dir = TempDir::new(&format!("failed-clones-{}", list.len()));
+        let args: Vec<&str> = std::iter::once("--follow-proxy")
+            .chain(list.into_iter().map(String::as_str))
+            .collect();
+        let output = run_fetch(mock.url(), &dir.db(), &args);
+        assert!(!output.status.success());
+        (stderr(&output), address_count(&dir.db()))
+    };
+
+    let (err, stored) = fetch(clones.iter().chain([&other]).collect());
+    assert!(err.contains("7 of 8 addresses failed"), "{err}");
+    assert_eq!(stored, 8);
+
+    // The first of five failures in a row can be an implementation, too.
+    let gone = clones[..1].iter().chain(&broken).chain([&last]);
+    let (err, stored) = fetch(gone.collect());
+    assert!(err.contains(&format!("from {last} on")), "{err}");
+    assert_eq!(stored, 1);
+}
+
+#[test]
+fn an_implementation_that_fails_is_named_and_does_not_end_the_list() {
+    let (proxy, implementation) = (pad_address("e44"), pad_address("e55"));
+    let other = pad_address("e66");
+    let mock = MockRpc::start(
+        MockState::new()
+            .with_code(&proxy, &slot_bytecode(EIP1967_IMPL_SLOT))
+            .with_storage(&proxy, EIP1967_IMPL_SLOT, &word(&implementation[2..]))
+            .with_broken(&implementation)
+            .with_code(&other, STANDARD_CODE),
+    );
+    let dir = TempDir::new("broken-implementation");
+    let output = run_fetch(mock.url(), &dir.db(), &["--follow-proxy", &proxy, &other]);
+    let err = stderr(&output);
+    assert!(!output.status.success());
+    let expected = format!("error: {proxy}: implementation {implementation}: RPC error");
+    assert!(err.contains(&expected), "got: {err}");
+    let row = persisted_address(&dir.db(), &proxy).expect("proxy row");
+    assert_eq!(row.proxy_impl_addr, Some(implementation));
+    assert!(persisted_address(&dir.db(), &other).is_some());
+}
+
+#[test]
+fn messages_do_not_show_the_url() {
+    let contract = pad_address("f77");
+    for fault in [Fault::Http(401), Fault::Http(503)] {
+        for method in ["eth_chainId", "eth_getCode"] {
+            let state = MockState::new().with_fault(fault, usize::MAX);
+            let mock = MockRpc::start(state.only_in(method));
+            let dir = TempDir::new(&format!("secret-{fault:?}-{method}"));
+            let url = format!("{}/v3/SECRET", mock.url());
+            let output = run_fetch(&url, &dir.db(), &[&contract]);
+            let err = stderr(&output);
+            assert!(!output.status.success());
+            assert!(err.contains("RPC returned HTTP error"), "got: {err}");
+            assert!(!err.contains("SECRET"), "got: {err}");
+        }
+    }
+    let dir = TempDir::new("secret-scheme");
+    let output = run_fetch("nohttp://SECRET", &dir.db(), &[&contract]);
+    let err = stderr(&output);
+    assert!(err.contains("RPC request failed"), "got: {err}");
+    assert!(!err.contains("SECRET"), "got: {err}");
 }

@@ -138,7 +138,7 @@ fn a_redirect_does_not_give_the_first_url_to_the_other_server() {
 fn a_node_cannot_send_an_answer_of_any_size() {
     // Blanks may stand before a JSON text, so nothing but the size is wrong with the second one.
     for (blanks, fits) in [(LIMIT - 200, true), (LIMIT, false)] {
-        let (url, _requests) = serve_node(move |method| {
+        let (url, requests) = serve_node(move |method| {
             (method == "eth_getCode").then(|| {
                 let mut answer = vec![b' '; blanks];
                 answer.extend(br#"{"result":"0x6080604052600080fd"}"#);
@@ -153,7 +153,36 @@ fn a_node_cannot_send_an_answer_of_any_size() {
             !fits,
             "{message}"
         );
+        // Asking again would load the same 16 MB again.
+        let asked = requests
+            .try_iter()
+            .filter(|(_, body)| String::from_utf8_lossy(body).contains("eth_getCode"))
+            .count();
+        assert_eq!(asked, 1);
     }
+}
+
+/// A contract that reads its implementation from the slot of EIP-1967 and forwards every call.
+#[test]
+fn warnings_about_an_implementation_cannot_control_the_terminal() {
+    let slot = "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+    let code = format!("0x365f5f375f5f365f7f{slot}545af43d5f5f3e3d5ff3");
+    let (url, _requests) = serve_node(move |method| {
+        let answer = match method {
+            "eth_getCode" => json!({"result": code}),
+            "eth_getStorageAt" | "debug_traceCall" => {
+                json!({"error": {"code": 1, "message": "\u{9b}2J\u{7f}"}})
+            }
+            _ => return None,
+        };
+        Some(answer.to_string().into_bytes())
+    });
+    let output = fetch("implementation", &url);
+    let text = stderr(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("failed to read slot"), "{text}");
+    assert!(text.contains("tracing a call failed"), "{text}");
+    assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
 }
 
 /// JSON-RPC 1.0 has both fields in every answer, and some nodes still send them.

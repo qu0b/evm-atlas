@@ -1,9 +1,12 @@
 use anyhow::{Context, Result, anyhow, bail};
 use evm_re::decode_hex_bytecode;
+use reqwest::header::RETRY_AFTER;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::fmt;
 use std::io::{ErrorKind, Read};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long a node or a web server has for one answer.
@@ -65,10 +68,55 @@ fn read_until(mut answer: impl Read, deadline: Instant) -> Result<Vec<u8>> {
     }
 }
 
+/// How often a request is sent before it counts as failed, and the wait before the second time.
+/// Every further wait is twice as long.
+const RPC_ATTEMPTS: u32 = 5;
+const RPC_FIRST_WAIT: Duration = Duration::from_millis(500);
+/// The longest wait that a node can ask for, and when no more attempt is made.
+const RPC_MAX_WAIT: Duration = Duration::from_secs(30);
+const RPC_GIVE_UP_AFTER: Duration = Duration::from_secs(60);
+
 #[derive(Deserialize)]
-struct RpcResponse {
+struct RpcResponse<T> {
     error: Option<Value>,
-    result: Option<Value>,
+    result: Option<T>,
+}
+
+/// Why a request failed.
+struct RpcFailure {
+    error: anyhow::Error,
+    /// The same request may succeed later: it was lost on the way, or the node is busy.
+    temporary: bool,
+    /// How long the node asks to wait.
+    wait: Option<Duration>,
+}
+
+impl RpcFailure {
+    fn new(error: anyhow::Error, temporary: bool) -> Self {
+        Self {
+            error,
+            temporary,
+            wait: None,
+        }
+    }
+
+    /// Without the URL, because many providers put the API key into it.
+    fn http(error: reqwest::Error, context: &'static str) -> Self {
+        let temporary = !error.is_builder();
+        Self::new(anyhow!(error.without_url()).context(context), temporary)
+    }
+
+    /// `None` if the request should not be sent again.
+    fn wait_before_retry(&self, attempts: u32, elapsed: Duration) -> Option<Duration> {
+        if !self.temporary || attempts >= RPC_ATTEMPTS {
+            return None;
+        }
+        let wait = self
+            .wait
+            .unwrap_or(RPC_FIRST_WAIT * 2u32.pow(attempts - 1))
+            .min(RPC_MAX_WAIT);
+        (elapsed + wait <= RPC_GIVE_UP_AFTER).then_some(wait)
+    }
 }
 
 /// Call a node. Errors leave out the URL, because many providers put the API key into it, and
@@ -79,32 +127,83 @@ pub fn rpc_call(
     method: &str,
     params: Value,
 ) -> Result<Value> {
+    rpc_call_as(client, rpc, method, params)
+}
+
+/// Like [`rpc_call`], for results of which only some fields are needed. The others can be nested
+/// to any depth, which [`Value`] refuses.
+///
+/// Repeats a request that was lost or came at a bad time, so it must only be used for reading.
+pub fn rpc_call_as<T: DeserializeOwned>(
+    client: &reqwest::blocking::Client,
+    rpc: &str,
+    method: &str,
+    params: Value,
+) -> Result<T> {
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": method,
         "params": params,
     });
-    let answer = client
+    let started = Instant::now();
+    let mut attempts = 0;
+    loop {
+        let failure = match rpc_attempt(client, rpc, method, &body) {
+            Ok(result) => return Ok(result),
+            Err(failure) => failure,
+        };
+        attempts += 1;
+        match failure.wait_before_retry(attempts, started.elapsed()) {
+            Some(wait) => thread::sleep(wait),
+            None => return Err(failure.error),
+        }
+    }
+}
+
+fn rpc_attempt<T: DeserializeOwned>(
+    client: &reqwest::blocking::Client,
+    rpc: &str,
+    method: &str,
+    body: &Value,
+) -> Result<T, RpcFailure> {
+    let response = client
         .post(rpc)
-        .json(&body)
+        .json(body)
         .send()
-        .map_err(reqwest::Error::without_url)
-        .context("RPC request failed")?
-        .error_for_status()
-        .map_err(reqwest::Error::without_url)
-        .context("RPC returned HTTP error")?;
-    let raw = read_answer(answer).context("failed to read the RPC response")?;
-    let response: RpcResponse = serde_json::from_slice(&raw).context("invalid JSON from RPC")?;
-    if let Some(err) = response.error {
-        let error = anyhow!("RPC error for {method}: {err}");
-        return Err(if is_revert(&err) {
-            error.context(Reverted)
-        } else {
-            error
+        .map_err(|err| RpcFailure::http(err, "RPC request failed"))?;
+    let status = response.status();
+    if let Err(err) = response.error_for_status_ref() {
+        return Err(RpcFailure {
+            temporary: matches!(status.as_u16(), 429 | 502 | 503 | 504),
+            // The header can also have a date, which is not worth parsing.
+            wait: response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+                .map(Duration::from_secs),
+            ..RpcFailure::http(err, "RPC returned HTTP error")
         });
     }
-    response.result.context("missing JSON-RPC result field")
+    let raw = read_answer(response).map_err(|err| {
+        // The next answer is most likely as large as this one, but it may arrive as a whole.
+        let cut_off = err.is::<std::io::Error>();
+        RpcFailure::new(err.context("failed to read the RPC response"), cut_off)
+    })?;
+    let response: RpcResponse<T> = serde_json::from_slice(&raw)
+        .map_err(|err| RpcFailure::new(anyhow!(err).context("invalid JSON from RPC"), false))?;
+    if let Some(err) = response.error {
+        // "Limit exceeded" in EIP-1474; some providers repeat the HTTP status here.
+        let busy = matches!(err["code"].as_i64(), Some(-32005 | 429));
+        let mut error = anyhow!("RPC error for {method}: {err}");
+        if is_revert(&err) {
+            error = error.context(Reverted);
+        }
+        return Err(RpcFailure::new(error, busy));
+    }
+    response
+        .result
+        .ok_or_else(|| RpcFailure::new(anyhow!("missing JSON-RPC result field"), false))
 }
 
 /// Marks an error of `eth_call` that is the answer of the contract, not a problem of the node.
@@ -304,6 +403,50 @@ mod tests {
         let msg = format!("{:#}", load_bytecode_arg(&file.arg()).unwrap_err());
         assert!(msg.contains("failed to read"), "unexpected error: {msg}");
         assert!(msg.contains("UTF-8"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn waits_get_longer_and_end() {
+        let failure = |temporary, wait: Option<u64>| RpcFailure {
+            wait: wait.map(Duration::from_secs),
+            ..RpcFailure::new(anyhow!("busy"), temporary)
+        };
+        let waits = |failure: &RpcFailure, elapsed| -> Vec<Option<u128>> {
+            (1..=RPC_ATTEMPTS)
+                .map(|n| failure.wait_before_retry(n, Duration::from_secs(elapsed)))
+                .map(|wait| wait.map(|w| w.as_millis()))
+                .collect()
+        };
+        let own = [Some(500), Some(1000), Some(2000), Some(4000), None];
+        assert_eq!(waits(&failure(true, None), 0), own);
+        assert_eq!(waits(&failure(false, None), 0), [None; 5]);
+        assert_eq!(waits(&failure(false, Some(1)), 0), [None; 5]);
+
+        // The node decides, within limits.
+        let first = |wait, elapsed| waits(&failure(true, Some(wait)), elapsed)[0];
+        assert_eq!(first(0, 0), Some(0));
+        assert_eq!(first(7, 0), Some(7000));
+        assert_eq!(first(u64::MAX, 0), Some(30_000));
+        assert_eq!(first(30, 30), Some(30_000));
+        assert_eq!(first(30, 31), None);
+        // A request that ran into the time limit of the client is not sent again.
+        assert_eq!(waits(&failure(true, None), 60), [None; 5]);
+    }
+
+    #[test]
+    fn a_url_that_is_wrong_stays_wrong() {
+        let client = reqwest::blocking::Client::new();
+        let failure = |url: &str| {
+            rpc_attempt::<Value>(&client, url, "eth_blockNumber", &json!({})).unwrap_err()
+        };
+        assert!(!failure("nohttp://node").temporary);
+        assert!(!failure("node").temporary);
+        // Nobody listens there now, but a node that restarts will.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap()
+            .port();
+        assert!(failure(&format!("http://127.0.0.1:{port}")).temporary);
     }
 
     #[test]
