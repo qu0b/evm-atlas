@@ -431,6 +431,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_llm_lift = sub.add_parser(
         "llm-lift",
         help="Batch-lift contracts using any configured LLM API (OpenAI-compatible/Anthropic/Gemini)",
+        description="Only answers that ended with stop, end_turn, stop_sequence, or STOP are stored, and those"
+        " of a server that gives no reason. All others are errors, and the next run asks for them again.",
     )
     p_llm_lift.add_argument("--db", type=Path, default=Path("../data/atlas.db"))
     p_llm_lift.add_argument("--codehashes", nargs="*", default=None)
