@@ -17,6 +17,7 @@ const ADD: u8 = 0x01;
 const LT: u8 = 0x10;
 const KECCAK256: u8 = 0x20;
 const CALLDATALOAD: u8 = 0x35;
+const POP: u8 = 0x50;
 const MSTORE: u8 = 0x52;
 const SLOAD: u8 = 0x54;
 const SSTORE: u8 = 0x55;
@@ -241,6 +242,52 @@ fn the_caller_cannot_hide_a_write_to_another_mapping_behind_a_seed() {
     assert_eq!(storage(&code), unknown());
     // With four bytes less, the last word begins with the seed, and no variable has such a number.
     assert_eq!(storage(&program(&stored, 0x0c, 0x3c)), named());
+}
+
+/// `sload(keccak256(2 . key))` reads a mapping in the order of Vyper. The store with a seed hashes 64 bytes, and the caller
+/// chooses the first 32: with 2 there, it goes to an element of that mapping.
+#[test]
+fn the_caller_cannot_hide_a_write_to_a_mapping_in_the_order_of_vyper() {
+    let read = |words: Stores| {
+        let hash = [PUSH1, 0x40, PUSH1, 0, KECCAK256, SLOAD, POP];
+        [stores(words), hash.to_vec()].concat()
+    };
+    let seeded = program(
+        &[seed_in(0x20), (0x14, Word::Input(0x20)), (0, KEY)],
+        0,
+        0x40,
+    );
+    let slot = Word::Constant(&[2]);
+    let vyper = [
+        read(&[(0, slot), (0x20, Word::Input(0x60))]),
+        seeded.clone(),
+    ]
+    .concat();
+    let words = [U256::from(2), U256::from(5), U256::from(7), U256::from(9)];
+    let input = Input {
+        calldata: words.map(|word| word.to_be()).concat(),
+        value: U256::from(0),
+        caller: U256::from(1),
+        pool: vec![U256::from(0)],
+        seed: 0,
+    };
+    let mut machine = Machine::new(&vyper, &input);
+    while machine.step().is_none() {}
+    let mut hashed = [0; 64];
+    hashed[31] = 2;
+    hashed[51] = 5;
+    hashed[60..].copy_from_slice(&SEED);
+    assert!(
+        machine
+            .into_storage()
+            .contains_key(&(false, keccak(&hashed)))
+    );
+    assert_eq!(storage(&vyper), (vec!["map 0x2 r".to_string()], 1));
+
+    // In Solidity's order, the last word is the slot, and that has the seed.
+    let solidity = [read(&[(0, Word::Input(0x60)), (0x20, slot)]), seeded].concat();
+    let both = ["map 0x2 r", "map 0x87a211a2 w"].map(String::from).to_vec();
+    assert_eq!(storage(&solidity), (both, 0));
 }
 
 /// `require(index < sload(slot)); sstore(keccak256(slot) + index, 1)` next to a store with a seed.

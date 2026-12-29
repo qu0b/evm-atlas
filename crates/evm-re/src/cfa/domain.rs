@@ -375,6 +375,9 @@ pub(super) struct OrderEvidence {
     ambiguous: bool,
     /// Some way went through a table of jumps in the code, as Vyper has one for its functions.
     pub(super) has_table: bool,
+    /// Whether a seed names a variable, see `Layout::Seeded`. In Vyper's order the slot is in front of it, where the caller
+    /// may have chosen all bytes.
+    seeded: bool,
 }
 
 impl OrderEvidence {
@@ -385,7 +388,8 @@ impl OrderEvidence {
             return;
         };
         match r.layout {
-            Layout::Array | Layout::Seeded => {}
+            Layout::Array => {}
+            Layout::Seeded => self.seeded = true,
             _ if !r.shows_order => self.ambiguous = true,
             Layout::KeyThenSlot => self.key_first = true,
             Layout::SlotThenKey => self.slot_first = true,
@@ -408,7 +412,7 @@ impl OrderEvidence {
         }
         match (self.key_first, self.slot_first) {
             (true, true) => Some(HashOrder::KeyFirst),
-            (false, true) if self.ambiguous => Some(HashOrder::SlotFirst),
+            (false, true) if self.ambiguous || self.seeded => Some(HashOrder::SlotFirst),
             _ => None,
         }
     }
