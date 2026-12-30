@@ -111,7 +111,8 @@ fn a_report_says_that_a_limit_cut_it_short() {
         let cut = DiagnosticKind::ExplorationCap;
         (notes.iter()).any(|note| note.pass == "symbolic" && note.kind == cut)
     };
-    assert!(is_cut_off(&program(1_000, 100, true)));
+    // 200,000 states, far more than any exploration visits.
+    assert!(is_cut_off(&program(2_000, 100, true)));
     // The first limit is reached here, but not the higher one.
     assert!(!is_cut_off(&program(300, 100, true)));
     assert!(!is_cut_off(&program(30, 100, true)));
