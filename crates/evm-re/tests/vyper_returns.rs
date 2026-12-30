@@ -1,7 +1,7 @@
 //! Return types of code from Vyper, which returns words without cleaning them.
 //!
 //! `fixtures/vyper_returns/matrix.txt` holds runtimes compiled from `types.vy` next to it, and `conversions.txt`
-//! those of `conversions.vy`.
+//! those of `conversions.vy`. `chosen.txt` has those of `chosen.vy`.
 
 use evm_re::emit::return_types;
 use evm_re::{analyze_bytecode, keccak256_hex};
@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 const MATRIX: &str = include_str!("fixtures/vyper_returns/matrix.txt");
 const CONVERSIONS: &str = include_str!("fixtures/vyper_returns/conversions.txt");
+const CHOSEN: &str = include_str!("fixtures/vyper_returns/chosen.txt");
 
 /// Functions of `types.vy` and what is found out about their results. `None` if nothing is claimed.
 const EXPECTED: &[(&str, Option<&str>)] = &[
@@ -209,6 +210,114 @@ fn contract(body: &str) -> String {
     assert!(fail < 256);
     let body = body.replace("fail", &format!("{fail:02x}"));
     format!("5f3560e01c 6312345678 8118 60{fail:02x} 57 60043610 60{fail:02x} 57 {body} 5b5f5ffd")
+}
+
+/// Functions of `chosen.vy` and what is found out about their results.
+const FROM_ONE_OF_TWO: &[(&str, &str)] = &[
+    ("lower(uint256)", "uint256"),
+    ("upper()", "uint256"),
+    ("higher()", "int128"),
+    ("smaller()", "uint8"),
+    ("three()", "uint256"),
+    // The larger one of an `int128` and zero as `uint256`, which only takes a check that it is not negative.
+    ("no_sign()", "?"),
+    // `a ^ b` of the source, a word that is none of the two, and a factor that is no flag.
+    ("no_mixture()", "?"),
+    ("no_choice(uint256)", "?"),
+    ("no_product(uint256)", "?"),
+    ("no_constants(uint256)", "?"),
+];
+
+/// Functions of `chosen.vy` whose results are copied in memory, which is not followed.
+const COPIED: &[(&str, &str)] = &[
+    ("made_pair(uint256)", "address,uint256"),
+    ("pair_of(address)", "address,uint256"),
+    ("wide_of(address)", "address,address,uint256,int128,bool"),
+];
+
+#[test]
+fn the_smaller_and_the_larger_of_two_words_have_their_type() {
+    let mut wrong = Vec::new();
+    let mut builds = 0;
+    for (compiler, code) in rows(CHOSEN) {
+        builds += 1;
+        let found = types(&code);
+        for &(signature, expected) in FROM_ONE_OF_TWO.iter().chain(COPIED) {
+            let actual = found.get(&keccak256_hex(signature.as_bytes())[..10]);
+            let is_copied = COPIED.iter().any(|&(copied, _)| copied == signature);
+            let is_right = actual.is_some_and(|actual| match is_copied {
+                // Nothing is known, but nothing is wrong either.
+                true => (actual.split(',').zip(expected.split(',')))
+                    .all(|(actual, expected)| [expected, "?"].contains(&actual)),
+                false => actual == expected,
+            });
+            if !is_right {
+                wrong.push(format!(
+                    "{compiler}: {signature} is {actual:?}, not {expected}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(builds, 7);
+}
+
+#[test]
+fn only_one_of_the_two_words_itself_completes_a_choice() {
+    // Slot 0 gets a checked `int128` and slot 1 what `second` leaves. Returns `x ^ (slot 0 ^ slot 1) * factor`, where
+    // `x` is slot 1 if `other` is empty.
+    let checked = |at: &str| format!("60{at} 35 80 600f0b 81 18 60fail 57");
+    let returned = |second: &str, factor: &str, other: &str| {
+        let first = checked("04");
+        types_hex(&contract(&format!(
+            "{first} 5f55 {second} 600155 5f54 600154 80 82 18 {factor} 02 {other} 18 604052 60206040f3"
+        )))
+    };
+    let (number, is_smaller) = (checked("24"), "81 83 12");
+    assert_eq!(returned(&number, is_smaller, ""), ["int128"]);
+    // The flag is below the other factor.
+    assert_eq!(returned(&number, "81 83 12 90", ""), ["int128"]);
+    // Ether is no flag, slot 2 is none of the two words, and an address is no number.
+    assert_eq!(returned(&number, "34", ""), ["?"]);
+    assert_eq!(returned(&number, is_smaller, "600254"), ["?"]);
+    assert_eq!(returned("33", is_smaller, ""), ["?"]);
+    // One times the difference, or the difference itself, leads to slot 0, but the compiler does not write that.
+    assert_eq!(returned(&number, "6001", ""), ["?"]);
+    let first = checked("04");
+    let without = format!("{first} 5f55 {number} 600155 5f54 600154 80 82 18 18");
+    assert_eq!(
+        types_hex(&contract(&format!("{without} 604052 60206040f3"))),
+        ["?"]
+    );
+}
+
+#[test]
+fn only_a_word_that_is_called_itself_is_an_address() {
+    // Calls the word on the stack.
+    let call = "5f 5f 5f 5f 84 5a fa 50";
+    let first = "50 5f54 604052 60206040f3";
+    assert_eq!(
+        types_hex(&contract(&format!("5f54 {call} {first}"))),
+        ["address"]
+    );
+    // Slot 0 or slot 1, by the ether that was sent, so both are called.
+    let either = "34 601f 57 5f54 6023 56 5b 600154 5b";
+    assert_eq!(
+        types_hex(&contract(&format!("{either} {call} {first}"))),
+        ["address"]
+    );
+    // A number that was computed is no address, whatever the walk takes it for.
+    let sum = format!("600435 5f55 5f54 6001 01 {call} 604052 60206040f3");
+    assert_eq!(types_hex(&contract(&sum)), ["uint256"]);
+}
+
+#[test]
+fn cut_off_code_with_choices_is_no_problem() {
+    for (_, code) in rows(CHOSEN) {
+        for len in (0..code.len()).step_by(29) {
+            types(&code[..len]);
+        }
+    }
 }
 
 #[test]

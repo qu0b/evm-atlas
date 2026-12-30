@@ -7,7 +7,7 @@
 
 use evm_re::analyze_bytecode;
 use evm_re::emit::{emit_solidity_skeleton, emit_solidity_skeleton_with_code, return_types};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MATRIX: &str = include_str!("fixtures/return_types/matrix.txt");
 
@@ -65,12 +65,14 @@ fn found(code: &[u8]) -> BTreeMap<String, String> {
 fn not_shown(row: &Row) -> Vec<&'static str> {
     let compiler = row.compiler.as_str();
     let is_ir = compiler.ends_with("via-ir");
+    // The older pipeline, which optimizes one block at a time.
+    let is_blockwise = compiler.ends_with("optimized");
     let mut names = Vec::new();
     if row.contract == "Structs" {
         // Elements of several words, dynamic elements, and more than one dynamic part.
         names.extend(["allNames", "allPairs", "allPositions", "named"]);
         if is_ir {
-            names.extend(["first", "position"]);
+            names.push("first");
         }
     } else if row.contract == "Encodings" {
         // A text of one byte and an array with one element are the same. Enums in an array are checked
@@ -82,21 +84,17 @@ fn not_shown(row: &Row) -> Vec<&'static str> {
         if compiler != "solc 0.5.17 plain" {
             names.push("phaseOf"); // Checked, but not cleaned as well.
         }
-        if compiler > "solc 0.8.2" {
+        if compiler > "solc 0.8.2" && !is_blockwise {
             names.push("twoNumbers"); // The optimizer may have dropped a cleanup.
         }
     } else if row.contract == "Constants" {
         // Without a cleanup, a constant that is a mask itself shows nothing.
         if compiler > "solc 0.8.2" {
-            names.push("wholeWord");
+            if !is_blockwise {
+                names.push("wholeWord");
+            }
             if compiler.contains("optimized") {
-                names.extend([
-                    "highBytes",
-                    "largestAddress",
-                    "lowByte",
-                    "ownMask",
-                    "several",
-                ]);
+                names.extend(["highBytes", "lowByte", "ownMask", "several"]);
                 if is_ir {
                     names.extend(["largest", "lowBytes"]);
                 }
@@ -110,7 +108,7 @@ fn not_shown(row: &Row) -> Vec<&'static str> {
             // A text of one byte and a `bytes1[]` with one element are the same.
             names.push("letter");
         }
-        if compiler > "solc 0.8.2" {
+        if compiler > "solc 0.8.2" && !is_blockwise {
             // The optimizer may have dropped a cleanup.
             names.extend(["constantWord", "maskedWord", "widened"]);
             if is_ir {
@@ -127,6 +125,7 @@ fn not_shown(row: &Row) -> Vec<&'static str> {
 
 #[test]
 fn types_are_the_declared_ones_or_not_claimed() {
+    let mut differences = Vec::new();
     for row in rows().iter().filter(|row| row.contract != "Words") {
         let label = format!("{} ({})", row.contract, row.compiler);
         let found = found(&row.runtime);
@@ -153,8 +152,12 @@ fn types_are_the_declared_ones_or_not_claimed() {
             }
         }
         unknown.sort_unstable();
-        assert_eq!(unknown, not_shown(row), "{label}");
+        let expected = not_shown(row);
+        if unknown != expected {
+            differences.push(format!("{label}: {unknown:?}, expected {expected:?}"));
+        }
     }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
 /// `code` with another value for the version of solc in its metadata, which is a CBOR item.
@@ -207,10 +210,20 @@ fn the_version_may_be_a_text() {
             let found = found(&with_version(code, &cbor_text(&text)));
             assert_eq!(found, types, "{} {text}", row.contract);
         }
+        let unknown = found(&with_version(code, &cbor_text("")));
+        depends_on_version += usize::from(unknown != types);
+        // Without metadata, nobody knows that solc built this, so there may be less to say, but nothing else.
         let mut without_metadata = code.clone();
         without_metadata.extend([0, 0]);
-        let unknown = found(&without_metadata);
-        depends_on_version += usize::from(unknown != types);
+        let without = found(&without_metadata);
+        assert!(without.keys().eq(unknown.keys()), "{}", row.compiler);
+        for (selector, types) in &without {
+            let words = |types: &str| types.split(',').map(str::to_string).collect::<Vec<_>>();
+            let (types, known) = (words(types), words(&unknown[selector]));
+            let is_same = types.len() == known.len()
+                && (types.iter().zip(&known)).all(|(a, b)| a == b || a == "?");
+            assert!(is_same, "{} {selector} {types:?} {known:?}", row.compiler);
+        }
         for version in [
             cbor_text(""),
             cbor_text("0.8"),
@@ -617,6 +630,213 @@ fn an_earlier_cleanup_is_not_the_type() {
     assert_eq!(returned(early).as_deref(), Some("?"));
 }
 
+/// `pipelines.sol` in both pipelines and with different numbers of runs, which decide where the only cleanup is.
+#[test]
+fn the_pipeline_shows_what_a_missing_cleanup_means() {
+    let (mut open, mut other) = (BTreeMap::new(), BTreeMap::new());
+    for row in parse(include_str!("fixtures/return_types/pipelines.txt")) {
+        let is_ir = row.compiler.ends_with("via-ir");
+        let found = found(&row.runtime);
+        for function in &row.functions {
+            let types = found.get(&function.selector).map_or("?", String::as_str);
+            let builds = if types == function.returns {
+                continue;
+            } else if types.contains('?') {
+                &mut open
+            } else {
+                &mut other
+            };
+            let key = (is_ir, function.name.clone(), types.to_string());
+            *builds.entry(key).or_insert(0) += 1;
+        }
+    }
+    let of = |builds: &BTreeMap<(bool, String, String), i32>, ir: bool| {
+        let builds = builds.iter().filter(|((is_ir, ..), _)| *is_ir == ir);
+        let lines = builds.map(|((_, name, types), n)| format!("{name} {types} {n}"));
+        lines.collect::<Vec<_>>()
+    };
+    let in_all_four = |names: &[&str]| {
+        // Inline assembly does not clean what it returns, which says nothing about the type.
+        let by_hand = ["flagByHand", "numberByHand", "ownerByHand", "smallByHand"];
+        let names: BTreeSet<&str> = names.iter().copied().chain(by_hand).collect();
+        let lines = names.iter().map(|name| format!("{name} ? 4"));
+        lines.collect::<Vec<_>>()
+    };
+    // Without a jump in front of the encoder, the cleanup of a constant is folded.
+    assert_eq!(of(&open, false), in_all_four(&["lastPhase", "minusSix"]));
+    // The first result is `uint256(small)`, and the second one `small`, which is cleaned only once.
+    assert_eq!(of(&other, false), ["mixed uint8,uint8,address 4"]);
+    // This pipeline cleans once, whatever the source converts. Only addresses are worth a guess.
+    let constants = [
+        "decimals",
+        "fee",
+        "lastPhase",
+        "minusFive",
+        "minusSix",
+        "noRole",
+    ];
+    let numbers = [
+        "halfAsNumber",
+        "smallAsNumber",
+        "smallOne",
+        "tickAsNumber",
+        "tickNow",
+    ];
+    let mut of_open = of(&open, true);
+    of_open.retain(|line| !line.starts_with("mixed "));
+    assert_eq!(of_open, in_all_four(&[&constants[..], &numbers].concat()));
+    assert_eq!(
+        of(&other, true),
+        [
+            "entryAsNumbers address,uint64 4",
+            "flagAsNumber uint8 4",
+            "longNumber address 4",
+            "mixed uint8,uint8,address 3",
+            "numberOrFive uint8 4",
+            "ownerAsNumber address 4",
+        ]
+    );
+}
+
+/// solc 0.8.28 wrote this into the metadata of `code`.
+fn built_by_solc(code: Vec<u8>) -> Vec<u8> {
+    [code, hex::decode("a164736f6c634300081c000a").unwrap()].concat()
+}
+
+/// Loads the free memory pointer, stores the word on top of the stack there, reads the pointer once more to get the
+/// size, and returns: the older pipeline of solc.
+const ENCODER: &str = "6040 51 90 81 52 6020 01 6040 51 80 91 03 90 f3";
+
+/// The older pipeline optimizes one block at a time. A word that was made in another block than the encoder would have
+/// been cleaned by it if its type were narrower.
+#[test]
+fn a_word_from_another_block_that_the_encoder_did_not_clean_is_a_whole_one() {
+    let of = |body: &str| found(&built_by_solc(contract(body))).remove(SELECTOR);
+    let owner = "5f54 6001 6001 60a0 1b 03 16";
+    for value in ["6005", "5f", "5f54 60ff 16", owner, "5f54 60f8 1c"] {
+        let handed = of(&format!("{value} @g 56 g: {ENCODER}"));
+        assert_eq!(handed.as_deref(), Some("uint256"), "{value}");
+        // The block behind a condition is another one, too.
+        let handed = of(&format!("{value} 5f35 @g 57 {ENCODER} g: 5f5ffd"));
+        assert_eq!(handed.as_deref(), Some("uint256"), "{value}");
+        // In the same block, the cleanup of the encoder may have been dropped.
+        let inlined = of(&format!("{value} {ENCODER}"));
+        assert_eq!(inlined.as_deref(), Some("?"), "{value}");
+        let copied = of(&format!("{value} @g 56 g: 80 90 50 {ENCODER}"));
+        assert_eq!(copied.as_deref(), Some("uint256"), "{value}");
+        let changed = of(&format!("{value} @g 56 g: 5f 01 {ENCODER}"));
+        assert_eq!(changed.as_deref(), Some("?"), "{value}");
+        // Another compiler, or nobody knows which one.
+        let unnamed = returned(&format!("{value} @g 56 g: {ENCODER}"));
+        assert_eq!(unnamed.as_deref(), Some("?"), "{value}");
+    }
+    // The encoder cleans it, before or behind a copy.
+    for clean in ["60ff 16", "80 60ff 16 90 50"] {
+        let encoder = format!("6040 51 90 {clean} 81 52 6020 01 6040 51 80 91 03 90 f3");
+        let cleaned = of(&format!("5f54 @g 56 g: {encoder}"));
+        assert_eq!(cleaned.as_deref(), Some("uint8"), "{clean}");
+    }
+    // An enum is not cleaned but checked, which ends the block that read the pointer.
+    let checked = "6040 51 90 6004 81 10 @s 57 5f5ffd s: 81 52 6020 01 6040 51 80 91 03 90 f3";
+    for (value, expected) in [("6002", "?"), ("5f54 60ff 16", "uint8")] {
+        let phase = of(&format!("{value} @g 56 g: {checked}"));
+        assert_eq!(phase.as_deref(), Some(expected), "{value}");
+    }
+    // Inline assembly that returns a word does not clean it, whatever the type is. All of these read the pointer once
+    // more, but only the encoder of solc returns from there and measures from there: `return(mload(0x40), 0x20)`,
+    // `return(p, sub(end, mload(0x40)))`, `return(mload(0x40), sub(end, p))`, and `return(p, sub(mload(0x40), p))`.
+    for by_hand in [
+        "6040 51 52 6020 6040 51 f3",
+        "6040 51 90 81 52 6040 51 81 6020 01 03 90 f3",
+        "6040 51 90 81 52 80 6020 01 03 6040 51 f3",
+        "6040 51 90 81 52 80 6020 01 6040 52 80 6040 51 03 90 f3",
+    ] {
+        for (value, expected) in [("6005", "?"), (owner, "?"), ("5f54 15 15", "bool")] {
+            let types = of(&format!("{value} @g 56 g: {by_hand}"));
+            assert_eq!(types.as_deref(), Some(expected), "{value} {by_hand}");
+        }
+    }
+    // The word is replaced by one that comes from the code itself.
+    let replaced = format!(
+        "6005 @g 56 g: 6040 51 90 81 52 6020 6001 @data 01 82 39
+         6020 01 6040 51 80 91 03 90 f3 data: {}05",
+        "00".repeat(31)
+    );
+    assert_eq!(of(&replaced).as_deref(), Some("?"));
+    // One path hands over a word, and on the other one it was made here.
+    let paths = format!("5f35 @h 57 6005 @g 56 h: 5f54 60ff 16 {ENCODER} g: {ENCODER}");
+    assert_eq!(of(&paths).as_deref(), Some("?"));
+}
+
+/// In the via-IR pipeline nothing is read behind the encoder, and the only cleanup may be in front of it. `owner` and
+/// `uint256(uint160(owner))` have the same code there, so this has the name of the more common one.
+#[test]
+fn an_address_is_one_wherever_via_ir_cleaned_it() {
+    for (bits, expected) in [("a0", "address"), ("98", "?"), ("a8", "?"), ("80", "?")] {
+        let value = format!("5f54 6001 6001 60{bits} 1b 03 16");
+        let via_ir = format!("{value} 6040 51 90 81 52 6020 90 f3");
+        assert_eq!(returned(&via_ir).as_deref(), Some(expected), "{bits}");
+        // The older pipeline had a chance to drop the other cleanup, or the source has a conversion.
+        let older = built_by_solc(contract(&format!("{value} {ENCODER}")));
+        assert_eq!(found(&older)[SELECTOR], "?", "{bits}");
+    }
+}
+
+/// Such as the hash that names a role. Nobody has to guess the type of a value that no narrower one has.
+#[test]
+fn a_constant_that_fits_no_narrower_type_is_a_whole_word() {
+    for (bytes, expected) in [
+        (["9f", "2d", "a7", "a6"], "uint256"),
+        (["01", "00", "00", "01"], "uint256"),
+        // One more than the numbers of `int248`.
+        (["ff", "7f", "ff", "ff"], "uint256"),
+        // `bytes31`, `uint248`, `int8`, and `int248`.
+        (["9f", "2d", "a7", "00"], "?"),
+        (["", "2d", "a7", "a6"], "?"),
+        (["ff", "ff", "ff", "fb"], "?"),
+        (["ff", "80", "00", "01"], "?"),
+    ] {
+        let [first, second, middle, last] = bytes;
+        // Without zeros in front, as solc does it.
+        let push = if first.is_empty() { "7e" } else { "7f" };
+        let value = format!("{push} {first} {second} {} {last}", middle.repeat(29));
+        let found = returned(&encode(&value));
+        assert_eq!(found.as_deref(), Some(expected), "{value}");
+    }
+    // Another path may show that the type is narrower, and then neither is certain.
+    let hash = format!("7f{}", "a7".repeat(32));
+    let (byte, word) = (encode("5f54 60ff 16"), encode(&hash));
+    let found = returned(&format!("5f35 @g 57 {byte} g: {word}"));
+    assert_eq!(found.as_deref(), Some("?"));
+}
+
+/// Numbers are smaller than addresses, and hashes are larger.
+#[test]
+fn a_constant_as_long_as_an_address_is_one() {
+    for (value, expected) in [
+        (format!("73{}", "c0".repeat(20)), "address"),
+        (format!("73 0001 {}", "c0".repeat(18)), "address"),
+        (format!("73 0000 {}", "c0".repeat(18)), "?"),
+        (format!("74 01 {}", "c0".repeat(20)), "?"),
+        // `address(0)` on another path is one as well, but a number that is computed is not.
+        (format!("5f35 15 73{} 02", "c0".repeat(20)), "uint256"),
+    ] {
+        let found = returned(&encode(&value));
+        assert_eq!(found.as_deref(), Some(expected), "{value}");
+    }
+    let weth = encode(&format!("73{}", "c0".repeat(20)));
+    // A stored word that nobody cleaned shows that the type is a whole one.
+    for (other, expected) in [
+        ("5f", "address"),
+        ("5f54 60ff 16", "?"),
+        ("5f54", "uint256"),
+    ] {
+        let other = encode(other);
+        let found = returned(&format!("5f35 @g 57 {weth} g: {other}"));
+        assert_eq!(found.as_deref(), Some(expected), "{other}");
+    }
+}
+
 #[test]
 fn paths_must_agree() {
     let paths = |first: &str, second: &str| returned(&format!("5f35 @g 57 {first} g: {second}"));
@@ -791,6 +1011,106 @@ fn zeros_behind_a_text_survive_what_is_written_around_them() {
     }
 }
 
+/// A number that leads to another word may be the offset of a text from storage, whose length is not known. Then the
+/// paths for longer texts return more, so all of them have to be seen.
+#[test]
+fn a_number_that_leads_to_another_word_is_a_result_if_all_paths_have_the_same_size() {
+    let three = encode_words(&["5f54 15 15", "6040", "6001 54"]);
+    let four = encode_words(&["5f54 15 15", "6040", "6001 54", "6002 54"]);
+    let plain = encode_words(&["5f54 15 15", "6002 54", "6001 54"]);
+    let paths = returned_on_two_paths;
+    let numbers = Some("bool,?,uint256".to_string());
+    assert_eq!(returned(&three), numbers);
+    assert_eq!(paths(&three, &three), numbers);
+    // A failure returns nothing of this type.
+    assert_eq!(paths(&three, "5f 5f fd"), numbers);
+    // The same words with one more, as for a text of up to 31 bytes.
+    assert_eq!(paths(&three, &four), None);
+    // The size depends on a variable, or the path goes on where nobody knows.
+    assert_eq!(paths(&three, "5f54 6040 51 f3"), None);
+    assert_eq!(paths(&three, "5f54 56"), None);
+    // Without such a number, a path that is not understood changes nothing.
+    let values = Some("bool,uint256,uint256".to_string());
+    assert_eq!(paths(&plain, "5f54 6040 51 f3"), values);
+    assert_eq!(paths(&plain, "5f54 56"), values);
+
+    // The number leads to a zero, as for an empty text, or to a length with more than a text behind it. Neither is
+    // understood, but both have a known size.
+    let empty = encode_words(&["5f54 15 15", "6040", "5f"]);
+    let ten = encode_words(&["5f54 15 15", "6040", "600a", "6002 54"]);
+    assert_eq!(paths(&three, &empty), numbers);
+    let four_numbers = Some("bool,?,uint256,uint256".to_string());
+    assert_eq!(paths(&four, &ten), four_numbers);
+    // Code that writes a short text and its length at once stores no whole word where the number leads to.
+    let store = |word: &str, at: u8| format!("{word} 81 60{at:02x} 01 52");
+    let end = |last: &str| {
+        format!(
+            "6040 51 {} {} {last} 6060 90 f3",
+            store("5f54 15 15", 0),
+            store("6040", 32)
+        )
+    };
+    assert_eq!(returned(&end(&store("6001 54", 64))), numbers);
+    assert_eq!(returned(&end(&store("6001 54", 71))), None);
+    // A text from storage has a path for no bytes and one for up to 31.
+    assert_eq!(paths(&empty, &four), None);
+    assert_eq!(paths(&three, &ten), None);
+}
+
+/// What a function returns that ends like `first` or like `second`. Which one comes first in the code does not matter.
+fn returned_on_two_paths(first: &str, second: &str) -> Option<String> {
+    let one = returned(&format!("6024 35 @g 57 {first} g: {second}"));
+    let other = returned(&format!("6024 35 @g 57 {second} g: {first}"));
+    assert_eq!(one, other, "{second}");
+    one
+}
+
+/// A struct that starts with an empty list looks like a text of 64 bytes. With an element, there is one word more than
+/// that text needs, and no encoder writes anything behind the last text.
+#[test]
+fn nothing_lies_behind_the_last_text() {
+    let empty = encode_words(&["5f54 15 15", "6040", "6040", "6002 54", "5f"]);
+    let one = encode_words(&["5f54 15 15", "6040", "6040", "6002 54", "6001", "6003 54"]);
+    let two = encode_words(&[
+        "5f54 15 15",
+        "6040",
+        "6040",
+        "6002 54",
+        "6002",
+        "6003 54",
+        "6004 54",
+    ]);
+    assert_eq!(returned_on_two_paths(&empty, &one), None);
+    assert_eq!(returned_on_two_paths(&empty, &two), None);
+    // Texts of 64 and of ten bytes, and nothing behind them.
+    let long = encode_words(&["5f54 15 15", "6040", "6040", "6002 54", "6003 54"]);
+    let ten = format!("69{} 60b0 1b", "61".repeat(10));
+    let short = encode_words(&["5f54 15 15", "6040", "600a", &ten]);
+    let text = Some("bool,string".to_string());
+    assert_eq!(returned_on_two_paths(&long, &short), text);
+    assert_eq!(returned_on_two_paths(&long, &long), text);
+}
+
+/// `behind.sol`: structs that start with a list, next to a value, and a list between two numbers that look like offsets.
+#[test]
+fn a_struct_that_starts_with_a_list_is_no_text() {
+    let builds = parse(include_str!("fixtures/return_types/behind.txt"));
+    assert_eq!(builds.len(), 5);
+    for row in builds {
+        let types = found(&row.runtime);
+        assert_eq!(row.functions.len(), 4, "{}", row.compiler);
+        for function in &row.functions {
+            let found = types.get(&function.selector).map(String::as_str);
+            let label = format!("{} ({})", function.name, row.compiler);
+            if function.name == "text" {
+                assert_eq!(found, Some(function.returns.as_str()), "{label}");
+            } else {
+                assert_eq!(found, None, "{label}");
+            }
+        }
+    }
+}
+
 /// One path returns `(true, text)` with ten bytes, the other one looks like it but ends in a stored word. Both have
 /// the same type, so it is no text on either.
 #[test]
@@ -816,6 +1136,37 @@ fn a_text_has_to_be_one_on_every_path() {
         assert_eq!(paths(&letters, last).as_deref(), expected, "{last}");
         assert_eq!(paths(last, &letters).as_deref(), expected, "{last}");
     }
+}
+
+/// `between.sol` in builds of solc 0.4.6 to 0.8.28: a text or a list from storage next to other values, and functions
+/// that always return the same number of words, one of them 64 or 128.
+#[test]
+fn a_text_from_storage_next_to_values_is_no_number() {
+    let builds = parse(include_str!("fixtures/return_types/between.txt"));
+    assert_eq!(builds.len(), 9);
+    for row in builds {
+        let types = found(&row.runtime);
+        for function in &row.functions {
+            let label = format!("{} ({})", function.name, row.compiler);
+            let types = types.get(&function.selector);
+            if ["five", "fiveOnTwoPaths", "three"].contains(&function.name.as_str()) {
+                let types = types.unwrap_or_else(|| panic!("{label} has no types"));
+                assert_eq!(same_words(types, &function.returns), Ok(()), "{label}");
+            } else if let Some(types) = types {
+                assert_eq!(*types, function.returns, "{label}");
+            }
+        }
+    }
+}
+
+/// Whether both lists have as many words, and each that is known is the declared one.
+fn same_words(types: &str, declared: &str) -> Result<(), String> {
+    let (found, expected): (Vec<_>, Vec<_>) =
+        (types.split(',').collect(), declared.split(',').collect());
+    let agrees = found.len() == expected.len()
+        && (found.iter().zip(&expected))
+            .all(|(found, expected)| *found == "?" || found == expected);
+    agrees.then_some(()).ok_or_else(|| types.to_string())
 }
 
 /// An element that the encoder loads from memory may not have been cleaned, and a value that it compares

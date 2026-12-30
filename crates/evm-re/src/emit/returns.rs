@@ -14,19 +14,23 @@
 //! Some types have the same encoding and cleanup. Those get the most common name of their group:
 //! `uint256` for `int256` and `bytes32`, `address` for `uint160`, `string` for `bytes`, and `uint8`
 //! for enums. Where the code does not show the type at all, for example because the optimizer
-//! folded the cleanup of a constant, nothing is claimed.
+//! folded the cleanup of a constant, nothing is claimed, unless only one type has such constants.
+//!
+//! What a missing cleanup means depends on the pipeline. The older one of solc optimizes one block at a
+//! time, so it cannot drop the cleanup of a value from another block. The via-IR pipeline looks at whole
+//! functions and keeps one cleanup of several, wherever that is. [`Machine::settle`] tells them apart.
 
 use super::immutables::Filled;
 use super::solar;
 use super::vyper;
 use crate::ContractAnalysis;
+use crate::cfa::hash::Seeded;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
 use crate::selector::word::Word;
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasher;
 
 /// Instructions evaluated per function and per contract. Entering a block costs extra for its state, and
 /// so does an instruction that looks at the whole stack.
@@ -45,7 +49,7 @@ const MAX_CELLS: usize = 256;
 /// Execution halts if there are more words on the stack than this. The paths here start at PC 0 with an
 /// empty stack, and where some of it is not known, there are fewer words here than in the EVM.
 pub(super) const MAX_STACK: usize = 1024;
-/// Instructions of a block looked at to find out where the operands of an `AND` come from.
+/// Instructions of a block looked at to find out where an operand comes from.
 const MAX_LOOK_BACK: usize = 32;
 
 /// How the code cut a value down to its type.
@@ -167,6 +171,8 @@ impl Evidence {
             // Solidity does not convert a `bool` to anything else.
             Some(cleanup) if !self.early || cleanup == Cleanup::Bool => cleanup,
             None if !self.narrow && (self.full || encoder_cleans) => return full(),
+            // Constants of this size are addresses. Numbers are smaller, hashes larger.
+            None if !self.narrow && is_as_long_as_an_address(self.uncleaned) => Cleanup::Uint(160),
             _ => return None,
         };
         // What was not cleaned must be a value of the type anyway.
@@ -262,6 +268,7 @@ impl Value {
             Self::Const(uncleaned, cleanup @ (None | Some(Cleanup::Copied))) => Evidence {
                 uncleaned,
                 copied: cleanup.is_some(),
+                full: needs_a_word(uncleaned),
                 ..Evidence::NONE
             },
             Self::Const(_, Some(cleanup)) => Evidence::cleaned(cleanup),
@@ -601,12 +608,15 @@ struct Memory {
     /// The bytes from here to the end of the word are zero, although nothing is known of those before. solc ends
     /// a text with a zero right behind it, and Solar copies the text over one.
     ends: BTreeSet<(Region, usize)>,
+    /// Words that were stored in the block that read the free memory pointer, and made in an earlier one.
+    handed: BTreeSet<(Region, usize)>,
 }
 
 impl Memory {
     /// How much there is to copy and compare.
     fn tracked(&self) -> usize {
-        self.cells.len() + self.beyond.len() + self.offsets.len() + self.ends.len()
+        let marks = self.offsets.len() + self.ends.len() + self.handed.len();
+        self.cells.len() + self.beyond.len() + marks
     }
 
     /// Whether the bytes from `at` to the end of the word are zero.
@@ -672,6 +682,7 @@ impl Memory {
         match to.address() {
             Some((region, at, true)) if self.cells.len() < MAX_CELLS => {
                 self.cells.insert((region, at), value);
+                self.handed.remove(&(region, at));
                 if value.word() == Some(Word::ZERO) && !at.is_multiple_of(32) {
                     self.ends.insert((region, at));
                 }
@@ -687,6 +698,15 @@ impl Memory {
             && self.offsets.len() < MAX_CELLS
         {
             self.offsets.insert((region, at));
+        }
+    }
+
+    /// The word that was just stored at `to` is one of [`Memory::handed`].
+    fn hand_over(&mut self, to: Value) {
+        if let Some((region, at, true)) = to.address()
+            && self.cells.contains_key(&(region, at))
+        {
+            self.handed.insert((region, at));
         }
     }
 
@@ -712,6 +732,7 @@ impl Memory {
         }
         self.offsets.extend(&other.offsets);
         self.ends.retain(|end| other.ends.contains(end));
+        self.handed.retain(|word| other.handed.contains(word));
     }
 
     fn forget_allocation(&mut self, region: Region) {
@@ -719,6 +740,7 @@ impl Memory {
         self.beyond.retain(|(r, _), _| *r != region);
         self.offsets.retain(|(r, _)| *r != region);
         self.ends.retain(|(r, _)| *r != region);
+        self.handed.retain(|(r, _)| *r != region);
     }
 }
 
@@ -737,12 +759,19 @@ struct Machine {
     selected: bool,
     /// Another contract was called or created. Until then, `RETURNDATASIZE` is zero.
     called: bool,
+    /// Where this block read the free memory pointer last.
+    read_at: Option<usize>,
+    /// This block stored something, and has not read the free memory pointer since.
+    has_stored: bool,
 }
 
 /// What a call can return.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Returned {
     Words(Vec<Evidence>),
+    /// As many words, or fewer of them and a text from storage: one is a constant that leads to another one, which may
+    /// be the length of the text. Then other paths return more.
+    WordsOrText(Vec<Evidence>),
     /// As many words, one of which could also be the offset of something that is not understood.
     Ambiguous(Vec<Evidence>),
     /// The same, but it is known to be no text: more than the zeros that fill its last word follows behind the
@@ -774,6 +803,7 @@ impl Machine {
         for value in &mut self.stack {
             *value = value.cleaned_earlier();
         }
+        (self.read_at, self.has_stored) = (Some(pc), false);
         if let Some((region, at, true)) = self.memory.load(FREE_POINTER).address() {
             return Value::Pointer {
                 region,
@@ -824,7 +854,45 @@ impl Machine {
     }
 
     /// Read the result that `RETURN(from, len)` hands to the caller.
-    fn returned(&self, from: Value, len: Value) -> Returned {
+    fn returned(&self, from: Value, len: Value, is_measured: bool) -> Returned {
+        let mut returned = self.encoded(from, len);
+        if let Returned::Words(words)
+        | Returned::WordsOrText(words)
+        | Returned::Ambiguous(words)
+        | Returned::NoText(words) = &mut returned
+            && let Some((region, start, _)) = from.address()
+        {
+            for (i, word) in words.iter_mut().enumerate() {
+                self.settle(word, (region, start + 32 * i), is_measured);
+            }
+        }
+        returned
+    }
+
+    /// What the pipeline of the compiler adds to what the returned word at this address shows.
+    ///
+    /// The older pipeline of solc reads the free memory pointer once more behind the encoder, to measure the
+    /// result. In the via-IR pipeline the pointer is a variable, so the results are stored behind the last time
+    /// that it was read.
+    ///
+    /// `is_measured` as in [`Program::measures`]. Inline assembly can read the pointer as often as it likes, and
+    /// that it does not clean a word says nothing about the type.
+    fn settle(&self, word: &mut Evidence, at: (Region, usize), is_measured: bool) {
+        let is_uncleaned = word.cleanup.is_none() || word.early;
+        if word.mixed || word.checked || word.copied || !is_uncleaned {
+            return;
+        }
+        if self.has_stored {
+            // An address and a number that was made from one have the same code.
+            word.early &= word.cleanup != Some(Cleanup::Uint(160));
+        } else if is_measured && self.memory.handed.contains(&at) {
+            // Only the source can have cleaned it. The encoder would have, too, if the type were narrower.
+            *word = Evidence::FULL;
+        }
+    }
+
+    /// What `RETURN(from, len)` finds in memory.
+    fn encoded(&self, from: Value, len: Value) -> Returned {
         let is_rounded = len.evidence().rounded;
         let len = match len {
             Value::Const(word, _) => match small(word) {
@@ -919,6 +987,19 @@ impl Machine {
     }
 }
 
+/// Whether no type that is narrower than a word has this value: that of `uintN` starts with zeros, that of
+/// `bytesN` ends with them, and that of `intN` repeats its sign.
+pub(super) fn needs_a_word(word: Word) -> bool {
+    let bytes = word.to_be_bytes();
+    let is_negative = bytes[0] == 0xff && bytes[1] >= 0x80;
+    bytes[0] != 0 && bytes[31] != 0 && !is_negative
+}
+
+fn is_as_long_as_an_address(word: Word) -> bool {
+    let bytes = word.to_be_bytes();
+    bytes[..12].iter().all(|&b| b == 0) && bytes[12..14] != [0, 0]
+}
+
 /// What a returned word shows. Without one, nothing is known to be stored there.
 fn evidence_of(word: Option<Value>) -> Evidence {
     word.unwrap_or(Value::FULL).evidence()
@@ -938,7 +1019,19 @@ fn returned_words(words: &[Option<Value>], is_end: impl Fn(usize) -> bool) -> Re
     });
     let types: Vec<_> = words.iter().copied().map(evidence_of).collect();
     let Some(results) = results else {
-        return Returned::Words(types);
+        let leads_to = |i: usize| {
+            let at = number(i).filter(|n| n % 32 == 0).map(|n| n / 32)?;
+            (at > i && at < words.len() && number(at).is_none()).then_some(at)
+        };
+        let mut lengths = (0..words.len()).filter_map(leads_to).peekable();
+        return if lengths.peek().is_none() {
+            Returned::Words(types)
+        } else if lengths.any(|at| words[at].is_none()) {
+            // Nobody stored a whole word there, as code does that writes a short text and its length at once.
+            Returned::Ambiguous(types)
+        } else {
+            Returned::WordsOrText(types)
+        };
     };
     with_texts(words, is_end, types, results)
 }
@@ -986,6 +1079,9 @@ fn with_texts(
     }
     if next == words.len() {
         Returned::Words(found)
+    } else if next > results {
+        // An encoder returns nothing behind the last text.
+        Returned::NoText(types)
     } else {
         Returned::Ambiguous(types)
     }
@@ -1015,6 +1111,7 @@ impl Compiler {
             insns: &insns,
             cfg: &cfg,
             is_solar: false,
+            is_solc: false,
             filled: RefCell::default(),
         };
         Self::detect(analysis, &program)
@@ -1025,7 +1122,7 @@ impl Compiler {
     /// cleanups, so a `uint8` can look like a `bool`.
     fn detect(analysis: &ContractAnalysis, program: &Program) -> Option<Self> {
         let metadata = analysis.metadata.as_ref();
-        let name = metadata.and_then(|m| m.compiler.as_deref());
+        let name = compiler_name(analysis);
         let sets_free_pointer = program.sets_free_pointer();
         let is_solar = match name {
             Some(name) => name == "solar",
@@ -1061,6 +1158,11 @@ impl Compiler {
     }
 }
 
+/// The compiler that the metadata names.
+fn compiler_name(analysis: &ContractAnalysis) -> Option<&str> {
+    analysis.metadata.as_ref()?.compiler.as_deref()
+}
+
 /// The number in a version of solc, and whether it is the release with that number and not a build from
 /// before it. Those write their version as text: `0.8.28-nightly.2024.10.8+commit.fde19a5b`.
 fn version_number(version: &str) -> Option<([u32; 3], bool)> {
@@ -1083,6 +1185,18 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
         Returned::Words(found) => found.iter().any(|w| w.cleanup == Some(Cleanup::Text)),
         _ => false,
     };
+    // The size of a text from storage depends on its length, and values always have the same one. A path that is not
+    // understood may be the one with the longer text.
+    let size = |returned: &Returned| match returned {
+        Returned::Words(found)
+        | Returned::WordsOrText(found)
+        | Returned::Ambiguous(found)
+        | Returned::NoText(found) => Some(found.len()),
+        _ => None,
+    };
+    let has_one_size = observed
+        .windows(2)
+        .all(|two| size(&two[0]) == size(&two[1]));
     // What one path returns as a text cannot be anything else on another one.
     let is_denied = |returned: &Returned| matches!(returned, Returned::NoText(_));
     if observed.iter().any(is_text) && observed.iter().any(is_denied) {
@@ -1092,10 +1206,11 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
         match returned {
             Returned::Unclear => {}
             Returned::Ambiguous(words) | Returned::NoText(words) => doubts.push(words),
+            Returned::WordsOrText(words) if !has_one_size => doubts.push(words),
             Returned::Nested => return None,
             Returned::Text => texts = true,
             Returned::Array { element, words } => arrays.push((*element, *words)),
-            Returned::Words(found) => match &mut words {
+            Returned::Words(found) | Returned::WordsOrText(found) => match &mut words {
                 Some(known) if known.len() == found.len() => {
                     for (known, found) in known.iter_mut().zip(found) {
                         *known = known.join(*found);
@@ -1152,13 +1267,19 @@ struct Program<'a> {
     insns: &'a [Instruction],
     cfg: &'a ControlFlowGraph,
     is_solar: bool,
+    /// The metadata names solc.
+    is_solc: bool,
     filled: RefCell<Filled>,
 }
 
-/// States seen at one block and set of return addresses.
+/// A block, and the return addresses on the stack, each with its depth.
+type Place = (usize, Vec<(usize, usize)>);
+
+/// States seen at one [`Place`].
 #[derive(Default)]
 struct Visits {
-    exact: HashSet<u64>,
+    /// Their digests, with a key that nobody knows. A contract could otherwise hold two states that look the same.
+    exact: Vec<u64>,
     merged: Option<Machine>,
 }
 
@@ -1179,9 +1300,13 @@ impl Program<'_> {
     }
 
     /// Everything a call with `selector` was seen to return. `exact_visits` as [`MAX_EXACT_VISITS`].
+    ///
+    /// If the end of some path was not seen, [`Returned::Unclear`] is among it.
     fn run(&self, selector: u32, exact_visits: usize, budget: &mut usize) -> Vec<Returned> {
         let mut observed = Vec::new();
-        let mut visits: HashMap<(usize, Vec<(usize, usize)>), Visits> = HashMap::new();
+        let mut has_lost_a_path = false;
+        let key = Seeded::default();
+        let mut visits: HashMap<Place, Visits, Seeded> = HashMap::default();
         let mut work = vec![(0, Machine::default())];
         let mut left = MAX_FUNCTION_WORK.min(*budget);
         let limit = left;
@@ -1203,13 +1328,14 @@ impl Program<'_> {
                 })
                 .filter(|(_, address)| self.cfg.valid_jumpdests.contains(address))
                 .collect();
+            (machine.read_at, machine.has_stored) = (None, false);
             let seen = visits.entry((pc, addresses)).or_default();
             if seen.exact.len() < exact_visits {
-                let mut hasher = DefaultHasher::new();
-                machine.hash(&mut hasher);
-                if !seen.exact.insert(hasher.finish()) {
+                let digest = key.hash_one(&machine);
+                if seen.exact.contains(&digest) {
                     continue;
                 }
+                seen.exact.push(digest);
             } else if let Some(merged) = &mut seen.merged {
                 let before = merged.clone();
                 merged.join(&machine);
@@ -1238,11 +1364,12 @@ impl Program<'_> {
                 match step {
                     Step::Next => {}
                     Step::Return(returned) => {
-                        if machine.selected
-                            && observed.len() < MAX_OBSERVED
-                            && !observed.contains(&returned)
-                        {
-                            observed.push(returned);
+                        if machine.selected && !observed.contains(&returned) {
+                            if observed.len() < MAX_OBSERVED {
+                                observed.push(returned);
+                            } else {
+                                has_lost_a_path = true;
+                            }
                         }
                         next.clear();
                         break;
@@ -1256,6 +1383,7 @@ impl Program<'_> {
                             next.clear();
                         }
                         if condition.is_nonzero(&self.filled) != Some(false) {
+                            has_lost_a_path |= target.word().is_none();
                             let target = target.word().and_then(small);
                             next.extend(target.filter(|pc| self.cfg.valid_jumpdests.contains(pc)));
                         }
@@ -1269,6 +1397,10 @@ impl Program<'_> {
             work.extend(last.map(|pc| (pc, machine)));
         }
         *budget -= limit - left;
+        has_lost_a_path |= left == 0;
+        if has_lost_a_path && !observed.is_empty() && !observed.contains(&Returned::Unclear) {
+            observed.push(Returned::Unclear);
+        }
         observed
     }
 
@@ -1309,7 +1441,10 @@ impl Program<'_> {
                     Step::Halt
                 };
             }
-            (0xf3, &[from, len]) => return Step::Return(machine.returned(from, len)),
+            (0xf3, &[from, len]) => {
+                let is_measured = self.is_solc && self.measures(insn, machine.read_at);
+                return Step::Return(machine.returned(from, len, is_measured));
+            }
             (0xfd, _) => return Step::Halt,
             (0x56, &[target]) => return Step::Jump(target, Value::number(1)),
             (0x57, &[target, condition]) => return Step::Jump(target, condition),
@@ -1384,6 +1519,10 @@ impl Program<'_> {
                     machine.rounded = false;
                 }
                 machine.memory.store(to, value);
+                if machine.read_at.is_some() && self.maker(insn, 1) == Maker::Before {
+                    machine.memory.hand_over(to);
+                }
+                machine.has_stored = true;
                 return Step::Next;
             }
             (0x53, &[to, _]) => {
@@ -1419,36 +1558,56 @@ impl Program<'_> {
     /// A literal such as 255 looks like a mask itself. The code that cleans a value brings its own mask, so
     /// that is the newer one, wherever `DUP` and `SWAP` put it.
     fn lower_is_newer(&self, insn: &Instruction) -> bool {
+        let made = |depth| match self.maker(insn, depth) {
+            Maker::Here(pc) => Some(pc),
+            Maker::Before | Maker::Unknown => None,
+        };
+        made(1) > made(0)
+    }
+
+    /// What put the operand of `insn` that is this deep on the stack.
+    fn maker(&self, insn: &Instruction, mut depth: usize) -> Maker {
         let end = self.insns.partition_point(|other| other.pc < insn.pc);
-        // Depth on the stack behind the instruction looked at, and the PC of the one that made it.
-        let mut operands = [(0, None), (1, None)];
+        // `depth` is that behind the instruction looked at.
         for other in self.insns[..end].iter().rev().take(MAX_LOOK_BACK) {
             let op = other.opcode;
             // Other blocks run earlier, but which ones is not known here.
             if matches!(op.byte, 0x56 | 0x57 | 0x5b) {
-                break;
+                return Maker::Before;
             }
-            for (depth, made) in operands.iter_mut().filter(|(_, made)| made.is_none()) {
-                if let Some(copied) = op.dup_depth() {
-                    *depth = if *depth == 0 {
-                        usize::from(copied) - 1
-                    } else {
-                        *depth - 1
-                    };
-                } else if let Some((upper, lower)) = other.swapped_depths() {
-                    if *depth == upper {
-                        *depth = lower;
-                    } else if *depth == lower {
-                        *depth = upper;
-                    }
-                } else if *depth < usize::from(op.outputs) {
-                    *made = Some(other.pc);
+            if let Some(copied) = op.dup_depth() {
+                depth = if depth == 0 {
+                    usize::from(copied) - 1
                 } else {
-                    *depth = *depth - usize::from(op.outputs) + usize::from(op.inputs);
+                    depth - 1
+                };
+            } else if let Some((upper, lower)) = other.swapped_depths() {
+                if depth == upper {
+                    depth = lower;
+                } else if depth == lower {
+                    depth = upper;
                 }
+            } else if depth < usize::from(op.outputs) {
+                return Maker::Here(other.pc);
+            } else {
+                depth = depth - usize::from(op.outputs) + usize::from(op.inputs);
             }
         }
-        operands[1].1 > operands[0].1
+        Maker::Unknown
+    }
+
+    /// Whether this `RETURN(start, size)` gets both as the older pipeline of solc does it, in
+    /// `CompilerUtils::toSizeAfterFreeMemoryPointer`: `start` is the free memory pointer that the block read last, at
+    /// `read_at`, and the size is a difference from there, the end of what the encoder wrote.
+    fn measures(&self, insn: &Instruction, read_at: Option<usize>) -> bool {
+        let (Some(start), Maker::Here(size)) = (read_at.map(Maker::Here), self.maker(insn, 1))
+        else {
+            return false;
+        };
+        let size = self.insns.partition_point(|other| other.pc < size);
+        let is_difference =
+            |size: &Instruction| size.opcode.byte == 0x03 && self.maker(size, 1) == start;
+        self.maker(insn, 0) == start && self.insns.get(size).is_some_and(is_difference)
     }
 
     /// One word that `CODECOPY` reads. solc keeps constants that are used often behind the code.
@@ -1475,6 +1634,17 @@ fn is_rounding(a: Value, b: Value) -> bool {
     (is_mask(a) && b.word().is_none()) || (is_mask(b) && a.word().is_none())
 }
 
+/// Where a word on the stack comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Maker {
+    /// From the instruction at this PC, which is in the same block.
+    Here(usize),
+    /// From an earlier block.
+    Before,
+    /// From too far back to look.
+    Unknown,
+}
+
 enum Step {
     Next,
     Jump(Value, Value),
@@ -1494,6 +1664,13 @@ pub fn return_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<String
     return_types_within(code, analysis, &mut budget)
 }
 
+fn selectors_of(analysis: &ContractAnalysis) -> impl Iterator<Item = u32> {
+    let digits = |f: &crate::selector::FunctionEntry| {
+        u32::from_str_radix(f.selector.trim_start_matches("0x"), 16).ok()
+    };
+    analysis.dispatch.functions.iter().filter_map(digits)
+}
+
 /// Functions that `budget` does not cover are left out.
 fn return_types_within(
     code: &[u8],
@@ -1508,7 +1685,8 @@ fn return_types_within(
         insns: &insns,
         cfg: &cfg,
         is_solar: false,
-        filled: RefCell::new(Filled::of(&insns)),
+        is_solc: compiler_name(analysis) == Some("solc"),
+        filled: RefCell::new(Filled::of(&insns).without(selectors_of(analysis))),
     };
     let Some(compiler) = Compiler::detect(analysis, &program) else {
         return vyper::types(code, analysis).map_or(types, |found| found.returns);

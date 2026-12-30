@@ -16,7 +16,7 @@
 //! is checked is collected for the whole contract, and the types are worked out at the end. A type
 //! that the code does not show, such as that of a constant, is not claimed.
 
-use super::returns::UNKNOWN;
+use super::returns::{UNKNOWN, needs_a_word};
 use super::storage_types::{Field, StorageType, StorageTypes};
 use crate::ContractAnalysis;
 use crate::cfg::ControlFlowGraph;
@@ -28,8 +28,8 @@ use std::ops::Deref;
 use std::rc::Rc;
 
 /// Instructions evaluated per contract and per function. Entering a block costs extra for its state.
-const MAX_CONTRACT_WORK: usize = 300_000;
-const MAX_FUNCTION_WORK: usize = 15_000;
+const MAX_CONTRACT_WORK: usize = 1_200_000;
+const MAX_FUNCTION_WORK: usize = 40_000;
 /// Origins of one word that are told apart.
 const MAX_ORIGINS: usize = 6;
 /// Memory words tracked per path.
@@ -183,6 +183,16 @@ struct Value {
     /// This says whether the word from there is negative.
     sign_of: Option<Origin>,
     rounding: Rounding,
+    /// This is `x ^ y`, or that times a flag, which is how `min` and `max` start.
+    choice: Option<Choice>,
+}
+
+/// The two words of `y ^ (x ^ y) * flag`, which is one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Choice {
+    of: Rc<[Origins; 2]>,
+    /// The flag is in it already.
+    is_made: bool,
 }
 
 /// Whether this is a length in whole words, as only that of a text has to be computed. The length of
@@ -257,6 +267,9 @@ impl Value {
         }
         if self.rounding != other.rounding {
             self.rounding = Rounding::None;
+        }
+        if self.choice != other.choice {
+            self.choice = None;
         }
         *self != before
     }
@@ -945,8 +958,10 @@ impl Program<'_> {
 
     /// The type of a result, if it is not one that may have been converted without a trace.
     fn result(&self, origins: &[Origin], known: &BTreeMap<Origin, Finding>) -> Option<Kind> {
-        let Finding::Known(kind) = self.kind(origins.iter(), known) else {
-            return None;
+        let kind = match self.kind(origins.iter(), known) {
+            Finding::Known(kind) => kind,
+            Finding::Nothing => return constant_kind(origins),
+            Finding::Unclear => return None,
         };
         // Hardly anything returns its argument as it is.
         let is_argument = |origin: &Origin| match *origin {
@@ -1077,6 +1092,15 @@ impl Program<'_> {
             {
                 change(self.facts(place));
             }
+        }
+    }
+
+    /// `value` is an account. There is no arithmetic on addresses, so if a sum seems to be called, the walk has taken one
+    /// word for another.
+    fn note_account(&mut self, value: &Value) {
+        let is_computed = |origin: &Origin| matches!(origin, Origin::Sum(_));
+        if !value.origins.iter().any(is_computed) {
+            self.note(value, |facts| facts.is_account = true);
         }
     }
 
@@ -1317,7 +1341,7 @@ impl Program<'_> {
             }
             (0x30 | 0x32 | 0x33 | 0x41 | 0xf0 | 0xf5, _) => kind(Kind::Address),
             (0x31 | 0x3b | 0x3f, [account]) => {
-                self.note(account, |facts| facts.is_account = true);
+                self.note_account(account);
                 kind(Kind::Full)
             }
             (0x34 | 0x3a | 0x42..=0x46 | 0x48, _) => kind(Kind::Full),
@@ -1391,7 +1415,7 @@ impl Program<'_> {
                 return Step::Next;
             }
             (0xf1 | 0xf2 | 0xf4 | 0xfa, [_, account, .., to, len]) => {
-                self.note(account, |facts| facts.is_account = true);
+                self.note_account(account);
                 if let (Some(to), Some(len)) = (to.small(), len.small()) {
                     machine.clobber(to, len);
                     for i in 0..(len / 32).min(MAX_RETURNED_WORDS) {
@@ -1494,7 +1518,7 @@ impl Program<'_> {
             }
             0x14 | 0x18 if a.is_address() || b.is_address() => {
                 for value in [a, b] {
-                    self.note(value, |facts| facts.is_account = true);
+                    self.note_account(value);
                 }
                 truth
             }
@@ -1506,6 +1530,14 @@ impl Program<'_> {
                 },
                 ..truth
             },
+            0x18 if let Some(words) = chosen(a, b) => {
+                // A word of its own, because it can be checked and converted like any other one.
+                let origin = Origin::Sum(pc);
+                let facts = self.facts(origin);
+                facts.sources.extend(words.iter());
+                facts.op = op;
+                Value::of(origin)
+            }
             0x18 if let Some((origin, kind)) = extended() => Value {
                 test: Some((origin, kind, false)),
                 ..Value::unknown()
@@ -1517,6 +1549,10 @@ impl Program<'_> {
             0x03 if is_zero(a) => Value {
                 origins: b.origins.clone(),
                 ..Value::default()
+            },
+            0x02 if let Some(choice) = made(a, b) => Value {
+                choice: Some(choice),
+                ..Value::unknown()
             },
             0x01..=0x07 | 0x0a => {
                 let origin = Origin::Sum(pc);
@@ -1615,6 +1651,13 @@ impl Program<'_> {
                 }
             }
             0x16 | 0x18 if a.origins == truth.origins && b.origins == truth.origins => truth,
+            0x18 => Value {
+                choice: Some(Choice {
+                    of: Rc::new([a.origins.clone(), b.origins.clone()]),
+                    is_made: false,
+                }),
+                ..Value::unknown()
+            },
             _ => Value::unknown(),
         }
     }
@@ -1664,6 +1707,33 @@ impl Program<'_> {
         let start = self.place(Place::Slot(start));
         Some(self.place(Place::Element(start)))
     }
+}
+
+/// `(x ^ y) * flag`
+fn made(a: &Value, b: &Value) -> Option<Choice> {
+    [(a, b), (b, a)].into_iter().find_map(|(words, flag)| {
+        let is_flag = flag.origin() == Some(Origin::Kind(Kind::Bool));
+        let choice = (words.choice.as_ref()).filter(|choice| is_flag && !choice.is_made)?;
+        Some(Choice {
+            is_made: true,
+            ..choice.clone()
+        })
+    })
+}
+
+/// `y ^ (x ^ y) * flag` is `x` or `y`. The compiler writes `min` and `max` like this, and both words have one type.
+fn chosen(a: &Value, b: &Value) -> Option<Origins> {
+    [(a, b), (b, a)].into_iter().find_map(|(word, made)| {
+        let choice = (made.choice.as_ref()).filter(|choice| choice.is_made)?;
+        let [x, y] = &*choice.of;
+        (word.origins == *x || word.origins == *y).then(|| united(x, y))
+    })
+}
+
+/// The type of a result that is one of these literals, if no narrower type has them.
+fn constant_kind(origins: &[Origin]) -> Option<Kind> {
+    let is_whole = |origin: &Origin| matches!(origin, Origin::Literal(word) if needs_a_word(*word));
+    (!origins.is_empty() && origins.iter().all(is_whole)).then_some(Kind::Full)
 }
 
 /// What `RETURN(from, len)` hands to the caller. Results of unknown size start with an offset. Only
