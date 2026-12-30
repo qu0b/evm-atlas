@@ -23,6 +23,20 @@ impl Filled {
         Self(words.filter(|word| fills_word(*word)).collect())
     }
 
+    /// The same words but for the `selectors`, each as `bytes4` and as the negative number that solc adds to compare with
+    /// it. Code that tells functions apart by them has them as literals: another copy with others would have other functions.
+    pub(super) fn without(mut self, selectors: impl Iterator<Item = u32>) -> Self {
+        for selector in selectors
+            .filter_map(|selector| Word::apply(0x1b, Word::new(224), Word::new(selector.into())))
+        {
+            self.0.remove(&selector);
+            if let Some(negative) = Word::apply(0x03, Word::ZERO, selector) {
+                self.0.remove(&negative);
+            }
+        }
+        self
+    }
+
     pub(super) fn contains(&self, word: Word) -> bool {
         self.0.contains(&word)
     }
