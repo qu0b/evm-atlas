@@ -328,35 +328,49 @@ fn lift(code: &[u8], labels: &mut usize) -> Vec<Item> {
 }
 
 /// The bytes of `program`, without what lies behind the first [`MAX_LEN`] of them.
+///
+/// The address of a label takes as many bytes as before, or more if it does not fit. The code of Solar has short ones,
+/// and with others, the engine does not take it for code of Solar.
 fn assemble(program: &[Item]) -> Vec<u8> {
-    let mut address = BTreeMap::new();
-    let mut pc = 0;
-    let mut items = 0;
-    for item in program {
-        let end = pc + item.target.map_or(1 + item.operand.len(), |_| 3);
-        if end > MAX_LEN {
-            break;
+    let mut widths: Vec<usize> = program.iter().map(|item| item.operand.len()).collect();
+    loop {
+        let mut address = BTreeMap::new();
+        let mut pc = 0;
+        let mut items = 0;
+        for (item, width) in program.iter().zip(&widths) {
+            let end = pc + 1 + width;
+            if end > MAX_LEN {
+                break;
+            }
+            if let Some(label) = item.label {
+                address.insert(label, pc);
+            }
+            pc = end;
+            items += 1;
         }
-        if let Some(label) = item.label {
-            address.insert(label, pc);
-        }
-        pc = end;
-        items += 1;
-    }
-    let mut code = Vec::with_capacity(pc);
-    for item in &program[..items] {
-        if let Some(label) = item.target {
+        let mut code = Vec::with_capacity(pc);
+        let mut do_all_fit = true;
+        for (item, width) in program[..items].iter().zip(&mut widths) {
+            let Some(label) = item.target else {
+                code.push(item.opcode);
+                code.extend(&item.operand);
+                continue;
+            };
             // If the label is gone, because of a change or because it lies too far behind, the jump goes to another one.
             let label = address.range(..=label).next_back();
-            let pc = label.map_or(0, |(_, &pc)| pc);
-            code.push(PUSH2);
-            code.extend((pc as u16).to_be_bytes());
-        } else {
-            code.push(item.opcode);
-            code.extend(&item.operand);
+            let pc = label.map_or(0, |(_, &pc)| pc).to_be_bytes();
+            let (above, address) = pc.split_at(pc.len() - *width);
+            code.push(PUSH0 + *width as u8);
+            code.extend(address);
+            if above.iter().any(|&byte| byte != 0) {
+                do_all_fit = false;
+                *width += 1;
+            }
+        }
+        if do_all_fit {
+            return code;
         }
     }
-    code
 }
 
 /// The short programs of all fixtures, each with the one in the row before.
@@ -437,6 +451,19 @@ fn check(code: &[u8], twice: bool) {
     assert!(time.as_secs() < MAX_SECONDS, "{time:?}");
     if twice {
         assert_eq!(output(code), first, "another output for the same code");
+    }
+}
+
+/// If this fails, the other test changes more than it says.
+#[test]
+fn a_program_that_nobody_changes_stays_the_same() {
+    for [seed, _] in seeds() {
+        let code = split_executable(&seed).0;
+        let again = assemble(&lift(code, &mut 0));
+        // A last `PUSH` that the end of the code cuts off gets the zeros that it reads there.
+        let (start, rest) = again.split_at(code.len());
+        assert_eq!(hex::encode(start), hex::encode(code));
+        assert!(rest.iter().all(|&byte| byte == 0));
     }
 }
 
