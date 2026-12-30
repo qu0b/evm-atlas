@@ -1,7 +1,7 @@
 //! A contract that hands calls which its own dispatcher does not know to other contracts, by a second chain of
 //! comparisons: `if or(eq(msg.sig, A), eq(msg.sig, B)) { delegatecall(FACET) }`. One on mainnet has 78 of them.
 
-use evm_re::analyze_bytecode;
+use evm_re::{analyze_bytecode, keccak256_hex};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Hex and `@name` (pushes the address of a label) and `name:` (a `JUMPDEST`).
@@ -80,4 +80,76 @@ fn a_chain_that_is_too_long_leaves_other_calls_open() {
 fn a_comparison_that_changes_nothing_is_no_function() {
     let found = report(&two_dispatchers(&selectors(150), "5f 5f fd"));
     assert_eq!(found, (BTreeSet::from([OWN]), false));
+}
+
+/// The same as [`two_dispatchers`], but one function makes all comparisons, and the selector stays on the stack. That
+/// function is in front of its callers, or behind them.
+fn calls_of_one_function(others: &[u32], is_in_front: bool) -> Vec<u8> {
+    let same = "same: 14 90 56";
+    let (front, behind) = if is_in_front { (same, "") } else { ("", same) };
+    let call =
+        |(i, x): (usize, &u32)| format!("@back{i} 81 63{x:08x} @same 56 back{i}: @other 57 ");
+    let chain: String = others.iter().enumerate().map(call).collect();
+    asm(&format!(
+        "@start 56 {front} start: 5f35 60e0 1c 80 63{OWN:08x} 14 @own 57 {chain} 5f 5f fd \
+         own: 6001 5f 55 00 other: {RETURNS_ONE} {behind}"
+    ))
+}
+
+/// The comparisons stand in the code from the last one to the first, so each one jumps back to the next, as solc with
+/// `viaIR` may lay them out.
+fn from_the_end(others: &[u32]) -> Vec<u8> {
+    let compare = |(i, x): (usize, &u32)| {
+        let next = i + 1;
+        format!("ask{i}: 80 63{x:08x} 14 @other 57 @ask{next} 56 ")
+    };
+    let chain: String = others.iter().enumerate().rev().map(compare).collect();
+    let last = others.len();
+    asm(&format!(
+        "5f35 60e0 1c 80 63{OWN:08x} 14 @own 57 @ask0 56 ask{last}: 5f 5f fd {chain} \
+         own: 6001 5f 55 00 other: {RETURNS_ONE}"
+    ))
+}
+
+/// Many comparisons are no loop, wherever they stand and whoever makes them.
+#[test]
+fn a_long_chain_of_comparisons_is_no_loop() {
+    for n in [1, 40, 78, 150] {
+        let others = selectors(n);
+        let expected: BTreeSet<u32> = others.iter().copied().chain([OWN]).collect();
+        for (what, code) in [
+            ("in front", calls_of_one_function(&others, true)),
+            ("behind", calls_of_one_function(&others, false)),
+            ("from the end", from_the_end(&others)),
+        ] {
+            // Everything else fails, so there is no fallback either.
+            assert_eq!(report(&code), (expected.clone(), false), "{n} {what}");
+        }
+    }
+}
+
+/// solc puts what it has compared through several more blocks before it is used, and each comparison goes through them.
+#[test]
+fn a_router_that_compares_in_a_function_lists_every_selector() {
+    let source = include_str!("fixtures/second_dispatchers/router.sol");
+    // The addresses of the modules have more digits.
+    let numbers = source.split("0x").map(|text| {
+        let len = text.bytes().take_while(u8::is_ascii_hexdigit).count();
+        &text[..len]
+    });
+    let selectors = numbers.filter(|digits| digits.len() == 8);
+    let others: BTreeSet<u32> = selectors
+        .map(|digits| u32::from_str_radix(digits, 16).unwrap())
+        .collect();
+    assert_eq!(others.len(), 40);
+    let own = &keccak256_hex(b"calls()")[2..10];
+    let own = u32::from_str_radix(own, 16).unwrap();
+    let expected: BTreeSet<u32> = others.into_iter().chain([own]).collect();
+    let rows = include_str!("fixtures/second_dispatchers/matrix.txt").lines();
+    let rows: Vec<_> = rows.filter_map(|row| row.split_once('|')).skip(1).collect();
+    assert_eq!(rows.len(), 3);
+    for (build, code) in rows {
+        let found = report(&hex::decode(code).unwrap());
+        assert_eq!(found, (expected.clone(), false), "{build}");
+    }
 }

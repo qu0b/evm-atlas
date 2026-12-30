@@ -55,10 +55,10 @@ const MAX_VALUE_CHECK_INSTRUCTIONS: usize = 2_000;
 /// Visits of one block with exact state, enough to return from shared helpers, before a loop is
 /// summarized by forgetting the state.
 const MAX_EXACT_VISITS: usize = 8;
-/// Backward jumps on one path of the dispatcher walk before each further one is taken with its state
-/// forgotten. A loop over concrete values, such as copying a long constant, would otherwise run until
-/// the budget is spent. Counting visits per block instead would also hit blocks that many functions
-/// share.
+/// Backward jumps on one path of the dispatcher walk to a place where it has been before, with the same way back, before
+/// each further one is taken with its state forgotten. A loop over concrete values, such as copying a long constant, would
+/// otherwise run until the budget is spent. Counting visits per block instead would also hit blocks that many functions
+/// share, and counting all backward jumps a long chain of comparisons, which solc with `viaIR` may lay out from the end.
 const MAX_EXACT_BACKWARD_JUMPS: u32 = 64;
 /// How many tracked bytes of memory a path copies for the price of one instruction.
 const COPIED_BYTES_PER_INSTRUCTION: usize = 4;
@@ -119,7 +119,7 @@ pub(super) struct Entry {
     pub(super) takes_value_elsewhere: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Dispatcher {
     pub(super) entries: BTreeMap<[u8; 4], Entry>,
     /// Blocks of the compiler's dispatcher whose outgoing edge depends on the selector.
@@ -1188,6 +1188,15 @@ impl Machine {
         }
     }
 
+    /// The places in the code that are on the stack, such as where a path goes on behind a function that it calls. A
+    /// function that calls itself adds the same ones again, so their number has an end.
+    fn code_addresses(&self, cfg: &ControlFlowGraph) -> BTreeSet<usize> {
+        (self.stack.iter().filter_map(Value::as_word))
+            .filter_map(|word| word.as_usize())
+            .filter(|pc| cfg.valid_jumpdests.contains(pc))
+            .collect()
+    }
+
     /// The same path with everything it computed forgotten.
     fn forget(&self) -> Self {
         Self {
@@ -1330,6 +1339,8 @@ struct History {
     late: bool,
     /// Instructions since the path asked for the selector.
     since_question: usize,
+    /// Where the path has jumped back to, and how often to a place where it had been.
+    turned: Rc<BTreeSet<u64>>,
     backward_jumps: u32,
     /// An end of this path says nothing about a function: the call is too short for a selector, or what was known
     /// about it is in `Walker::ends` already.
@@ -1355,6 +1366,7 @@ impl History {
         Self {
             facts: self.facts.with(predicate, holds),
             since_question: 0,
+            turned: self.turned.clone(),
             ..*self
         }
     }
@@ -1387,6 +1399,9 @@ struct Walker<'a> {
     checked_steps: usize,
     /// Constants compared with the selector, whatever the result is used for.
     candidates: BTreeSet<u32>,
+    /// Whether the visits of a block in [`Walker::follow_call`] are counted for each place where the path goes on behind
+    /// the functions that it is in.
+    tells_callers_apart: bool,
     /// What is known about the selector on each path that may end in success without a function, up to where it does,
     /// is not followed any further, or meets another path. And whether it may take a value.
     ends: Vec<(Facts, bool)>,
@@ -1974,6 +1989,7 @@ pub(super) fn unmatched_calls(
         },
         checked_steps: 0,
         candidates: BTreeSet::new(),
+        tells_callers_apart: false,
         ends: Vec::new(),
         elsewhere: BTreeMap::new(),
     };
@@ -2024,6 +2040,7 @@ pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -
         found: Dispatcher::default(),
         checked_steps: 0,
         candidates: BTreeSet::new(),
+        tells_callers_apart: false,
         ends: Vec::new(),
         elsewhere: BTreeMap::new(),
     };
@@ -2339,10 +2356,31 @@ impl Walker<'_> {
 
     /// Run a call with each constant that was compared with the selector but not matched by the
     /// compiler's dispatcher, and one with a selector that is not compared with anything.
+    ///
+    /// Callers of one function are told apart, as a second dispatcher may call the same one for each comparison. Where that
+    /// takes too long, the calls are run again without it, which finds fewer functions behind such calls and all others.
     fn decide_candidates(&mut self) {
         if self.cfg.blocks.is_empty() {
             return;
         }
+        let start = self.found.clone();
+        self.tells_callers_apart = true;
+        if self.decide_as_far_as_possible() {
+            return;
+        }
+        let exact = std::mem::replace(&mut self.found, start);
+        self.tells_callers_apart = false;
+        self.decide_as_far_as_possible();
+        if exact.entries.len() > self.found.entries.len() {
+            // These were decided before the budget ran out.
+            self.found.entries.extend(exact.entries);
+            self.found.accepts_unmatched_calls = true;
+            self.found.is_cut = true;
+        }
+    }
+
+    /// Returns whether all candidates were decided.
+    fn decide_as_far_as_possible(&mut self) -> bool {
         let known = |s: &u32| self.found.entries.contains_key(&s.to_be_bytes());
         // Two bounds can leave a single selector, as `sig > X - 1 && sig < X + 1` does.
         let parts = self.parts();
@@ -2354,14 +2392,14 @@ impl Walker<'_> {
             .collect();
         // Any selector will do. This one keeps clear of the values code tends to single out.
         let Some(usual) = (0x9e37_79b9u32..).find(is_unmatched) else {
-            return;
+            return true;
         };
         let mut budget = MAX_CALL_INSTRUCTIONS;
         let Some(unmatched) = self.follow_call(Call::Selector(usual), None, None, &mut budget)
         else {
             // For all that is known, the candidates are functions.
             self.found.accepts_unmatched_calls |= !candidates.is_empty();
-            return;
+            return candidates.is_empty();
         };
         // The walk also saw what the candidates do. It never misses a success, but may invent one.
         let mut asks_few_bytes = false;
@@ -2381,6 +2419,7 @@ impl Walker<'_> {
             self.found.accepts_unmatched_calls = accepts_no_bytes || accepts_others;
             asks_few_bytes = !self.found.accepts_unmatched_calls;
         }
+        let mut is_complete = true;
         let mut decided = BTreeMap::new();
         let mut budget = MAX_CANDIDATE_INSTRUCTIONS;
         for &selector in &candidates {
@@ -2389,6 +2428,7 @@ impl Walker<'_> {
                 // So are those that are left.
                 self.found.accepts_unmatched_calls = true;
                 self.found.is_cut = true;
+                is_complete = false;
                 break;
             };
             decided.insert(selector, behavior);
@@ -2457,6 +2497,7 @@ impl Walker<'_> {
             };
             self.found.accepts_unmatched_calls |= (1..4).any(succeeds);
         }
+        is_complete
     }
 
     /// A call of a function can end before it gets there: code in front of the dispatcher can ask for anything, such
@@ -2599,7 +2640,8 @@ impl Walker<'_> {
         }]);
         // Paths that differ from the baseline are counted apart.
         let mut seen = [Visits::default(), Visits::default()];
-        let mut visits: HashMap<usize, usize> = HashMap::new();
+        // A function that many places call is no loop. They are told apart by where the path goes on behind it.
+        let mut visits: HashMap<(usize, Option<BTreeSet<usize>>), usize> = HashMap::new();
         while let Some(mut path) = paths.pop_front() {
             if until == Some(path.pc) {
                 behavior.join(&path.machine);
@@ -2612,7 +2654,9 @@ impl Walker<'_> {
                 }
                 continue;
             };
-            let visit = visits.entry(path.pc).or_default();
+            let callers = (self.tells_callers_apart).then(|| path.machine.code_addresses(self.cfg));
+            let place = (path.pc, callers);
+            let visit = visits.entry(place).or_default();
             *visit += 1;
             if *visit > MAX_EXACT_VISITS {
                 path.machine = path.machine.forget();
@@ -2801,7 +2845,10 @@ impl Walker<'_> {
             }
         }
         if pc <= block_pc {
-            history.backward_jumps += 1;
+            let place = keyed_hash((pc, machine.code_addresses(self.cfg)));
+            self.checked_steps += history.turned.len();
+            let is_new = Rc::make_mut(&mut history.turned).insert(place);
+            history.backward_jumps += u32::from(!is_new);
             if history.backward_jumps > MAX_EXACT_BACKWARD_JUMPS {
                 machine = machine.forget();
             }
