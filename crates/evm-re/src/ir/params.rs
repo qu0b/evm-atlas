@@ -53,6 +53,8 @@ pub const UNKNOWN_TYPE: &str = "?";
 /// counts as several.
 const MAX_FUNCTION_STEPS: usize = 20_000;
 const MAX_CONTRACT_STEPS: usize = 1_000_000;
+/// For a function that was not done with its first ones, if the others leave as many.
+const MAX_LONG_FUNCTION_STEPS: usize = 100_000;
 /// Visits of one block with the same return addresses, so that loops end. See [`Pending::late`].
 const MAX_VISITS: usize = 12;
 const MAX_PENDING: usize = 256;
@@ -712,6 +714,8 @@ struct Calldata {
     is_cut_off: bool,
     /// The function used up its steps, so what was not read may be read.
     is_unfinished: bool,
+    /// The same, or it did so while it followed the paths that had waited, see [`Pending::late`].
+    is_out_of_steps: bool,
     /// The code has found out which function is called, or a path ended at a jump to an unknown place before that. Then
     /// no code of the function was seen.
     is_entered: bool,
@@ -2396,6 +2400,8 @@ struct Runner<'a> {
     code: &'a [u8],
     targets: Vec<bool>,
     steps: usize,
+    /// How many of them one function gets.
+    share: usize,
     /// The first word that is stored is the free memory pointer of solc.
     sets_free_pointer: bool,
     /// It leaves room for the [`ZERO_SLOT`].
@@ -2416,6 +2422,7 @@ impl<'a> Runner<'a> {
             code,
             targets,
             steps: MAX_CONTRACT_STEPS,
+            share: MAX_FUNCTION_STEPS,
             sets_free_pointer: free_pointer.is_some(),
             has_zero_slot: matches!(free_pointer, Some((_, Some(start))) if start > ZERO_SLOT),
             is_solar: false,
@@ -2470,9 +2477,9 @@ impl<'a> Runner<'a> {
             decided_by: None,
         });
         let mut is_complete = true;
-        let mut steps = MAX_FUNCTION_STEPS.min(self.steps);
+        let mut steps = self.share.min(self.steps);
         self.steps -= steps;
-        let is_full = steps == MAX_FUNCTION_STEPS;
+        let is_full = steps == self.share;
         loop {
             let Some(mut machine) = pending.pop(&visits) else {
                 // The size of the parameters shows how many there are.
@@ -2535,6 +2542,7 @@ impl<'a> Runner<'a> {
         calldata.forget_counters();
         calldata.is_cut_off = is_unfinished && !is_full;
         calldata.is_unfinished = is_unfinished;
+        calldata.is_out_of_steps = steps == 0;
         calldata
     }
 
@@ -3168,16 +3176,51 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
     let is_solar = compiler == Some("solar")
         || !is_solc && compiler != Some("vyper") && runner.has_short_labels();
     runner.is_solar = is_solar;
-    let functions: Vec<_> = (analysis.dispatch.functions.iter())
+    let selector_of = |name: &str| {
+        let digits = name.strip_prefix("0x")?;
+        Some(u32::from_str_radix(digits, 16).ok()?.to_be_bytes())
+    };
+    let mut functions: Vec<_> = (analysis.dispatch.functions.iter())
         .filter_map(|function| {
-            let digits = function.selector.strip_prefix("0x")?;
-            let selector = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
-            Some((
-                function.selector.clone(),
-                runner.run(selector, is_solc, may_be_old),
-            ))
+            let selector = selector_of(&function.selector)?;
+            let calldata = runner.run(selector, is_solc, may_be_old);
+            Some((function.selector.clone(), calldata))
         })
         .collect();
+    let mut compiler = compiler_of(&functions, analysis, is_solc, is_solar);
+    // Most functions need a small part of their share. What is left goes to those that were not done and have an open type,
+    // or can load more parameters behind the end of the walk. They start again.
+    let is_open = |calldata: &Calldata| {
+        let is_unknown = |name: &String| name.contains(UNKNOWN_TYPE);
+        calldata.is_out_of_steps
+            && (!is_solc && calldata.size.is_none()
+                || calldata.types(compiler).iter().any(is_unknown))
+    };
+    let open: Vec<_> = functions.iter().map(|(_, c)| is_open(c)).collect();
+    let count = open.iter().filter(|&&is_open| is_open).count();
+    runner.share = (runner.steps / count.max(1)).min(MAX_LONG_FUNCTION_STEPS);
+    if runner.share > MAX_FUNCTION_STEPS {
+        for ((name, calldata), _) in functions.iter_mut().zip(open).filter(|(_, open)| *open) {
+            if let Some(selector) = selector_of(name) {
+                *calldata = runner.run(selector, is_solc, may_be_old);
+            }
+        }
+        compiler = compiler_of(&functions, analysis, is_solc, is_solar);
+    }
+    (functions.iter())
+        .map(|(selector, calldata)| (selector.clone(), calldata.types(compiler)))
+        .collect()
+}
+
+/// What the functions of a contract show together about how its compiler treats parameters.
+fn compiler_of(
+    functions: &[(String, Calldata)],
+    analysis: &ContractAnalysis,
+    is_solc: bool,
+    is_solar: bool,
+) -> Compiler {
+    let version = (analysis.metadata.as_ref()).and_then(|m| m.compiler_version.as_deref());
+    let has_version = version.is_some();
     let count = |test: fn(&Evidence) -> bool| {
         let words = functions.iter().flat_map(|(_, calldata)| &calldata.words);
         words.filter(|word| test(&word.evidence)).count()
@@ -3242,9 +3285,7 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
             calldata.end() > 32 * heads as i64
         })
     });
-    (functions.iter())
-        .map(|(selector, calldata)| (selector.clone(), calldata.types(compiler)))
-        .collect()
+    compiler
 }
 
 /// Whether the compiler checks parameters unless it is told not to: Vyper, and solc since 0.8.0.

@@ -2359,11 +2359,16 @@ fn a_number_with_the_limit_of_offsets_is_one_only_if_it_leads_to_calldata() {
     // Nothing uses it, but the run has seen that no data follows.
     assert_eq!(program(true, false, &[POP]), "uint256 address");
     assert_eq!(program(true, true, &[POP]), "? address");
-    // The run ends before it could see that. What the source calculates with is a number all the same.
-    let long = |use_it: &[u8]| program(true, false, &[use_it, &[JUMPDEST; 21_000]].concat());
-    assert_eq!(long(&[]), "? address");
+    // The run ends before it could see that, because each step has to look at a deep stack. What the source calculates with
+    // is a number all the same.
+    let long = |use_it: &[u8], stack: usize| {
+        let steps = [vec![PUSH0; stack], vec![JUMPDEST; 21_000]].concat();
+        program(true, false, &[use_it, &steps].concat())
+    };
+    assert_eq!(long(&[], 0), "uint256 address");
+    assert_eq!(long(&[], 60), "? address");
     let add_to_a_variable = [DUP1, PUSH0, SLOAD, ADD, PUSH0, SSTORE];
-    assert_eq!(long(&add_to_a_variable), "uint256 address");
+    assert_eq!(long(&add_to_a_variable, 60), "uint256 address");
     // The code can load the offset again before it asks for the room.
     let again = [&[POP][..], &first_parameter()].concat();
     let mut body = decoder(5);
@@ -2506,24 +2511,63 @@ fn a_number_that_is_checked_like_an_enum_and_calculated_with_has_the_bits_that_w
 #[test]
 fn what_a_run_did_not_reach_is_not_known() {
     // if (calldatasize - 4 < 96) stop; if (x > 2) jump to an error of the source at the end; storage[0] = x
-    let program = |filler: usize| {
+    let program = |filler: usize, stack: usize| {
         let mut body = decoded_size(21, SLT, 96);
         // calldatasize - 4 < 64, for a struct that the last parameter is not in.
         let pair = [PUSH1, 64, PUSH1, 4, CALLDATASIZE, SUB, SLT];
         body.extend(stop_if(5 + body.len() as u8, &pair));
         body.extend(checked_address(5 + body.len() as u8));
-        let end = 5 + 15 + 1 + body.len() + 12 + filler;
+        let end = 5 + 15 + 1 + body.len() + 12 + stack + filler;
         body.extend([PUSH1, 4, CALLDATALOAD, PUSH1, 2, DUP1 + 1, GT]);
         body.extend([PUSH2, (end >> 8) as u8, end as u8, JUMPI]);
-        body.extend(vec![JUMPDEST; filler]);
+        body.extend([vec![PUSH0; stack], vec![JUMPDEST; filler]].concat());
         body.extend([STOP, JUMPDEST]);
         body.extend(panic_with([0xaa; 4], 1));
         types(&solc(&body))
     };
     // No decoder rejects the first value, and the last one is not read.
-    assert_eq!(program(10), "uint256 address uint256");
-    // The steps end before either is known.
-    assert_eq!(program(21_000), "? address ?");
+    assert_eq!(program(10, 0), "uint256 address uint256");
+    // More steps than each function gets at first, and the contract has no other function. A step that has to look at a
+    // deeper stack counts as several.
+    assert_eq!(program(21_000, 0), "uint256 address uint256");
+    assert_eq!(program(21_000, 20), "uint256 address uint256");
+    // A second try has an end as well, before either is known.
+    assert_eq!(program(21_000, 60), "? address ?");
+}
+
+/// The steps that a contract does not need go to the functions that were not done.
+#[test]
+fn a_long_function_gets_the_steps_that_others_did_not_need() {
+    // All ask for two parameters, but only the function with [`SELECTOR`] loads them, 15,000 steps apart. The `count` others
+    // take `other` steps each, and run first.
+    let program = |other: usize, count: u32| {
+        let [a, b, c, d] = SELECTOR;
+        let mut code = vec![PUSH1, 0x80, PUSH1, 0x40, MSTORE];
+        code.extend(decoded_size(5, LT, 64));
+        code.extend([PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR, PUSH4, a, b, c, d, EQ]);
+        let start = code.len() + 5 + other;
+        code.extend(label(start, true));
+        code.push(JUMPI);
+        code.extend([PUSH0, POP].repeat(other / 2));
+        code.extend([STOP, JUMPDEST]);
+        assert_eq!(code[start], JUMPDEST);
+        for at in [4, 36] {
+            code.extend([PUSH0, POP].repeat(7_500));
+            code.extend([PUSH1, at, CALLDATALOAD]);
+            code.extend([&address_mask()[..], &[AND], &KEEP].concat());
+        }
+        code.push(STOP);
+        let others = (0..count).map(|i| format!("0x{i:08x}"));
+        let selectors: Vec<_> = others.chain(["0xaabbccdd".to_string()]).collect();
+        types_of(&code, &selectors).pop().expect("a function")
+    };
+    assert_eq!(program(10, 0), "address address");
+    assert_eq!(program(10, 100), "address address");
+    assert_eq!(program(18_000, 40), "address address");
+    // If less is left than the first try had, a second one would only forget what that has found.
+    assert_eq!(program(19_800, 49), "address ?");
+    // Nothing is left for a first try.
+    assert_eq!(program(19_800, 60), "?");
 }
 
 #[test]
@@ -3268,12 +3312,19 @@ fn paths_that_meet_in_the_same_state_go_on_as_one() {
 fn parameters_behind_many_paths_through_a_loop_are_found() {
     // Each round may store its number, so that all paths differ: `memory[32 * i] = i`.
     let store = [DUP1, DUP1, PUSH1, 5, SHL, MSTORE];
-    for rounds in [1, 3, 5, 6] {
-        let body = [
-            &rounds_with_a_choice(16, rounds, &store)[..],
-            &checked(4, 160),
+    let first = checked(4, 160);
+    // With 20 rounds, the first steps of the function end in the loop. Nothing asks for the size of the calldata, so the
+    // list would look complete without the parameter behind it.
+    for rounds in [1, 3, 5, 6, 20] {
+        let only = [&rounds_with_a_choice(16, rounds, &store)[..], &first];
+        assert_eq!(old_vyper_function(&only), "address", "{rounds} rounds");
+        let last = [
+            &first[..],
+            &rounds_with_a_choice(16 + first.len(), rounds, &store),
+            &checked(36, 160),
         ];
-        assert_eq!(old_vyper_function(&body), "address", "{rounds} rounds");
+        let types = old_vyper_function(&last);
+        assert_eq!(types, "address address", "{rounds} rounds");
     }
 }
 
