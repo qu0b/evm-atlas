@@ -3222,6 +3222,8 @@ fn compiler_of(
 ) -> Compiler {
     let version = (analysis.metadata.as_ref()).and_then(|m| m.compiler_version.as_deref());
     let has_version = version.is_some();
+    let name = (analysis.metadata.as_ref()).and_then(|m| m.compiler.as_deref());
+    let always_checks = matches!(name, Some("solar" | "vyper"));
     let count = |test: fn(&Evidence) -> bool| {
         let words = functions.iter().flat_map(|(_, calldata)| &calldata.words);
         words.filter(|word| test(&word.evidence)).count()
@@ -3235,7 +3237,12 @@ fn compiler_of(
         count(|e| e.checked.is_some())
     };
     // Neither decoder of solc looks at the elements of a list that is copied.
-    let cleaned = count(|e| e.checked.is_none() && !e.is_in_copy() && e.uses.cleaned.is_some());
+    // Without its optimizer, Solar also cuts off what its decoder has checked before, which says nothing against a check.
+    let cleaned = if is_solar {
+        count(|e| e.solar_check().is_none() && !e.is_in_copy() && e.uses.cleaned.is_some())
+    } else {
+        count(|e| e.checked.is_none() && !e.is_in_copy() && e.uses.cleaned.is_some())
+    };
     let compares = !is_solc && count(|e| e.below.is_some()) > checked;
     let is_default = has_checking_default(analysis) && (checked > 0 || cleaned == 0);
     // The source of any contract can check and convert values, so how many do is only a guess. solc shows more: only
@@ -3250,7 +3257,9 @@ fn compiler_of(
         is_solc,
         checks: match is_solc {
             true => has_coder_v2 && (is_since_0_5_9 || checked > cleaned),
-            false => checked > cleaned || compares || is_default,
+            // The decoders of Solar and Vyper always check, so what is only cleaned is converted in the source. Short labels
+            // alone can be those of another compiler.
+            false => always_checks || checked > cleaned || compares || is_default,
         },
         cleans,
         cleans_at_once: is_solc && cleans && !has_coder_v2,

@@ -1087,6 +1087,23 @@ fn a_limit_is_a_check_only_where_solar_puts_it() {
     assert_eq!(types(&limited(&pointer, false, &is_short)), "uint256");
 }
 
+/// Contracts of Solar with one function, so that no other one shows what the compiler does. The rows are of
+/// `solar_alone.txt`: the source, the build, the selector, the types, and the code.
+#[test]
+fn one_function_of_solar_shows_its_types_alone() {
+    let rows = include_str!("fixtures/parameters/solar_alone.txt").lines();
+    let rows: Vec<Vec<&str>> = (rows.filter(|row| !row.starts_with('#')))
+        .map(|row| row.split(' ').collect())
+        .collect();
+    assert_eq!(rows.len(), 45);
+    let wrong = rows.iter().filter_map(|row| {
+        let code = hex::decode(row[4]).unwrap();
+        let types = types_of(&code, &[row[2].to_string()]);
+        (types != [row[3].replace(',', " ")]).then(|| format!("{} {} {types:?}", row[0], row[1]))
+    });
+    assert_eq!(wrong.collect::<Vec<_>>(), [] as [String; 0]);
+}
+
 #[test]
 fn solar_finds_a_function_in_a_table_of_bytes() {
     // jump(byte(selector & 1 | index, table)), with the code of the function at 48.
