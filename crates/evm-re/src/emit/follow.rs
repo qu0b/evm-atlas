@@ -2724,21 +2724,19 @@ impl Program<'_> {
                         continue;
                     }
                     let is_all_gas = sources.is_all_gas(a);
+                    let (len, size) = (small(d)?, small(f)?);
+                    let from = room(c, len)?;
+                    let to = room(e, size)?;
                     // For a wrong signature, it returns nothing, and the word for the answer stays what it was. Compilers clear
-                    // it first, so it is zero then.
-                    if known(&address(b)) == Some(ECRECOVER) && known(&value) == Some(Word::ZERO) {
-                        let has_gas =
-                            is_all_gas || small(a).is_some_and(|gas| gas >= ECRECOVER_GAS);
-                        if !has_gas || (small(d), small(f)) != (Some(4 * WORD), Some(WORD)) {
-                            return None;
-                        }
-                        let from = room(c, 4 * WORD)?;
-                        let to = room(e, WORD)?;
-                        let data = memory[from..from + 4 * WORD].to_vec();
-                        if memory[to..to + WORD].iter().any(|byte| *byte != ZERO) {
-                            return None;
-                        }
-                        for (i, byte) in sources.signer(&data)?.iter().enumerate() {
+                    // it first, so it is zero then. In every other form, it is asked like any contract.
+                    let is_recovery = known(&address(b)) == Some(ECRECOVER)
+                        && known(&value) == Some(Word::ZERO)
+                        && (len, size) == (4 * WORD, WORD)
+                        && (is_all_gas || small(a).is_some_and(|gas| gas >= ECRECOVER_GAS))
+                        && memory[to..to + size].iter().all(|byte| *byte == ZERO);
+                    let signer = is_recovery.then(|| sources.signer(&memory[from..from + len]));
+                    if let Some(signer) = signer.flatten() {
+                        for (i, byte) in signer.iter().enumerate() {
                             memory[to + 31 - i] = *byte;
                         }
                         *outcome = Outcome::Unclear;
@@ -2746,7 +2744,6 @@ impl Program<'_> {
                         stack.push(literal(Word::ONE));
                         continue;
                     }
-                    let size = small(f)?;
                     if !(is_all_gas || kind == Kind::Send) || !size.is_multiple_of(32) {
                         return None;
                     }
@@ -2757,9 +2754,6 @@ impl Program<'_> {
                     if !is_optional && sources.asks_optionally() {
                         return None;
                     }
-                    let len = small(d)?;
-                    let from = room(c, len)?;
-                    let to = room(e, size)?;
                     let request = Request {
                         nth: *calls,
                         kind,

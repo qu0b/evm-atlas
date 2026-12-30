@@ -4790,7 +4790,8 @@ mod tests {
     }
 
     /// Asks the contract at address 1 with four times `1` and then `argument`, and returns the answer. A call that
-    /// fails goes on with `failed`, and one that returns less than 32 bytes with `short`.
+    /// fails goes on with `failed`, and one that returns less than 32 bytes with `short`. This is no `ecrecover(..)`,
+    /// so the contract is asked like any other.
     fn asking(argument: &str, failed: &str, short: &str) -> String {
         let mut code = "63 11223344 60e0 1b 5f 52 ".replace(' ', "");
         for at in [0x04, 0x24, 0x44, 0x64] {
