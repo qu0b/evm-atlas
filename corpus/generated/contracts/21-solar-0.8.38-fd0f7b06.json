@@ -15,49 +15,87 @@
      "slots": [
       "0x0"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "address",
+      "/value": "uint256"
+     }
     },
     {
      "slots": [
       "0x1"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "address",
+      "/value/key": "uint8",
+      "/value/value": "address",
+      "/value/value+1": "address",
+      "/value/value+2": "address"
+     }
     },
     {
      "slots": [
       "0x2"
      ],
-     "written": false
+     "written": false,
+     "types": {
+      "/key": "bytes",
+      "/value/key": "bytes",
+      "/value/value": "uint128"
+     }
     },
     {
      "slots": [
       "0x3"
      ],
-     "written": false
+     "written": false,
+     "types": {
+      "/key": "uint8",
+      "/value/key": "bool",
+      "/value/value/key": "address",
+      "/value/value/value": "uint256"
+     }
     },
     {
      "slots": [
       "0x5"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "uint256",
+      "/value": "bytes4"
+     }
     },
     {
      "slots": [
       "0x6"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "uint8",
+      "/value": "address"
+     }
     },
     {
      "slots": [
       "0x7"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "bytes",
+      "/value": "uint256"
+     }
     },
     {
      "slots": [
       "0x9"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "bytes",
+      "/value": "int24"
+     }
     }
    ],
    "values": [
@@ -65,19 +103,28 @@
      "slots": [
       "0x4"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/element": "uint256"
+     }
     },
     {
      "slots": [
       "0x8"
      ],
-     "written": false
+     "written": false,
+     "types": {
+      "": "address"
+     }
     },
     {
      "slots": [
       "0xa"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint256"
+     }
     }
    ],
    "namespaces": [],

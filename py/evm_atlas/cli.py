@@ -47,6 +47,7 @@ from .source_truth import evaluate_sources
 from .sourcify import bootstrap_from_sourcify, find_rust_cli
 from .split import SPLITS, BlindCatalogError
 from .storage_truth import KINDS
+from .type_truth import evaluate_types
 
 MAX_BLOCK_RANGE = 100_000
 _CORPUS_DIR = Path(__file__).resolve().parents[2] / "corpus"
@@ -231,6 +232,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_flow.add_argument("--db", type=Path, required=True)
     p_flow.add_argument("--jobs", type=int, default=4)
+
+    p_types = sub.add_parser(
+        "type-eval",
+        help="Score the types that the engine infers for parameters and results against ABIs",
+    )
+    p_types.add_argument("--db", type=Path, required=True)
+    p_types.add_argument("--jobs", type=int, default=4)
 
     p_trace_calls = sub.add_parser(
         "trace-calls", help="Add the data of calls to a catalog made by sample-active"
@@ -863,6 +871,10 @@ def _dispatch(args: argparse.Namespace) -> int:
 
     if args.cmd == "flow-eval":
         print(json.dumps(evaluate_flow(args.db, find_scorer(), args.jobs), indent=2))
+        return 0
+
+    if args.cmd == "type-eval":
+        print(json.dumps(evaluate_types(args.db, find_scorer(), args.jobs), indent=2))
         return 0
 
     if args.cmd == "trace-calls":

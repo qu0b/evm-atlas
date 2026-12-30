@@ -16,7 +16,11 @@
      "slots": [
       "0x3"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "uint8",
+      "/value": "uint256"
+     }
     },
     {
      "slots": [
@@ -30,25 +34,37 @@
      "slots": [
       "0x0"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/element": "bytes"
+     }
     },
     {
      "slots": [
       "0x1"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
       "0x2"
      ],
-     "written": false
+     "written": false,
+     "types": {
+      "": "bool"
+     }
     },
     {
      "slots": [
       "0x4"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "bool"
+     }
     },
     {
      "slots": [

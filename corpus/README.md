@@ -5,7 +5,7 @@
 | Golden | `corpus/golden/` (in git, CI gate) | everyone |
 | Dev | off-git catalog | everyone: diagnose failures here |
 | Blind holdout | off-git catalog marked `holdout` | nobody: aggregate scores only |
-| Generated | made on demand by `generate-catalog`, and 28 contracts in `corpus/generated/` (in git, CI gate) | everyone |
+| Generated | made on demand by `generate-catalog`, and 45 contracts in `corpus/generated/` (in git, CI gate) | everyone |
 
 An engine change generalizes when dev **and** holdout improve. If golden or dev improves while the
 holdout stays flat or loses precision, treat the change as overfit. `compare` measures both at once.
@@ -51,6 +51,7 @@ Run from `py/`:
 ```bash
 uv run evm-atlas-py eval --fresh --db "$CATALOG"            # P/R/F1, mutability, per stratum
 uv run evm-atlas-py compile-rate --fresh --db "$CATALOG" --solc /path/to/solc-0.8.28  # and declared ABI
+uv run evm-atlas-py type-eval --db "$CATALOG"               # needs evm-eval; types of parameters and results
 uv run evm-atlas-py proxy-eval --fresh --db "$CATALOG"      # needs debug_traceCall at ETH_RPC_URL
 uv run evm-atlas-py activity-eval --fresh --db "$ACTIVE"    # catalogs made by sample-active, or trace-activity run once
 uv run evm-atlas-py flow-eval --db "$ACTIVE"                # needs evm-eval, and trace-flow run once
@@ -248,6 +249,19 @@ uv run evm-atlas-py eval --fresh --db "$COPY"
     tables that only the dispatcher analysis reads count as unresolved here.
   - It scores the `evm-re` that `evm-eval` was built with: `EVM_EVAL_BIN`, or the one next to the
     `evm-atlas` in use. Blocks that no traced call ran are unknown, so there is no precision.
+- `type-eval` scores the types that the engine infers for parameters and results against the ABIs. The emitter
+  needs them for functions whose signature is in no database, and no report contains them. `compile-rate` sees the
+  results in skeletons, but parameters only where a function has no name, which are few.
+  - `right` and `wrong` count functions. One wrong type makes a list wrong, and so does a wrong number of words.
+    The rest is not known, also where the engine says nothing but `?`: that is about the whole list. `precision` is `right` over both, and `recall` is `right` over `declared`. Functions that
+    neither take nor return anything do not count, unless the engine claims something about them.
+  - `words_*` count single words, in functions with the right number of them. Types that no code tells apart are
+    equal, by the same rules as in `known-errors`, so a perfect score is possible for them.
+  - Some types leave no trace. A member of a struct in the calldata that nobody reads is not known, and Vyper before
+    0.3.4 does not show parameters at the end that nobody reads. So do not aim for a `recall` of 1.0.
+  - **On dev, `patterns` counts equal differences of one compiler, those in most contracts first.** Many contracts
+    with one pattern have one cause: `versions` shows since when, and `example` is a function to start with.
+  - Like `flow-eval`, it scores the `evm-re` that `evm-eval` was built with.
 - `call-eval` checks the parameter and return types that skeletons declare against the data of calls that
   succeeded. This needs no ABI, so it also judges types on code that nobody verified. `trace-calls` records up to
   16 distinct calls per function, in seconds for 60 blocks. Each list of types gets the worst result of its calls:
@@ -670,7 +684,7 @@ and most of them use a few common settings. With Solar alone, 404 of 409 contrac
 
 ### Known errors
 
-`corpus/generated/` holds 28 of these contracts, with their sources, for CI: `cargo test` compares what the
+`corpus/generated/` holds 45 of these contracts, with their sources, for CI: `cargo test` compares what the
 engine reports about them with `known-errors.json`, which lists every error that it still makes. Any other
 error fails, whatever else improves. See the list, or shorten it after an improvement, from the root:
 
@@ -681,6 +695,16 @@ cargo run --release -p evm-eval -- known-errors --record
 
 - A fixed error passes without `--record`, so branches that fix different errors do not conflict.
 - An item that was `missed` may get any other error without failing: finding it is an improvement.
+- Items named `parameter` and `result` are words of what a function takes and returns, compared up to types that no
+  code tells apart, such as `uint256` and `bytes32`; `(uint8*2)[]` is a list of pairs. For them it is the other way
+  around: a wrong type or a wrong number of words may become `missed`, and a `missed` one must not become wrong,
+  because whoever reads the emitted source believes the type. Once the number of words is right, a wrong type that
+  the wrong list already had in the same place is not new.
+- Items named `type of` are the values in storage, by the same rules and by their place: `type of value 0x5.16` is
+  byte 16 of slot 5, and `type of mapping 0x2/value+1.20` is byte 20 of the second word behind a key. `/key` and
+  `/element` (of a list) work alike. They are read from the text of the skeleton, which says `uint256` where it does
+  not know a type, so that counts as `missed`. **A false `uint256` therefore only shows in a result,** such as that of
+  the variable's getter. Slots from 2^64 up are not judged, because no skeleton can declare them.
 - `--record` never adds an error to a contract that it knows. If a change is right and still causes one, add
   the line by hand and explain it in the pull request. This happens when the old answer was right by accident.
 - Do not aim changes at these contracts. They catch what breaks; whether a change generalizes shows on the
@@ -696,6 +720,20 @@ uv run evm-atlas-py generate-suite --seed 20261225 --solc /path/to/solc-0.4.26 .
 - For a new compiler, `--add` keeps the contracts that are there. The eight of Solar are the first draw of seed
   20261226, with 0.3.1 and 0.3.0 in turns. Look at the bytecode, not at an engine's report, to decide how many are
   needed: these have both ways to write a zero, both kinds of jump tables, and contracts that deploy others.
+- Six more are from seed 20261228, one for each release of Vyper that was there already. The generator had learned
+  values that nothing compares after they were computed: `-x`, `convert(block.timestamp, int128)`, and
+  `unsafe_add(x, y)`. An engine that reads types off checks takes them for `uint256`. It was changed twice after the
+  first draw: a function that always fails tests nothing, and the sources had too few of these values.
+- The last five are the first draw of seed 20261229, with Vyper 0.2.4, 0.2.16, 0.3.10, 0.4.0, and 0.4.3. Each stores
+  every kind of narrow value in a public variable of its own: a loop counter, one word as it is and converted, a number
+  for two addresses (`a ^ b`), and an entry whose key is a default argument. Vyper 0.2.4 returns a hash that was
+  converted to an `address` as it is, so the engine is right about four words of that contract that count as wrong.
+- Six more are from the first draw of seed 20261230 with solc 0.7.6 (twice), 0.8.12, and 0.8.28 (twice), Solar 0.3.1,
+  and Vyper 0.3.7 and 0.3.10. `type-eval` had shown two mistakes on real contracts whose forms no contract here had:
+  a function that reads a text or a list that belongs to an element of a list, as each batch of calls does, and one
+  that reads a word behind its arguments (`slice(msg.data, 36, 32)`). The generator writes the first into every
+  contract with structs now, and the second into every one for Vyper 0.3.3 and later. The two of solc 0.7.6 are left
+  out: they drew the older ABI coder, which knows no structs.
 
 Totals weight strata by quota, not by mainnet frequency; compare strata, or the same catalog across
 engine versions.

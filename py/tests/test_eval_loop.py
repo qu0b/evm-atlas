@@ -84,6 +84,8 @@ def test_canonical_abi_type_legacy_aliases_and_arrays():
         "bytes[]": "bytes[]",
         "fixed8x1": "fixed8x1",
         "ufixed16x2": "ufixed16x2",
+        "byte": "bytes1",
+        "byte[]": "bytes1[]",
     }
     for raw, expected in cases.items():
         assert canonical_abi_type({"type": raw}) == expected

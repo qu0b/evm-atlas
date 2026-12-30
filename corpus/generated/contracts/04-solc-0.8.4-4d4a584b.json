@@ -15,31 +15,52 @@
      "slots": [
       "0x6"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "bool",
+      "/value": "uint256"
+     }
     },
     {
      "slots": [
       "0xa"
      ],
-     "written": false
+     "written": false,
+     "types": {
+      "/key": "address",
+      "/value": "address"
+     }
     },
     {
      "slots": [
       "0xc"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "address",
+      "/value": "uint256"
+     }
     },
     {
      "slots": [
       "0xd"
      ],
-     "written": false
+     "written": false,
+     "types": {
+      "/key": "uint256",
+      "/value/element": "uint128"
+     }
     },
     {
      "slots": [
       "0xe"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "/key": "uint8",
+      "/value/key": "bytes",
+      "/value/value/element": "address"
+     }
     }
    ],
    "values": [
@@ -49,7 +70,10 @@
       "0x2",
       "0x4"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
@@ -57,7 +81,11 @@
       "0x3",
       "0x5"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "address",
+      ".20": "bool"
+     }
     },
     {
      "slots": [
@@ -65,25 +93,42 @@
       "0x8",
       "0x9"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint128",
+      ".16": "uint128"
+     }
     },
     {
      "slots": [
       "0xb"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "bytes4",
+      ".4": "bytes4",
+      ".8": "bytes4",
+      ".12": "bytes4",
+      ".16": "bytes4"
+     }
     },
     {
      "slots": [
       "0xf"
      ],
-     "written": true
+     "written": true,
+     "types": {
+      "": "uint256"
+     }
     },
     {
      "slots": [
       "0x10"
      ],
-     "written": false
+     "written": false,
+     "types": {
+      "": "uint8"
+     }
     }
    ],
    "namespaces": [],

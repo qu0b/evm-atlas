@@ -6,12 +6,16 @@
 //! `known-errors.json`, and any other error fails the gate. A score over all contracts would let a
 //! new error hide behind a fixed one.
 
-use crate::abi::AbiItem;
+use crate::abi::{AbiItem, function_selector, members};
 use crate::corpus::{ALLOWED_LICENSES, validate_abi};
+use crate::parallel::on_threads;
 use crate::score::evaluate_contract;
+use crate::skeleton::{Places, declared_types};
+use crate::types::{FunctionWords, Verdict, Words};
 use anyhow::{Context, Result, bail};
 use evm_re::ContractAnalysis;
-use evm_re::ir::StorageAccessKind;
+use evm_re::emit::{emit_solidity_skeleton_with_code, return_types};
+use evm_re::ir::{StorageAccessKind, parameter_types};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -25,8 +29,22 @@ pub type SuiteErrors = BTreeMap<String, Errors>;
 /// Start of the description of an item that the engine did not find at all.
 const MISSED: &str = "missed";
 const EXTRA: &str = "extra";
+/// Start of the name of an item that is about the type of a variable.
+const VARIABLE_TYPE: &str = "type of ";
+/// How a skeleton declares a value of which it does not know the type.
+const ANY_WORD: &str = "uint256";
+/// Contracts analyzed at the same time. Whoever runs all tests runs other ones next to this.
+const MAX_JOBS: usize = 4;
 /// Hex digits of a slot that is no hash. An inexact layout says nothing about larger ones.
 const SMALL_SLOT_DIGITS: usize = 16;
+
+/// Start of the name of an item that is about the type of one of these words.
+fn item_of(words: Words) -> &'static str {
+    match words {
+        Words::Parameters => "parameter ",
+        Words::Results => "result ",
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Fixture {
@@ -63,12 +81,28 @@ pub struct Variable {
     /// Several for the elements of a fixed-size array. Finding one of them is enough.
     pub slots: Vec<String>,
     pub written: Option<bool>,
+    /// What is in each of these slots. Absent if that is too much to list.
+    pub types: Option<Places>,
+}
+
+impl Storage {
+    /// What each list of variables is called, and whether it has mappings.
+    fn kinds(&self) -> [(&'static str, bool, &[Variable]); 2] {
+        [
+            ("mapping", true, &self.mappings),
+            ("value", false, &self.values),
+        ]
+    }
 }
 
 /// Lowercase hex without leading zeros, as the ground truth has it.
 fn normal_slot(slot: &str) -> String {
     let digits = slot.trim_start_matches("0x").trim_start_matches('0');
     format!("0x{:0>1}", digits.to_ascii_lowercase())
+}
+
+fn is_small(slot: &str) -> bool {
+    slot.len() - "0x".len() <= SMALL_SLOT_DIGITS
 }
 
 fn compare_sets(errors: &mut Errors, kind: &str, truth: &BTreeSet<String>, got: &BTreeSet<String>) {
@@ -109,10 +143,7 @@ fn compare_abi(errors: &mut Errors, abi: &[AbiItem], analysis: &ContractAnalysis
 }
 
 fn compare_storage(errors: &mut Errors, storage: &Storage, analysis: &ContractAnalysis) {
-    for (kind, is_mapping, variables) in [
-        ("mapping", true, &storage.mappings),
-        ("value", false, &storage.values),
-    ] {
+    for (kind, is_mapping, variables) in storage.kinds() {
         // Whether each slot is reported as written.
         let mut unclaimed: BTreeMap<String, bool> = BTreeMap::new();
         for found in &analysis.symbolic.storage_slots {
@@ -137,7 +168,7 @@ fn compare_storage(errors: &mut Errors, storage: &Storage, analysis: &ContractAn
             errors.insert(format!("{kind} {}", variable.slots[0]), problem.into());
         }
         for slot in unclaimed.into_keys() {
-            if storage.exact || slot.len() - "0x".len() <= SMALL_SLOT_DIGITS {
+            if storage.exact || is_small(&slot) {
                 errors.insert(format!("{kind} {slot}"), EXTRA.into());
             }
         }
@@ -192,6 +223,102 @@ pub fn find_errors(fixture: &Fixture, analysis: &ContractAnalysis) -> Errors {
     errors
 }
 
+/// List each of these `words` whose type is not known or wrong. `inferred` has what the engine says
+/// about each selector; nothing is known about a function that is not in it.
+///
+/// If a function has no such words, only a claim that it has some is an error.
+pub fn find_type_errors(
+    abi: &[AbiItem],
+    words: Words,
+    inferred: &BTreeMap<String, Vec<String>>,
+) -> Errors {
+    let start = item_of(words);
+    let mut errors = Errors::new();
+    for function in abi.iter().filter(|item| item.item_type == "function") {
+        let selector = function_selector(function);
+        let found = FunctionWords::new(words, function, inferred.get(&selector));
+        let (declared, inferred) = (
+            &found.declared,
+            found.inferred.as_deref().unwrap_or_default(),
+        );
+        let Some(verdicts) = found.verdicts() else {
+            let (found, truth) = (inferred.join(","), declared.join(","));
+            let problem = format!("predicted ({found}), expected ({truth})");
+            errors.insert(format!("{start}of {selector}"), problem);
+            continue;
+        };
+        for (place, (verdict, expected)) in verdicts.iter().zip(declared).enumerate() {
+            let problem = match verdict {
+                Verdict::Right => continue,
+                Verdict::Unknown => format!("{MISSED} {expected}"),
+                Verdict::Wrong => format!("predicted {}, expected {expected}", inferred[place]),
+            };
+            errors.insert(format!("{start}{place} of {selector}"), problem);
+        }
+    }
+    errors
+}
+
+/// List each value in storage whose type is not known or wrong in the declarations of `skeleton`.
+///
+/// Only variables that `analysis` has are judged, so that a missed one does not count twice. Where
+/// another type is right, `uint256` means that the type is not known.
+pub fn find_storage_type_errors(
+    storage: &Storage,
+    analysis: &ContractAnalysis,
+    skeleton: &str,
+) -> Result<Errors> {
+    let declared = declared_types(skeleton)?;
+    let mut errors = Errors::new();
+    for (kind, is_mapping, variables) in storage.kinds() {
+        let slots = analysis.symbolic.storage_slots.iter();
+        let reported: BTreeSet<String> = slots
+            .filter(|slot| slot.is_mapping == is_mapping)
+            .map(|slot| normal_slot(&slot.slot))
+            .filter(|slot| is_small(slot)) // no skeleton can declare the others
+            .collect();
+        for variable in variables {
+            let Some(types) = &variable.types else {
+                continue;
+            };
+            let slots: Vec<_> = variable
+                .slots
+                .iter()
+                .filter(|slot| reported.contains(*slot))
+                .collect();
+            if slots.is_empty() {
+                continue;
+            }
+            let found: Vec<_> = slots
+                .iter()
+                .filter_map(|slot| declared.get(*slot))
+                .collect();
+            let item = |place: &str| format!("{VARIABLE_TYPE}{kind} {}{place}", variable.slots[0]);
+            for (place, expected) in types {
+                let mut claims = found.iter().filter_map(|places| places.get(place));
+                let wrong = claims.clone().find(|c| *c != expected && *c != ANY_WORD);
+                let problem = match wrong {
+                    Some(claim) => format!("predicted {claim}, expected {expected}"),
+                    None if claims.any(|claim| claim == expected) => continue,
+                    None => format!("{MISSED} {expected}"),
+                };
+                errors.insert(item(place), problem);
+            }
+            for (place, claim) in found.into_iter().flatten() {
+                let is_inside = |other: &String| {
+                    let rest = other.strip_prefix(place.as_str());
+                    rest.is_some_and(|rest| rest.starts_with(['/', '.']))
+                };
+                let is_open = claim == ANY_WORD && types.keys().any(is_inside);
+                if !types.contains_key(place) && !is_open {
+                    errors.insert(item(place), format!("{EXTRA} {claim}"));
+                }
+            }
+        }
+    }
+    Ok(errors)
+}
+
 fn load_fixture(path: &Path) -> Result<(Fixture, Vec<u8>)> {
     let fixture: Fixture = serde_json::from_str(&fs::read_to_string(path)?)?;
     if !ALLOWED_LICENSES.contains(&fixture.license.as_str()) {
@@ -199,9 +326,9 @@ fn load_fixture(path: &Path) -> Result<(Fixture, Vec<u8>)> {
     }
     validate_abi(&fixture.abi)?;
     if let Some(storage) = &fixture.truth.storage {
-        for kind in [&storage.mappings, &storage.values] {
+        for (_, _, variables) in storage.kinds() {
             let mut seen = BTreeSet::new();
-            for variable in kind {
+            for variable in variables {
                 if variable.slots.is_empty() || !variable.slots.iter().all(|s| seen.insert(s)) {
                     bail!(
                         "a variable without a slot, or two in one: {:?}",
@@ -218,20 +345,37 @@ fn load_fixture(path: &Path) -> Result<(Fixture, Vec<u8>)> {
     Ok((fixture, code))
 }
 
+fn evaluate_contract_at(path: &Path) -> Result<(String, Errors)> {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let (fixture, code) = load_fixture(path).with_context(|| format!("load {}", path.display()))?;
+    let (analysis, _, _) = evm_re::analyze_bytecode(&code);
+    let mut errors = find_errors(&fixture, &analysis);
+    for (words, inferred) in [
+        (Words::Parameters, parameter_types(&code, &analysis)),
+        (Words::Results, return_types(&code, &analysis)),
+    ] {
+        errors.extend(find_type_errors(&fixture.abi, words, &inferred));
+    }
+    if let Some(storage) = &fixture.truth.storage {
+        let names = BTreeMap::new();
+        let skeleton = emit_solidity_skeleton_with_code(&code, &analysis, &names, &names);
+        let wrong = find_storage_type_errors(storage, &analysis, &skeleton);
+        errors.extend(wrong.with_context(|| format!("skeleton of {name}"))?);
+    }
+    Ok((name.into_owned(), errors))
+}
+
 /// Analyze every contract in `corpus_dir/contracts` and list what the engine gets wrong.
 pub fn evaluate_suite(corpus_dir: &Path) -> Result<SuiteErrors> {
     let directory = corpus_dir.join("contracts");
-    let mut suite = SuiteErrors::new();
-    for entry in
-        fs::read_dir(&directory).with_context(|| format!("read {}", directory.display()))?
-    {
-        let path = entry?.path();
-        let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        let (fixture, code) =
-            load_fixture(&path).with_context(|| format!("load {}", path.display()))?;
-        let (analysis, _, _) = evm_re::analyze_bytecode(&code);
-        suite.insert(name.into_owned(), find_errors(&fixture, &analysis));
-    }
+    let entries =
+        fs::read_dir(&directory).with_context(|| format!("read {}", directory.display()))?;
+    let paths: Vec<_> = entries
+        .map(|entry| Ok(entry?.path()))
+        .collect::<Result<_>>()?;
+    let jobs = std::thread::available_parallelism().map_or(1, |cores| cores.get().min(MAX_JOBS));
+    let found = on_threads(&paths, jobs, |path| evaluate_contract_at(path));
+    let suite: SuiteErrors = found.into_iter().collect::<Result<_>>()?;
     if suite.is_empty() {
         bail!("no contracts in {}", directory.display());
     }
@@ -255,12 +399,40 @@ impl Comparison {
     }
 }
 
-/// Whether `problem` with `item` is no worse than what is known. Any problem with an item is better
-/// than not finding it.
+/// Whether `list`, the known problem with a function whose number of words is wrong, already has the type
+/// at this `place` that the `problem` is about.
+fn has_same_word(list: &str, place: &str, problem: &str) -> bool {
+    let list = list.strip_prefix("predicted (");
+    let words = list.and_then(|list| list.split_once("), expected ("));
+    let word = words.and_then(|(words, _)| members(words).nth(place.parse().ok()?));
+    word.is_some_and(|word| problem.starts_with(&format!("predicted {word}, ")))
+}
+
+/// Whether `problem` with `item` is no worse than what is known.
+///
+/// Any problem with an item is better than not finding it. Types are the exception: whoever reads a
+/// wrong one believes it, so not knowing a type is better than any other error about it. It is also
+/// better than a wrong number of words, which is about all words of a function, and than not finding the
+/// variable at all. Once the number is right, a wrong word that was in the list before is not new.
 fn is_known(known: &Errors, item: &str, problem: &str) -> bool {
-    known
-        .get(item)
-        .is_some_and(|before| before == problem || before.starts_with(MISSED))
+    let before = known.get(item);
+    let is_same = before.is_some_and(|before| before == problem);
+    let was_missed = |item: &str| known.get(item).is_some_and(|p| p.starts_with(MISSED));
+    for start in Words::ALL.map(item_of) {
+        if let Some(word) = item.strip_prefix(start) {
+            let (place, function) = word.split_once(' ').unwrap_or((word, ""));
+            let list = known.get(&format!("{start}{function}"));
+            return is_same
+                || list.is_some_and(|list| has_same_word(list, place, problem))
+                || problem.starts_with(MISSED) && (before.is_some() || list.is_some());
+        }
+    }
+    if let Some(value) = item.strip_prefix(VARIABLE_TYPE) {
+        let variable = value.split(['/', '.']).next().unwrap_or(value);
+        let is_open = problem.starts_with(MISSED) && (before.is_some() || was_missed(variable));
+        return is_same || is_open;
+    }
+    is_same || was_missed(item)
 }
 
 pub fn compare(known: &SuiteErrors, current: &SuiteErrors) -> Comparison {
