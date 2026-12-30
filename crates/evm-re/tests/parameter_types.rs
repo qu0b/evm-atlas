@@ -12,7 +12,16 @@ use evm_re::selector::{FunctionEntry, Mutability};
 use evm_re::{ContractAnalysis, analyze_bytecode, keccak256_hex};
 use std::time::{Duration, Instant};
 
-const MATRIX: &str = include_str!("fixtures/parameters/matrix.txt");
+const MATRIX: [&str; 2] = [
+    include_str!("fixtures/parameters/matrix.txt"),
+    include_str!("fixtures/parameters/matrix_checks.txt"),
+];
+
+/// Contract, compiler, mode, and runtime bytecode.
+fn matrix() -> impl Iterator<Item = &'static str> {
+    let lines = MATRIX.iter().flat_map(|rows| rows.lines());
+    lines.filter(|line| !line.starts_with('#'))
+}
 
 const STOP: u8 = 0x00;
 const ADD: u8 = 0x01;
@@ -474,6 +483,17 @@ const SOLAR_ELEMENTS: &[(&str, &str)] = &[
     // A limit of 100 could be the number of members of an enum.
     ("small(uint256[],uint256)", "?[] uint256"),
 ];
+/// The source compares a value with a part of it as the decoder does, but the decoder answers nothing.
+const SOLC_REFUSED: &[(&str, &str)] = &[
+    ("either(bytes32,bytes32)", "uint256 uint256"),
+    ("both(uint256,uint256)", "uint256 uint256"),
+    ("told(uint256)", "uint256"),
+    ("asserted(uint256)", "uint256"),
+    ("skipped(uint256)", "uint256"),
+    ("silent(uint256)", "uint256"),
+    ("decoded(uint32,bytes16,address)", "uint32 bytes16 address"),
+    ("list(uint64[],address[])", "uint64[] address[]"),
+];
 const VYPER_VALUES: &[(&str, &str)] = &[
     ("nothing()", ""),
     ("numbers(uint256,int128)", "uint256 int128"),
@@ -575,6 +595,8 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
     match (signature, contract) {
         // ABI coder v1 copies the elements to memory without a look at them, and so does the function.
         ("passedOn(address[])" | "counted(address[])", _) if minor < 8 => Some("?[]"),
+        // `require` without a text: once it is optimized, the decoder's check of a `uint32` has the same code.
+        ("silent(uint256)", _) if mode.ends_with("optimized") => Some("uint32"),
         // Only the difference is cleaned, which can also be a conversion.
         ("since(uint32[])", _) if minor < 8 => Some("?[]"),
         // The optimizer drops the load of a value that nobody uses, so all of them can be the members of one struct.
@@ -713,7 +735,7 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
 fn compiled_functions_have_the_types_of_their_source() {
     let mut wrong = Vec::new();
     let mut rows = 0;
-    for row in MATRIX.lines().filter(|line| !line.starts_with('#')) {
+    for row in matrix() {
         let [contract, compiler, mode, runtime] = row.split(' ').collect::<Vec<_>>()[..] else {
             panic!("four columns");
         };
@@ -753,6 +775,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "BlockProbe" => SOLC_BLOCKS,
             "CopiedProbe" => COPIED_BLOCKS,
             "ElementProbe" => SOLAR_ELEMENTS,
+            "RefusedProbe" => SOLC_REFUSED,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -768,7 +791,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 289);
+    assert_eq!(rows, 295);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -2555,6 +2578,66 @@ fn a_check_that_a_loop_repeats_leaves_room_for_others() {
     assert_eq!(types(&solc(&body)), "uint32 address");
 }
 
+/// `if (x != address(x)) { fail }`, with `setup` in front. The code jumps there, or over it.
+fn compared_with_its_part(setup: &[u8], fail: &[u8], jumps_to_it: bool) -> String {
+    let mut body = [&size_check(5, 1)[..], setup, &first_parameter(), &[DUP1]].concat();
+    body.extend([&address_mask()[..], &[DUP2, AND]].concat());
+    body.push(if jumps_to_it { SUB } else { EQ });
+    let store = [&KEEP[..], &[STOP]].concat();
+    let (next, target) = match jumps_to_it {
+        true => (&store[..], fail),
+        false => (fail, &store[..]),
+    };
+    let [high, low] = (5 + 16 + (body.len() + 4 + next.len()) as u16).to_be_bytes();
+    body.extend([PUSH2, high, low, JUMPI]);
+    body.extend([next, &[JUMPDEST], target].concat());
+    types(&solc(&body))
+}
+
+#[test]
+fn a_decoder_reverts_without_data_and_the_source_can_do_anything_else() {
+    let start = 5 + 16 + size_check(5, 1).len() as u8;
+    // Jumps over a block that others share, and that ends in this way.
+    let shared = |end: [u8; 3]| {
+        let [a, b, c] = end;
+        [PUSH1, start + 7, JUMP, JUMPDEST, a, b, c, JUMPDEST]
+    };
+    let to_shared = [PUSH1, start + 3, JUMP];
+    let load = [PUSH1, 0xc0, MLOAD, DUP1, REVERT];
+    for jumps_to_it in [false, true] {
+        let with = |setup: &[u8], fail: &[u8]| compared_with_its_part(setup, fail, jumps_to_it);
+        // The zero is a constant, or on the stack below the value, or in memory. Or nothing shows what the length is.
+        assert_eq!(with(&[], &[PUSH0, DUP1, REVERT]), "address");
+        assert_eq!(with(&[], &[PUSH0, PUSH0, REVERT]), "address");
+        assert_eq!(with(&[PUSH0], &[POP, DUP1, REVERT]), "address");
+        assert_eq!(with(&[PUSH0], &[SWAP1, DUP1, REVERT]), "address");
+        assert_eq!(with(&[], &[RETURNDATASIZE, DUP1, REVERT]), "address");
+        assert_eq!(with(&[PUSH0, PUSH1, 0xc0, MSTORE], &load), "address");
+        assert_eq!(with(&shared([PUSH0, DUP1, REVERT]), &to_shared), "address");
+        assert_eq!(with(&[], &[PUSH0, MLOAD, JUMP]), "address");
+
+        // An error, a panic, data that is there already, and everything that is no `REVERT`.
+        assert_eq!(with(&[], &panic_with([0xaa; 4], 1)), "uint256");
+        assert_eq!(with(&[], &panic_with(PANIC, 1)), "uint256");
+        assert_eq!(with(&[], &[PUSH1, 4, PUSH0, REVERT]), "uint256");
+        assert_eq!(with(&[], &[INVALID]), "uint256");
+        assert_eq!(with(&[], &[STOP]), "uint256");
+        assert_eq!(
+            with(&[], &[PUSH0, DUP1, SSTORE, PUSH0, DUP1, REVERT]),
+            "uint256"
+        );
+        assert_eq!(with(&shared([PUSH0, POP, STOP]), &to_shared), "uint256");
+        // The place to go on at is known, although it was not pushed last, and so is a length from below the value.
+        let deeper = [PUSH1, start + 3, PUSH0, SWAP1, JUMP];
+        assert_eq!(with(&shared([PUSH0, POP, STOP]), &deeper), "uint256");
+        assert_eq!(with(&shared([PUSH0, DUP1, REVERT]), &deeper), "address");
+        assert_eq!(with(&[PUSH1, 4], &[POP, DUP1, REVERT]), "uint256");
+        // The next condition of `a || b`, although it leads to a `REVERT` without data itself.
+        let other = [CALLVALUE, PUSH0, JUMPI, PUSH0, DUP1, REVERT];
+        assert_eq!(with(&[], &other), "uint256");
+    }
+}
+
 #[test]
 fn a_difference_that_decides_a_jump_is_a_comparison() {
     // `if (x == 1)` becomes `if (x - 1)`. An enum is compared, but nobody calculates with it.
@@ -2871,7 +2954,7 @@ fn the_size_of_the_return_data_is_zero_until_something_is_called() {
 #[test]
 fn zeros_that_are_written_in_another_way_change_no_type() {
     let (mut contracts, mut places, mut parameters) = (0, 0, 0);
-    for row in MATRIX.lines().filter(|line| !line.starts_with('#')) {
+    for row in matrix() {
         let (name, runtime) = row.rsplit_once(' ').expect("columns");
         let code = hex::decode(runtime).expect("hex");
         let analysis = analyze_bytecode(&code).0;
@@ -3230,7 +3313,7 @@ fn a_number_below_a_limit_is_no_enum_of_vyper() {
 
 #[test]
 fn truncated_programs_do_not_panic() {
-    let rows = MATRIX.lines().filter(|line| !line.starts_with('#'));
+    let rows = matrix();
     for row in rows.step_by(8) {
         let code = hex::decode(row.rsplit(' ').next().expect("columns")).expect("hex");
         for len in (0..code.len()).step_by(197) {

@@ -69,6 +69,8 @@ const FREE_POINTER: usize = 0x40;
 const MAX_STACK: usize = 1024;
 /// Stack items that `DUP16` and `SWAP16` can reach.
 const MAX_REACH: usize = 17;
+/// Instructions that solc needs at most to revert without data, with a jump to a block that others share.
+const MAX_REFUSAL: usize = 12;
 /// Stack items that take as long to copy as one instruction.
 const ITEMS_PER_STEP: usize = 8;
 /// Known words of the calldata that take as long to search as one instruction. Each word that is copied is looked up.
@@ -362,9 +364,9 @@ struct Evidence {
     /// It does so by shifting the bits out that the type has, as only the decoder of Vyper does. In code
     /// from solc, the source looks at a part of a packed word.
     is_shift_check: bool,
-    /// It does so after something used all bits. The decoder of solc checks a value first, so this is a check in
-    /// the source, as in `require(x == uint8(x))`.
-    is_late_check: bool,
+    /// It does so after something used all bits, or answers what it rejects. The decoder of solc checks a value first and
+    /// reverts without data, so this is a check in the source, as in `require(x == uint8(x), "too large")`.
+    is_source_check: bool,
     /// It does so where the decoder of Vyper has done its work.
     is_check_in_body: bool,
     /// The check is that of a release of Vyper before 0.3.0, which leaves all values in the calldata: it uses up the
@@ -444,7 +446,7 @@ impl Evidence {
         out.limit = self.limit.or(other.limit);
         out.checked = self.checked.or(other.checked);
         out.is_shift_check |= self.checked.is_none() && other.is_shift_check;
-        out.is_late_check |= self.checked.is_none() && other.is_late_check;
+        out.is_source_check |= self.checked.is_none() && other.is_source_check;
         out.is_check_in_body |= self.checked.is_none() && other.is_check_in_body;
         out.is_left_in_place |= self.checked.is_none() && other.is_left_in_place;
         out.is_loaded |= other.is_loaded;
@@ -493,7 +495,7 @@ impl Evidence {
     }
 
     fn check(&mut self, cleanup: Cleanup) {
-        self.is_late_check |= self.checked.is_none() && self.uses.is_used();
+        self.is_source_check |= self.checked.is_none() && self.uses.is_used();
         self.checked.get_or_insert(cleanup);
     }
 
@@ -553,7 +555,7 @@ impl Evidence {
         // An index into two elements is checked like a `bool`, but only a number is calculated with.
         let below = (self.below).filter(|&c| !self.is_number || c != Cleanup::Uint(1));
         let by_decoder = match compiler.is_solc {
-            true => !self.is_shift_check && !self.is_late_check,
+            true => !self.is_shift_check && !self.is_source_check,
             false => !(compiler.is_vyper() && self.is_converted(compiler)),
         };
         let checked = (self.checked.filter(|_| by_decoder)).or(below.filter(|_| compiler.compares));
@@ -695,6 +697,8 @@ struct Calldata {
     progress: Progress,
     /// The words that this instruction is the first one to check.
     new_checks: Vec<WordId>,
+    /// This instruction is a jump of solc that no decoder makes, because neither side [refuses](Runner::may_refuse) a value.
+    is_answered: bool,
     /// An instruction has run that solc did not write before 0.4.10: those of later forks, `REVERT`, and
     /// `INVALID`, for which it had jumped to no `JUMPDEST`.
     is_recent: bool,
@@ -1516,7 +1520,10 @@ impl Calldata {
     /// The code rejects the word unless it has no other bits than those of a type.
     fn check(&mut self, word: WordId, cleanup: Cleanup, is_old: bool) {
         self.begin_check(word, is_old);
-        self.evidence(word).check(cleanup);
+        let is_answered = self.is_answered;
+        let evidence = self.evidence(word);
+        evidence.is_source_check |= evidence.checked.is_none() && is_answered;
+        evidence.check(cleanup);
     }
 
     /// Whether this is a [comparison](Value::Compared) that the code has not jumped on yet.
@@ -2539,6 +2546,71 @@ impl<'a> Runner<'a> {
     }
 
     /// Run one instruction, and note how far this path has come.
+    /// The word that a `PUSH` at this place puts on the stack.
+    fn pushed(&self, pc: usize, op: u8) -> Value {
+        let mut word = [0; 32];
+        let len = push_len(op);
+        for (i, byte) in word[32 - len..].iter_mut().enumerate() {
+            *byte = self.code.get(pc + 1 + i).copied().unwrap_or(0);
+        }
+        Value::Const(word)
+    }
+
+    /// Whether the code at this place can be what the decoder of solc does with a value that does not fit its type: it
+    /// reverts without data. The optimizer shares that block, and takes the zero from the stack or the memory if it has one
+    /// there, so a length that is not known counts as well.
+    fn may_refuse(&self, machine: &Machine, mut pc: usize) -> bool {
+        let bottom = machine.stack.len().saturating_sub(2 * MAX_REACH);
+        let mut stack = machine.stack[bottom..].to_vec();
+        for _ in 0..MAX_REFUSAL {
+            let Some(info) = self.code.get(pc..).and_then(decode_first) else {
+                return false;
+            };
+            // The top has depth 1.
+            let nth = |depth: usize| stack.len().checked_sub(depth);
+            let value = match info.byte {
+                0x5b => None,
+                0x50 => {
+                    stack.pop();
+                    None
+                }
+                0x51 => {
+                    stack.pop();
+                    Some(Value::Unknown)
+                }
+                0x3d => Some(Value::Unknown),
+                op @ 0x5f..=0x7f => Some(self.pushed(pc, op)),
+                0x56 => {
+                    let Some(target) = stack.pop().and_then(|target| self.target(target)) else {
+                        return true;
+                    };
+                    pc = target;
+                    continue;
+                }
+                0xfd => {
+                    let len = nth(2).map_or(Value::Unknown, |at| stack[at]);
+                    return !matches!(len, Value::Const(_)) || len == ZERO;
+                }
+                _ if let Some(depth) = info.dup_depth() => {
+                    Some(nth(depth.into()).map_or(Value::Unknown, |at| stack[at]))
+                }
+                _ if let Some(depths) = swapped_depths(info, self.code.get(pc + 1)) => {
+                    let [Some(upper), Some(lower)] =
+                        depths.map(|depth| nth(1 + usize::from(depth)))
+                    else {
+                        return true;
+                    };
+                    stack.swap(upper, lower);
+                    None
+                }
+                _ => return false,
+            };
+            stack.extend(value);
+            pc += 1 + usize::from(info.immediate_len);
+        }
+        true
+    }
+
     fn step_on_path(
         &self,
         machine: &mut Machine,
@@ -2599,14 +2671,7 @@ impl<'a> Runner<'a> {
             _ => None,
         };
         let result = match op {
-            0x5f..=0x7f => {
-                let mut word = [0; 32];
-                let len = push_len(op);
-                for (i, byte) in word[32 - len..].iter_mut().enumerate() {
-                    *byte = self.code.get(pc + 1 + i).copied().unwrap_or(0);
-                }
-                Value::Const(word)
-            }
+            0x5f..=0x7f => self.pushed(pc, op),
             _ if let Some(depth) = info.dup_depth() => {
                 let at = machine.stack.len().checked_sub(depth.into())?;
                 machine.stack[at]
@@ -2635,7 +2700,12 @@ impl<'a> Runner<'a> {
             0x57 => {
                 let target = machine.stack.pop()?;
                 let condition = machine.stack.pop()?;
+                calldata.is_answered = calldata.is_solc
+                    && calldata.is_compared(condition)
+                    && !self.may_refuse(machine, machine.pc)
+                    && (self.target(target)).is_some_and(|pc| !self.may_refuse(machine, pc));
                 calldata.is_zero(condition);
+                calldata.is_answered = false;
                 // Without a jump, the condition is not met.
                 machine.decided_by = match condition {
                     Value::Member(word, few) => Some((word, few.inverted())),
@@ -3098,7 +3168,7 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
     };
     // The source can check a value as well, and convert one that the decoder has checked.
     let checked = if is_solc {
-        count(|e| e.checked.is_some() && !e.is_shift_check && !e.is_late_check)
+        count(|e| e.checked.is_some() && !e.is_shift_check && !e.is_source_check)
     } else if is_solar {
         count(|e| e.solar_check().is_some())
     } else {
