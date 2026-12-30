@@ -11,6 +11,8 @@
 - Yield: nobody has to say it, because the code shows it. The command now sets `metadata` like the contract has it.
   14 of 14 random contracts of the dev catalog of both kinds, flattened into one file, were T3 before and are T0 or T1
   now, the same as with their own settings as a compiler input. A search ends earlier, too, because a proof ends it.
+- Checked on all 6,430 contracts of the dev catalog from solc and Solar: the kind that the code shows is that of their
+  settings, but for two partial matches. Their code has only the release, and the settings on record say otherwise.
 - Trap: the harness had 291 such contracts all the time, and gave them as compiler inputs, which carry the setting. Real
   data in the wrong form tests nothing. Every way into a command needs the real data once.
 - Trap: the comparison said that the metadata is another one and named the setting. That was right, and of no use to

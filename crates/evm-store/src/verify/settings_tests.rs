@@ -70,6 +70,8 @@ def code(numbers):
     version = "64736f6c63430008%02x" % int(release.split(".")[2])
     if asked.get("bytecodeHash") == "none":
         return code + "fea1" + version + "000a"
+    if asked.get("bytecodeHash") == "bzzr1":
+        return code + "fea265627a7a72315820" + "99" * 32 + version + "0032"
     return code + "fea2646970667358221220" + "99" * 32 + version + "0033"
 metadata = json.dumps({"compiler": {"version": release + "+commit.00000000"}, "sources": {"A.sol": {}}})
 print(json.dumps({"contracts": {"A.sol": {
@@ -306,8 +308,17 @@ fn the_contract_is_found_among_those_in_the_sources() {
 fn a_contract_that_creates_another_one_is_proven() {
     let dir = Directory::new("creates", &["0.8.20"]);
     let digest = |byte| [&b"\xa1\x65bzzr0\x58\x20"[..], &[byte; 32], &[0, 0x29, 0]].concat();
-    let own = [&[0xfe][..], &metadata("ipfs", 7)].concat();
-    let target = [&code([10, 2, 4, 0], &[1, 2])[..], &digest(7), &own].concat();
+    let with_own = |kind: &str| {
+        let own = [&[0xfe][..], &metadata(kind, 7)].concat();
+        [&code([10, 2, 4, 0], &[1, 2])[..], &digest(7), &own].concat()
+    };
+    let target = with_own("ipfs");
+    // What is compiled again has the same kind of metadata.
+    let other = with_own("bzzr1");
+    let mut draft = submission(&other, "// 0.8 | 1 2 | creates");
+    let found = find_settings(&mut draft, &other, &dir.compilers(), ALL).unwrap();
+    assert_eq!((found.compiled, found.alike_percent), (1, 100));
+    fs::remove_file(dir.0.join("log")).unwrap();
     for (source, contract) in [("5 & 1 2 & 2 1", Some("A.sol:B")), ("1 2", None)] {
         let mut draft = submission(&target, &format!("// 0.8 | {source} | creates"));
         let found = find_settings(&mut draft, &target, &dir.compilers(), ALL).unwrap();
@@ -544,23 +555,26 @@ fn metadata_is_of_the_same_kind_as_in_the_target() {
         let target = [&code([1, 2, 3, 0], &[1])[..], &[0xfe], &behind].concat();
         let mut given = submission(&target, "");
         given.compiler_version = release.into();
-        for (runs, evm_version, via_ir) in [(None, None, false), (Some(9), Some("paris"), true)] {
+        let plain = json!({"optimizer": {"enabled": false}});
+        let all = json!({
+            "optimizer": {"enabled": true, "runs": 9}, "evmVersion": "paris", "viaIR": true,
+        });
+        for (runs, evm_version, mut settings) in
+            [(None, None, plain), (Some(9), Some("paris"), all)]
+        {
             given.optimizer_runs = runs;
             given.evm_version = evm_version.map(str::to_string);
-            given.via_ir = via_ir;
+            given.via_ir = runs.is_some();
             let like_target = given.clone().with_metadata_like(&target);
             let Some(expected) = expected else {
                 assert_eq!(like_target, given, "{release}");
                 continue;
             };
-            let settings = |submission: &SubmissionBundle| {
-                let input = crate::verify::build_solc_standard_json(submission).unwrap();
-                input["settings"].clone()
-            };
-            let mut same = settings(&given);
-            same["metadata"] = expected.clone();
-            assert_eq!(settings(&like_target), same, "{release}");
-            assert_eq!(like_target.is_via_ir(), via_ir);
+            settings["metadata"] = expected.clone();
+            assert_eq!(json!(like_target.compiler_settings), settings, "{release}");
+            // These would be an error next to the settings.
+            let input = crate::verify::build_solc_standard_json(&like_target).unwrap();
+            assert_eq!(&input["settings"]["metadata"], expected);
         }
         // Whoever gives settings knows what is under `metadata`. Vyper has no such thing.
         given = submission(&target, "");
