@@ -27,6 +27,7 @@ use crate::ContractAnalysis;
 use crate::cfa::hash::Seeded;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
+use crate::ir::parameter_types;
 use crate::selector::word::Word;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -95,6 +96,9 @@ struct Evidence {
     rounded: bool,
     /// The bytes by which some word was shifted left. Shifting it back is a mask.
     shifted: u8,
+    /// This is a constant plus a multiple of so many bytes, as the size of a list is with the size of its elements.
+    /// Zero if nothing is known about that.
+    factor: u16,
 }
 
 impl Evidence {
@@ -109,10 +113,16 @@ impl Evidence {
         uncleaned: Word::ZERO,
         rounded: false,
         shifted: 0,
+        factor: 0,
     };
     const FULL: Self = Self {
         full: true,
         ..Self::NONE
+    };
+    /// Something else than its encoder shows the type of this value, but it is not known what.
+    const UNSEEN: Self = Self {
+        checked: true,
+        ..Self::FULL
     };
 
     fn cleaned(cleanup: Cleanup) -> Self {
@@ -151,6 +161,11 @@ impl Evidence {
             rounded: self.rounded || other.rounded,
             shifted: if self.shifted == other.shifted {
                 self.shifted
+            } else {
+                0
+            },
+            factor: if self.factor == other.factor {
+                self.factor
             } else {
                 0
             },
@@ -209,6 +224,8 @@ enum Value {
         exact: bool,
         /// As in [`Evidence`].
         rounded: bool,
+        /// As in [`Evidence`], for the part of the address that is not known.
+        factor: u16,
     },
     /// The sum of an address and an unknown length, computed at this PC. Storing it as the free
     /// memory pointer shows that it was one.
@@ -273,11 +290,31 @@ impl Value {
             },
             Self::Const(_, Some(cleanup)) => Evidence::cleaned(cleanup),
             Self::Unknown(evidence) => evidence,
-            Self::Pointer { rounded, .. } => Evidence {
+            Self::Pointer {
+                rounded, factor, ..
+            } => Evidence {
                 rounded,
+                factor,
                 ..Evidence::FULL
             },
             _ => Evidence::FULL,
+        }
+    }
+
+    /// Like [`Evidence::factor`], but `None` for what is known exactly, which is a constant plus nothing.
+    fn factor(self) -> Option<u16> {
+        match self {
+            Self::Const(..) | Self::Pointer { exact: true, .. } => None,
+            _ => Some(self.evidence().factor),
+        }
+    }
+
+    /// The factor of the sum or the difference of these.
+    fn common_factor(self, that: Self) -> u16 {
+        match (self.factor(), that.factor()) {
+            (Some(0), Some(_)) | (Some(_), Some(0)) => 0,
+            (Some(a), Some(b)) => gcd(a, b),
+            (a, b) => a.or(b).unwrap_or(0),
         }
     }
 
@@ -323,6 +360,10 @@ impl Value {
                 at: a.min(b),
                 exact: x && y && a == b,
                 rounded: self.evidence().rounded || that.evidence().rounded,
+                factor: match (self.factor(), that.factor()) {
+                    (Some(a), Some(b)) if a != b => 0,
+                    (a, b) => a.or(b).unwrap_or(0),
+                },
             };
         }
         Self::Unknown(self.evidence().join(that.evidence()))
@@ -497,8 +538,20 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize, filled: &RefCell
             0x01 | 0x03 => a.evidence().rounded || b.evidence().rounded,
             _ => false,
         },
+        factor: match (op, a.word().and_then(small), constant.and_then(small)) {
+            (0x01 | 0x03, ..) => a.common_factor(b),
+            (0x1b, Some(by @ 0..16), _) => multiplied(b, 1 << by),
+            (0x02, _, Some(factor)) => multiplied(if a.word().is_some() { b } else { a }, factor),
+            _ => 0,
+        },
         ..result
     })
+}
+
+/// [`Evidence::factor`] of `value * by`.
+fn multiplied(value: Value, by: usize) -> u16 {
+    let factor = usize::from(value.evidence().factor.max(1)).checked_mul(by);
+    factor.and_then(|n| u16::try_from(n).ok()).unwrap_or(0)
 }
 
 /// The distance of a shift by less than a word, if that is whole bytes.
@@ -524,6 +577,7 @@ fn pointer_arithmetic(op: u8, a: Value, b: Value) -> Option<Value> {
     };
     let (region, at, exact) = pointer.address()?;
     let rounded = a.evidence().rounded || b.evidence().rounded;
+    let factor = a.common_factor(b);
     let unknown = Value::Unknown(Evidence {
         rounded,
         ..Evidence::FULL
@@ -534,10 +588,12 @@ fn pointer_arithmetic(op: u8, a: Value, b: Value) -> Option<Value> {
             at,
             exact,
             rounded,
+            factor,
         })
     };
     let distance = Value::Unknown(Evidence {
         rounded,
+        factor,
         ..Evidence::cleaned(Cleanup::Distance)
     });
     // A number, or a small negative one.
@@ -843,6 +899,7 @@ impl Machine {
                 at,
                 exact: true,
                 rounded: false,
+                factor: 0,
             };
         }
         self.allocate(pc)
@@ -856,6 +913,7 @@ impl Machine {
             at: 0,
             exact: true,
             rounded: false,
+            factor: 0,
         };
         self.memory.forget_allocation(region);
         for value in self.stack.iter_mut().chain(self.memory.cells.values_mut()) {
@@ -940,7 +998,7 @@ impl Machine {
 
     /// What `RETURN(from, len)` finds in memory.
     fn encoded(&self, from: Value, len: Value) -> Returned {
-        let is_rounded = len.evidence().rounded;
+        let size = len.evidence();
         let len = match len {
             Value::Const(word, _) => match small(word) {
                 Some(0) => return Returned::Words(Vec::new()),
@@ -965,7 +1023,7 @@ impl Machine {
             return Returned::Unclear;
         }
         if starts_dynamic && len.is_none_or(|len| len >= 0x40) {
-            let returned = self.returned_dynamic(region, start, len, is_rounded);
+            let returned = self.returned_dynamic(region, start, len, size);
             let found = |words: Vec<_>| words.into_iter().map(evidence_of).collect();
             let mut returned = match (returned, words) {
                 (Returned::Unclear, Some(words)) => Returned::Ambiguous(found(words)),
@@ -981,7 +1039,7 @@ impl Machine {
             if returned == Returned::Text && len.is_none() && is_offset {
                 returned = Returned::Nested;
             }
-            return match self.among(region, members, rest, is_rounded) {
+            return match self.among(region, members, rest, size) {
                 Some(among) => Returned::Among(Among {
                     is_struct: true,
                     otherwise: Box::new(returned),
@@ -995,7 +1053,7 @@ impl Machine {
         if !matches!(returned, Returned::Unclear | Returned::WordsOrText(_)) {
             return returned;
         }
-        match self.among(region, start, len, is_rounded) {
+        match self.among(region, start, len, size) {
             Some(among) => Returned::Among(Among {
                 otherwise: Box::new(returned),
                 ..among
@@ -1039,33 +1097,30 @@ impl Machine {
         region: Region,
         start: usize,
         len: Option<usize>,
-        is_rounded: bool,
+        size: Evidence,
     ) -> Option<Among> {
         let mut offsets = self.offsets_from(region, start, len);
-        let (at, size) = offsets.next().filter(|_| offsets.next().is_none())?;
+        let (at, count) = offsets.next().filter(|_| offsets.next().is_none())?;
         let value = |i: usize| self.memory.cells.get(&(region, start + 32 * i));
-        let values = (0..size).map(|i| Some(value(i)?.evidence()));
-        let (behind, rest) = (start + 32 * size, len.map(|len| len - 32 * size));
+        let values = (0..count).map(|i| Some(value(i)?.evidence()));
+        let (behind, rest) = (start + 32 * count, len.map(|len| len - 32 * count));
         // Another text or list begins where this one ends. With a constant length, its offset is a constant as well.
         let number = |i: usize| value(i).and_then(|value| value.word()).and_then(small);
         let is_next = |i: usize| {
-            let end = |words: usize| words.checked_add(size + 1)?.checked_mul(32);
-            number(size).zip(number(i)).is_some_and(|(length, offset)| {
-                let ends = [length.div_ceil(32), length].map(end);
-                i != at && ends.contains(&Some(offset)) && len.is_none_or(|len| offset < len)
-            })
+            let end = |words: usize| words.checked_add(count + 1)?.checked_mul(32);
+            number(count)
+                .zip(number(i))
+                .is_some_and(|(length, offset)| {
+                    let ends = [length.div_ceil(32), length].map(end);
+                    i != at && ends.contains(&Some(offset)) && len.is_none_or(|len| offset < len)
+                })
         };
         let has_nested = self.offsets_from(region, behind, rest).next().is_some();
-        let data = if has_nested || (0..size).any(is_next) {
+        let data = if has_nested || (0..count).any(is_next) {
             Returned::Nested
         } else {
             // It reads the offset of an only result in front of the length.
-            self.returned_dynamic(
-                region,
-                behind - 0x20,
-                rest.map(|len| len + 0x20),
-                is_rounded,
-            )
+            self.returned_dynamic(region, behind - 0x20, rest.map(|len| len + 0x20), size)
         };
         Some(Among {
             values: values.collect::<Option<_>>()?,
@@ -1076,13 +1131,13 @@ impl Machine {
         })
     }
 
-    /// `is_rounded` if the size of the result was rounded to whole words.
+    /// `size` is what the code shows about the size of the result.
     fn returned_dynamic(
         &self,
         region: Region,
         start: usize,
         len: Option<usize>,
-        is_rounded: bool,
+        size: Evidence,
     ) -> Returned {
         let data = start + 0x40;
         let end = len.map_or(usize::MAX, |len| start + len);
@@ -1152,15 +1207,17 @@ impl Machine {
         if !is_long && stated.is_some_and(|value| leads_on(start + 0x20, value)) {
             return Returned::Nested;
         }
-        if is_rounded && could_be_text {
+        if size.rounded && could_be_text {
             return Returned::Text;
         }
         let is_stated = matches!(stated, Some(Value::Const(..)));
         if !is_stated && cells.clone().any(|((_, at), value)| leads_on(*at, value)) {
             return Returned::Nested;
         }
-        // Elements of several words are stored at several distances from the loop's pointer.
-        if self.rounded || self.may_be_rounded || is_empty || beyond.len() > 1 {
+        // Elements of several words are stored at several distances from the loop's pointer, and each of them makes the
+        // result larger by all its words.
+        let is_wide = beyond.len() > 1 || size.factor > 32;
+        if self.rounded || self.may_be_rounded || is_empty || is_wide {
             return Returned::Unclear;
         }
         Returned::Array { element, words }
@@ -1183,6 +1240,25 @@ fn is_as_long_as_an_address(word: Word) -> bool {
 /// What a returned word shows. Without one, nothing is known to be stored there.
 fn evidence_of(word: Option<Value>) -> Evidence {
     word.unwrap_or(Value::FULL).evidence()
+}
+
+/// What Solar has checked about a parameter of this type. A number that is converted to a wider type is checked in the
+/// same way, so that is no more than a cleanup from before the encoder. Nothing converts an address or a flag by itself.
+fn evidence_of_checked(name: &str) -> Evidence {
+    let bits = |prefix| name.strip_prefix(prefix)?.parse::<u16>().ok();
+    let cleanup = match name {
+        "uint256" => return Evidence::FULL,
+        "bool" => Some(Cleanup::Bool),
+        "address" => Some(Cleanup::Uint(160)),
+        _ => (bits("uint").map(Cleanup::Uint))
+            .or_else(|| bits("int").map(Cleanup::Int))
+            .or_else(|| bits("bytes").map(Cleanup::Bytes)),
+    };
+    let checked = |cleanup| Evidence {
+        early: !matches!(cleanup, Cleanup::Bool | Cleanup::Uint(160)),
+        ..Evidence::cleaned(cleanup)
+    };
+    cleanup.map_or(Evidence::UNSEEN, checked)
 }
 
 /// The results in `words`, which may have texts of a known size among them. Those are encoded as the
@@ -1292,6 +1368,7 @@ impl Compiler {
             cfg: &cfg,
             is_solar: false,
             is_solc: false,
+            checked: BTreeMap::new(),
             filled: RefCell::default(),
         };
         Self::detect(analysis, &program)
@@ -1436,6 +1513,7 @@ fn agreed_types(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>
             }
             // Unrolled rounds of a loop show the size of an element.
             let sizes = arrays.iter().filter_map(|(_, words)| *words);
+            let sizes = sizes.map(|words| u16::try_from(words).unwrap_or(1));
             if sizes.reduce(gcd).is_some_and(|size| size > 1) {
                 return None;
             }
@@ -1509,7 +1587,7 @@ fn types_among(observed: &[Returned], compiler: Compiler) -> Option<Vec<String>>
     })
 }
 
-fn gcd(a: usize, b: usize) -> usize {
+fn gcd(a: u16, b: u16) -> u16 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
@@ -1520,6 +1598,8 @@ struct Program<'a> {
     is_solar: bool,
     /// The metadata names solc.
     is_solc: bool,
+    /// What Solar has checked about each word of the parameters, by selector. It cleans none of them.
+    checked: BTreeMap<u32, Vec<Evidence>>,
     filled: RefCell<Filled>,
 }
 
@@ -1754,6 +1834,9 @@ impl Program<'_> {
             // Addresses need no cleanup, and the optimizer knows.
             (0x30 | 0x32 | 0x33 | 0x41 | 0xf0 | 0xf5, _) => Value::cleaned(Cleanup::Uint(160)),
             (0x35, &[Value::Const(Word::ZERO, _)]) => Value::CalldataHead,
+            (0x35, &[Value::Const(from, _)]) if self.is_solar => {
+                Value::Unknown(self.parameter(selector, from))
+            }
             (0x36, _) => Value::CalldataSize,
             // Solar and code written by hand use it as a zero that costs less than `PUSH1 0`.
             (0x3d, _) if !machine.called => Value::number(0),
@@ -1802,6 +1885,15 @@ impl Program<'_> {
             .stack
             .extend(std::iter::repeat_n(result, op.outputs.into()));
         Step::Next
+    }
+
+    /// What Solar has checked about the word of the calldata at this place.
+    fn parameter(&self, selector: u32, from: Word) -> Evidence {
+        let at = small(from).and_then(|from| from.checked_sub(4));
+        let word = at.filter(|at| at % 32 == 0).map(|at| at / 32);
+        let words = self.checked.get(&selector);
+        let checked = words.zip(word).and_then(|(words, at)| words.get(at));
+        checked.copied().unwrap_or(Evidence::UNSEEN)
     }
 
     /// Whether the second operand of `insn` was made after the first one.
@@ -1930,15 +2022,25 @@ fn return_types_within(
         cfg: &cfg,
         is_solar: false,
         is_solc: compiler_name(analysis) == Some("solc"),
+        checked: BTreeMap::new(),
         filled: RefCell::new(Filled::of(&insns)),
     };
     let Some(compiler) = Compiler::detect(analysis, &program) else {
         return vyper::types(code, analysis).map_or(types, |found| found.returns);
     };
     program.is_solar = compiler.is_solar;
+    let number = |selector: &str| u32::from_str_radix(selector.trim_start_matches("0x"), 16).ok();
+    if compiler.is_solar {
+        let parameters = parameter_types(code, analysis).into_iter();
+        program.checked = parameters
+            .filter_map(|(selector, types)| {
+                let words = types.iter().map(|name| evidence_of_checked(name));
+                Some((number(&selector)?, words.collect()))
+            })
+            .collect();
+    }
     for function in &analysis.dispatch.functions {
-        let digits = function.selector.trim_start_matches("0x");
-        let Ok(selector) = u32::from_str_radix(digits, 16) else {
+        let Some(selector) = number(&function.selector) else {
             continue;
         };
         let mut observed = program.run(selector, MAX_EXACT_VISITS, budget);
@@ -2052,6 +2154,59 @@ mod tests {
         }
     }
 
+    /// The size of a list is a constant and its length times the size of an element.
+    #[test]
+    fn a_sum_keeps_the_factor_of_what_is_not_known() {
+        let filled = RefCell::default();
+        let of = |op, a, b| binary(op, a, b, 0, 0, &filled);
+        let (number, length) = (Value::number, Value::FULL);
+        let start = Value::Pointer {
+            region: Region::Fixed,
+            at: 0x40,
+            exact: true,
+            rounded: false,
+            factor: 0,
+        };
+        let factor = |size| of(0x03, of(0x01, start, size), start).evidence().factor;
+        for (size, expected) in [
+            (of(0x1b, number(5), length), 32),
+            (of(0x1b, number(6), length), 64),
+            (of(0x02, length, number(96)), 96),
+            (of(0x01, number(32), of(0x02, number(96), length)), 96),
+            // `(2 * length + 1) << 5`
+            (
+                of(
+                    0x1b,
+                    number(5),
+                    of(0x01, number(1), of(0x1b, number(1), length)),
+                ),
+                64,
+            ),
+            // Two lists of different types.
+            (
+                of(
+                    0x01,
+                    of(0x1b, number(6), length),
+                    of(0x02, number(96), length),
+                ),
+                32,
+            ),
+            (of(0x01, of(0x1b, number(6), length), length), 0),
+            (length, 0),
+            // More than fits.
+            (of(0x02, length, number(1 << 16)), 0),
+            (of(0x1b, number(15), of(0x1b, number(15), length)), 0),
+        ] {
+            assert_eq!(factor(size), expected, "{size:?}");
+        }
+        let (one, two) = (of(0x1b, number(5), length), of(0x1b, number(6), length));
+        let end = |size| of(0x01, start, size);
+        // An empty list has the size of its length alone.
+        assert_eq!(end(two).join(start).evidence().factor, 64);
+        assert_eq!(start.join(end(two)).evidence().factor, 64);
+        assert_eq!(end(one).join(end(two)).evidence().factor, 0);
+    }
+
     /// `(true, text)` with ten bytes: what any path leaves behind them counts.
     #[test]
     fn a_text_ends_in_zeros_on_both_paths() {
@@ -2089,6 +2244,7 @@ mod tests {
             at,
             exact: true,
             rounded: false,
+            factor: 0,
         };
         let mut terminated = Memory::default();
         terminated.clobber(at(0x60), Value::number(10));

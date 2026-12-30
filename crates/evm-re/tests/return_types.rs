@@ -296,6 +296,39 @@ fn solar_cleans_where_it_loads() {
     assert!(right >= 114, "{right}");
 }
 
+/// Solar compares a parameter with the largest value of its type and does not clean it, not even for a result. The
+/// size of a result is its start and the length of a list times the size of an element, which can be several words.
+#[test]
+fn solar_returns_what_it_has_checked() {
+    let builds = parse(include_str!("fixtures/return_types/checked.txt"));
+    assert_eq!(builds.len(), 4);
+    for row in builds {
+        let types = found(&row.runtime);
+        let is_optimized = row.compiler != "solar 0.3.1 unoptimized";
+        for function in &row.functions {
+            let expected = match function.name.as_str() {
+                // Nobody can tell a list of pairs from one of structs with two members.
+                "pairs" | "given" | "triples" | "points" => None,
+                _ if row.compiler.starts_with("solc") => Some(function.returns.as_str()),
+                // The code is that of `who`.
+                "converted" => Some("address"),
+                "limited" if is_optimized => Some("address"),
+                "limited" => Some("?"),
+                // The same code for a number that is converted to a wider type and for one that is not.
+                "number" | "widened" if is_optimized => Some("?"),
+                "tag" => Some("?"),
+                "widened" => Some("uint8"),
+                "two" if is_optimized => Some("address,?"),
+                "flags" if !is_optimized => Some("?,bool[]"),
+                "plain" if is_optimized => None,
+                _ => Some(function.returns.as_str()),
+            };
+            let actual = types.get(&function.selector).map(String::as_str);
+            assert_eq!(actual, expected, "{} ({})", function.name, row.compiler);
+        }
+    }
+}
+
 /// The first function returns an address and the second a flag. If the selector is not recognized, the walk
 /// goes through both, and nothing is known about either.
 #[test]
