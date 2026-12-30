@@ -1,7 +1,7 @@
 //! The stand-in compiler writes the number of its release, each setting, and what the source says into the
 //! code, so that each way to compile has its own.
 use super::*;
-use crate::verify::{keccak256_hex, verify_project};
+use crate::verify::{keccak256_hex, sha256_hex, verify_project};
 use serde_json::json;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -63,6 +63,9 @@ def code(numbers):
         digest = hashlib.sha256(job["sources"]["A.sol"]["content"].encode()).hexdigest()
         code += "00a165627a7a72305820" + digest + "0029"
     code += "00"
+    if hides == "old":
+        # Up to 0.5.8, the digest covers the release, but nothing names it.
+        return code + "a165627a7a72305820" + hashlib.sha256(release.encode()).hexdigest() + "0029"
     asked = settings.get("metadata", {})
     if hides not in ("creates", "metadata") or not asked.get("appendCBOR", True):
         return code
@@ -476,18 +479,75 @@ fn the_contract_of_vyper_is_one_of_the_files() {
     );
     assert_eq!(dir.log().len(), 2);
 
-    // Unless Vyper says that it is about the EVM version. Then all are tried.
+    // Unless Vyper says that it is about the EVM version. Then all are tried, but only for this file.
     let mut target = functions([&[1, 2, 3], &[4, 5, 6]]);
     for release in target.chunks_exact_mut(9) {
         release[1] = 10;
     }
-    let needs_cancun = [("Token.vy", "# 1 2 3 | 4 5 6\nx: transient(uint256)")];
-    let (found, draft, runs) = search(&target, &needs_cancun).unwrap();
+    let transient = ("Token.vy", "# 1 2 3 | 4 5 6\nx: transient(uint256)");
+    let (found, draft, runs) = search(&target, &[project[0], transient]).unwrap();
     assert_eq!(found.compiler_version, "0.3.10");
+    assert_eq!(draft.contract_name.as_deref(), Some("Token.vy:Token"));
     assert_eq!(draft.evm_version.as_deref(), Some("cancun"));
     assert_eq!(found.alike_percent, 100);
-    assert_eq!((found.compiled, runs), (1, 2 + 2 * EVM_VERSIONS.len()));
+    assert_eq!((found.compiled, runs), (1, 2 * 2 + 2 * EVM_VERSIONS.len()));
     assert_eq!(runs, found.compiled + found.refused);
+}
+
+/// A release is given up for a file if it does not take it for a reason that no setting changes. One that has compiled
+/// it takes it, whatever it says about another EVM version.
+#[test]
+fn a_release_is_only_given_up_if_nothing_helps() {
+    let way = |release: &str, file: &str, evm_version| Way {
+        file: Some(file.into()),
+        release: release.into(),
+        runs: None,
+        via_ir: false,
+        evm_version,
+    };
+    let mut draft = submission(&[], "");
+    draft.language = "vyper".into();
+    let compilers = Compilers {
+        solc: None,
+        vyper: None,
+    };
+    let given_up = |reason: &'static str, compiled: Option<Way>, next: Way| {
+        let rating = Rating {
+            proven: None,
+            alike: 0,
+        };
+        let rated = compiled.map(|way| Rated {
+            way,
+            contract: None,
+            rating,
+        });
+        let search = Search {
+            submission: &draft,
+            target: &[],
+            compilers: &compilers,
+            unknown: ALL,
+            tried: HashSet::new(),
+            rated: rated.into_iter().collect(),
+            refused: vec![(way("0.3.10", "A", None), Error::msg(reason))],
+        };
+        search.is_refused_for_good(&next)
+    };
+    let next = || way("0.3.10", "A", Some("paris"));
+    let wrong = "Storage variable 'totl' has not been declared";
+    assert!(given_up(wrong, None, next()));
+    assert!(!given_up(
+        "`transient` is not available pre-cancun",
+        None,
+        next()
+    ));
+    assert!(!given_up(wrong, None, way("0.3.10", "B", None)));
+    assert!(!given_up(wrong, None, way("0.3.9", "A", None)));
+    assert!(!given_up(
+        wrong,
+        Some(way("0.3.10", "A", Some("london"))),
+        next()
+    ));
+    assert!(given_up(wrong, Some(way("0.3.10", "B", None)), next()));
 }
 
 /// Nothing is left to find once the code is the same.
@@ -506,17 +566,23 @@ fn a_proof_ends_the_search() {
 /// that the source names is tried first, but the search only ends there if nothing is different.
 #[test]
 fn a_release_that_the_source_names_can_be_another_one() {
-    let dir = Directory::new("named", &RELEASES);
-    for (made_by, expected, runs) in [(10, "0.8.10", RELEASES.len()), (11, "0.8.11", 1)] {
-        let mut behind = metadata("ipfs", 0x99);
-        let release = behind.len() - 3;
-        behind[release] = made_by;
-        let target = [&code([5, 2, 4, 0], &[1, 2])[..], &[0xfe], &behind].concat();
-        let mut right = submission(&target, "// 0.8 | 1 2 | ^0.8.11 metadata");
+    let releases = ["0.5.1", "0.5.6", "0.5.7", "0.5.8"];
+    let dir = Directory::new("named", &releases);
+    for (made_by, runs) in [("0.5.6", releases.len()), ("0.5.7", 1)] {
+        let digest = hex::decode(sha256_hex(made_by.as_bytes())).unwrap();
+        let behind = [&b"\xa1\x65bzzr0\x58\x20"[..], &digest, &[0, 0x29]].concat();
+        let target = [&code([3, 2, 4, 0], &[1, 2])[..], &behind].concat();
+        let mut right = submission(&target, "// 0. | 1 2 | ^0.5.7 old");
         let _ = fs::remove_file(dir.0.join("log"));
         let found = find_settings(&mut right, &target, &dir.compilers(), ALL).unwrap();
-        assert_eq!(found.compiler_version, expected);
-        assert_eq!(dir.log().len(), runs, "{expected}");
+        assert_eq!(found.compiler_version, made_by);
+        assert_eq!(dir.log().len(), runs, "{made_by}");
+        let report = verify_project(&right, &target, &dir.compilers()).unwrap().1;
+        assert_eq!(report.tier, Some(VerificationTier::BytecodeExact));
+        // The other one has the same instructions, and is a proof as well.
+        right.compiler_version = "0.5.7".into();
+        let report = verify_project(&right, &target, &dir.compilers()).unwrap().1;
+        assert!(report.tier >= Some(VerificationTier::BytecodeExecMatch));
     }
 }
 

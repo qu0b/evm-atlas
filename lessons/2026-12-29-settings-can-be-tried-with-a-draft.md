@@ -38,7 +38,9 @@
   it only changes the order, so nothing has to understand a pragma.
 - Trap: the first form of that ended at any proof, and all 26 tests were green. But `^0.4.23` names a release that gives
   the instructions of a contract from 0.4.24, and only the digest behind the code is another one: T1, where the search
-  had found T0 before. A shortcut needs a test in which the first answer is good and a later one is better.
+  had found T0 before. A shortcut needs a test in which the first answer is good and a later one is better. My first
+  test for it passed with the flaw as well: its metadata named the release, so the wrong one was no proof at all. Only
+  the planted mistake showed that.
 - What stays open: a mistake that changes much more than itself. In one draft, the code without the lost statement was
   so different with `viaIR` that the best way had only half in common with the contract, and its number of runs was
   wrong. The share is in the output, so an author sees that this one is not certain.
