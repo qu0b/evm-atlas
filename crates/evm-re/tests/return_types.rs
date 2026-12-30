@@ -1170,6 +1170,48 @@ fn a_constant_can_be_the_offset_of_a_second_text_or_list() {
     assert_eq!(with_type, BTreeMap::from(expected));
 }
 
+/// `loaded.sol` in via-IR builds of solc 0.8.13 to 0.8.37. The list that a function loads fills the memory of the walk
+/// before the result is encoded.
+#[test]
+fn a_list_in_memory_leaves_room_for_the_result() {
+    let builds = parse(include_str!("fixtures/return_types/loaded.txt"));
+    assert_eq!(builds.len(), 3);
+    for row in builds {
+        let types = found(&row.runtime);
+        let type_of = |name: &str| {
+            let function = row.functions.iter().find(|f| f.name == name).unwrap();
+            types.get(&function.selector).map(String::as_str)
+        };
+        let label = &row.compiler;
+        assert_eq!(type_of("ownerAndFlag"), Some("address,bool"), "{label}");
+        assert_eq!(type_of("owners"), Some("address,address"), "{label}");
+        assert_eq!(type_of("listAndThree"), None, "{label}");
+    }
+}
+
+/// The walk knows a few hundred words of memory. A result behind all others keeps its types, and nothing is said about
+/// one that was forgotten.
+#[test]
+fn words_that_were_forgotten_prove_nothing() {
+    let others = |count: usize| -> String {
+        let store = |i| format!("5f54 61{:04x} 52 ", 0x400 + 32 * i);
+        (0..count).map(store).collect()
+    };
+    let address_and_flag = |at: usize| {
+        let (address, flag) = ("5f54 6001 6001 60a0 1b 03 16", "5f54 15 15");
+        format!("{address} 61{at:04x} 52 {flag} 61{:04x} 52 ", at + 32)
+    };
+    let (front, behind) = (0x3c0, 0x400 + 32 * 300);
+    for (count, is_known) in [(3, true), (300, false)] {
+        let end = |at: usize| format!("6040 61{at:04x} f3");
+        let last = others(count) + &address_and_flag(behind) + &end(behind);
+        assert_eq!(returned(&last).as_deref(), Some("address,bool"), "{count}");
+        let first = address_and_flag(front) + &others(count) + &end(front);
+        let expected = is_known.then_some("address,bool");
+        assert_eq!(returned(&first).as_deref(), expected, "{count}");
+    }
+}
+
 /// The word behind the first offset is the length of a list or a text, or the first member of a struct.
 #[test]
 fn a_length_fits_the_size_on_every_path() {

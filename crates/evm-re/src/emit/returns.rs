@@ -610,6 +610,8 @@ struct Memory {
     ends: BTreeSet<(Region, usize)>,
     /// Words that were stored in the block that read the free memory pointer, and made in an earlier one.
     handed: BTreeSet<(Region, usize)>,
+    /// There was no room for a word, see [`MAX_CELLS`]. Any word that is not known may be that one.
+    has_lost_a_word: bool,
 }
 
 impl Memory {
@@ -680,9 +682,10 @@ impl Memory {
     fn store(&mut self, to: Value, value: Value) {
         self.clobber(to, Value::number(32));
         match to.address() {
-            Some((region, at, true)) if self.cells.len() < MAX_CELLS => {
+            Some((region, at, true)) => {
                 self.cells.insert((region, at), value);
                 self.handed.remove(&(region, at));
+                self.make_room();
                 if value.word() == Some(Word::ZERO) && !at.is_multiple_of(32) {
                     self.ends.insert((region, at));
                 }
@@ -698,6 +701,18 @@ impl Memory {
             && self.offsets.len() < MAX_CELLS
         {
             self.offsets.insert((region, at));
+        }
+    }
+
+    /// Forget the first word behind those that solc reserves if there are too many. Results are encoded behind everything
+    /// else, so that one is needed least.
+    fn make_room(&mut self) {
+        let is_full = self.cells.len() > MAX_CELLS;
+        let mut words = self.cells.range((Region::Fixed, 0x80)..);
+        if let Some((&first, _)) = words.next().filter(|_| is_full) {
+            self.cells.remove(&first);
+            self.handed.remove(&first);
+            self.has_lost_a_word = true;
         }
     }
 
@@ -733,6 +748,7 @@ impl Memory {
         self.offsets.extend(&other.offsets);
         self.ends.retain(|end| other.ends.contains(end));
         self.handed.retain(|word| other.handed.contains(word));
+        self.has_lost_a_word |= other.has_lost_a_word;
     }
 
     fn forget_allocation(&mut self, region: Region) {
@@ -943,6 +959,11 @@ impl Machine {
             let words = (0..len / 32).map(|i| cell(i).copied());
             words.collect::<Vec<_>>()
         });
+        // A word that nobody stored here has any value, but one that was forgotten can also be an offset.
+        let has_unknown = (words.as_ref()).is_some_and(|words| words.contains(&None));
+        if has_unknown && self.memory.has_lost_a_word {
+            return Returned::Unclear;
+        }
         if starts_dynamic && len.is_none_or(|len| len >= 0x40) {
             let returned = self.returned_dynamic(region, start, len, is_rounded);
             let found = |words: Vec<_>| words.into_iter().map(evidence_of).collect();
