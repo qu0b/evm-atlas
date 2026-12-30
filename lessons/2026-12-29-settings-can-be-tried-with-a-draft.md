@@ -31,6 +31,6 @@
   wrong. The share is in the output, so an author sees that this one is not certain.
 - Retry of: 2026-12-29-the-tool-was-silent-where-it-was-needed.md
 - Killed by: -
-- Worth retrying: yes, for settings that a single file cannot have in this command: `metadata`, the details of the
+- Worth retrying: yes, for settings that a single file cannot have in this command: the details of the
   optimizer, and `optimize` of Vyper.
 - Evidence: branch `work/store-cli-find-settings`, `crates/evm-store/src/verify/settings_tests.rs`.

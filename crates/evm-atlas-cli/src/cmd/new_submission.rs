@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 pub struct Args {
     /// What was compiled: the input of `solc --standard-json` or `vyper --standard-json`, a
     /// build-info file of Foundry (`forge build --build-info`) or Hardhat, or one .sol or .vy file.
+    /// For a .sol file, solc writes the same kind of metadata behind the code as the contract has.
     pub input: PathBuf,
     /// The contract, as `Name` or `path/File.sol:Name`. If there are several, and this does not say which one, it
     /// is the one whose code is most like that in --db. The output has its name.
@@ -344,6 +345,11 @@ fn how_to_get(target: &Metadata, compiled: &Metadata) -> String {
         None if target.keys.iter().any(|key| key == "bzzr0") => {
             "0.4.7 to 0.5.8, which do not name themselves"
         }
+        None if target.keys.is_empty() => {
+            return "Releases before 0.4.7 write none, and from 0.8.18 on the settings under `metadata` can say so: \
+                    `appendCBOR: false`. For a .sol file they do"
+                .to_string();
+        }
         _ => {
             return "The release of the compiler, the settings under `metadata`, and `pragma experimental` \
                     decide what it has"
@@ -599,7 +605,8 @@ pub fn run(args: Args) -> Result<()> {
     };
     let mut names_one = false;
     let (submission, report) = loop {
-        let (used, report) = match verify(&submission, &target, &compilers) {
+        let like_target = submission.clone().with_metadata_like(&target);
+        let (used, report) = match verify(&like_target, &target, &compilers) {
             // Only the compiler knows how many there are.
             Err(err) if err.is::<SeveralContracts>() && !names_one => {
                 let nothing_else = Unknown {

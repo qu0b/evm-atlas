@@ -231,7 +231,9 @@ impl Search<'_> {
     }
 
     fn rate_contract(&self, way: &Way, contract: Option<&str>) -> Result<Rating> {
-        let submission = self.compiled_as(way, contract);
+        let submission = self
+            .compiled_as(way, contract)
+            .with_metadata_like(self.target);
         // Some releases of Vyper order the functions by chance. Only a proof needs the order of the target, and it
         // takes up to 16 compilations to find, so that is left to the verifier.
         let compiled = recompile_until(&submission, self.target, self.compilers, |_| true)?;
@@ -241,7 +243,7 @@ impl Search<'_> {
     /// The best contract that solc finds in the sources, with its name if there are several that the submission
     /// can mean.
     fn rate_contracts(&self, way: &Way) -> Result<(Option<String>, Rating)> {
-        let submission = self.compiled_as(way, None);
+        let submission = self.compiled_as(way, None).with_metadata_like(self.target);
         validate_envelope(&submission, self.target)?;
         let solc = self.compilers.select(&submission)?;
         let all = compile_all_with_solc(&submission, solc, self.target, |name, code, digests| {

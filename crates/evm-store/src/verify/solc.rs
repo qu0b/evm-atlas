@@ -12,8 +12,8 @@ use super::compiler::{
 use super::solc_before_json::is_before;
 use super::source_lines::SourceMap;
 use super::{
-    ImmutableRange, SubmissionBundle, keccak256_hex, matches_bytecode, solc_before_json,
-    used_settings,
+    ImmutableRange, Metadata, SubmissionBundle, is_solidity, keccak256_hex, matches_bytecode,
+    solc_before_json, used_settings,
 };
 use crate::sigs::is_canonical_signature;
 use anyhow::{Context, Result, bail};
@@ -41,23 +41,67 @@ const ALLOWED_SETTINGS: &[&str] = &[
     "viaSSACFG",
 ];
 
+/// The settings that `optimizer_runs`, `evm_version`, and `via_ir` stand for.
+fn settings_of_fields(submission: &SubmissionBundle) -> Map<String, Value> {
+    let mut settings = Map::new();
+    settings.insert(
+        "optimizer".into(),
+        match submission.optimizer_runs {
+            Some(runs) => json!({ "enabled": true, "runs": runs }),
+            None => json!({ "enabled": false }),
+        },
+    );
+    if let Some(evm_version) = &submission.evm_version {
+        settings.insert("evmVersion".into(), json!(evm_version));
+    }
+    if submission.via_ir {
+        settings.insert("viaIR".into(), json!(true));
+    }
+    settings
+}
+
+/// What the settings of solc need under `metadata`, so that it writes the same behind the code as in the target:
+/// another digest than the usual one, only its release, or nothing. `None` if it does so without, or if this
+/// release cannot.
+///
+/// Without metadata, solc also leaves out the `INVALID` in front of it, so the code itself is another one.
+fn metadata_settings(target: &[u8], release: &str) -> Option<Value> {
+    let keys = Metadata::of(target).keys;
+    let has = |key: &str| keys.iter().any(|other| other == key);
+    if keys.is_empty() {
+        let can_leave_it_out = !is_before(release, [0, 8, 18]);
+        return can_leave_it_out.then(|| json!({ "appendCBOR": false, "bytecodeHash": "none" }));
+    }
+    let hash = match (has("ipfs"), has("bzzr1")) {
+        (true, _) => return None,
+        (_, true) => "bzzr1",
+        _ => "none",
+    };
+    let can_choose = has("solc") && !is_before(release, [0, 6, 0]);
+    can_choose.then(|| json!({ "bytecodeHash": hash }))
+}
+
+impl SubmissionBundle {
+    /// The same submission, compiled with the same kind of metadata as the target has. Nobody has to say which:
+    /// the code shows it. One that has its own `compiler_settings` stays as it is.
+    pub fn with_metadata_like(mut self, target: &[u8]) -> Self {
+        if self.compiler_settings.is_some() || !is_solidity(&self) {
+            return self;
+        }
+        if let Some(metadata) = metadata_settings(target, &self.compiler_version) {
+            let mut settings = settings_of_fields(&self);
+            settings.insert("metadata".into(), metadata);
+            // They replace these fields.
+            (self.optimizer_runs, self.evm_version, self.via_ir) = (None, None, false);
+            self.compiler_settings = Some(settings);
+        }
+        self
+    }
+}
+
 pub(super) fn solc_settings(submission: &SubmissionBundle) -> Result<Map<String, Value>> {
     let Some(mut settings) = used_settings(submission) else {
-        let mut settings = Map::new();
-        settings.insert(
-            "optimizer".into(),
-            match submission.optimizer_runs {
-                Some(runs) => json!({ "enabled": true, "runs": runs }),
-                None => json!({ "enabled": false }),
-            },
-        );
-        if let Some(evm_version) = &submission.evm_version {
-            settings.insert("evmVersion".into(), json!(evm_version));
-        }
-        if submission.via_ir {
-            settings.insert("viaIR".into(), json!(true));
-        }
-        return Ok(settings);
+        return Ok(settings_of_fields(submission));
     };
     if submission.evm_version.is_some() || submission.optimizer_runs.is_some() || submission.via_ir
     {

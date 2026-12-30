@@ -739,15 +739,16 @@ fn a_license_only_matters_if_the_contract_needs_the_file() {
 
 #[test]
 fn a_source_file_becomes_a_submission() {
-    let output = |file: &str| {
+    let output = |file: &str, release: &str| {
         let mut output = solc_output(CODE, &[file]);
         let contract = output["contracts"][TOKEN.0].take();
         output["contracts"] = json!({ file: contract });
-        output
+        let output = output.to_string().replace("0.8.28", release);
+        serde_json::from_str::<Value>(&output).unwrap()
     };
-    let dir = TempDir::new("file", &output("Token.sol"), &json!({}));
+    let dir = TempDir::new("file", &output("Token.sol", "0.8.17"), &json!({}));
     dir.write("Token.sol", TOKEN.1);
-    let options = ["--compiler-version", "0.8.28", "--optimizer-runs", "9"];
+    let options = ["--compiler-version", "0.8.17", "--optimizer-runs", "9"];
     let path = dir.0.join("Token.sol");
     let made_by = ["--pass-name", "lift", "--model", "m", "--via-ir"];
     let (submission, _) = dir
@@ -759,6 +760,22 @@ fn a_source_file_becomes_a_submission() {
     assert_eq!(submission["pass_name"], "lift");
     assert_eq!(submission["model"], "m");
     assert_eq!(submission.get("compiler_settings"), None);
+
+    // This contract has no metadata. A later release writes none if it is told so, and whoever verifies the
+    // submission has to know.
+    dir.write("plain.json", &output("Token.sol", "0.8.28").to_string());
+    let options = ["--compiler-version", "0.8.28", "--optimizer-runs", "9"];
+    let (submission, _) = dir
+        .submit("Token.sol", &[&options[..], &["--via-ir"]].concat())
+        .unwrap();
+    let settings = json!({
+        "optimizer": {"enabled": true, "runs": 9},
+        "viaIR": true,
+        "metadata": {"appendCBOR": false, "bytecodeHash": "none"},
+    });
+    assert_eq!(submission["compiler_settings"], settings);
+    assert_eq!(submission.get("optimizer_runs"), None);
+    assert_eq!(submission["via_ir"], false);
 
     let vyper = json!({"compiler": "vyper-0.4.3", "contracts": {"Token.vy": {"Token": {
         "evm": {"deployedBytecode": {"object": format!("0x{CODE}")}},
@@ -892,8 +909,8 @@ fn release_and_settings_are_found() {
     };
     let dir = TempDir::new("search", &json!({}), &json!({}));
     fs::create_dir(dir.0.join("compilers")).unwrap();
-    // Only 0.8.27 with 1,000 runs makes the code of the contract.
-    for (release, code) in [("0.8.26", OTHER_CODE), ("0.8.27", CODE)] {
+    // Only 0.8.17 with 1,000 runs makes the code of the contract.
+    for (release, code) in [("0.8.16", OTHER_CODE), ("0.8.17", CODE)] {
         let (right, wrong) = (
             dir.write(&format!("{release}.json"), &output(release, code)),
             dir.write("wrong.json", &output(release, "600760085500")),
@@ -930,15 +947,15 @@ fn release_and_settings_are_found() {
 
     let (submission, report, notes, _) = submit("Token.sol", &["--find-settings", "--json"]);
     let submission = submission.expect(&notes);
-    assert_eq!(submission["compiler_version"], "0.8.27");
+    assert_eq!(submission["compiler_version"], "0.8.17");
     assert_eq!(submission["optimizer_runs"], 1000);
     assert!(notes.contains("the contract names no release"), "{notes}");
-    let options = "--compiler-version 0.8.27 --optimizer-runs 1000";
+    let options = "--compiler-version 0.8.17 --optimizer-runs 1000";
     assert!(notes.contains(&format!("(100 %): {options}\n")), "{notes}");
     let report: Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["tier"], "bytecode_exact");
     let found = &report["found_settings"];
-    assert_eq!(found["compiler_version"], "0.8.27");
+    assert_eq!(found["compiler_version"], "0.8.17");
     assert_eq!(found["optimizer_runs"], 1000);
     assert_eq!(found["alike_percent"], 100);
 

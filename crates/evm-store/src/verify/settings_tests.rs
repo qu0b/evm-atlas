@@ -10,7 +10,7 @@ use std::path::PathBuf;
 /// `// 0.8 | 1 2 3` is a source that only 0.8 compiles, to these numbers. With `| late` behind it, only the
 /// code without the optimizer shows the release, and with `| later`, only that of 0.8.11 the EVM version as well.
 /// `1 2 & 3 & -` are three contracts called A, B, and C, and the last one has no code. With `| creates`, each has
-/// the digest of a contract that it creates.
+/// the digest of a contract that it creates. With this or with `| metadata`, there is metadata behind the code.
 const COMPILER: &str = r#"#!/usr/bin/env python3
 import hashlib, json, os, sys
 release = os.path.basename(sys.argv[0]).split("-")[1]
@@ -62,7 +62,15 @@ def code(numbers):
     if hides == "creates":
         digest = hashlib.sha256(job["sources"]["A.sol"]["content"].encode()).hexdigest()
         code += "00a165627a7a72305820" + digest + "0029"
-    return code + "00"
+    code += "00"
+    asked = settings.get("metadata", {})
+    if hides not in ("creates", "metadata") or not asked.get("appendCBOR", True):
+        return code
+    # As solc does it: an INVALID in front, and the digest only if nobody turned it off.
+    version = "64736f6c63430008%02x" % int(release.split(".")[2])
+    if asked.get("bytecodeHash") == "none":
+        return code + "fea1" + version + "000a"
+    return code + "fea2646970667358221220" + "99" * 32 + version + "0033"
 metadata = json.dumps({"compiler": {"version": release + "+commit.00000000"}, "sources": {"A.sol": {}}})
 print(json.dumps({"contracts": {"A.sol": {
     name: {"metadata": metadata, "evm": {"deployedBytecode": {"object": code(numbers)}}}
@@ -298,7 +306,8 @@ fn the_contract_is_found_among_those_in_the_sources() {
 fn a_contract_that_creates_another_one_is_proven() {
     let dir = Directory::new("creates", &["0.8.20"]);
     let digest = |byte| [&b"\xa1\x65bzzr0\x58\x20"[..], &[byte; 32], &[0, 0x29, 0]].concat();
-    let target = [&code([10, 2, 4, 0], &[1, 2])[..], &digest(7)].concat();
+    let own = [&[0xfe][..], &metadata("ipfs", 7)].concat();
+    let target = [&code([10, 2, 4, 0], &[1, 2])[..], &digest(7), &own].concat();
     for (source, contract) in [("5 & 1 2 & 2 1", Some("A.sol:B")), ("1 2", None)] {
         let mut draft = submission(&target, &format!("// 0.8 | {source} | creates"));
         let found = find_settings(&mut draft, &target, &dir.compilers(), ALL).unwrap();
@@ -491,6 +500,105 @@ fn metadata_says_which_releases_are_possible() {
     let error = find_settings(&mut draft, &target, &newer.compilers(), old).unwrap_err();
     let error = error.to_string();
     assert!(error.contains("no solc from 0.4.7 to 0.5.8"), "{error}");
+}
+
+/// What 0.8.20 writes behind the code: the release, and a digest in front of it if there is one.
+fn metadata(digest: &str, byte: u8) -> Vec<u8> {
+    let version = "64736f6c6343000814";
+    let digest = match digest {
+        "ipfs" => format!("a2646970667358221220{}", hex::encode([byte; 32])),
+        "bzzr1" => format!("a265627a7a72315820{}", hex::encode([byte; 32])),
+        _ => "a1".into(),
+    };
+    let cbor = hex::decode(digest + version).unwrap();
+    let len = u8::try_from(cbor.len()).unwrap();
+    [&cbor[..], &[0, len]].concat()
+}
+
+/// The code shows which metadata solc wrote. Nothing else of the settings changes with it.
+#[test]
+fn metadata_is_of_the_same_kind_as_in_the_target() {
+    let bzzr0 = [&b"\xa1\x65bzzr0\x58\x20"[..], &[7; 32], &[0, 0x29]].concat();
+    let nothing = json!({"appendCBOR": false, "bytecodeHash": "none"});
+    let only_release = json!({"bytecodeHash": "none"});
+    let cases = [
+        (vec![], "0.8.18", Some(&nothing)),
+        (vec![], "0.8.28+commit.7893614a", Some(&nothing)),
+        (vec![], "0.8.39+commit.a849fe3d.solar.0.3.1", Some(&nothing)),
+        // These always write some, and the first one never does.
+        (vec![], "0.8.17", None),
+        (vec![], "0.4.6", None),
+        (metadata("", 0), "0.8.20", Some(&only_release)),
+        (metadata("", 0), "0.6.0", Some(&only_release)),
+        (metadata("", 0), "0.5.17", None),
+        (
+            metadata("bzzr1", 7),
+            "0.8.20",
+            Some(&json!({"bytecodeHash": "bzzr1"})),
+        ),
+        (metadata("bzzr1", 7), "0.5.17", None),
+        (metadata("ipfs", 7), "0.8.20", None),
+        (bzzr0, "0.8.20", None),
+    ];
+    for (behind, release, expected) in cases {
+        let target = [&code([1, 2, 3, 0], &[1])[..], &[0xfe], &behind].concat();
+        let mut given = submission(&target, "");
+        given.compiler_version = release.into();
+        for (runs, evm_version, via_ir) in [(None, None, false), (Some(9), Some("paris"), true)] {
+            given.optimizer_runs = runs;
+            given.evm_version = evm_version.map(str::to_string);
+            given.via_ir = via_ir;
+            let like_target = given.clone().with_metadata_like(&target);
+            let Some(expected) = expected else {
+                assert_eq!(like_target, given, "{release}");
+                continue;
+            };
+            let settings = |submission: &SubmissionBundle| {
+                let input = crate::verify::build_solc_standard_json(submission).unwrap();
+                input["settings"].clone()
+            };
+            let mut same = settings(&given);
+            same["metadata"] = expected.clone();
+            assert_eq!(settings(&like_target), same, "{release}");
+            assert_eq!(like_target.is_via_ir(), via_ir);
+        }
+        // Whoever gives settings knows what is under `metadata`. Vyper has no such thing.
+        given = submission(&target, "");
+        given.compiler_version = release.into();
+        given.compiler_settings = serde_json::from_value(json!({"viaIR": true})).unwrap();
+        assert_eq!(given.clone().with_metadata_like(&target), given);
+        given.compiler_settings = None;
+        given.language = "vyper".into();
+        assert_eq!(given.clone().with_metadata_like(&target), given);
+    }
+}
+
+/// Without metadata, there is no `INVALID` in front of it either. So this is no proof unless solc writes the same.
+#[test]
+fn a_contract_without_metadata_is_proven() {
+    let dir = Directory::new("none", &["0.8.17", "0.8.20"]);
+    let only_release = [&[0xfe][..], &metadata("", 0)].concat();
+    for behind in [vec![], only_release] {
+        let target = [&code([10, 3, 4, 0], &[1, 2])[..], &behind].concat();
+        let mut draft = submission(&target, "// 0.8 | 1 2 | metadata");
+        let found = find_settings(&mut draft, &target, &dir.compilers(), ALL).unwrap();
+        assert_eq!(found.compiler_version, "0.8.20");
+        assert_eq!(
+            (found.optimizer_runs, found.alike_percent),
+            (Some(1000), 100)
+        );
+        assert_eq!(
+            draft.compiler_settings, None,
+            "only the options were searched"
+        );
+        let tier = |submission: &SubmissionBundle| {
+            let verified = verify_project(submission, &target, &dir.compilers());
+            verified.unwrap().1.tier
+        };
+        let proven = Some(VerificationTier::BytecodeExact);
+        assert_eq!(tier(&draft.clone().with_metadata_like(&target)), proven);
+        assert_ne!(tier(&draft), proven);
+    }
 }
 
 /// solc wrote no metadata before 0.4.7, and can leave it out since 0.8.18. The others make the same code here, but
