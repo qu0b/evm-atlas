@@ -2349,6 +2349,7 @@ struct Runner<'a> {
     steps: usize,
     /// The first word that is stored is the free memory pointer of solc.
     sets_free_pointer: bool,
+    is_solar: bool,
 }
 
 impl<'a> Runner<'a> {
@@ -2364,6 +2365,7 @@ impl<'a> Runner<'a> {
             targets,
             steps: MAX_CONTRACT_STEPS,
             sets_free_pointer: sets_free_pointer(code),
+            is_solar: false,
         }
     }
 
@@ -2813,9 +2815,10 @@ impl<'a> Runner<'a> {
                         };
                         let value = if op == 0x37 && at + 32 <= len {
                             let value = calldata.load_at(number(from), head);
-                            // An array of constant size, which ABI coder v1 copies as it is.
+                            // An array of constant size, which ABI coder v1 copies as it is, or a struct that assembly in
+                            // the source copies. Vyper checks each word before it copies all of them.
                             if let Value::Raw(word) = value
-                                && self.sets_free_pointer
+                                && (self.sets_free_pointer || self.is_solar)
                             {
                                 calldata.evidence(word).is_in_memory = true;
                             }
@@ -3042,6 +3045,7 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
     // fills.
     let is_solar = compiler == Some("solar")
         || !is_solc && compiler != Some("vyper") && runner.has_short_labels();
+    runner.is_solar = is_solar;
     let functions: Vec<_> = (analysis.dispatch.functions.iter())
         .filter_map(|function| {
             let digits = function.selector.strip_prefix("0x")?;

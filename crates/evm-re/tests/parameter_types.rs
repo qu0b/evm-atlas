@@ -440,6 +440,23 @@ const SOLAR_MANY: &[(&str, &str)] = &[
         "uint8 address bool uint256",
     ),
 ];
+/// A struct that assembly copies as it is. Solar and solc show the same about its members.
+const COPIED_BLOCKS: &[(&str, &str)] = &[
+    ("copied((address,address,uint256,uint32))", "? ? ? ?"),
+    (
+        "lookedAt((address,address,uint256,uint32))",
+        "address ? ? uint32",
+    ),
+    ("counted((address,address,uint256,uint32))", "? ? uint256 ?"),
+    (
+        "decoded((address,address,uint256,uint32))",
+        "address address uint256 uint32",
+    ),
+    (
+        "values(address,address,uint256,uint32)",
+        "address address uint256 uint32",
+    ),
+];
 const VYPER_VALUES: &[(&str, &str)] = &[
     ("nothing()", ""),
     ("numbers(uint256,int128)", "uint256 int128"),
@@ -717,6 +734,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "MixedProbe" => SOLC_MIXED,
             "CombinedProbe" => SOLC_COMBINED,
             "BlockProbe" => SOLC_BLOCKS,
+            "CopiedProbe" => COPIED_BLOCKS,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -732,7 +750,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 280);
+    assert_eq!(rows, 286);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
