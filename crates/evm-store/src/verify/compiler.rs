@@ -2,6 +2,7 @@
 
 use super::{ImmutableRange, SubmissionBundle};
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -583,42 +584,62 @@ pub(super) fn run_and_read<T>(
     read: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<T> {
     match run() {
-        Ok(output) => read(&output).map_err(|err| whose_fault(name, compiler, version, true, err)),
-        Err(err) => Err(whose_fault(name, compiler, version, false, err)),
+        Ok(output) => {
+            read(&output).map_err(|err| whose_fault(name, compiler, version, Some(&output), err))
+        }
+        Err(err) => Err(whose_fault(name, compiler, version, None, err)),
     }
+}
+
+/// The release that a compiler names in its output. Vyper does so next to its errors as well, solc never does.
+fn named_release(name: &str, output: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Output {
+        compiler: String,
+    }
+    let output: Output = serde_json::from_slice(output).ok()?;
+    let release = output.compiler.strip_prefix(name)?.strip_prefix('-')?;
+    Some(release.to_string())
 }
 
 fn whose_fault(
     name: &str,
     compiler: &Path,
     version: &str,
-    works: bool,
+    output: Option<&[u8]>,
     err: anyhow::Error,
 ) -> anyhow::Error {
     if err.is::<HostFault>() {
         return err;
     }
-    let limits = Limits {
-        time: VERSION_TIME,
-        ..COMPILER_LIMITS
+    let ask = || -> Result<Option<String>> {
+        let limits = Limits {
+            time: VERSION_TIME,
+            ..COMPILER_LIMITS
+        };
+        let options = ["--version".to_string()];
+        let printed = run_compiler(name, compiler, &options, Vec::new(), limits, |_| {})?;
+        Ok(printed_version(&String::from_utf8_lossy(&printed)).map(str::to_string))
     };
-    let options = ["--version".to_string()];
-    match run_compiler(name, compiler, &options, Vec::new(), limits, |_| {}) {
+    // To ask Vyper takes as long as to compile a small contract.
+    let is = match output.and_then(|output| named_release(name, output)) {
+        Some(named) => Ok(Some(named)),
+        None => ask(),
+    };
+    match is {
         // A wrapper may only know the options for compiling.
-        Err(_) if works => err,
+        Err(_) if output.is_some() => err,
         Err(broken) => {
             anyhow!("{name} does not work, not even with --version: {broken:#}").context(HostFault)
         }
-        Ok(output) => match printed_version(&String::from_utf8_lossy(&output)) {
-            Some(other) if !is_release(other, version) => anyhow!(
-                "the submission needs {name} {}, and {} is {}",
-                version.trim(),
-                compiler.display(),
-                shorten(other)
-            )
-            .context(HostFault),
-            _ => err,
-        },
+        Ok(Some(other)) if !is_release(&other, version) => anyhow!(
+            "the submission needs {name} {}, and {} is {}",
+            version.trim(),
+            compiler.display(),
+            shorten(&other)
+        )
+        .context(HostFault),
+        Ok(_) => err,
     }
 }
 

@@ -338,23 +338,31 @@ fn a_contract_that_creates_another_one_is_proven() {
 }
 
 /// `# 1 2 | 3 4` is a contract with two functions, which both begin with the number of the release. 0.3.7 writes
-/// the second one first, unless there are certain variables in its environment. Other files are no contracts.
+/// the second one first, unless there are certain variables in its environment. Other files are no contracts. One
+/// with `transient` in it needs another EVM version than the usual one, which 0.3.7 does not know.
 const VYPER: &str = r##"#!/usr/bin/env python3
 import json, os, sys
 directory = os.path.dirname(sys.argv[0])
 release = os.path.basename(sys.argv[0]).split("-")[1]
+with open(directory + "/log", "a") as log:
+    log.write(f"{release} {sys.argv[1:]}\n")
 if "--version" in sys.argv:
     print(release)
     sys.exit()
 job = json.loads(sys.stdin.read())
 [file] = job["settings"]["outputSelection"]
-with open(directory + "/log", "a") as log:
-    log.write(f"{release} {file} {job['settings'].get('evmVersion')}\n")
 output = {"compiler": "vyper-" + release}
 source = job["sources"][file]["content"]
-if source.startswith("# "):
+evm = job["settings"].get("evmVersion", "shanghai")
+if evm == "cancun" and release == "0.3.7":
+    output["errors"] = [{"severity": "error", "message": "Invalid EVM version"}]
+elif "transient" in source and evm != "cancun":
+    message = "`transient` is not available pre-cancun"
+    output["errors"] = [{"severity": "error", "message": message}]
+elif source.startswith("# "):
     patch = release.split(".")[2]
-    functions = [[patch, *function.split()] for function in source[2:].split("|")]
+    contract = source[2:].split("\n")[0]
+    functions = [[patch, *function.split()] for function in contract.split("|")]
     if release == "0.3.7" and "ORDER_4" not in os.environ:
         functions.reverse()
     code = "".join("".join("60%02x" % int(n) for n in f) + "00" for f in functions)
@@ -403,7 +411,8 @@ fn the_contract_of_vyper_is_one_of_the_files() {
         ("notes.md", "# 1 2 3 | 4 5 6"),
     ];
     // The search does not look for the order of the functions, which is another one. It compiles each of three
-    // files with each release, and the best one for each EVM version.
+    // files with each release, and the best one for each EVM version. No compiler starts again only to say which
+    // release it is, not even for the interface, which is an error.
     let target = functions([&[1, 2, 3], &[4, 5, 6]]);
     let (found, submission, runs) = search(&target, &project).unwrap();
     assert_eq!(submission.contract_name.as_deref(), Some("Token.vy:Token"));
@@ -423,11 +432,26 @@ fn the_contract_of_vyper_is_one_of_the_files() {
     assert_eq!((found.contract_name, draft.contract_name), (None, None));
     assert_eq!(runs, 2 + EVM_VERSIONS.len());
 
+    // No EVM version helps against an error in the source, and each release would need a second for every one.
     let error = search(&target, &project[..1]).unwrap_err();
     assert!(
         format!("{error:#}").contains("this is no contract"),
         "{error:#}"
     );
+    assert_eq!(dir.log().len(), 2);
+
+    // Unless Vyper says that it is about the EVM version. Then all are tried.
+    let mut target = functions([&[1, 2, 3], &[4, 5, 6]]);
+    for release in target.chunks_exact_mut(9) {
+        release[1] = 10;
+    }
+    let needs_cancun = [("Token.vy", "# 1 2 3 | 4 5 6\nx: transient(uint256)")];
+    let (found, draft, runs) = search(&target, &needs_cancun).unwrap();
+    assert_eq!(found.compiler_version, "0.3.10");
+    assert_eq!(draft.evm_version.as_deref(), Some("cancun"));
+    assert_eq!(found.alike_percent, 100);
+    assert_eq!((found.compiled, runs), (1, 2 + 2 * EVM_VERSIONS.len()));
+    assert_eq!(runs, found.compiled + found.refused);
 }
 
 /// Nothing is left to find once the code is the same.

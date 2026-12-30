@@ -26,6 +26,12 @@
   of 1, 2, 3, 6, or 8 instructions, the same 12 of 13 drafts were right.
 - Trap: a first harness deleted statements at random and did not look if the result compiles. 10 of 18 drafts did not,
   and every one of these searches ended with an error. That says nothing about the search.
+- Trap: all these sources compile, so nobody saw what the most common mistake costs, a typo. The search then tried every
+  EVM version of each release that refused the source, and asked each Vyper twice, the second time only for its release:
+  30 starts of almost a second each, for a single release, before the author read the error. Vyper names its release
+  next to its errors, and an EVM version if that is the reason (read in the source of 15 releases, 0.1.0-beta.16 to
+  0.5.0b3), so it is started once now. solc refuses in milliseconds and has no such words: a function of assembly that
+  the EVM version lacks is "not found". There every version is still tried.
 - What stays open: a mistake that changes much more than itself. In one draft, the code without the lost statement was
   so different with `viaIR` that the best way had only half in common with the contract, and its number of runs was
   wrong. The share is in the output, so an author sees that this one is not certain.

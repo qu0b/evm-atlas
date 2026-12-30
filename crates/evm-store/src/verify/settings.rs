@@ -368,6 +368,14 @@ fn is_other_release(err: &Error) -> bool {
     format!("{err:#}").contains("compiler version")
 }
 
+/// Whether the compiler may take the sources with other settings. solc has no common words for that, and refuses in
+/// milliseconds. Vyper names the EVM version that it misses, and needs a second for each one that does not help.
+fn may_need_settings(submission: &SubmissionBundle, err: &Error) -> bool {
+    let message = format!("{err:#}");
+    let names_evm_version = || EVM_VERSIONS.iter().any(|evm| message.contains(evm));
+    !is_other_release(err) && (is_solidity(submission) || names_evm_version())
+}
+
 /// The releases to try, the most likely ones first.
 fn releases(
     submission: &SubmissionBundle,
@@ -455,10 +463,11 @@ pub fn find_settings(
         // Some sources need a setting: `viaIR` if the stack is too deep without it, or an EVM version that has
         // an instruction which they name.
         let refused = search.refused.iter();
-        let refused = refused.filter(|(_, err)| !is_other_release(err));
+        let refused = refused.filter(|(_, err)| may_need_settings(submission, err));
         let refused: Vec<Way> = refused.map(|(way, _)| way.clone()).collect();
+        let modes = if has_optimizer { &MODES[..] } else { &[] };
         let other_modes = refused.iter().flat_map(|way| {
-            MODES.map(|(runs, via_ir)| Way {
+            modes.iter().map(|&(runs, via_ir)| Way {
                 runs,
                 via_ir,
                 ..way.clone()

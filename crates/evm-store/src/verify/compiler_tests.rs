@@ -250,17 +250,22 @@ mod with_fake_compiler {
                 "0.3.9+commit.66b96705",
             ),
         ] {
-            // The stand-in for the old version has output for everything, but not a valid one.
-            let contents = [NO_OUTPUT.to_string(), errors("vyper-0.3.10")];
-            for (content, answers) in contents.iter().zip([version == "0.4.10", true]) {
-                let submission = submission(language, version, content);
-                for (prints, rejected) in [
-                    (Some(own), true),
+            for has_output in [false, true] {
+                // The stand-in for the old version has output for everything, but not a valid one.
+                let answers = has_output || version == "0.4.10";
+                for (prints, names, rejected) in [
+                    (Some(own), "vyper-0.3.10", true),
                     // A wrapper may not support `--version`, or print something else.
-                    (None, true),
-                    (Some("broken"), answers),
-                    (Some(other), false),
+                    (None, "vyper-0.3.10", true),
+                    (Some("broken"), "vyper-0.3.10", answers),
+                    // Vyper names its release next to its errors as well.
+                    (Some(other), "vyper-0.3.9", false),
                 ] {
+                    let content = match has_output {
+                        true => errors(names),
+                        false => NO_OUTPUT.to_string(),
+                    };
+                    let submission = submission(language, version, &content);
                     let compilers = directory(&root, file, prints);
                     let (is_rejected, reason) = is_rejected(&submission, &compilers);
                     let case = format!("{file}, {content:.20}, prints {prints:?}: {reason}");
@@ -273,6 +278,14 @@ mod with_fake_compiler {
                     }
                 }
             }
+        }
+
+        // Vyper has already said that it is another release, so it does not matter if it can be asked.
+        let submission_of = |names| submission("vyper", "0.3.10", &errors(names));
+        for (names, rejected) in [("vyper-0.3.10", true), ("vyper-0.3.9", false)] {
+            let compilers = directory(&root, "vyper-0.3.10", None);
+            let (is_rejected, reason) = is_rejected(&submission_of(names), &compilers);
+            assert_eq!(is_rejected, rejected, "{names}: {reason}");
         }
 
         // Not made for this machine, or never finished downloading.
