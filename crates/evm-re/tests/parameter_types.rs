@@ -10,6 +10,7 @@ use evm_re::disasm::disassemble;
 use evm_re::ir::parameter_types;
 use evm_re::selector::{FunctionEntry, Mutability};
 use evm_re::{ContractAnalysis, analyze_bytecode, keccak256_hex};
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 const MATRIX: [&str; 2] = [
@@ -37,6 +38,7 @@ const EQ: u8 = 0x14;
 const ISZERO: u8 = 0x15;
 const AND: u8 = 0x16;
 const OR: u8 = 0x17;
+const XOR: u8 = 0x18;
 const NOT: u8 = 0x19;
 const BYTE: u8 = 0x1a;
 const SHL: u8 = 0x1b;
@@ -572,6 +574,27 @@ const VYPER_AGAIN: &[(&str, &str)] = &[
     ),
     ("locked(address,bool,int128)", "address bool int128"),
 ];
+const VYPER_LATE: &[(&str, &str)] = &[
+    ("last(uint256,address,uint256)", "uint256 address uint256"),
+    (
+        "middle(address,uint256,uint256,uint256)",
+        "address uint256 uint256 uint256",
+    ),
+    ("preset(uint256,address,uint256)", "uint256 address uint256"),
+    (
+        "preset(uint256,address,uint256,uint256)",
+        "uint256 address uint256 uint256",
+    ),
+    ("nothing()", ""),
+    ("plain(address,uint256)", "address uint256"),
+];
+const VYPER_EXACT: &[(&str, &str)] = &[
+    ("unread(address,uint256,uint256)", "address uint256 uint256"),
+    ("ignored(uint256)", "uint256"),
+    ("text(uint256,bytes,uint256)", "uint256 bytes uint256"),
+    ("sized()", ""),
+    ("plain(address)", "address"),
+];
 
 /// The types of one function each. The selectors are given, because not every dispatcher is recognized.
 fn types_of(code: &[u8], selectors: &[String]) -> Vec<String> {
@@ -579,10 +602,12 @@ fn types_of(code: &[u8], selectors: &[String]) -> Vec<String> {
 }
 
 fn types_with(mut analysis: ContractAnalysis, code: &[u8], selectors: &[String]) -> Vec<String> {
+    let found = std::mem::take(&mut analysis.dispatch.functions);
+    let entry_of = |name: &String| found.iter().find(|f| f.selector == *name);
     analysis.dispatch.functions = (selectors.iter())
         .map(|selector| FunctionEntry {
             selector: selector.clone(),
-            entry_pc: 0,
+            entry_pc: entry_of(selector).map_or(0, |function| function.entry_pc),
             mutability: Mutability::Nonpayable,
             has_nonpayable_guard: false,
             reachable_blocks: 1,
@@ -731,6 +756,16 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("above(uint256)", _) if compiler.starts_with("solar") => Some("address"),
         ("rest(bytes32)", _) if compiler.starts_with("solar") => Some("bytes4"),
         ("fitsSigned(int256)", _) if compiler.starts_with("solar") => Some("int64"),
+        // Nothing asks for the size of the calldata, and nothing reads the last ones.
+        ("unread(address,uint256,uint256)", "ExactProbe") if (minor, patch) < (3, 4) => {
+            Some("address")
+        }
+        ("ignored(uint256)", "ExactProbe") if (minor, patch) < (3, 4) => Some(""),
+        // WRONG: since 0.4.0 the code asks for the three words of the parameters. Before, the same size stood for two and the
+        // length of the bytes, and only a function that reads all of its parameters shows which one it is.
+        ("text(uint256,bytes,uint256)", _) if (minor, patch) < (3, 4) || minor == 4 => {
+            Some("uint256 bytes")
+        }
         // WRONG: a limit of 255 at the start of a function is joined with the check of the size.
         ("low(uint256)", "SolarProbe") => Some("uint8"),
         _ => None,
@@ -783,6 +818,8 @@ fn compiled_functions_have_the_types_of_their_source() {
             "ElementProbe" => SOLAR_ELEMENTS,
             "RefusedProbe" => SOLC_REFUSED,
             "EmptyProbe" => SOLC_EMPTY,
+            "LateProbe" => VYPER_LATE,
+            "ExactProbe" => VYPER_EXACT,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -798,7 +835,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 304);
+    assert_eq!(rows, 318);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -3365,6 +3402,328 @@ fn a_loop_without_end_takes_nothing_back() {
             assert_eq!(types, "address uint256 uint256", "{rounds} rounds");
         }
     }
+}
+
+/// for (i = 0; i != 60_000; i++), more than a function has steps for. `start` is the first byte.
+fn long_loop(start: usize) -> Vec<u8> {
+    let mut code = vec![
+        PUSH0, JUMPDEST, PUSH1, 1, ADD, DUP1, PUSH2, 0xea, 0x60, EQ, ISZERO,
+    ];
+    code.extend(label(start + 1, true));
+    code.extend([JUMPI, POP]);
+    code
+}
+
+/// Several functions as old Vyper compiles them, each the body of `if (selector == x)`, and their types. A body is made for the
+/// place where it begins. The checks of all of them fail at byte 256.
+fn old_vyper_contract(bodies: &[&dyn Fn(usize) -> Vec<u8>]) -> Vec<String> {
+    let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR];
+    let mut selectors = Vec::new();
+    for (i, body) in (1..).zip(bodies) {
+        code.extend([DUP1, PUSH4, 0xaa, 0xbb, 0xcc, i, EQ, ISZERO]);
+        let start = code.len() + 4;
+        let body = body(start);
+        code.extend(label(start + body.len(), true));
+        code.push(JUMPI);
+        code.extend(body);
+        code.push(JUMPDEST);
+        selectors.push(format!("0xaabbcc{i:02x}"));
+    }
+    assert!(code.len() <= 256);
+    code.resize(256, INVALID);
+    code.extend([JUMPDEST, PUSH0, PUSH0, REVERT]);
+    types_of(&code, &selectors)
+}
+
+/// A checked address, the loop, and what comes behind it.
+fn behind_a_loop(start: usize, then: &[u8]) -> Vec<u8> {
+    let first = checked(4, 160);
+    let rounds = long_loop(start + first.len());
+    [&first[..], &rounds, then, &[STOP]].concat()
+}
+
+#[test]
+fn a_parameter_behind_a_long_loop_is_read_off_the_code() {
+    let program = |load: &[u8]| {
+        let then = [load, &[PUSH0, SSTORE]].concat();
+        old_vyper_contract(&[&|start| behind_a_loop(start, &then)]).concat()
+    };
+    // Vyper checks a value that is narrower than a word first, so the one that nothing reads uses all bits.
+    let third = [PUSH1, 68, CALLDATALOAD];
+    assert_eq!(program(&third), "address uint256 uint256");
+    let last = program(&[PUSH2, 0x07, 0xe4, CALLDATALOAD]);
+    assert_eq!(last, format!("address{}", " uint256".repeat(63)));
+    // No parameter begins at these places.
+    assert_eq!(program(&[PUSH0, CALLDATALOAD]), "address");
+    for at in [0, 3, 5, 67, 4 + 32 * 64, 1 << 62, (1 << 63) - 28, 1 << 63] {
+        let load = [&[0x67][..], &u64::to_be_bytes(at), &[CALLDATALOAD]].concat();
+        assert_eq!(program(&load), "address", "{at:#x}");
+    }
+    let load = [&[0x7f][..], &[0xff; 32], &[CALLDATALOAD]].concat();
+    assert_eq!(program(&load), "address");
+    // The place is calculated, another word is on top, or it is the operand of an instruction.
+    assert_eq!(
+        program(&[PUSH1, 5, PUSH1, 68, POP, CALLDATALOAD]),
+        "address"
+    );
+    assert_eq!(
+        program(&[PUSH1, 36, PUSH1, 32, ADD, CALLDATALOAD]),
+        "address"
+    );
+    assert_eq!(program(&[PUSH4, PUSH1, 68, CALLDATALOAD, 0]), "address");
+}
+
+#[test]
+fn the_code_of_a_function_ends_where_other_selectors_go_on() {
+    let then = [PUSH1, 68, CALLDATALOAD, PUSH0, SSTORE];
+    let both = |other: &[u8]| {
+        let first: &dyn Fn(usize) -> Vec<u8> = &|start| behind_a_loop(start, &[]);
+        old_vyper_contract(&[first, &|start| behind_a_loop(start, other)])
+    };
+    assert_eq!(both(&then), ["address", "address uint256 uint256"]);
+    // Since 0.3.10 the jump can lead behind other functions, to the place where all of them fail.
+    let grouped = |ends_at_the_next: bool| {
+        let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR];
+        // if (selector == 0xaabbcc02) goto second
+        code.extend([DUP1, PUSH4, 0xaa, 0xbb, 0xcc, 2, EQ]);
+        let first = behind_a_loop(code.len() + 4 + 11, &[]);
+        let second = code.len() + 4 + 11 + first.len();
+        code.extend(label(second, true));
+        code.push(JUMPI);
+        for (i, body) in [(1, &first[..]), (2, &then)] {
+            code.extend(vec![JUMPDEST; usize::from(i == 2)]);
+            code.extend([DUP1, PUSH4, 0xaa, 0xbb, 0xcc, i, SUB]);
+            let to = if ends_at_the_next && i == 1 {
+                second
+            } else {
+                256
+            };
+            code.extend(label(to, true));
+            code.push(JUMPI);
+            code.extend(body);
+        }
+        code.push(STOP);
+        code.resize(256, INVALID);
+        code.extend([JUMPDEST, PUSH0, PUSH0, REVERT]);
+        types_of(&code, &["0xaabbcc01".into(), "0xaabbcc02".into()])
+    };
+    for ends_at_the_next in [true, false] {
+        let types = grouped(ends_at_the_next);
+        assert_eq!(types[0], "address", "{ends_at_the_next}");
+    }
+}
+
+/// How the code of a function with an optional argument goes on, once the argument is in memory.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Shared {
+    /// In the body of `if (0)`, as before 0.3.0, and the same once the optimizer has seen that the condition is constant.
+    Unmet,
+    JumpedOver,
+    /// In the function with all arguments, as since 0.3.0.
+    InTheLast,
+}
+
+/// `def f(a: address, b: uint256, c: uint256 = 5)`, which loads `b` behind the loop: the function without `c`, and with it.
+fn with_an_optional_argument(shape: Shared) -> Vec<String> {
+    let default = [PUSH1, 5, PUSH1, 0x80, MSTORE];
+    let given = [PUSH1, 68, CALLDATALOAD, PUSH1, 0x80, MSTORE];
+    let then = [
+        PUSH1,
+        36,
+        CALLDATALOAD,
+        PUSH1,
+        0x80,
+        MLOAD,
+        ADD,
+        PUSH0,
+        SSTORE,
+    ];
+    let goto = |to: usize| [label(to, true), vec![JUMP]].concat();
+    // Where the body is that both share: first for its size, then with the right places.
+    let build = |shared: usize| {
+        let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR];
+        for (i, argument) in [(1, &default[..]), (2, &given)] {
+            code.extend([DUP1, PUSH4, 0xaa, 0xbb, 0xcc, i, EQ, ISZERO]);
+            let is_whole = shape == Shared::InTheLast && i == 2;
+            let start = code.len() + 4 + argument.len();
+            let rest = match is_whole {
+                true => [vec![JUMPDEST], behind_a_loop(start + 1, &then)].concat(),
+                false => goto(shared),
+            };
+            code.extend(label(start + rest.len(), true));
+            code.push(JUMPI);
+            code.extend(argument);
+            code.extend(rest);
+            code.push(JUMPDEST);
+            if is_whole {
+                return (code, start);
+            }
+        }
+        let mut before = match shape {
+            Shared::Unmet => vec![PUSH0, ISZERO, PUSH2, 0, 0, JUMPI],
+            _ => vec![PUSH2, 0, 0, JUMP],
+        };
+        let start = code.len() + before.len();
+        let body = [vec![JUMPDEST], behind_a_loop(start + 1, &then)].concat();
+        let end = label(start + body.len(), true);
+        let at = before.len() - 4;
+        before[at..at + 3].copy_from_slice(&end);
+        code.extend([before, body, vec![JUMPDEST]].concat());
+        (code, start)
+    };
+    let (mut code, shared) = build(build(0).1);
+    assert_eq!(code[shared], JUMPDEST);
+    assert!(code.len() <= 256);
+    code.resize(256, INVALID);
+    code.extend([JUMPDEST, PUSH0, PUSH0, REVERT]);
+    types_of(&code, &["0xaabbcc01".into(), "0xaabbcc02".into()])
+}
+
+#[test]
+fn a_function_without_its_optional_argument_goes_on_in_the_body_that_it_shares() {
+    for shape in [Shared::Unmet, Shared::JumpedOver, Shared::InTheLast] {
+        let types = with_an_optional_argument(shape);
+        assert_eq!(
+            types,
+            ["address uint256", "address uint256 uint256"],
+            "{shape:?}"
+        );
+    }
+}
+
+#[test]
+fn a_compiler_that_asks_for_the_size_hides_no_parameter_behind_a_loop() {
+    // The second function ends with a jump into the first one, whose code goes on behind that place with its own parameter. In
+    // Vyper 0.3.10 this is a part that they share. Only before 0.3.4 it is the body behind an optional argument.
+    let contract = |asks: bool| {
+        let shared = Cell::new(0);
+        let first = |start: usize| {
+            let mut code = vec![PUSH1, 36, CALLDATASIZE, LT, PUSH2, FAIL[0], FAIL[1], JUMPI];
+            code.truncate(if asks { code.len() } else { 0 });
+            code.extend([checked(4, 160), keep(0x80).to_vec()].concat());
+            shared.set(start + code.len());
+            code.extend([
+                JUMPDEST, CALLER, ISZERO, PUSH2, FAIL[0], FAIL[1], JUMPI, STOP,
+            ]);
+            code.extend([JUMPDEST, PUSH1, 4, CALLDATALOAD, PUSH0, SSTORE, STOP]);
+            code
+        };
+        let second =
+            |start: usize| [long_loop(start), label(shared.get(), true), vec![JUMP]].concat();
+        old_vyper_contract(&[&first, &second])
+    };
+    assert_eq!(contract(true), ["address", ""]);
+    assert_eq!(contract(false), ["address", "uint256"]);
+}
+
+#[test]
+fn a_parameter_behind_more_paths_than_there_is_room_for_is_found() {
+    // number = 0; ten times: number = 2 * number + (gasleft() == 0); if (number != combination) revert. The run cannot decide
+    // the choices, and only one of the 1,024 paths gets to the last parameter.
+    let program = |combination: u16| {
+        let body = |start: usize| {
+            let mut code = checked(4, 160);
+            code.push(PUSH0);
+            for _ in 0..10 {
+                let next = start + code.len() + 10;
+                code.extend([DUP1, ADD, GAS]);
+                code.extend(label(next, true));
+                code.extend([JUMPI, PUSH1, 1, ADD, JUMPDEST]);
+            }
+            let [high, low] = combination.to_be_bytes();
+            code.extend([PUSH2, high, low, SUB, PUSH2, FAIL[0], FAIL[1], JUMPI]);
+            code.extend([PUSH1, 36, CALLDATALOAD, PUSH0, SSTORE, STOP]);
+            code
+        };
+        old_vyper_contract(&[&body]).concat()
+    };
+    for combination in (0..1_024).step_by(93) {
+        assert_eq!(program(combination), "address uint256", "{combination}");
+    }
+}
+
+#[test]
+fn a_jump_back_is_not_the_end_of_a_function() {
+    // while (selector != 0xaabbccdd) {}
+    let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR, JUMPDEST];
+    code.extend([DUP1, PUSH4, 0xaa, 0xbb, 0xcc, 0xdd, SUB, PUSH2, 0, 5, JUMPI]);
+    code.extend(behind_a_loop(
+        code.len(),
+        &[PUSH1, 36, CALLDATALOAD, PUSH0, SSTORE],
+    ));
+    code.resize(256, INVALID);
+    code.extend([JUMPDEST, PUSH0, PUSH0, REVERT]);
+    // The code does not show where the function ends, so only what the run has seen counts.
+    assert_eq!(types(&code), "address");
+}
+
+#[test]
+fn a_jump_out_of_all_functions_leads_to_no_shared_body() {
+    // The second function ends in the place where all of them fail, behind the last one.
+    let first = |start: usize| behind_a_loop(start, &[PUSH1, 36, CALLDATALOAD, PUSH0, SSTORE]);
+    let second = |start: usize| {
+        let mut code = behind_a_loop(start, &[]);
+        code.extend([PUSH2, FAIL[0], FAIL[1], JUMP]);
+        code
+    };
+    let types = old_vyper_contract(&[&first, &second]);
+    assert_eq!(types, ["address uint256", "address"]);
+}
+
+#[test]
+fn a_function_with_more_loads_than_any_real_one_shows_only_what_was_run() {
+    // Many functions can lead to the same loads, so there is a limit.
+    let program = |count: usize| {
+        let loads = [PUSH1, 36, CALLDATALOAD, POP].repeat(count);
+        let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR];
+        code.extend([DUP1, PUSH4, 0xaa, 0xbb, 0xcc, 0xdd, EQ, ISZERO]);
+        let start = code.len() + 4;
+        let body = [long_loop(start), loads, vec![STOP]].concat();
+        code.extend([label(start + body.len(), true), vec![JUMPI]].concat());
+        code.extend([body, vec![JUMPDEST, PUSH0, PUSH0, REVERT]].concat());
+        types(&code)
+    };
+    assert_eq!(program(200), "? ?");
+    assert_eq!(program(2_000), "");
+}
+
+#[test]
+fn a_parameter_behind_one_of_many_branches_is_found() {
+    // storage[0] = x; if (gasleft() == 0) goto a place of its own, 300 times. The last place loads the second parameter.
+    let mut code = vec![PUSH0, CALLDATALOAD, PUSH1, 0xe0, SHR];
+    code.extend([DUP1, PUSH4, 0xaa, 0xbb, 0xcc, 0xdd, EQ, ISZERO]);
+    let start = code.len() + 4;
+    let mut body = vec![PUSH1, 4, CALLDATALOAD, PUSH0, SSTORE];
+    let places = start + body.len() + 300 * 5 + 1;
+    for i in 0..300 {
+        body.push(GAS);
+        body.extend([label(places + 2 * i, true), vec![JUMPI]].concat());
+    }
+    body.push(STOP);
+    body.extend([JUMPDEST, STOP].repeat(299));
+    body.extend([JUMPDEST, PUSH1, 36, CALLDATALOAD, PUSH0, SSTORE, STOP]);
+    code.extend([label(start + body.len(), true), vec![JUMPI]].concat());
+    code.extend([body, vec![JUMPDEST, PUSH0, PUSH0, REVERT]].concat());
+    // Nothing shows that the compiler checks parameters, so the word that the run did not see stays open.
+    assert_eq!(types(&code), "uint256 ?");
+}
+
+#[test]
+fn only_the_decoder_of_vyper_accepts_a_single_size() {
+    // storage[0] = x; if (calldatasize ^ 68) revert
+    let source = [PUSH1, 4, CALLDATALOAD, PUSH0, SSTORE];
+    let mut exact = vec![PUSH1, 68, CALLDATASIZE, XOR];
+    let of_solc = [&source[..], &exact, &[PUSH1, 0, JUMPI]].concat();
+    assert_eq!(types(&solc(&of_solc)), "uint256");
+    exact.extend([PUSH2, FAIL[0], FAIL[1], JUMPI]);
+    assert_eq!(
+        old_vyper_function(&[&exact, &checked(4, 160)]),
+        "address uint256"
+    );
+    assert_eq!(
+        old_vyper_function(&[&[PUSH0, SLOAD, POP], &exact, &checked(4, 160)]),
+        "address"
+    );
 }
 
 /// `pragma abicoder v1; function f(T x) external pure returns (bool)`, solc 0.8.28 with the optimizer: `return x != 0`

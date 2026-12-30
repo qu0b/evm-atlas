@@ -62,6 +62,8 @@ const MAX_MEMORY_WORDS: usize = 128;
 /// Arrays in memory that one path keeps track of, and elements of them that one function stores.
 const MAX_COPIED: usize = 16;
 const MAX_ELEMENT_STORES: usize = 256;
+/// Loads from the calldata that are looked up for one function. No real one has as many.
+const MAX_LISTED: usize = 1_024;
 /// The selector of `Panic(uint256)`.
 const PANIC: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
 /// The address of the precompile that copies memory.
@@ -716,6 +718,8 @@ struct Calldata {
     is_unfinished: bool,
     /// The same, or it did so while it followed the paths that had waited, see [`Pending::late`].
     is_out_of_steps: bool,
+    /// The same, or there was no room for some of its paths. What it loads behind them was not seen.
+    is_incomplete: bool,
     /// The code has found out which function is called, or a path ended at a jump to an unknown place before that. Then
     /// no code of the function was seen.
     is_entered: bool,
@@ -1705,6 +1709,15 @@ impl Calldata {
         if let (0x14, Some(number), Value::Raw(word)) = (op, constant, other) {
             self.evidence(word).is_compared |= number != [0; 32];
         }
+        // Without an offset among the parameters, Vyper 0.3.4 to 0.3.6 accepts no other size. The source can compare
+        // `len(msg.data)` as well, but hardly before it does anything else.
+        if let (0x18, Some(size), Value::Size(less)) = (op, constant, other)
+            && !self.is_solc
+            && !self.progress.is_in_body
+            && let Some(size) = small(&size)
+        {
+            self.ask_for(less, less + size);
+        }
         // solc does not clean what it loads from memory. The low bits of these results do not depend on
         // the high bits of the operands, so it cleans the result, if at all.
         let is_mask = op == 0x16 && constant.is_some();
@@ -2340,6 +2353,8 @@ struct Pending {
     /// Those that came to a block after `max_visits` others. They wait until nothing else is left.
     late: VecDeque<Machine>,
     max_visits: usize,
+    /// There was no room for a path.
+    is_overfull: bool,
 }
 
 /// A block and the return addresses that it was reached with.
@@ -2352,6 +2367,7 @@ impl Pending {
             others: VecDeque::from([first]),
             late: VecDeque::new(),
             max_visits: MAX_VISITS,
+            is_overfull: false,
         }
     }
 
@@ -2368,6 +2384,8 @@ impl Pending {
         // They come back all at once, and those that they lead to need room, too.
         if self.late.len() < MAX_PENDING / 2 {
             self.late.push_back(machine);
+        } else {
+            self.is_overfull = true;
         }
     }
 
@@ -2517,7 +2535,9 @@ impl<'a> Runner<'a> {
                 let Some(branch) = self.step_on_path(&mut machine, &mut calldata, head) else {
                     break;
                 };
-                is_complete &= branch.is_none() || pending.len() < MAX_PENDING || pending.is_late();
+                let has_room = branch.is_none() || pending.len() < MAX_PENDING;
+                pending.is_overfull |= !has_room;
+                is_complete &= has_room || pending.is_late();
                 if let Some(pc) = branch
                     && pending.len() < MAX_PENDING
                 {
@@ -2543,6 +2563,7 @@ impl<'a> Runner<'a> {
         calldata.is_cut_off = is_unfinished && !is_full;
         calldata.is_unfinished = is_unfinished;
         calldata.is_out_of_steps = steps == 0;
+        calldata.is_incomplete = steps == 0 || pending.is_overfull;
         calldata
     }
 
@@ -3074,11 +3095,7 @@ fn first_store(code: &[u8]) -> Option<(usize, Option<usize>)> {
         let below = |n: u8| stack.len().checked_sub(usize::from(n) + 1);
         match op {
             0x5f..=0x7f => {
-                let bytes = code.get(pc + 1..=pc + len).unwrap_or(&[]);
-                let number = (bytes.iter()).try_fold(0_usize, |n, &byte| {
-                    Some(n.checked_mul(256)? + usize::from(byte))
-                });
-                stack.push(number);
+                stack.push(small_number(code.get(pc + 1..=pc + len).unwrap_or(&[])));
             }
             0x80..=0x8f => {
                 let at = below(op - 0x80)?;
@@ -3102,6 +3119,77 @@ fn first_store(code: &[u8]) -> Option<(usize, Option<usize>)> {
         pc += 1 + len;
     }
     None
+}
+
+/// What the instructions show without a run, for code that the run did not get to the end of. Vyper compiles a function to
+/// the body of `if (selector == x)`, so it ends where other selectors go on, and no other function begins inside of it.
+/// Since 0.3.10 they go on behind several functions, but then the code asks for the size of the parameters.
+#[derive(Default)]
+struct Listing {
+    /// Where the body of an `if` begins, and where the code goes on without it.
+    bodies: BTreeMap<usize, usize>,
+    /// The instruction behind a jump, and where that leads.
+    jumps: BTreeMap<usize, usize>,
+    /// The instructions that load a parameter, and where that ends.
+    loads: BTreeMap<usize, i64>,
+}
+
+impl Listing {
+    fn new(code: &[u8]) -> Self {
+        let mut listing = Self::default();
+        let (mut pc, mut pushed) = (0, None);
+        while let Some(&op) = code.get(pc) {
+            let next = pc + 1 + push_len(op);
+            // The `PUSH` stands right in front of the instruction that uses the word.
+            match (op, pushed) {
+                (0x35, Some(at)) => listing.loads.extend(parameter_end(at).map(|end| (pc, end))),
+                (0x56, Some(to)) => listing.jumps.extend([(next, to)]),
+                (0x57, Some(to)) => listing.bodies.extend([(next, to)]),
+                _ => {}
+            }
+            pushed = matches!(op, 0x5f..=0x7f)
+                .then(|| code.get(pc + 1..next))
+                .flatten()
+                .and_then(small_number);
+            pc = next;
+        }
+        listing
+    }
+
+    /// The end of the last parameter that a function loads. None if the code does not show where the function ends, or has
+    /// too many loads.
+    fn last_load(&self, entry: usize, entries: &BTreeSet<usize>) -> Option<i64> {
+        let end_of = |begin: usize| self.bodies.get(&begin).copied().filter(|&end| end > begin);
+        let end = end_of(entry).filter(|&end| entries.range(entry + 1..end).next().is_none())?;
+        // Without its optional arguments, a function sets them and goes on in the body that it shares with the others. That is
+        // the body of `if (0)`, which the optimizer turns into a jump over it, and since 0.3.0 the rest of the function with
+        // all arguments.
+        let shared = self.jumps.get(&end).and_then(|&to| {
+            let over = || self.jumps.get(&to).copied();
+            let around = || end_of(*entries.range(..to).next_back()?);
+            let ends = [end_of(to), over(), around()].into_iter().flatten();
+            Some(to..ends.into_iter().find(|&end| end > to)?)
+        });
+        let parts = [Some(entry..end), shared].into_iter().flatten();
+        let loads = parts.flat_map(|part| self.loads.range(part));
+        let mut ends = loads.map(|(_, &end)| end);
+        let last = ends.by_ref().take(MAX_LISTED).max();
+        ends.next().is_none().then(|| last.unwrap_or(0))
+    }
+}
+
+/// Where the parameter ends that begins at this byte of the calldata, without the selector.
+fn parameter_end(at: usize) -> Option<i64> {
+    let word = at.checked_sub(SELECTOR_LEN as usize)?;
+    let is_parameter = word % 32 == 0 && word < 32 * MAX_PARAMETER_WORDS;
+    is_parameter.then(|| word as i64 + 32)
+}
+
+/// The number that a `PUSH` has as its operand, if it is small enough to be a place in the code.
+fn small_number(bytes: &[u8]) -> Option<usize> {
+    (bytes.iter()).try_fold(0_usize, |n, &byte| {
+        Some(n.checked_mul(256)? + usize::from(byte))
+    })
 }
 
 /// Only `PUSH` has an operand that can look like an instruction with one, or like a `JUMPDEST`. So this is enough to
@@ -3207,6 +3295,23 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
             }
         }
         compiler = compiler_of(&functions, analysis, is_solc, is_solar);
+    }
+    // Vyper asks for the size of the parameters since 0.3.4. Before, it loads one where the source uses it, which can be
+    // behind more rounds of a loop than the run has steps for, or more paths than it has room for.
+    let asks = functions.iter().any(|(_, c)| c.size.is_some());
+    if !is_solc && !asks && functions.iter().any(|(_, c)| c.is_incomplete) {
+        let listing = Listing::new(code);
+        let places = analysis.dispatch.functions.iter();
+        let places: BTreeMap<_, _> = places
+            .map(|f| (f.selector.as_str(), f.entry_pc as usize))
+            .collect();
+        let entries = places.values().copied().collect();
+        for (name, calldata) in functions.iter_mut().filter(|(_, c)| c.is_incomplete) {
+            let entry = places.get(name.as_str());
+            if let Some(end) = entry.and_then(|&entry| listing.last_load(entry, &entries)) {
+                calldata.least_size = calldata.least_size.max(end);
+            }
+        }
     }
     (functions.iter())
         .map(|(selector, calldata)| (selector.clone(), calldata.types(compiler)))
