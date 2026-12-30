@@ -32,6 +32,13 @@
   next to its errors, and an EVM version if that is the reason (read in the source of 15 releases, 0.1.0-beta.16 to
   0.5.0b3), so it is started once now. solc refuses in milliseconds and has no such words: a function of assembly that
   the EVM version lacks is "not found". There every version is still tried.
+- Trap: the pragma was only seen as something that the compilers check. 418 of 501 sources for Vyper name exactly one
+  release, and still all 26 were started, some of them again in every round. The releases that a source names come first
+  now, and one that has refused the source is not started again. To look for the number in the text is enough for that:
+  it only changes the order, so nothing has to understand a pragma.
+- Trap: the first form of that ended at any proof, and all 26 tests were green. But `^0.4.23` names a release that gives
+  the instructions of a contract from 0.4.24, and only the digest behind the code is another one: T1, where the search
+  had found T0 before. A shortcut needs a test in which the first answer is good and a later one is better.
 - What stays open: a mistake that changes much more than itself. In one draft, the code without the lost statement was
   so different with `viaIR` that the best way had only half in common with the contract, and its number of runs was
   wrong. The share is in the output, so an author sees that this one is not certain.

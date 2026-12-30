@@ -261,10 +261,18 @@ impl Search<'_> {
         Ok(((!is_only_one).then_some(name), rating))
     }
 
+    /// Whether this release has said that it does not take the sources, whatever the settings are.
+    fn is_refused_for_good(&self, way: &Way) -> bool {
+        let is_same = |other: &Way| other.release == way.release && other.file == way.file;
+        let mut refused = self.refused.iter().filter(|(other, _)| is_same(other));
+        refused.any(|(_, err)| !may_need_settings(self.submission, err))
+            && !self.rated.iter().any(|rated| is_same(&rated.way))
+    }
+
     /// Compile in each of these ways that is new, several at once.
     fn try_all(&mut self, ways: impl IntoIterator<Item = Way>) {
-        let ways = ways.into_iter();
-        let ways: Vec<Way> = ways.filter(|way| self.tried.insert(way.clone())).collect();
+        let mut ways: Vec<Way> = ways.into_iter().collect();
+        ways.retain(|way| !self.is_refused_for_good(way) && self.tried.insert(way.clone()));
         let cores = thread::available_parallelism().map_or(1, usize::from);
         let next = AtomicUsize::new(0);
         let results = Mutex::new(Vec::new());
@@ -458,7 +466,18 @@ pub fn find_settings(
             ..way.clone()
         })
     };
-    search.try_all(releases.iter().flat_map(in_release));
+    // Most sources of Vyper name the only release that compiles them. With solc, another one can give the same
+    // instructions, and only the digest behind them shows which one it was.
+    let is_named = |release: &&String| {
+        let mut texts = submission.sources.values();
+        texts.any(|text| text.contains(*release))
+    };
+    search.try_all(releases.iter().filter(is_named).flat_map(in_release));
+    let is_enough = |tier| tier == VerificationTier::BytecodeExact || !is_solidity(submission);
+    let proven = search.best().and_then(|best| best.rating.proven);
+    if !proven.is_some_and(is_enough) {
+        search.try_all(releases.iter().flat_map(in_release));
+    }
     if unknown.settings && search.rated.is_empty() {
         // Some sources need a setting: `viaIR` if the stack is too deep without it, or an EVM version that has
         // an instruction which they name.

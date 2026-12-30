@@ -174,6 +174,9 @@ fn release_and_settings_are_found_for_a_draft() {
     log.dedup();
     assert_eq!(log.len(), runs);
     assert!(runs < 100, "{runs}");
+    // Other settings do not help a release that the sources are not for.
+    let excluded = log.iter().filter(|run| run.starts_with("0.7.6 "));
+    assert_eq!(excluded.count(), 1, "{log:?}");
 }
 
 /// All releases make the same code as long as the settings are wrong, so the first choice is one by chance.
@@ -339,7 +342,8 @@ fn a_contract_that_creates_another_one_is_proven() {
 
 /// `# 1 2 | 3 4` is a contract with two functions, which both begin with the number of the release. 0.3.7 writes
 /// the second one first, unless there are certain variables in its environment. Other files are no contracts. One
-/// with `transient` in it needs another EVM version than the usual one, which 0.3.7 does not know.
+/// with `transient` in it needs another EVM version than the usual one, which 0.3.7 does not know, and one with
+/// `@version` at its end is for a single release. An `immutable` in it is behind the code, and its value is unknown.
 const VYPER: &str = r##"#!/usr/bin/env python3
 import json, os, sys
 directory = os.path.dirname(sys.argv[0])
@@ -354,7 +358,11 @@ job = json.loads(sys.stdin.read())
 output = {"compiler": "vyper-" + release}
 source = job["sources"][file]["content"]
 evm = job["settings"].get("evmVersion", "shanghai")
-if evm == "cancun" and release == "0.3.7":
+version = source.split("@version ")[-1] if "@version" in source else release
+if version != release:
+    message = f'Version specification "{version}" is not compatible with compiler version "{release}"'
+    output["errors"] = [{"severity": "error", "message": message}]
+elif evm == "cancun" and release == "0.3.7":
     output["errors"] = [{"severity": "error", "message": "Invalid EVM version"}]
 elif "transient" in source and evm != "cancun":
     message = "`transient` is not available pre-cancun"
@@ -367,7 +375,8 @@ elif source.startswith("# "):
         functions.reverse()
     code = "".join("".join("60%02x" % int(n) for n in f) + "00" for f in functions)
     name = file.split("/")[-1].removesuffix(".vy")
-    output["contracts"] = {file: {name: {"evm": {"deployedBytecode": {"object": code}}}}}
+    layout = {"code_layout": {"a": {"offset": 0, "length": 32}} if "immutable" in source else {}}
+    output["contracts"] = {file: {name: {"evm": {"deployedBytecode": {"object": code}}, "layout": layout}}}
 else:
     output["errors"] = [{"severity": "error", "message": "this is no contract"}]
 print(json.dumps(output))
@@ -426,11 +435,28 @@ fn the_contract_of_vyper_is_one_of_the_files() {
     assert_eq!(used.sources.keys().collect::<Vec<_>>(), ["Token.vy"]);
 
     // A draft with a wrong number has the same length. A single file is not named.
-    let target = functions([&[1, 2, 3], &[4, 5, 8]]);
+    let mut target = functions([&[1, 2, 3], &[4, 5, 8]]);
     let (found, draft, runs) = search(&target, &project[2..]).unwrap();
     assert_eq!(found.compiler_version, "0.3.7");
     assert_eq!((found.contract_name, draft.contract_name), (None, None));
     assert_eq!(runs, 2 + EVM_VERSIONS.len());
+
+    // A release that the source names is tried first, and there is nothing to find behind a proof. With a wrong number,
+    // the others are asked once each, although the source is not for them.
+    for release in target.chunks_exact_mut(9) {
+        release[1] = 10;
+    }
+    let pinned = |body| format!("# 1 2 3 | 4 5 {body}\n# @version 0.3.10");
+    let with_value = [&target[..], &[7; 32]].concat();
+    for (target, body, expected) in [
+        (&target, "8", 1),
+        (&with_value, "8\na: immutable(uint256)", 1),
+        (&target, "9", 2 + EVM_VERSIONS.len()),
+    ] {
+        let (found, _, runs) = search(target, &[("Token.vy", &pinned(body))]).unwrap();
+        assert_eq!(found.compiler_version, "0.3.10");
+        assert_eq!(runs, expected, "{body}");
+    }
 
     // No EVM version helps against an error in the source, and each release would need a second for every one.
     let error = search(&target, &project[..1]).unwrap_err();
@@ -464,6 +490,24 @@ fn a_proof_ends_the_search() {
     assert_eq!((found.compiled, found.alike_percent), (5, 100));
     assert_eq!(found.compiler_version, "0.8.20");
     assert_eq!(dir.log().len(), 5);
+}
+
+/// Two releases can make the same instructions, and only the digest behind them shows which one it was. So the one
+/// that the source names is tried first, but the search only ends there if nothing is different.
+#[test]
+fn a_release_that_the_source_names_can_be_another_one() {
+    let dir = Directory::new("named", &RELEASES);
+    for (made_by, expected, runs) in [(10, "0.8.10", RELEASES.len()), (11, "0.8.11", 1)] {
+        let mut behind = metadata("ipfs", 0x99);
+        let release = behind.len() - 3;
+        behind[release] = made_by;
+        let target = [&code([5, 2, 4, 0], &[1, 2])[..], &[0xfe], &behind].concat();
+        let mut right = submission(&target, "// 0.8 | 1 2 | ^0.8.11 metadata");
+        let _ = fs::remove_file(dir.0.join("log"));
+        let found = find_settings(&mut right, &target, &dir.compilers(), ALL).unwrap();
+        assert_eq!(found.compiler_version, expected);
+        assert_eq!(dir.log().len(), runs, "{expected}");
+    }
 }
 
 /// What is known stays as it is.
