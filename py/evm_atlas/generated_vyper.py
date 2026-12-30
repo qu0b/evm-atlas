@@ -135,6 +135,9 @@ class Generator:
         self.constants = [("bytes32", f"CONSTANT{n}") for n in range(rng.randint(0, 2))]
         self.helpers = [f"_helper{n}" for n in range(rng.randint(0, 2))]
         self.results: list[str] = []  # declarations of variables that `keep` adds
+        lists = {f"{rng.choice(self.value_types)}[{rng.randint(2, 5)}]" for _ in range(3)}
+        self.groups = ["Record", *sorted(lists)]
+        self.locals = 0
 
     def _types(self) -> list[str]:
         return [self.rng.choice((*self.value_types, _TEXT)) for _ in range(self.rng.randint(0, 4))]
@@ -443,6 +446,75 @@ class Generator:
         """Return the type and text of a value whose type a check may not show."""
         return kind, self.unchecked(kind) or self.expression(kind, 1)
 
+    def _group(self, kind: str, *, may_call: bool = True) -> str:
+        """Return a struct or an array of type `kind`, which is one of `self.groups`."""
+        roll = self.rng.random()
+        if roll < 0.35 and may_call:
+            arguments = f"{self.expression('address', 1)}, {self.expression('uint256', 1)}"
+            return f"self._fill{self.groups.index(kind)}({arguments})"
+        if roll < 0.5:
+            return f"empty({kind})"
+        if kind == "Record":
+            return self.record()
+        value, length = kind[:-1].split("[")
+        return f"[{', '.join(self.expression(value, 1) for _ in range(int(length)))}]"
+
+    def _overwrite(self, kind: str, name: str) -> list[str]:
+        """Write one member of a struct, or one element or all of an array."""
+        if kind == "Record":
+            member = self.rng.choice(tuple(_RECORD))
+            return [f"{name}.{member} = {self.expression(_RECORD[member], 1)}"]
+        value, length = kind[:-1].split("[")
+        text = self.expression(value, 1)
+        if self.rng.random() < 0.5:
+            return [f"{name}[{self._free()} % {length}] = {text}"]
+        declared = ": uint256" if self.version >= (0, 4, 0) else ""
+        return [f"for place{declared} in range({length}):", f"    {name}[place] = {text}"]
+
+    def carry(self, known: list[tuple[str, str]], *, is_nested: bool = False) -> list[str]:
+        """Fill and overwrite structs and arrays in memory, and add their types and names to `known`.
+
+        The last write to a word says what it is, and some writes do not show where they go: a loop,
+        an unknown index, and `empty(..)`, which copies from behind the calldata. A block reuses the
+        memory of the one before it. Up to 0.2.16, a function uses the memory of its caller, who saves
+        its variables on the stack and writes them back in a loop. Who misses one of these writes
+        takes an old word for the new one.
+        """
+        rng, lines = self.rng, []
+        for _ in range(rng.randint(2, 5)):
+            roll = rng.random()
+            if roll < 0.5 or not known:
+                kind = rng.choice(self.groups)
+                same = [name for other, name in known if other == kind]
+                value = rng.choice(same) if same and roll < 0.2 else self._group(kind)
+                known.append((kind, f"group{self.locals}"))
+                self.locals += 1
+                lines.append(f"{known[-1][1]}: {kind} = {value}")
+            elif roll < 0.65:
+                kind, name = rng.choice(known)
+                lines.append(f"{name} = {self._group(kind)}")
+            elif roll < 0.8 and not is_nested:
+                lines.append(f"if {self.condition()}:")
+                lines += ["    " + line for line in self.carry(list(known), is_nested=True)]
+            else:
+                lines += self._overwrite(*rng.choice(known))
+        return lines
+
+    def _fillers(self) -> list[str]:
+        """Internal functions, each of which returns one kind of struct or array."""
+        self.level, self.is_split, self.takes_parameters = "view", True, False
+        self.scope = [("address", "a"), ("uint256", "b")]
+        texts = []
+        for n, kind in enumerate(self.groups):
+            value = self._group(kind, may_call=False)
+            other = self._group(kind, may_call=False)
+            texts.append(
+                f"@internal\n@view\ndef _fill{n}(a: address, b: uint256) -> {kind}:\n"
+                f"    made: {kind} = {value}\n    if b > 9:\n        made = {other}\n    return made"
+            )
+        self.takes_parameters = True
+        return texts
+
     def _loop(self, body: list[str]) -> list[str]:
         kind = ": uint256" if self.version >= (0, 4, 0) else ""
         return [f"for i{kind} in range({self.rng.randint(2, 9)}):", *("    " + b for b in body)]
@@ -454,10 +526,12 @@ class Generator:
         result: Callable[[], tuple[str, str]] | None = None,
         *,
         by_caller: bool = False,
+        carries: bool = False,
     ) -> None:
         """Add an external function that runs `statement`, or returns the typed `result`.
 
-        With `by_caller`, its last argument is an address, and whoever leaves it out is meant.
+        With `by_caller`, its last argument is an address, and whoever leaves it out is meant. With
+        `carries`, it also returns a struct or an array from a variable, see `carry`.
         """
         rng = self.rng
         may_split = level != "pure" or self.version >= _FIRST_FREE_CALLS
@@ -472,6 +546,10 @@ class Generator:
         returns = ""
         if result:
             values = [result()] + [self.extra() for _ in range(rng.choice((0, 0, 0, 1, 2)))]
+            if carries:
+                known: list[tuple[str, str]] = []
+                lines += self.carry(known)
+                values.append(rng.choice(known))
             rng.shuffle(values)
             kinds = ", ".join(kind for kind, _ in values)
             returns = f" -> ({kinds})" if len(values) > 1 else f" -> {kinds}"
@@ -562,6 +640,9 @@ class Generator:
         self.function("write", self.store_by_caller, by_caller=True)
         for place in (_END, "len(msg.data) - 32") * (self.version >= _FIRST_DATA_EVERYWHERE):
             self.function("write", lambda p=place: self.store_from_calldata(p))
+        for _ in range(3):
+            read = rng.choice(self.variables)
+            self.function("view", None, lambda v=read: self.read(v), carries=True)
         declarations += self.results
         helpers = [
             f"@internal\n@pure\ndef {name}(a: uint256, b: uint256) -> uint256:\n"
@@ -571,7 +652,7 @@ class Generator:
         rng.shuffle(self.functions)
         if self.version < _FIRST_FREE_CALLS:
             self.functions.sort(key=lambda text: not text.startswith("@internal"))
-        self.functions = helpers + self.functions
+        self.functions = helpers + self._fillers() + self.functions
         if self.immutables:
             values = [f"    {name} = {self.literal(kind)}" for kind, name in self.immutables]
             decorator = "@deploy" if modern else "@external"

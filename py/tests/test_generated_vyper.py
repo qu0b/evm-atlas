@@ -186,6 +186,41 @@ def test_every_contract_stores_narrow_values_that_nothing_else_shows(version):
 
 
 @pytest.mark.parametrize("version", VERSIONS)
+def test_structs_and_arrays_are_overwritten_in_memory(version):
+    """Whoever does not see one of these writes takes the word before it for the one that is returned."""
+    forms = {
+        "result of a function": r"group\d+.* = self\._fill\d\(",
+        "cleared": r"group\d+.* = empty\(",
+        "copy": r"group\d+: .* = group\d+$",
+        "loop": r"for place.* in range\(\d\):\n +group\d+\[place\] = ",
+        "unknown index": r"group\d+\[free\d+ % \d\] = ",
+        "member": r"group\d+\.(?:count|owner|open) = ",
+        "block": r"^        group\d+: ",
+    }
+    seen = set()
+    for seed in range(20):
+        bodies = [body for *_, body in functions(source(seed, version)) if "group" in body]
+        assert len(bodies) == 3
+        for body in bodies:
+            [returned] = re.findall(r"\bgroup\d+\b", re.findall("return .*", body)[-1])
+            assert re.search(rf"^    {returned}: ", body, re.M), "its block has ended"
+        text = "\n".join(bodies)
+        seen |= {name for name, form in forms.items() if re.search(form, text, re.M)}
+    assert seen == set(forms)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_functions_that_fill_a_group_do_not_call_themselves(version):
+    """Vyper refuses recursion, and old releases need each function before its first use."""
+    for seed in range(20):
+        chunks = source(seed, version).split("\n\n")
+        fills = [chunk for chunk in chunks if "\ndef _fill" in chunk]
+        assert fills and not any("self._fill" in chunk for chunk in fills)
+        users = [n for n, chunk in enumerate(chunks) if "self._fill" in chunk]
+        assert max(chunks.index(chunk) for chunk in fills) < min(users, default=len(chunks))
+
+
+@pytest.mark.parametrize("version", VERSIONS)
 def test_each_contract_reads_words_behind_the_arguments(version):
     """One such function made an engine see another parameter in every function that takes a text."""
     for seed in range(40):

@@ -62,7 +62,7 @@ fn the_engine_makes_only_known_errors() {
 #[test]
 fn every_contract_has_a_source_and_judges_more_than_the_abi() {
     let names: Vec<_> = read_known(&suite_dir()).into_keys().collect();
-    assert_eq!(names.len(), 45);
+    assert_eq!(names.len(), 50);
     let mut with_storage = 0;
     let (mut taken, mut returned, mut stored) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
     for name in names {
