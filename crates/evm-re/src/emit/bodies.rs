@@ -61,8 +61,10 @@ use crate::cfg::ControlFlowGraph;
 use crate::disasm::{Instruction, disassemble};
 use crate::selector::word::Word;
 use crate::selector::{FunctionEntry, Mutability};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 /// Instructions followed per contract and per call.
@@ -131,6 +133,10 @@ const MAX_CARRIED: usize = 8;
 const MAX_SLOT: usize = 512;
 /// Characters in something computed. A word that is used twice is written twice.
 const MAX_EXPRESSION: usize = 512;
+/// Words and conditions that are written per contract and per function, also those that are thrown away: what cannot be
+/// written in one way is tried in another one, at each level that they are nested.
+const MAX_CONTRACT_WORDS: usize = 400_000;
+const MAX_WORDS: usize = 20_000;
 
 /// Parameters and results of a function are called this, with their number.
 pub(super) const ARGUMENT: &str = "arg";
@@ -187,6 +193,8 @@ pub(super) struct Bodies<'a> {
     /// The jumps that a function may have now, and whether it has more.
     forks: usize,
     lacks_forks: bool,
+    /// What is left of [`MAX_CONTRACT_WORDS`].
+    words: Rc<Cell<usize>>,
     /// Whether it makes a call that does not have to return anything, and the places of those that ask for a word.
     has_optional: bool,
     optional: BTreeSet<usize>,
@@ -451,9 +459,18 @@ struct Speller<'a> {
     waiting: usize,
     /// How deep in the stack a parameter is that is read, at most.
     reach: usize,
+    /// What is left of [`MAX_CONTRACT_WORDS`] and of [`MAX_WORDS`].
+    words: (Rc<Cell<usize>>, usize),
 }
 
 impl Speller<'_> {
+    /// Another word or condition is written. `None` if there were too many.
+    fn pay(&mut self) -> Option<()> {
+        self.words.0.set(self.words.0.get().checked_sub(1)?);
+        self.words.1 = self.words.1.checked_sub(1)?;
+        Some(())
+    }
+
     /// Forgets what an expression has needed that is not written after all. `state` tells whether finding
     /// out the types has read the state and the arguments.
     fn start_again(&mut self, state: (bool, bool), is_checked: bool, may_divide: bool) {
@@ -531,6 +548,7 @@ impl<'a> Bodies<'a> {
             wide_budgets: [MAX_WIDE_WORK; 2],
             forks: USUAL_FORKS,
             lacks_forks: false,
+            words: Rc::new(Cell::new(MAX_CONTRACT_WORDS)),
             has_optional: false,
             optional: BTreeSet::new(),
         }
@@ -782,6 +800,7 @@ impl<'a> Bodies<'a> {
             results: 0,
             waiting: 0,
             reach: 0,
+            words: (self.words.clone(), MAX_WORDS),
         };
         let parts = parts(speller.params);
         if parts.len() > MAX_PARAMETERS {
@@ -2412,13 +2431,17 @@ impl<'a> Speller<'a> {
 
     /// Whether `word` is computed from `part`, or is it.
     fn needs(&self, word: u32, part: u32) -> bool {
-        word == part
-            || match self.whole(word) {
-                Some(Source::Computed(_, a, b) | Source::Difference(_, a, b)) => {
-                    self.needs(a, part) || self.needs(b, part)
-                }
-                _ => false,
+        let (mut seen, mut left) = (BTreeSet::from([word]), vec![word]);
+        while let Some(word) = left.pop() {
+            if word == part {
+                return true;
             }
+            if let Some(Source::Computed(_, a, b) | Source::Difference(_, a, b)) = self.whole(word)
+            {
+                left.extend([a, b].into_iter().filter(|&word| seen.insert(word)));
+            }
+        }
+        false
     }
 
     /// The sum, difference, or product that overflows exactly if the answer to the question `source` is
@@ -2774,6 +2797,7 @@ impl<'a> Speller<'a> {
 
     /// An expression that is encoded as `word`, of whatever type it has.
     fn typed(&mut self, word: &Bytes) -> Option<Typed> {
+        self.pay()?;
         let run = self.sources.run(word);
         let before = self.reach;
         // What was just written is still there, and may have been computed from what is not.
@@ -3480,6 +3504,7 @@ impl<'a> Speller<'a> {
 
     /// Whether the word `flag`, which is zero or one, is one if `answer`, and zero otherwise.
     fn answered(&mut self, flag: &Bytes, answer: bool) -> Option<String> {
+        self.pay()?;
         match self.sources.run(flag)?.source {
             Source::IsZero(inner) => {
                 let inner = self.sources.bytes(inner);
@@ -3703,6 +3728,7 @@ mod tests {
             results: 0,
             waiting: 0,
             reach: 0,
+            words: (Rc::new(Cell::new(MAX_CONTRACT_WORDS)), MAX_WORDS),
         }
     }
 

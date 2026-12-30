@@ -41,8 +41,9 @@ type HashSet<T> = std::collections::HashSet<T, Seeded>;
 
 /// Bytes of memory that a call may use.
 const MAX_MEMORY: usize = 1 << 14;
-/// Sources nested in one another that are kept apart. Deeper ones are just some word.
-const MAX_DEPTH: u8 = 8;
+/// Sources nested in one another that are kept apart. Deeper ones are just some word. What a share in a pool is worth
+/// takes about twelve.
+const MAX_DEPTH: u8 = 24;
 const MAX_STACK: usize = 1024;
 /// Bytes of a word.
 const WORD: usize = 32;
