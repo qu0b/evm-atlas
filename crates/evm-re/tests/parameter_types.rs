@@ -2089,6 +2089,25 @@ fn a_decoder_shows_the_size_of_an_element_by_how_many_fit() {
 }
 
 #[test]
+fn the_length_of_another_list_is_no_index() {
+    let behind = |head: u8| [PUSH1, head, CALLDATALOAD, PUSH1, 4, ADD];
+    let first = [&behind(36)[..], &[PUSH1, 32, ADD]].concat();
+    let size = |value: &[u8]| [value, &[PUSH1, 5, SHL]].concat();
+    let own_length = [&behind(36)[..], &[CALLDATALOAD]].concat();
+    // The first element of the second list is cleaned like an address. What is loaded behind it uses all bits.
+    let with = |index: &[u8]| {
+        let mut body = [&size(&own_length)[..], &first, &[ADD, POP]].concat();
+        body.extend([&first[..], &[CALLDATALOAD], &address_mask(), &[AND], &KEEP].concat());
+        body.extend([&size(index)[..], &first, &[ADD, CALLDATALOAD], &KEEP].concat());
+        types(&solc(&body))
+    };
+    let length_of_the_first = [&behind(4)[..], &[CALLDATALOAD]].concat();
+    assert_eq!(with(&length_of_the_first), "?[] address[]");
+    // A parameter can be an index.
+    assert_eq!(with(&[PUSH1, 68, CALLDATALOAD]), "? uint256[] uint256");
+}
+
+#[test]
 fn a_length_limit_near_the_end_of_the_number_range_is_no_error() {
     // Vyper copies the length and `capacity` bytes: calldatacopy(0, 4 + calldata[4], 32 + capacity),
     // and rejects larger lengths: if (calldata[4 + calldata[4]] > limit) stop.

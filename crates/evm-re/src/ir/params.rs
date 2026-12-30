@@ -1235,8 +1235,10 @@ impl Calldata {
                         repeated: false,
                     };
                 }
-                // An element whose index is a parameter.
-                Value::Linear(_, times, more) if times > 1 && times % 32 == 0 => {
+                // An element whose index is a parameter. The length of another list leads to an end.
+                Value::Linear(index, times, more)
+                    if times > 1 && times % 32 == 0 && self.array_of(index).is_none() =>
+                {
                     let (at, repeated) = (at + more, true);
                     return Value::Pointer { word, at, repeated };
                 }
