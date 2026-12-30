@@ -653,6 +653,61 @@ fn no_directory_of_the_machine_is_published() {
     assert_eq!(settings["libraries"], json!({"src/B.sol:L": ADDRESS}));
 }
 
+/// Truffle, dapp, and others give the compiler names with the whole path.
+#[test]
+fn sources_can_have_absolute_names_in_the_build() {
+    let output = solc_output(CODE, &[TOKEN.0, "node_modules/@math/Math.sol", "@oz/A.sol"]);
+    let dir = TempDir::new("absolute", &output, &output);
+    let build = |files: &[&str]| {
+        let files: Vec<_> = files.iter().map(|name| (*name, "// a file\n")).collect();
+        let mut input = input(&files);
+        input["settings"]["remappings"] = json!(["@math/=/srv/acme/token/node_modules/@math/"]);
+        input["settings"]["libraries"] = json!({"/srv/acme/token/src/Token.sol": {"L": ADDRESS}});
+        let build = json!({"solcLongVersion": "0.8.28", "input": input});
+        dir.write("build.json", &build.to_string());
+    };
+    let files = [
+        "/srv/acme/token/node_modules/@math/Math.sol",
+        "/srv/acme/token/src/Token.sol",
+        "@oz/A.sol",
+    ];
+    build(&files);
+    let contract = ["--contract", "/srv/acme/token/src/Token.sol:Token"];
+    let (submission, shown) = dir.submit("build.json", &contract).unwrap();
+    assert_eq!(
+        names(&submission),
+        ["@oz/A.sol", "node_modules/@math/Math.sol", TOKEN.0]
+    );
+    assert_eq!(submission["contract_name"], "src/Token.sol:Token");
+    let settings = &submission["compiler_settings"];
+    assert_eq!(
+        settings["remappings"],
+        json!(["@math/=node_modules/@math/"])
+    );
+    assert_eq!(settings["libraries"], json!({TOKEN.0: {"L": ADDRESS}}));
+    assert!(!submission.to_string().contains("acme"), "{submission}");
+    let line = "directory of this machine: /srv/acme/token/\n";
+    assert_eq!(shown.matches(line).count(), 1, "{shown}");
+
+    let promote = "dataset promote --staging staging --segments segments --index index \
+                   --db atlas.db --solc ./compiler --json";
+    let promoted = dir.run(&promote.split_whitespace().collect::<Vec<_>>());
+    let summary: Value = serde_json::from_slice(&promoted.stdout).unwrap();
+    assert_eq!(summary["bundles_accepted"], 1, "{summary}");
+
+    // One of these names would be the name of another file.
+    build(&[
+        "/srv/acme/token/src/Token.sol",
+        "/srv/acme/token/a.sol",
+        "a.sol",
+    ]);
+    let error = dir.submit("build.json", &contract).unwrap_err();
+    assert!(
+        error.contains("invalid source path \"/srv/acme/token/"),
+        "{error}"
+    );
+}
+
 /// Only a file that is not published imports the directory, so its remapping goes with it.
 #[test]
 fn no_directory_stays_for_a_file_that_is_left_out() {
@@ -1066,6 +1121,86 @@ fn an_interface_of_vyper_is_in_the_submission() {
     let sources = json!({"src/Token.vy": "import extra\n", "src/extra.sol.json": "[]"});
     assert_eq!(submission["sources"], sources);
     let settings = json!({"evmVersion": "cancun", "search_paths": ["", "src"]});
+    assert_eq!(submission["compiler_settings"], settings);
+}
+
+/// It says which contract it is for and which version made it, and has some settings of 0.5 in a form that
+/// Vyper does not read.
+#[test]
+fn what_vyper_exports_needs_no_more_options() {
+    let output = json!({"compiler": "vyper-0.5.0b1", "contracts": {"src/Token.vy": {"Token": {
+        "evm": {"deployedBytecode": {"object": format!("0x{CODE}")}},
+    }}}});
+    let dir = TempDir::new("solc_json", &output, &output);
+    let export = |settings: Value| {
+        let sources = json!({
+            "src/Token.vy": {"content": "import ledger\n", "sha256sum": "00"},
+            "src/ledger.vy": {"content": "# a module\n", "sha256sum": "00"},
+        });
+        let mut export = json!({
+            "language": "Vyper",
+            "sources": sources,
+            "settings": {"outputSelection": {"src/Token.vy": ["*"]}, "search_paths": ["src"]},
+            "compiler_version": "v0.5.0b1+commit.577d2534",
+            "integrity": "00",
+        });
+        let given = settings.as_object().unwrap().clone();
+        export["settings"].as_object_mut().unwrap().extend(given);
+        dir.write("export.json", &export.to_string());
+        dir.submit("export.json", &["--vyper", "./compiler"])
+    };
+    let (submission, _) = export(json!({
+        "evmVersion": "cancun",
+        "disable_static_exceptions": true,
+        "venom_flags": {
+            "level": "gas",
+            "disable_inlining": true,
+            "disable_cse": false,
+            "disable_sccp": false,
+            "disable_load_elimination": false,
+            "disable_dead_store_elimination": false,
+            "disable_algebraic_optimization": false,
+            "disable_branch_optimization": false,
+            "disable_assert_elimination": false,
+            "disable_mem2var": false,
+            "disable_simplify_cfg": false,
+            "disable_remove_unused_variables": false,
+            "inline_threshold": 15,
+        },
+    }))
+    .unwrap();
+    assert_eq!(submission["contract_name"], "src/Token.vy:Token");
+    assert_eq!(submission["compiler_version"], "v0.5.0b1+commit.577d2534");
+    let settings = json!({
+        "evmVersion": "cancun",
+        "search_paths": ["src"],
+        "disableStaticExceptions": true,
+        "venom": {
+            "disableInlining": true,
+            "disableCSE": false,
+            "disableSCCP": false,
+            "disableLoadElimination": false,
+            "disableDeadStoreElimination": false,
+            "disableAlgebraicOptimization": false,
+            "disableBranchOptimization": false,
+            "disableAssertElimination": false,
+            "disableMem2Var": false,
+            "disableSimplifyCFG": false,
+            "disableRemoveUnusedVariables": false,
+            "inlineThreshold": 15,
+        },
+    });
+    assert_eq!(submission["compiler_settings"], settings);
+
+    // Ignoring one would compile something else without a word.
+    let error = export(json!({"venom_flags": {"disable_all": true}})).unwrap_err();
+    assert!(error.contains("disable_all"), "{error}");
+    // Two contracts are none, so the code says which one it is.
+    let both = json!({"src/Token.vy": ["*"], "src/ledger.vy": ["*"]});
+    let (submission, _) = export(json!({"outputSelection": both})).unwrap();
+    assert_eq!(submission["contract_name"], "src/Token.vy:Token");
+    let (submission, _) = export(json!({})).unwrap();
+    let settings = json!({"search_paths": ["src"]});
     assert_eq!(submission["compiler_settings"], settings);
 }
 
