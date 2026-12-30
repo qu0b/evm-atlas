@@ -43,6 +43,19 @@ impl fmt::Display for SeveralContracts {
 
 impl std::error::Error for SeveralContracts {}
 
+/// No contract in the sources that has code is the one of this name.
+#[derive(Debug)]
+pub struct NoSuchContract(pub(super) Option<String>);
+
+impl fmt::Display for NoSuchContract {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = self.0.as_deref().unwrap_or("contract");
+        write!(f, "there is no {name} with code in the sources")
+    }
+}
+
+impl std::error::Error for NoSuchContract {}
+
 /// What one compilation may use. The sources are untrusted, and a few lines can ask for more than any
 /// machine has: if every contract creates the two before it, each is 1.6 times as large as the last.
 #[derive(Debug, Clone, Copy)]

@@ -5,9 +5,9 @@
 //! version is taken from the compiler's own output.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, Limits, MAX_NAME_LEN, Part, SeveralContracts, check_errors,
-    is_release, resolve_compiler, run_and_read, run_standard_json, validate_source_path,
-    wanted_contract, with_other_white_space,
+    COMPILER_LIMITS, CompiledRuntime, Limits, MAX_NAME_LEN, NoSuchContract, Part, SeveralContracts,
+    check_errors, is_release, resolve_compiler, run_and_read, run_standard_json,
+    validate_source_path, wanted_contract, with_other_white_space,
 };
 use super::solc_before_json::is_before;
 use super::source_lines::SourceMap;
@@ -542,11 +542,7 @@ fn find_contract<'a>(
     part: Part,
 ) -> Result<Contract<'a>> {
     match contracts_with_code(submission, output, part).as_slice() {
-        [] => bail!(
-            "solc produced no non-empty {}.object (contract_name={:?})",
-            part.key(),
-            submission.contract_name
-        ),
+        [] => Err(NoSuchContract(submission.contract_name.clone()).into()),
         [found] => Ok(found.clone()),
         many => {
             let names = many.iter().map(|(name, _, _)| name.clone());

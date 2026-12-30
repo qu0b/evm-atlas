@@ -1,14 +1,14 @@
 //! Turns what a build tool has into a submission that `dataset promote` accepts.
 
 use crate::util::{print, print_err, printable};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Error, Result, bail, ensure};
 use evm_store::AtlasStore;
 use evm_store::dataset::{read_bundle_json, write_atomic};
 use evm_store::verify::{
-    CodeComparison, Compilers, FoundSettings, Metadata, OtherMetadata, OtherName, SeveralContracts,
-    SourceLine, SubmissionBundle, Unknown, VerificationReport, VerificationTier,
-    compare_submission, compile_submission_with_solc, find_settings, is_source_path, names_license,
-    verify_project,
+    CodeComparison, Compilers, FoundSettings, Metadata, NoSuchContract, OtherMetadata, OtherName,
+    SeveralContracts, SourceLine, SubmissionBundle, Unknown, VerificationReport, VerificationTier,
+    compare_submission, compile_submission_with_solc, contract_names, find_settings,
+    is_source_path, names_license, verify_project,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -385,6 +385,27 @@ fn verify(
     check(submission)
 }
 
+/// How many contracts are named if the submission wants one that is not there.
+const MAX_NAMES: usize = 20;
+
+/// The same error, with the names that `--contract` can have if it has none of them.
+fn with_contract_names(err: Error, submission: &SubmissionBundle, compilers: &Compilers) -> Error {
+    let names = match err.is::<NoSuchContract>() {
+        true => contract_names(submission, compilers).unwrap_or_default(),
+        false => Vec::new(),
+    };
+    if names.is_empty() {
+        return err;
+    }
+    let more = names.len().saturating_sub(MAX_NAMES);
+    let more = match more {
+        0 => String::new(),
+        more => format!(", and {more} more"),
+    };
+    let names = names[..names.len().min(MAX_NAMES)].join(", ");
+    err.context(format!("--contract can be {names}{more}"))
+}
+
 /// The report, and what is different if the code is not the same.
 #[derive(Serialize)]
 struct Verified<'a> {
@@ -719,7 +740,8 @@ pub fn run(args: Args) -> Result<()> {
     let mut left_out = leave_out_local_paths(&mut submission);
     let can_search = !unknown.settings && submission.compiler_settings.is_none();
     let search = |submission: &mut SubmissionBundle, unknown| {
-        let found = find_settings(submission, &target, &compilers, unknown)?;
+        let found = find_settings(submission, &target, &compilers, unknown);
+        let found = found.map_err(|err| with_contract_names(err, submission, &compilers))?;
         let options = in_options(&found, unknown);
         print_err(printable(&format!("note: {options}")));
         anyhow::Ok(Some(found))
@@ -762,7 +784,9 @@ pub fn run(args: Args) -> Result<()> {
                 names_one = true;
                 continue;
             }
-            verified => verified?,
+            verified => {
+                verified.map_err(|err| with_contract_names(err, &submission, &compilers))?
+            }
         };
         if !report.accepted {
             let comparison = compare(&used, &report)?;

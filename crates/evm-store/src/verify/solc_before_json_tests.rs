@@ -230,7 +230,7 @@ fn output_that_does_not_belong_to_the_bundle_is_refused() {
         ),
         ("sourceList", json!([]), "only one is in the submission"),
         ("version", json!("0.4.9+commit.364da425"), "does not match"),
-        ("contracts", json!({}), "no non-empty"),
+        ("contracts", json!({}), "there is no Vault with code"),
         ("contracts", json!(1), "failed to parse"),
         ("sourceList", json!(null), "failed to parse"),
     ] {

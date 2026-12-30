@@ -303,6 +303,16 @@ fn the_contract_is_found_among_those_in_the_sources() {
     let (found, ..) = search("// 0.8 | typo", None);
     let error = format!("{:#}", found.unwrap_err());
     assert!(error.starts_with("solc compilation failed"), "{error}");
+
+    // No setting helps against a wrong name, but the names that there are can be read.
+    fs::remove_file(dir.0.join("log")).unwrap();
+    let mut draft = submission(&target, source);
+    draft.contract_name = Some("Vualt".into());
+    find_settings(&mut draft, &target, &dir.compilers(), ALL).unwrap_err();
+    assert_eq!(dir.log().len(), RELEASES.len());
+    draft.compiler_version = "0.8.11".into();
+    let names = contract_names(&draft, &dir.compilers()).unwrap();
+    assert_eq!(names, ["A.sol:A", "A.sol:B"]);
 }
 
 /// A contract that creates another one has its digest of the source, which is not the one of the target. To

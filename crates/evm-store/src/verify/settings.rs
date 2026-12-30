@@ -9,7 +9,7 @@
 //! This only chooses what to verify. It accepts nothing.
 
 use super::comparison::Code;
-use super::compiler::{installed, release};
+use super::compiler::{NoSuchContract, installed, release};
 use super::solc::compile_all_with_solc;
 use super::solc_before_json::is_before;
 use super::vyper::contract_files;
@@ -17,7 +17,7 @@ use super::{
     CompiledRuntime, Compilers, Metadata, SubmissionBundle, VerificationTier, is_solidity,
     recompile_until, validate_envelope, verify_recompiled,
 };
-use anyhow::{Context, Error, Result, bail, ensure};
+use anyhow::{Error, Result, bail, ensure};
 use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -251,10 +251,8 @@ impl Search<'_> {
         })?;
         let is_only_one = all.len() == 1;
         let best = all.into_iter().rev().max_by_key(|(_, rating, _)| *rating);
-        let (name, mut rating, needs_digests) = best.with_context(|| {
-            let name = submission.contract_name.as_deref().unwrap_or("contract");
-            format!("there is no {name} with code in the sources")
-        })?;
+        let missing = || NoSuchContract(submission.contract_name.clone());
+        let (name, mut rating, needs_digests) = best.ok_or_else(missing)?;
         if needs_digests {
             rating = self.rate_contract(way, Some(&name))?;
         }
@@ -381,7 +379,8 @@ fn is_other_release(err: &Error) -> bool {
 fn may_need_settings(submission: &SubmissionBundle, err: &Error) -> bool {
     let message = format!("{err:#}");
     let names_evm_version = || EVM_VERSIONS.iter().any(|evm| message.contains(evm));
-    !is_other_release(err) && (is_solidity(submission) || names_evm_version())
+    let is_about_sources = is_other_release(err) || err.is::<NoSuchContract>();
+    !is_about_sources && (is_solidity(submission) || names_evm_version())
 }
 
 /// The releases to try, the most likely ones first.
@@ -410,6 +409,18 @@ fn releases(
         path.display()
     );
     Ok(releases)
+}
+
+/// The contracts in the sources that have code, each as `contract_name` can name it.
+pub fn contract_names(submission: &SubmissionBundle, compilers: &Compilers) -> Result<Vec<String>> {
+    let mut submission = submission.clone();
+    submission.contract_name = None;
+    if is_solidity(&submission) {
+        let solc = compilers.select(&submission)?;
+        return compile_all_with_solc(&submission, solc, &[], |name, _, _| name);
+    }
+    let files = contract_files(&submission).into_iter();
+    Ok(files.map(|(_, name)| name).collect())
 }
 
 /// Compile `submission` in all ways that are usual, set in it what is `unknown` to those that make its code

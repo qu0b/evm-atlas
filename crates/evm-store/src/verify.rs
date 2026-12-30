@@ -48,11 +48,11 @@ pub use comparison::{
     CodeComparison, Difference, Metadata, OtherMetadata, OtherName, compare_code,
     compare_submission,
 };
-pub use compiler::{CompiledRuntime, SeveralContracts, is_source_path};
+pub use compiler::{CompiledRuntime, NoSuchContract, SeveralContracts, is_source_path};
 pub(crate) use compiler::{HostFault, shorten};
 pub use creation::{CreationReport, verify_submission_with_creation};
 pub(crate) use json_values::{MAX_JSON_VALUES, charge_json_values};
-pub use settings::{FoundSettings, Unknown, find_settings};
+pub use settings::{FoundSettings, Unknown, contract_names, find_settings};
 pub use siblings::{Siblings, verify_submission_and_siblings};
 pub(crate) use solc::has_immutables;
 pub use solc::{build_solc_standard_json, compile_submission_with_solc};

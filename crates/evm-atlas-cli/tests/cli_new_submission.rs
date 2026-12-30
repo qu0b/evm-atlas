@@ -1075,6 +1075,12 @@ fn the_contract_is_found_in_a_project() {
     let error = submit(&["--contract", "Math"]).unwrap_err();
     assert!(error.contains("it would be rejected"), "{error}");
     assert!(!error.contains("most like"), "{error}");
+    // If there is none of this name, those that there are can be read. An interface has no code.
+    let error = submit(&["--contract", "Tokn"]).unwrap_err();
+    let missing = "there is no Tokn with code in the sources";
+    assert!(error.contains(missing), "{error}");
+    let names = "--contract can be lib/math/Math.sol:Math, src/Token.sol:Token\n";
+    assert!(error.contains(names), "{error}");
 
     // No contract in the sources is this one, and the note shows it. The name is one word for a shell.
     let mut files = output["contracts"].take();

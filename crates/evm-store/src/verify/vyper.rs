@@ -7,9 +7,9 @@
 //! - Versions 0.3.4 to 0.3.7 do not always compile the same input to the same code.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, HostFault, Limits, Part, SeveralContracts, check_errors,
-    is_release, release, resolve_compiler, run_and_read, run_standard_json, validate_source_path,
-    wanted_contract, with_other_white_space,
+    COMPILER_LIMITS, CompiledRuntime, HostFault, Limits, NoSuchContract, Part, SeveralContracts,
+    check_errors, is_release, release, resolve_compiler, run_and_read, run_standard_json,
+    validate_source_path, wanted_contract, with_other_white_space,
 };
 use super::solc::with_digests;
 use super::{
@@ -102,10 +102,7 @@ pub(super) fn contract_files(submission: &SubmissionBundle) -> Vec<(&str, String
 fn target_file(submission: &SubmissionBundle) -> Result<&str> {
     match contract_files(submission).as_slice() {
         [(file, _)] => Ok(file),
-        [] => bail!(
-            "no .vy source for contract_name={:?} in submission bundle",
-            submission.contract_name
-        ),
+        [] => Err(NoSuchContract(submission.contract_name.clone()).into()),
         many => {
             let names = many.iter().map(|(_, name)| name.clone());
             Err(SeveralContracts(names.collect()).into())
