@@ -457,6 +457,23 @@ const COPIED_BLOCKS: &[(&str, &str)] = &[
         "address address uint256 uint32",
     ),
 ];
+/// Solar asks how many elements fit into the calldata, and checks each on its own.
+const SOLAR_ELEMENTS: &[(&str, &str)] = &[
+    (
+        "records((uint256,address,bool)[])",
+        "(uint256,address,bool)[]",
+    ),
+    (
+        "pairs((address,uint256)[],uint256)",
+        "(address,uint256)[] uint256",
+    ),
+    ("owners(address[])", "address[]"),
+    ("flags(bool[],uint256)", "bool[] uint256"),
+    ("table(uint8[][],uint256)", "uint8[][] uint256"),
+    ("below(uint256[],uint256)", "uint256[] uint256"),
+    // A limit of 100 could be the number of members of an enum.
+    ("small(uint256[],uint256)", "?[] uint256"),
+];
 const VYPER_VALUES: &[(&str, &str)] = &[
     ("nothing()", ""),
     ("numbers(uint256,int128)", "uint256 int128"),
@@ -735,6 +752,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "CombinedProbe" => SOLC_COMBINED,
             "BlockProbe" => SOLC_BLOCKS,
             "CopiedProbe" => COPIED_BLOCKS,
+            "ElementProbe" => SOLAR_ELEMENTS,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -750,7 +768,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 286);
+    assert_eq!(rows, 289);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -2010,6 +2028,41 @@ fn a_length_times_zero_is_no_size_of_an_element() {
     // This divided by the size of the element.
     assert_eq!(types(&solc(&scaled_length(0, true))), "?");
     assert_eq!(types(&solc(&scaled_length(0, false))), "?");
+}
+
+/// The first element, and `(calldatasize() - elements) / size < length`, as the decoder of Solar asks.
+fn room_for_elements(size: &[u8], divide: &[u8]) -> String {
+    let start = [&first_parameter()[..], &[PUSH1, 4, ADD]].concat();
+    let elements = [&start[..], &[PUSH1, 32, ADD]].concat();
+    let room = [&elements[..], &[CALLDATASIZE, SUB]].concat();
+    let check = [
+        &start[..],
+        &[CALLDATALOAD],
+        size,
+        &room,
+        divide,
+        &[LT],
+        &KEEP,
+    ]
+    .concat();
+    types(&dispatch(
+        0,
+        &[&check[..], &elements, &[CALLDATALOAD], &KEEP].concat(),
+    ))
+}
+
+#[test]
+fn a_decoder_shows_the_size_of_an_element_by_how_many_fit() {
+    assert_eq!(room_for_elements(&[PUSH1, 32], &[DIV]), "uint256[]");
+    assert_eq!(room_for_elements(&[PUSH1, 96], &[DIV]), "(uint256,?,?)[]");
+    assert_eq!(room_for_elements(&[], &[PUSH1, 5, SHR]), "uint256[]");
+    assert_eq!(room_for_elements(&[], &[PUSH1, 6, SHR]), "(uint256,?)[]");
+    // No element has these sizes: 0, 33, 2, and 2^32 + 32 bytes, and 2^255.
+    assert_eq!(room_for_elements(&[PUSH1, 0], &[DIV]), "?");
+    assert_eq!(room_for_elements(&[PUSH1, 33], &[DIV]), "?");
+    assert_eq!(room_for_elements(&[], &[PUSH1, 1, SHR]), "?");
+    assert_eq!(room_for_elements(&[PUSH4 + 1, 1, 0, 0, 0, 32], &[DIV]), "?");
+    assert_eq!(room_for_elements(&[], &[PUSH1, 255, SHR]), "?");
 }
 
 #[test]

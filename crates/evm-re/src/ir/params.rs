@@ -154,6 +154,8 @@ enum Value {
     Size(i64),
     /// `CALLDATASIZE` minus a [`Value::Pointer`].
     Room(WordId, i64),
+    /// How many elements of this many bytes have room in the calldata, in the data that the word is an offset to.
+    Fits(WordId, u32),
     /// Behind the last element of the list that the word is an offset to.
     End(WordId),
     /// A word of the calldata as it was loaded.
@@ -423,6 +425,8 @@ struct Evidence {
     walked_by: Option<usize>,
     /// Stored in memory as it is. A decoder does so with each element of a list.
     is_decoded: bool,
+    /// In data behind an offset, and not a parameter itself.
+    is_inside: bool,
     /// Bytes behind the length that are copied whatever it is, and the largest length. Vyper has a limit
     /// for each `Bytes[limit]` and copies all of it.
     capacity: Option<u32>,
@@ -454,6 +458,7 @@ impl Evidence {
         out.is_open |= other.is_open;
         out.walked_by = self.walked_by.or(other.walked_by);
         out.is_decoded |= other.is_decoded;
+        out.is_inside |= other.is_inside;
         out.is_number |= other.is_number;
         out.is_compared |= other.is_compared;
         out.is_flag |= other.is_flag;
@@ -527,7 +532,12 @@ impl Evidence {
         // The number of an enum has one byte, and is compared with others.
         let is_byte = self.uses.cleaned == Some(Cleanup::Uint(8));
         let is_enum = is_byte && self.is_member && self.is_rejected;
-        let checked = (self.checked.or(self.limited)).or(is_enum.then_some(Cleanup::Uint(8)));
+        // What is behind an offset is checked on its own, wherever it is read, and rejected without any data. The source
+        // can do the same only with a limit that is the largest number of a type, and without a text.
+        let is_element = self.is_inside && self.is_rejected;
+        let checked = (self.checked.or(self.limited))
+            .or(self.limit.filter(|_| is_element))
+            .or(is_enum.then_some(Cleanup::Uint(8)));
         checked.map(|checked| match checked {
             // An enum with two members is checked like a `bool`.
             Cleanup::Uint(1) if is_byte || self.is_compared => Cleanup::Uint(8),
@@ -839,7 +849,10 @@ impl Calldata {
                 repeated,
                 pc,
                 first: first.map(|first| first as WordId),
-                evidence: Evidence::default(),
+                evidence: Evidence {
+                    is_inside: parent.is_some(),
+                    ..Evidence::default()
+                },
             });
         }
         Value::Raw(id as WordId)
@@ -1218,6 +1231,11 @@ impl Calldata {
                         repeated: false,
                     };
                 }
+                // An element whose index is a parameter.
+                Value::Linear(_, times, more) if times > 1 && times % 32 == 0 => {
+                    let (at, repeated) = (at + more, true);
+                    return Value::Pointer { word, at, repeated };
+                }
                 Value::Unknown
                 | Value::Sum(..)
                 | Value::Cleared(_)
@@ -1322,6 +1340,11 @@ impl Calldata {
             // `0 < x >> 112`, as Solar can write `x > type(uint112).max`.
             (ZERO, Value::High(word, bits)) if Cleanup::Uint(bits).is_type() => {
                 return Value::Above(word, Cleanup::Uint(bits));
+            }
+            (Value::Fits(list, size), Value::Raw(length))
+                if self.array_of(length) == Some(list) =>
+            {
+                self.set_unit(length, size);
             }
             // An offset inside of other data is compared with the room for the shortest thing there.
             (Value::Raw(word), Value::Room(outer, at))
@@ -1607,6 +1630,19 @@ impl Calldata {
             |v| matches!(v, Value::Raw(word) if self.words[usize::from(word)].parent.is_none());
         self.progress.is_in_body |= matches!(op, 0x04..=0x0a)
             || matches!(op, 0x02 | 0x16) && (is_parameter(a) || is_parameter(b));
+        // Solar's decoder asks `(calldatasize() - elements) / size < length`, with a shift where it can.
+        let fits = match (op, a, b) {
+            (0x04, Value::Room(word, _), Value::Const(size)) => {
+                (offset(&size).filter(|&size| size > 0)).map(|size| (word, size))
+            }
+            (0x1c, Value::Const(by), Value::Room(word, _)) => {
+                (offset(&by).filter(|&by| by < 32)).map(|by| (word, 1 << by))
+            }
+            _ => None,
+        };
+        if let Some((word, size)) = fits {
+            return u32::try_from(size).map_or(Value::Unknown, |size| Value::Fits(word, size));
+        }
         let is_shift = matches!(op, 0x1b | 0x1c) && matches!(a, Value::Const(_)) && is_parameter(b);
         self.is_reordered |= is_shift && !self.progress.is_behind_push;
         if self.may_be_old
