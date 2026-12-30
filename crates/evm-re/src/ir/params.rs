@@ -2634,7 +2634,8 @@ impl<'a> Runner<'a> {
             stack.extend(value);
             pc += 1 + usize::from(info.immediate_len);
         }
-        true
+        // A refusal is shorter.
+        false
     }
 
     fn step_on_path(

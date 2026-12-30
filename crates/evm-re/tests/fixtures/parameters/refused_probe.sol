@@ -36,6 +36,13 @@ contract RefusedProbe {
         }
     }
 
+    /// Nothing is refused here, but the code does not show that within the few instructions of a refusal.
+    function answered(uint256 id) external returns (uint256) {
+        if (id != uint8(id)) return 7;
+        last = id;
+        return 1;
+    }
+
     /// Without a text, this is what the decoder does with a `uint32`.
     function silent(uint256 id) external {
         require(id == uint32(id));

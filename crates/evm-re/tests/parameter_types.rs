@@ -490,6 +490,7 @@ const SOLC_REFUSED: &[(&str, &str)] = &[
     ("told(uint256)", "uint256"),
     ("asserted(uint256)", "uint256"),
     ("skipped(uint256)", "uint256"),
+    ("answered(uint256)", "uint256"),
     ("silent(uint256)", "uint256"),
     ("decoded(uint32,bytes16,address)", "uint32 bytes16 address"),
     ("list(uint64[],address[])", "uint64[] address[]"),
