@@ -293,6 +293,27 @@ const SOLC_COMBINED: &[(&str, &str)] = &[
     ("signed(int64)", "int64"),
     ("selector(bytes4)", "bytes4"),
 ];
+/// An array that the source hashes as a whole, and of which it uses one element.
+const SOLC_BLOCKS: &[(&str, &str)] = &[
+    ("converted(bytes32[3],uint256)", "? uint256 ? uint256"),
+    ("convertedLater(bytes32[3],uint256)", "? uint256 ? uint256"),
+    (
+        "convertedEncoded(uint256[3],uint256)",
+        "? uint256 ? uint256",
+    ),
+    ("narrow(uint40[3],uint256)", "uint40 uint40 uint40 uint256"),
+    (
+        "narrowEncoded(uint40[3],uint256)",
+        "uint40 uint40 uint40 uint256",
+    ),
+    ("kept(uint40[3],uint256)", "uint40 uint40 uint40 uint256"),
+    ("moved(uint40[3],uint256)", "? uint40 ? uint256"),
+    (
+        "keptWide(uint256[3],uint256)",
+        "uint256 uint256 uint256 uint256",
+    ),
+    ("movedWide(bytes32[3],uint256)", "? uint256 ? uint256"),
+];
 const SOLC_BY_HAND: &[(&str, &str)] = &[
     ("packed(uint256)", "uint256"),
     ("flagged(uint256)", "uint256"),
@@ -629,6 +650,15 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         // Without the optimizer, the check of an enum looks like this too.
         ("low(uint256)", "SolarProbe") if mode == "default" => Some("?"),
         ("either(uint256,uint256)", "SolarProbe") if mode == "default" => Some("uint256 ?"),
+        // Via-IR code checks each element while it copies the array to memory.
+        ("moved(uint40[3],uint256)", _) if mode.starts_with("via-ir") => {
+            Some("uint40 uint40 uint40 uint256")
+        }
+        ("movedWide(bytes32[3],uint256)", _) if mode.starts_with("via-ir") => {
+            Some("uint256 uint256 uint256 uint256")
+        }
+        // WRONG: the source converts what it has copied to memory, where the code for a `uint40[3]` is the same.
+        ("movedWide(bytes32[3],uint256)", _) if mode == "optimized" => Some("? uint40 ? uint256"),
         // WRONG: Solar joins its checks before it jumps, and what the source compares looks the same.
         ("unversioned(uint256)" | "rounded(uint256)" | "fits(uint256)", "CombinedProbe")
             if compiler.starts_with("solar") =>
@@ -686,6 +716,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "HandProbe" => SOLC_BY_HAND,
             "MixedProbe" => SOLC_MIXED,
             "CombinedProbe" => SOLC_COMBINED,
+            "BlockProbe" => SOLC_BLOCKS,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -701,7 +732,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 276);
+    assert_eq!(rows, 280);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 

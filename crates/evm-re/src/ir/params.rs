@@ -417,6 +417,8 @@ struct Evidence {
     copied: bool,
     /// Loaded from such a copy.
     is_in_memory: bool,
+    /// Loaded from the calldata itself, by a `CALLDATALOAD`.
+    is_loaded: bool,
     /// Loaded by a loop over the addresses of the elements, see [`Calldata::walk`]: the instruction that compares them.
     walked_by: Option<usize>,
     /// Stored in memory as it is. A decoder does so with each element of a list.
@@ -441,6 +443,7 @@ impl Evidence {
         out.is_late_check |= self.checked.is_none() && other.is_late_check;
         out.is_check_in_body |= self.checked.is_none() && other.is_check_in_body;
         out.is_left_in_place |= self.checked.is_none() && other.is_left_in_place;
+        out.is_loaded |= other.is_loaded;
         out.is_loaded_again |= other.is_loaded_again;
         out.kept_at = self.kept_at.or(other.kept_at);
         out.below = self.below.or(other.below);
@@ -477,7 +480,11 @@ impl Evidence {
     /// An element of a list that solc copies to memory or to storage as a whole. A decoder can go over the addresses as
     /// well, but it rejects values, and what it loads goes to memory.
     fn is_in_copy(&self) -> bool {
-        self.is_in_memory || self.walked_by.is_some() && !self.is_decoded && !self.is_rejected
+        self.is_in_memory || self.is_walked()
+    }
+
+    fn is_walked(&self) -> bool {
+        self.walked_by.is_some() && !self.is_decoded && !self.is_rejected
     }
 
     fn check(&mut self, cleanup: Cleanup) {
@@ -529,8 +536,10 @@ impl Evidence {
     }
 
     fn type_name(self, compiler: Compiler) -> String {
-        // solc copies a list from the calldata without checking the elements, whatever its ABI coder is.
-        let checks = compiler.checks && !self.is_in_copy();
+        // solc copies a list from the calldata without checking the elements, whatever its ABI coder is. An element that it
+        // loads from the calldata itself is checked, also if the source hashes the whole list.
+        let is_copied = self.is_in_memory && !self.is_loaded;
+        let checks = compiler.checks && !is_copied && !self.is_walked();
         // An index into two elements is checked like a `bool`, but only a number is calculated with.
         let below = (self.below).filter(|&c| !self.is_number || c != Cleanup::Uint(1));
         let by_decoder = match compiler.is_solc {
@@ -2661,6 +2670,9 @@ impl<'a> Runner<'a> {
             0x35 => {
                 let address = machine.stack.pop()?;
                 let value = calldata.load_at(address, head);
+                if let Value::Raw(word) = value {
+                    calldata.evidence(word).is_loaded = true;
+                }
                 if let (Value::Const(_), Value::Raw(word)) = (address, value) {
                     calldata.loads.entry(pc).or_default().insert(word);
                     // A `CALLDATACOPY` says less: Vyper can copy a checked value with those next to it.
