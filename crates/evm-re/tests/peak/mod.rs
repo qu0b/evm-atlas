@@ -3,6 +3,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+/// More than this is refused, which ends the process, before a fault takes all memory of the machine.
+const REFUSED: usize = 1 << 30;
+
 struct Counting;
 
 thread_local! {
@@ -19,9 +22,14 @@ fn count(change: impl Fn(usize) -> usize) {
     });
 }
 
-// SAFETY: every call goes to the system allocator unchanged. `realloc` uses these two by default.
+// SAFETY: every call goes to the system allocator unchanged or is refused, which null stands for. `realloc` uses these two
+// by default.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let now = NOW.try_with(Cell::get).unwrap_or(0);
+        if now.saturating_add(layout.size()) > REFUSED {
+            return std::ptr::null_mut();
+        }
         count(|now| now + layout.size());
         unsafe { System.alloc(layout) }
     }

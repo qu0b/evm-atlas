@@ -196,7 +196,8 @@ fn no_arithmetic_on_constants_takes_much_longer_than_the_rest() {
     let words = |below: &[u8], top: &[u8]| [below, &[DUP1; 15], top].concat();
     let operands = [
         words(&[PUSH0, NOT], &[PUSH1, 1]), // the largest word and 1, for long quotients
-        words(&[PUSH0, NOT], &[DUP1]),     // only the largest word, for long powers
+        // Only 2^256 - 3, for long powers. There are short cuts for even bases and for 2^256 - 1.
+        words(&[PUSH1, 2, NOT], &[DUP1]),
         words(&[PUSH1, 0x40], &[DUP1]),
     ];
     let ops = (0x01..0x20)
