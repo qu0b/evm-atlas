@@ -30,4 +30,9 @@ contract CheckedProbe {
     function given(uint96[2][] memory a, address b) external pure returns (address, uint96[2][] memory) { return (b, a); }
     function triples(uint256 n, bool a) external pure returns (bool, bytes4[3][] memory) { return (a, new bytes4[3][](n)); }
     function points(uint256 n, address a) external pure returns (address, Point[] memory) { return (a, new Point[](n)); }
+    // Nothing was allocated before, so the result is encoded at a fixed address.
+    function pairsAsGiven(uint96[2][] calldata a) external pure returns (uint96[2][] calldata) { return a; }
+    function pointsAsGiven(address b, Point[] calldata a) external pure returns (address, Point[] calldata) { return (b, a); }
+    function asGiven(uint96[] calldata a) external pure returns (uint96[] calldata) { return a; }
+    function wordsAsGiven(uint256[] calldata a) external pure returns (uint256[] calldata) { return a; }
 }

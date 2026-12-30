@@ -309,7 +309,11 @@ fn solar_returns_what_it_has_checked() {
             let expected = match function.name.as_str() {
                 // Nobody can tell a list of pairs from one of structs with two members.
                 "pairs" | "given" | "triples" | "points" => None,
+                // The data is copied in one piece.
+                "pairsAsGiven" | "pointsAsGiven" | "wordsAsGiven" => None,
                 _ if row.compiler.starts_with("solc") => Some(function.returns.as_str()),
+                // Each element is checked like a parameter.
+                "asGiven" => Some("?[]"),
                 // The code is that of `who`.
                 "converted" => Some("address"),
                 "limited" if is_optimized => Some("address"),

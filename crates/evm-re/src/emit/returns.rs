@@ -228,8 +228,8 @@ enum Value {
         factor: u16,
     },
     /// The sum of an address and an unknown length, computed at this PC. Storing it as the free
-    /// memory pointer shows that it was one.
-    End(usize),
+    /// memory pointer shows that it was one. With the factor of the length, as in [`Evidence`].
+    End(usize, u16),
     /// The first word of the calldata, which starts with the selector.
     CalldataHead,
     /// At least four.
@@ -294,6 +294,10 @@ impl Value {
                 rounded, factor, ..
             } => Evidence {
                 rounded,
+                factor,
+                ..Evidence::FULL
+            },
+            Self::End(_, factor) => Evidence {
                 factor,
                 ..Evidence::FULL
             },
@@ -485,7 +489,7 @@ fn binary(op: u8, a: Value, b: Value, selector: u32, pc: usize, filled: &RefCell
             .is_some_and(|n| n >= 0x80 && n % 32 == 0)
         && (a.word().is_none() || b.word().is_none())
     {
-        return Value::End(pc);
+        return Value::End(pc, a.common_factor(b));
     }
     let is = |value: Value, cleanup| value.evidence().cleanup == Some(cleanup);
     // The bits that are left of any word.
@@ -917,7 +921,7 @@ impl Machine {
         };
         self.memory.forget_allocation(region);
         for value in self.stack.iter_mut().chain(self.memory.cells.values_mut()) {
-            if *value == Value::End(pc) {
+            if matches!(value, Value::End(at, _) if *at == pc) {
                 *value = start;
             } else if matches!(value, Value::Pointer { region: r, .. } if *r == region) {
                 *value = Value::FULL;
@@ -1834,8 +1838,8 @@ impl Program<'_> {
             // Addresses need no cleanup, and the optimizer knows.
             (0x30 | 0x32 | 0x33 | 0x41 | 0xf0 | 0xf5, _) => Value::cleaned(Cleanup::Uint(160)),
             (0x35, &[Value::Const(Word::ZERO, _)]) => Value::CalldataHead,
-            (0x35, &[Value::Const(from, _)]) if self.is_solar => {
-                Value::Unknown(self.parameter(selector, from))
+            (0x35, &[from]) if self.is_solar => {
+                Value::Unknown(self.parameter(selector, from.word()))
             }
             (0x36, _) => Value::CalldataSize,
             // Solar and code written by hand use it as a zero that costs less than `PUSH1 0`.
@@ -1843,7 +1847,7 @@ impl Program<'_> {
             (0x58, _) => Value::number(insn.pc),
             (0x51, &[from]) if from.word() == Some(Word::new(0x40)) => machine.free_memory(insn.pc),
             (0x51, &[from]) => machine.memory.load(from).copied(),
-            (0x52, &[to, Value::End(at)]) if to.word() == Some(Word::new(0x40)) => {
+            (0x52, &[to, Value::End(at, _)]) if to.word() == Some(Word::new(0x40)) => {
                 machine.allocate(at);
                 return Step::Next;
             }
@@ -1887,9 +1891,9 @@ impl Program<'_> {
         Step::Next
     }
 
-    /// What Solar has checked about the word of the calldata at this place.
-    fn parameter(&self, selector: u32, from: Word) -> Evidence {
-        let at = small(from).and_then(|from| from.checked_sub(4));
+    /// What Solar has checked about the word of the calldata at this place. It checks the elements of a list, too.
+    fn parameter(&self, selector: u32, from: Option<Word>) -> Evidence {
+        let at = from.and_then(small).and_then(|from| from.checked_sub(4));
         let word = at.filter(|at| at % 32 == 0).map(|at| at / 32);
         let words = self.checked.get(&selector);
         let checked = words.zip(word).and_then(|(words, at)| words.get(at));
@@ -2167,7 +2171,13 @@ mod tests {
             rounded: false,
             factor: 0,
         };
-        let factor = |size| of(0x03, of(0x01, start, size), start).evidence().factor;
+        let factor = |size| {
+            let factor = of(0x03, of(0x01, start, size), start).evidence().factor;
+            // The same at an address that is a number, as if nothing was allocated before.
+            let end = of(0x01, number(0x120), size);
+            assert_eq!(of(0x03, end, number(0xe0)).evidence().factor, factor);
+            factor
+        };
         for (size, expected) in [
             (of(0x1b, number(5), length), 32),
             (of(0x1b, number(6), length), 64),
