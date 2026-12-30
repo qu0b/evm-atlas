@@ -916,6 +916,27 @@ fn commands_for_stored_contracts_do_not_create_a_database() {
     }
 }
 
+/// These two create it. Without a word, a wrong path looks like a selector that no contract has.
+#[test]
+fn a_new_database_is_not_taken_for_one_without_contracts() {
+    let dir = TempDir::new("new-db");
+    for (db, command) in [
+        ("no/a.db", vec!["stats"]),
+        ("no/b.db", vec!["stats", "--summary"]),
+        ("no/c.db", vec!["query-selector", "0xa9059cbb"]),
+    ] {
+        let args = [command.as_slice(), &["--db", db]].concat();
+        let first = run_in(dir.path(), &args, None);
+        assert_success(&first, db);
+        let note = format!("note: there was no database at {db}, so this one is new and empty\n");
+        assert_eq!(stderr_str(&first), note);
+        let again = run_in(dir.path(), &args, None);
+        assert_success(&again, db);
+        assert_eq!(stderr_str(&again), "", "it is there now");
+        assert_eq!(again.stdout, first.stdout);
+    }
+}
+
 /// The address was ignored, so the report looked as if it was about that contract.
 #[test]
 fn verify_submission_refuses_an_address_without_a_database() {

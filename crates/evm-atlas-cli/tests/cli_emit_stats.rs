@@ -586,6 +586,14 @@ fn stats_handles_broken_pipe() {
     let db_path = dir.path().join("atlas.db");
     let db_arg = db_path.to_str().expect("utf-8 db path");
 
+    // The first run creates the catalog and says so. A reader that went away adds nothing to that.
+    let new = run_with_closed_stdout_reader(dir.path(), &["stats", "--db", db_arg]);
+    assert_success(&new, "stats broken pipe new catalog");
+    assert_eq!(
+        stderr_str(&new),
+        format!("note: there was no database at {db_arg}, so this one is new and empty\n")
+    );
+
     let default_json = run_with_closed_stdout_reader(dir.path(), &["stats", "--db", db_arg]);
     assert_success(&default_json, "stats broken pipe default JSON");
     assert!(

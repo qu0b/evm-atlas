@@ -1,6 +1,5 @@
-use crate::util::print;
+use crate::util::{open_or_create, print};
 use anyhow::Result;
-use evm_store::AtlasStore;
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -13,7 +12,7 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let store = AtlasStore::open_existing_or_empty(&args.db)?;
+    let store = open_or_create(&args.db)?;
     let st = store.stats()?;
     let output = if args.summary {
         format!(

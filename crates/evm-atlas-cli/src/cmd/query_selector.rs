@@ -1,6 +1,5 @@
-use crate::util::{normalize_selector, print, print_err};
+use crate::util::{normalize_selector, open_or_create, print, print_err};
 use anyhow::Result;
-use evm_store::AtlasStore;
 use std::path::PathBuf;
 
 #[derive(clap::Args)]
@@ -15,7 +14,7 @@ pub struct Args {
 
 pub fn run(args: Args) -> Result<()> {
     let selector = normalize_selector(&args.selector)?;
-    let store = AtlasStore::open_existing_or_empty(&args.db)?;
+    let store = open_or_create(&args.db)?;
     // One more than asked for shows whether the list is complete.
     let rows = store.find_by_selector(&selector, args.limit.saturating_add(1))?;
     if rows.len() > args.limit {

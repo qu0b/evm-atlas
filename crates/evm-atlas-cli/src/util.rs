@@ -1,9 +1,11 @@
 use anyhow::{Context, Result, anyhow, bail};
 use evm_re::decode_hex_bytecode;
+use evm_store::AtlasStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt;
 use std::io::{ErrorKind, Read};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How long a node or a web server has for one answer.
@@ -202,6 +204,19 @@ pub fn print(text: &str) -> Result<()> {
 pub fn print_err(line: impl std::fmt::Display) {
     use std::io::Write;
     let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
+/// The catalog at `path`, or a new one. A wrong path would look like a catalog without contracts, so it says so.
+pub fn open_or_create(path: &Path) -> Result<AtlasStore> {
+    let is_new = !path.exists();
+    let store = AtlasStore::open_existing_or_empty(path)?;
+    if is_new {
+        let path = path.display();
+        print_err(printable(&format!(
+            "note: there was no database at {path}, so this one is new and empty"
+        )));
+    }
+    Ok(store)
 }
 
 #[cfg(test)]
