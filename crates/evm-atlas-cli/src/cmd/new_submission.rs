@@ -5,9 +5,10 @@ use anyhow::{Context, Result, bail, ensure};
 use evm_store::AtlasStore;
 use evm_store::dataset::{read_bundle_json, write_atomic};
 use evm_store::verify::{
-    CodeComparison, Compilers, FoundSettings, Metadata, OtherMetadata, OtherName, SourceLine,
-    SubmissionBundle, Unknown, VerificationReport, VerificationTier, compare_submission,
-    compile_submission_with_solc, find_settings, is_source_path, names_license, verify_project,
+    CodeComparison, Compilers, FoundSettings, Metadata, OtherMetadata, OtherName, SeveralContracts,
+    SourceLine, SubmissionBundle, Unknown, VerificationReport, VerificationTier,
+    compare_submission, compile_submission_with_solc, find_settings, is_source_path, names_license,
+    verify_project,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -20,7 +21,8 @@ pub struct Args {
     /// What was compiled: the input of `solc --standard-json` or `vyper --standard-json`, a
     /// build-info file of Foundry (`forge build --build-info`) or Hardhat, or one .sol or .vy file.
     pub input: PathBuf,
-    /// The contract, as `Name` or `path/File.sol:Name`. Only needed if there are several.
+    /// The contract, as `Name` or `path/File.sol:Name`. If there are several, and this does not say which one, it
+    /// is the one whose code is most like that in --db. The output has its name.
     #[arg(long)]
     pub contract: Option<String>,
     /// Address of the contract in --db
@@ -261,9 +263,19 @@ fn without_license(submission: &SubmissionBundle) -> Option<usize> {
     (without > 0).then_some(without)
 }
 
-/// What was found out about the compiler, as options for the next time.
+/// `text` as one word for a shell. A build-info file can come from anybody, and so can the names in it.
+fn quoted(text: &str) -> String {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@+".contains(c);
+    if text.chars().all(is_plain) {
+        return text.into();
+    }
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// What was found out, as options for the next time.
 fn in_options(found: &FoundSettings, unknown: Unknown) -> String {
     let FoundSettings {
+        contract_name,
         compiler_version,
         optimizer_runs,
         via_ir,
@@ -273,11 +285,20 @@ fn in_options(found: &FoundSettings, unknown: Unknown) -> String {
         alike_percent,
         equal_releases,
     } = found;
-    let mut out = format!(
-        "of {} ways to compile it, {compiled} work, and this one is most like the contract ({alike_percent} %): \
-         --compiler-version {compiler_version}",
-        compiled + refused
-    );
+    let is_about_compiler = unknown.release || unknown.settings;
+    let mut out = if is_about_compiler {
+        let ways = compiled + refused;
+        format!("of {ways} ways to compile it, {compiled} work, and this one")
+    } else {
+        "of the contracts in the sources, this one".to_string()
+    };
+    out += &format!(" is most like the contract ({alike_percent} %):");
+    if let Some(name) = contract_name {
+        out += &format!(" --contract {}", quoted(name));
+    }
+    if is_about_compiler {
+        out += &format!(" --compiler-version {compiler_version}");
+    }
     if unknown.settings {
         if let Some(runs) = optimizer_runs {
             out += &format!(" --optimizer-runs {runs}");
@@ -546,15 +567,18 @@ pub fn run(args: Args) -> Result<()> {
     };
     let mut left_out = leave_out_local_paths(&mut submission);
     let can_search = !unknown.settings && submission.compiler_settings.is_none();
+    let search = |submission: &mut SubmissionBundle, unknown| {
+        let found = find_settings(submission, &target, &compilers, unknown)?;
+        let options = in_options(&found, unknown);
+        print_err(printable(&format!("note: {options}")));
+        anyhow::Ok(Some(found))
+    };
     let mut found_settings = None;
     if unknown.release || unknown.settings {
         if unknown.release {
             print_err("note: the contract names no release of its compiler, so all are tried");
         }
-        let found = find_settings(&mut submission, &target, &compilers, unknown)?;
-        let options = in_options(&found, unknown);
-        print_err(printable(&format!("note: {options}")));
-        found_settings = Some(found);
+        found_settings = search(&mut submission, unknown)?;
     }
     let compare = |submission: &SubmissionBundle, report: &VerificationReport| {
         let is_same = report.tier >= Some(VerificationTier::BytecodeExecMatch);
@@ -563,7 +587,8 @@ pub fn run(args: Args) -> Result<()> {
     };
     let as_json = |submission: &SubmissionBundle,
                    report: &VerificationReport,
-                   comparison: Option<&CodeComparison>| {
+                   comparison: Option<&CodeComparison>,
+                   found_settings: &Option<FoundSettings>| {
         let json = serde_json::to_string_pretty(&Verified {
             report,
             comparison,
@@ -572,12 +597,25 @@ pub fn run(args: Args) -> Result<()> {
         })?;
         print(&format!("{json}\n"))
     };
+    let mut names_one = false;
     let (submission, report) = loop {
-        let (used, report) = verify(&submission, &target, &compilers)?;
+        let (used, report) = match verify(&submission, &target, &compilers) {
+            // Only the compiler knows how many there are.
+            Err(err) if err.is::<SeveralContracts>() && !names_one => {
+                let nothing_else = Unknown {
+                    release: false,
+                    settings: false,
+                };
+                found_settings = search(&mut submission, nothing_else)?;
+                names_one = true;
+                continue;
+            }
+            verified => verified?,
+        };
         if !report.accepted {
             let comparison = compare(&used, &report)?;
             if args.json {
-                as_json(&used, &report, comparison.as_ref())?;
+                as_json(&used, &report, comparison.as_ref(), &found_settings)?;
             } else if let Some(comparison) = &comparison {
                 print(&explain(&used, comparison, can_search))?;
             }
@@ -598,7 +636,7 @@ pub fn run(args: Args) -> Result<()> {
 
     let comparison = compare(&submission, &report)?;
     if args.json {
-        return as_json(&submission, &report, comparison.as_ref());
+        return as_json(&submission, &report, comparison.as_ref(), &found_settings);
     }
     let mut out = format!(
         "wrote {}\n  {}\n  files: {} of {given}\n",

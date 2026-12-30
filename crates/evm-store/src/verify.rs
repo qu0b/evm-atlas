@@ -48,7 +48,7 @@ pub use comparison::{
     CodeComparison, Difference, Metadata, OtherMetadata, OtherName, compare_code,
     compare_submission,
 };
-pub use compiler::{CompiledRuntime, is_source_path};
+pub use compiler::{CompiledRuntime, SeveralContracts, is_source_path};
 pub(crate) use compiler::{HostFault, shorten};
 pub use creation::{CreationReport, verify_submission_with_creation};
 pub(crate) use json_values::{MAX_JSON_VALUES, charge_json_values};
@@ -1294,13 +1294,22 @@ fn recompile_any_license(
     target_runtime: &[u8],
     compilers: &Compilers,
 ) -> Result<CompiledRuntime> {
+    recompile_until(submission, target_runtime, compilers, |compiled| {
+        target_runtime.len() == compiled.runtime.len() && matches_bytecode(target_runtime, compiled)
+    })
+}
+
+/// The same, but `is_enough` decides if a compiler that is not deterministic has to try again.
+fn recompile_until(
+    submission: &SubmissionBundle,
+    target_runtime: &[u8],
+    compilers: &Compilers,
+    is_enough: impl Fn(&CompiledRuntime) -> bool,
+) -> Result<CompiledRuntime> {
     validate_envelope(submission, target_runtime)?;
     let compiler = compilers.select(submission)?;
     let compiled = if is_vyper(submission) {
-        compile_submission_with_vyper(submission, compiler, |compiled| {
-            target_runtime.len() == compiled.runtime.len()
-                && matches_bytecode(target_runtime, compiled)
-        })?
+        compile_submission_with_vyper(submission, compiler, is_enough)?
     } else {
         compile_submission_with_solc(submission, compiler, target_runtime)?
     };

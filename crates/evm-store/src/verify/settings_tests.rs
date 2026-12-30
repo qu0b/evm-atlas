@@ -1,7 +1,7 @@
 //! The stand-in compiler writes the number of its release, each setting, and what the source says into the
 //! code, so that each way to compile has its own.
 use super::*;
-use crate::verify::keccak256_hex;
+use crate::verify::{keccak256_hex, verify_project};
 use serde_json::json;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -9,8 +9,10 @@ use std::path::PathBuf;
 
 /// `// 0.8 | 1 2 3` is a source that only 0.8 compiles, to these numbers. With `| late` behind it, only the
 /// code without the optimizer shows the release, and with `| later`, only that of 0.8.11 the EVM version as well.
+/// `1 2 & 3 & -` are three contracts called A, B, and C, and the last one has no code. With `| creates`, each has
+/// the digest of a contract that it creates.
 const COMPILER: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import hashlib, json, os, sys
 release = os.path.basename(sys.argv[0]).split("-")[1]
 if "--version" in sys.argv:
     print("Version: " + open(os.path.dirname(sys.argv[0]) + "/version").read())
@@ -25,7 +27,7 @@ evm = settings.get("evmVersion", known[-1])
 patch = int(release.split(".")[2])
 with open(os.path.dirname(sys.argv[0]) + "/log", "a") as log:
     log.write(f"{release} {runs} {settings.get('evmVersion')} {settings.get('viaIR', False)}\n")
-hides = job["sources"]["A.sol"]["content"].split(" ")[-1]
+hides = job["sources"]["A.sol"]["content"].split()[-1]
 def fail(message):
     print(json.dumps({"errors": [{"severity": "error", "message": message}]}))
     sys.exit()
@@ -48,14 +50,23 @@ if hides in ("late", "later") and runs:
     patch = 198
 if hides == "later" and patch != 11:
     evm = known[-1]
-code = push(patch // 2) * 4 + push(16 + steps) * 4 + push(32 + known.index(evm)) * 4
-code += push(48 + settings.get("viaIR", False)) * 4 + "".join(map(push, map(int, body.split())))
-if hides == "fine":
-    # As in a real contract, many decisions depend on the runs, and each one at another number.
-    code += "".join(push(step % 251) + push(runs >= step) for step in range(510, 1000, 10))
+head = push(patch // 2) * 4 + push(16 + steps) * 4 + push(32 + known.index(evm)) * 4
+head += push(48 + settings.get("viaIR", False)) * 4
+def code(numbers):
+    if numbers == "-":
+        return ""
+    code = head + "".join(map(push, map(int, numbers.split())))
+    if hides == "fine":
+        # As in a real contract, many decisions depend on the runs, and each one at another number.
+        code += "".join(push(step % 251) + push(runs >= step) for step in range(510, 1000, 10))
+    if hides == "creates":
+        digest = hashlib.sha256(job["sources"]["A.sol"]["content"].encode()).hexdigest()
+        code += "00a165627a7a72305820" + digest + "0029"
+    return code + "00"
 metadata = json.dumps({"compiler": {"version": release + "+commit.00000000"}, "sources": {"A.sol": {}}})
-print(json.dumps({"contracts": {"A.sol": {"A": {
-    "metadata": metadata, "evm": {"deployedBytecode": {"object": code + "00"}}}}}}))
+print(json.dumps({"contracts": {"A.sol": {
+    name: {"metadata": metadata, "evm": {"deployedBytecode": {"object": code(numbers)}}}
+    for name, numbers in zip("ABC", body.split(" & "))}}}))
 "#;
 
 struct Directory(PathBuf);
@@ -222,6 +233,181 @@ fn defaults_are_found_as_well() {
     assert_eq!(found.equal_releases, [""; 0]);
     let settings = (found.optimizer_runs, found.via_ir, found.evm_version);
     assert_eq!(settings, (None, false, None));
+}
+
+/// The settings are wrong at first, and still the contract is the right one of several.
+#[test]
+fn the_contract_is_found_among_those_in_the_sources() {
+    let dir = Directory::new("contract", &RELEASES);
+    let target = code([5, 3, 1, 1], &[1, 2, 3, 4]);
+    let source = "// 0.8 | 7 8 9 7 & 1 2 9 4 & -";
+    let mut draft = submission(&target, source);
+    let found = find_settings(&mut draft, &target, &dir.compilers(), ALL).unwrap();
+    assert_eq!(found.contract_name.as_deref(), Some("A.sol:B"));
+    assert_eq!(draft.contract_name.as_deref(), Some("A.sol:B"));
+    assert_eq!(found.compiler_version, "0.8.11");
+    assert_eq!(found.optimizer_runs, Some(1_000));
+    assert_eq!(found.evm_version.as_deref(), Some("istanbul"));
+    assert_eq!((found.via_ir, found.alike_percent), (true, 83));
+    // The compiler gives all contracts at once.
+    assert_eq!(dir.log().len(), found.compiled + found.refused);
+
+    // If only the contract is unknown, one compilation is enough, and nothing else changes.
+    let nothing_else = Unknown {
+        release: false,
+        settings: false,
+    };
+    let search = |source: &str, contract: Option<&str>| {
+        let _ = fs::remove_file(dir.0.join("log"));
+        let mut draft = submission(&target, source);
+        draft.compiler_version = "0.8.11".into();
+        (draft.optimizer_runs, draft.via_ir) = (Some(1_000), true);
+        draft.contract_name = contract.map(Into::into);
+        let found = find_settings(&mut draft, &target, &dir.compilers(), nothing_else);
+        let found = found.map(|found| (found.contract_name, found.alike_percent));
+        (found, draft.contract_name, dir.log().len())
+    };
+    let (found, used, runs) = search(source, None);
+    // The EVM version is another one now, which is in 7 of the 18 runs, and the wrong number is in 3.
+    assert_eq!(found.unwrap(), (Some("A.sol:B".into()), 44));
+    assert_eq!((used.as_deref(), runs), (Some("A.sol:B"), 1));
+    // The first one of two that are the same.
+    let (found, ..) = search("// 0.8 | 7 & 1 2 & 1 2", None);
+    assert_eq!(found.unwrap().0.as_deref(), Some("A.sol:B"));
+    // There is nothing to say if there is only one, or if somebody has said it.
+    let (found, used, _) = search("// 0.8 | 1 2 & -", None);
+    assert_eq!((found.unwrap().0, used), (None, None));
+    let (found, used, _) = search(source, Some("A"));
+    assert_eq!((found.unwrap().0, used.as_deref()), (None, Some("A")));
+
+    // The error is the one of the compiler, without a word about ways.
+    let (found, ..) = search("// 0.8 | -", None);
+    let error = format!("{:#}", found.unwrap_err());
+    assert_eq!(error, "there is no contract with code in the sources");
+    let (found, ..) = search(source, Some("Vualt"));
+    let error = format!("{:#}", found.unwrap_err());
+    assert_eq!(error, "there is no Vualt with code in the sources");
+    let (found, ..) = search("// 0.8 | typo", None);
+    let error = format!("{:#}", found.unwrap_err());
+    assert!(error.starts_with("solc compilation failed"), "{error}");
+}
+
+/// A contract that creates another one has its digest of the source, which is not the one of the target. To
+/// know that it is one, the compiler has to run again.
+#[test]
+fn a_contract_that_creates_another_one_is_proven() {
+    let dir = Directory::new("creates", &["0.8.20"]);
+    let digest = |byte| [&b"\xa1\x65bzzr0\x58\x20"[..], &[byte; 32], &[0, 0x29, 0]].concat();
+    let target = [&code([10, 2, 4, 0], &[1, 2])[..], &digest(7)].concat();
+    for (source, contract) in [("5 & 1 2 & 2 1", Some("A.sol:B")), ("1 2", None)] {
+        let mut draft = submission(&target, &format!("// 0.8 | {source} | creates"));
+        let found = find_settings(&mut draft, &target, &dir.compilers(), ALL).unwrap();
+        assert_eq!(found.contract_name.as_deref(), contract);
+        assert_eq!((found.compiled, found.alike_percent), (1, 100), "{source}");
+    }
+    // Two more compilations for each source. Other code is not worth any.
+    assert_eq!(dir.log().len(), 6);
+    let mut draft = submission(&target, "// 0.8.20 | 5 & 1 3 | creates");
+    draft.compiler_version = "0.8.20".into();
+    let unknown = Unknown {
+        release: false,
+        settings: false,
+    };
+    find_settings(&mut draft, &target, &dir.compilers(), unknown).unwrap();
+    assert_eq!(dir.log().len(), 7);
+}
+
+/// `# 1 2 | 3 4` is a contract with two functions, which both begin with the number of the release. 0.3.7 writes
+/// the second one first, unless there are certain variables in its environment. Other files are no contracts.
+const VYPER: &str = r##"#!/usr/bin/env python3
+import json, os, sys
+directory = os.path.dirname(sys.argv[0])
+release = os.path.basename(sys.argv[0]).split("-")[1]
+if "--version" in sys.argv:
+    print(release)
+    sys.exit()
+job = json.loads(sys.stdin.read())
+[file] = job["settings"]["outputSelection"]
+with open(directory + "/log", "a") as log:
+    log.write(f"{release} {file} {job['settings'].get('evmVersion')}\n")
+output = {"compiler": "vyper-" + release}
+source = job["sources"][file]["content"]
+if source.startswith("# "):
+    patch = release.split(".")[2]
+    functions = [[patch, *function.split()] for function in source[2:].split("|")]
+    if release == "0.3.7" and "ORDER_4" not in os.environ:
+        functions.reverse()
+    code = "".join("".join("60%02x" % int(n) for n in f) + "00" for f in functions)
+    name = file.split("/")[-1].removesuffix(".vy")
+    output["contracts"] = {file: {name: {"evm": {"deployedBytecode": {"object": code}}}}}
+else:
+    output["errors"] = [{"severity": "error", "message": "this is no contract"}]
+print(json.dumps(output))
+"##;
+
+/// In a project of Vyper, each file can be the contract.
+#[test]
+fn the_contract_of_vyper_is_one_of_the_files() {
+    let dir = Directory::new("vyper", &[]);
+    for release in ["0.3.7", "0.3.10"] {
+        let compiler = dir.0.join(format!("vyper-{release}"));
+        fs::write(&compiler, VYPER).unwrap();
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let compilers = Compilers {
+        solc: None,
+        vyper: Some(dir.0.clone()),
+    };
+    let search = |target: &[u8], files: &[(&str, &str)]| {
+        let _ = fs::remove_file(dir.0.join("log"));
+        let mut draft = submission(target, "");
+        draft.language = "vyper".into();
+        let files = files
+            .iter()
+            .map(|(file, text)| (file.to_string(), text.to_string()));
+        draft.sources = files.collect();
+        let found = find_settings(&mut draft, target, &compilers, ALL);
+        found.map(|found| (found, draft, dir.log().len()))
+    };
+    let functions = |functions: [&[u8]; 2]| {
+        let functions = functions.map(|body| {
+            let body = [7].iter().chain(body).flat_map(|&number| push(number));
+            body.chain([0]).collect::<Vec<u8>>()
+        });
+        functions.concat()
+    };
+    let project = [
+        ("I.vy", "interface"),
+        ("lib/Math.vy", "# 9 9 9 | 9 9 9"),
+        ("Token.vy", "# 1 2 3 | 4 5 6"),
+        ("notes.md", "# 1 2 3 | 4 5 6"),
+    ];
+    // The search does not look for the order of the functions, which is another one. It compiles each of three
+    // files with each release, and the best one for each EVM version.
+    let target = functions([&[1, 2, 3], &[4, 5, 6]]);
+    let (found, submission, runs) = search(&target, &project).unwrap();
+    assert_eq!(submission.contract_name.as_deref(), Some("Token.vy:Token"));
+    assert_eq!(found.contract_name, submission.contract_name);
+    assert_eq!(found.compiler_version, "0.3.7");
+    assert_eq!(runs, 2 * 3 + EVM_VERSIONS.len());
+    assert_eq!(runs, found.compiled + found.refused);
+    // The verifier finds the order in the fifth compilation.
+    let (used, report) = verify_project(&submission, &target, &compilers).unwrap();
+    assert_eq!(report.tier, Some(VerificationTier::BytecodeExact));
+    assert_eq!(used.sources.keys().collect::<Vec<_>>(), ["Token.vy"]);
+
+    // A draft with a wrong number has the same length. A single file is not named.
+    let target = functions([&[1, 2, 3], &[4, 5, 8]]);
+    let (found, draft, runs) = search(&target, &project[2..]).unwrap();
+    assert_eq!(found.compiler_version, "0.3.7");
+    assert_eq!((found.contract_name, draft.contract_name), (None, None));
+    assert_eq!(runs, 2 + EVM_VERSIONS.len());
+
+    let error = search(&target, &project[..1]).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("this is no contract"),
+        "{error:#}"
+    );
 }
 
 /// Nothing is left to find once the code is the same.

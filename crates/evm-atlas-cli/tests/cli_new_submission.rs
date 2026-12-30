@@ -778,8 +778,11 @@ fn a_source_file_becomes_a_submission() {
         "settings": {"search_paths": [".", "/srv/acme", "lib"]},
     });
     dir.write("input.json", &input.to_string());
-    let error = dir.submit("input.json", &options).unwrap_err();
-    assert!(error.contains("--contract"), "{error}");
+    // The one that is in the catalog, although `Other.vy` comes first.
+    let (found, shown) = dir.submit("input.json", &options).unwrap();
+    assert_eq!(found["contract_name"], "Token.vy:Token");
+    assert_eq!(names(&found), ["Token.vy"]);
+    assert!(shown.contains("files: 1 of 2"), "{shown}");
     let options = [
         &options[..],
         &["--contract", "Token", "--evm-version", "paris"],
@@ -973,6 +976,50 @@ fn release_and_settings_are_found() {
     dir.write("input.json", &input(&[TOKEN]).to_string());
     let (_, _, notes, _) = submit("input.json", &["--find-settings"]);
     assert!(notes.contains("nothing to find"), "{notes}");
+}
+
+/// A project has many contracts, and whoever only has an address does not know which one it is.
+#[test]
+fn the_contract_is_found_in_a_project() {
+    let mut output = solc_output(CODE, &[TOKEN.0]);
+    let math = solc_output(OTHER_CODE, &[MATH.0])["contracts"][TOKEN.0]["Token"].take();
+    output["contracts"][MATH.0] = json!({"Math": math, "IMath": solc_output("", &[])});
+    let dir = TempDir::new("project", &output, &json!({}));
+    dir.write("input.json", &input(&[MATH, TOKEN]).to_string());
+    let version = ["--compiler-version", "0.8.28"];
+    let submit = |more: &[&str]| dir.submit("input.json", &[&version, more].concat());
+    let (submission, report) = submit(&["--json"]).unwrap();
+    assert_eq!(submission["contract_name"], "src/Token.sol:Token");
+    assert_eq!(names(&submission), [TOKEN.0]);
+    let report: Value = serde_json::from_str(&report).unwrap();
+    let found = &report["found_settings"];
+    assert_eq!(found["contract_name"], "src/Token.sol:Token");
+    assert_eq!(found["alike_percent"], 100);
+    // With the option from the note it is the same submission, and there is nothing to find.
+    let (again, report) = submit(&["--json", "--contract", "src/Token.sol:Token"]).unwrap();
+    assert_eq!(again, submission);
+    assert!(!report.contains("found_settings"), "{report}");
+    // Whoever says which one it is gets that one.
+    let error = submit(&["--contract", "Math"]).unwrap_err();
+    assert!(error.contains("it would be rejected"), "{error}");
+    assert!(!error.contains("most like"), "{error}");
+
+    // No contract in the sources is this one, and the note shows it. The name is one word for a shell.
+    let mut files = output["contracts"].take();
+    files[TOKEN.0]["Token"]["evm"]["deployedBytecode"]["object"] = "00".into();
+    let math = files[MATH.0].take();
+    let odd = "it's $(x)/M.sol";
+    let output = json!({"contracts": {TOKEN.0: files[TOKEN.0], odd: math}});
+    let dir = TempDir::new("odd", &output, &json!({}));
+    let sources = [(odd, MATH.1), TOKEN];
+    dir.write("input.json", &input(&sources).to_string());
+    let error = dir.submit("input.json", &version).unwrap_err();
+    let note = "note: of the contracts in the sources, this one is most like the contract (";
+    assert!(error.starts_with(note), "{error}");
+    assert!(
+        error.contains(r"%): --contract 'it'\''s $(x)/M.sol:Math'"),
+        "{error}"
+    );
 }
 
 /// Foundry gives interfaces to Vyper in a section of their own.

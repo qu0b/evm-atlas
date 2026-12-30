@@ -25,6 +25,23 @@ impl fmt::Display for HostFault {
     }
 }
 
+/// The sources have several contracts, and the submission does not say which one it is for.
+#[derive(Debug)]
+pub struct SeveralContracts(pub(super) Vec<String>);
+
+impl fmt::Display for SeveralContracts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names = self.0.join(", ");
+        write!(
+            f,
+            "the sources have multiple contracts ({names}); specify `contract_name` in submission bundle \
+             (`new-submission --contract`)"
+        )
+    }
+}
+
+impl std::error::Error for SeveralContracts {}
+
 /// What one compilation may use. The sources are untrusted, and a few lines can ask for more than any
 /// machine has: if every contract creates the two before it, each is 1.6 times as large as the last.
 #[derive(Debug, Clone, Copy)]

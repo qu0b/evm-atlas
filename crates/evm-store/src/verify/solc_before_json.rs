@@ -5,10 +5,8 @@
 //! rules of the solc runner apply to it.
 
 use super::SubmissionBundle;
-use super::compiler::{
-    CompiledRuntime, Limits, Part, release, run_and_read, run_compiler, validate_source_path,
-};
-use super::solc::{read_solc_output, solc_settings};
+use super::compiler::{Limits, Part, release, run_and_read, run_compiler, validate_source_path};
+use super::solc::solc_settings;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -16,8 +14,6 @@ use std::path::Path;
 
 /// The first version with `--standard-json`.
 const FIRST_WITH_JSON: [u64; 3] = [0, 4, 11];
-/// The first version that puts a digest of the source at the end of the code.
-const FIRST_WITH_DIGEST: [u64; 3] = [0, 4, 7];
 /// The first version that can compile single contracts, by their name in any file. Before 0.5.9, asking
 /// for one gives no output at all. Up to 0.8.3, solc fails with "Compiled contract not found" if the
 /// contract creates another one in a function of a library, or outside of all contracts.
@@ -125,12 +121,8 @@ fn link_references(object: &str) -> Result<Value> {
     Ok(json!(references))
 }
 
-/// Read the output of `--combined-json`.
-pub(super) fn read_output(
-    submission: &SubmissionBundle,
-    output: &[u8],
-    part: Part,
-) -> Result<CompiledRuntime> {
+/// The output of `--combined-json` in the form of `--standard-json`.
+fn as_standard_json(submission: &SubmissionBundle, output: &[u8], part: Part) -> Result<Value> {
     let output: Output =
         serde_json::from_slice(output).context("failed to parse solc combined-json stdout")?;
     if output.sources != [STDIN] {
@@ -161,21 +153,27 @@ pub(super) fn read_output(
             json!({ "metadata": metadata, "evm": { part.key(): code } }),
         );
     }
-    let mut compiled = read_solc_output(
-        submission,
-        &json!({ "sources": { file: {} }, "contracts": { file: contracts } }),
-        part,
-    )?;
-    compiled.without_digest = is_before(&compiled.compiler_version, FIRST_WITH_DIGEST);
-    Ok(compiled)
+    Ok(json!({ "sources": { file: {} }, "contracts": { file: contracts } }))
 }
 
-pub(super) fn compile(
+/// Read the output of `--combined-json`.
+#[cfg(test)]
+pub(super) fn read_output(
+    submission: &SubmissionBundle,
+    output: &[u8],
+    part: Part,
+) -> Result<super::CompiledRuntime> {
+    let output = as_standard_json(submission, output, part)?;
+    super::solc::read_solc_output(submission, &output, part)
+}
+
+pub(super) fn compile<T>(
     submission: &SubmissionBundle,
     solc: &Path,
     part: Part,
     limits: Limits,
-) -> Result<CompiledRuntime> {
+    read: impl FnOnce(&Value) -> Result<T>,
+) -> Result<T> {
     let mut sources = submission.sources.iter();
     let (Some((file, content)), None) = (sources.next(), sources.next()) else {
         bail!(
@@ -191,7 +189,7 @@ pub(super) fn compile(
         solc,
         &submission.compiler_version,
         || run_compiler("solc", solc, &options, input, limits, |_| {}),
-        |output| read_output(submission, output, part),
+        |output| read(&as_standard_json(submission, output, part)?),
     )
 }
 

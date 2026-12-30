@@ -5,9 +5,9 @@
 //! version is taken from the compiler's own output.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, Limits, MAX_NAME_LEN, Part, check_errors, is_release,
-    resolve_compiler, run_and_read, run_standard_json, validate_source_path, wanted_contract,
-    with_other_white_space,
+    COMPILER_LIMITS, CompiledRuntime, Limits, MAX_NAME_LEN, Part, SeveralContracts, check_errors,
+    is_release, resolve_compiler, run_and_read, run_standard_json, validate_source_path,
+    wanted_contract, with_other_white_space,
 };
 use super::solc_before_json::is_before;
 use super::source_lines::SourceMap;
@@ -188,16 +188,14 @@ fn compile_part(
     // A directory can have solc and Solar for the same release.
     let name = submission.compiler_name();
     let solc = resolve_compiler(solc, name, &submission.compiler_version)?;
-    let compiled = compile(submission, &solc, part, COMPILER_LIMITS)?;
-    let candidates = candidates(&compiled);
-    if candidates.is_empty() || matches(&compiled) {
-        return Ok(compiled);
-    }
-    let with_candidates = CompiledRuntime {
-        embedded_digests: candidates.clone(),
-        ..compiled.clone()
+    let compile = |submission: &SubmissionBundle, limits| {
+        compile(submission, &solc, part, limits, |output| {
+            read_solc_output(submission, output, part)
+        })
     };
-    if !matches(&with_candidates) {
+    let compiled = compile(submission, COMPILER_LIMITS)?;
+    let candidates = candidates(&compiled);
+    if !needs_digests(&compiled, &candidates, matches) {
         return Ok(compiled);
     }
     let changed = with_other_white_space(submission);
@@ -205,23 +203,66 @@ fn compile_part(
         time: COMPILER_LIMITS.time.saturating_sub(started.elapsed()),
         ..COMPILER_LIMITS
     };
-    let changed = compile(&changed, &solc, part, limits)?;
+    let changed = compile(&changed, limits)?;
     Ok(with_digests(compiled, &changed, candidates))
 }
 
-fn compile(
+/// Whether `compiled` only matches if some of `candidates` are digests of the source.
+fn needs_digests(
+    compiled: &CompiledRuntime,
+    candidates: &[Range<usize>],
+    matches: impl Fn(&CompiledRuntime) -> bool,
+) -> bool {
+    if candidates.is_empty() || matches(compiled) {
+        return false;
+    }
+    matches(&CompiledRuntime {
+        embedded_digests: candidates.to_vec(),
+        ..compiled.clone()
+    })
+}
+
+/// Compile a submission that can mean several contracts, and `read` each one: its name, its code, and whether
+/// that would match if what looks like digests of the source in it are some. Only
+/// [`compile_submission_with_solc`] finds that out, because it takes another compilation.
+pub(super) fn compile_all_with_solc<T>(
+    submission: &SubmissionBundle,
+    solc: &Path,
+    target_runtime: &[u8],
+    read: impl Fn(String, CompiledRuntime, bool) -> T,
+) -> Result<Vec<T>> {
+    let name = submission.compiler_name();
+    let solc = resolve_compiler(solc, name, &submission.compiler_version)?;
+    let part = Part::Runtime;
+    compile(submission, &solc, part, COMPILER_LIMITS, |output| {
+        check_output(submission, output)?;
+        let contracts = contracts_with_code(submission, output, part).into_iter();
+        let contracts = contracts.map(|contract| {
+            let name = contract.0.clone();
+            let compiled = read_contract(submission, contract, part)?;
+            let candidates = digest_candidates(&compiled, target_runtime.len());
+            let needs_digests = needs_digests(&compiled, &candidates, |compiled| {
+                matches_bytecode(target_runtime, compiled)
+            });
+            Ok(read(name, compiled, needs_digests))
+        });
+        contracts.collect()
+    })
+}
+
+/// Run the compiler, and `read` its output in the form of `--standard-json`.
+fn compile<T>(
     submission: &SubmissionBundle,
     solc: &Path,
     part: Part,
     limits: Limits,
-) -> Result<CompiledRuntime> {
+    read: impl FnOnce(&Value) -> Result<T>,
+) -> Result<T> {
     let input = standard_json(submission, part)?;
     if solc_before_json::lacks_standard_json(&submission.compiler_version) {
-        return solc_before_json::compile(submission, solc, part, limits);
+        return solc_before_json::compile(submission, solc, part, limits, read);
     }
-    compile_and_read(submission, solc, &input, limits, |output| {
-        read_solc_output(submission, output, part)
-    })
+    compile_and_read(submission, solc, &input, limits, read)
 }
 
 fn compile_and_read<T>(
@@ -258,7 +299,9 @@ pub(super) fn compile_with_source_map(
     )?;
     let part = Part::Runtime;
     if solc_before_json::lacks_standard_json(&submission.compiler_version) {
-        let compiled = solc_before_json::compile(submission, &solc, part, COMPILER_LIMITS)?;
+        let compiled = compile(submission, &solc, part, COMPILER_LIMITS, |output| {
+            read_solc_output(submission, output, part)
+        })?;
         return Ok((compiled, None));
     }
     let mut input = standard_json(submission, part)?;
@@ -274,6 +317,9 @@ pub(super) fn compile_with_source_map(
         Ok((compiled, SourceMap::read(map, &output["sources"])))
     })
 }
+
+/// The first version that puts a digest of the source at the end of the code.
+const FIRST_WITH_DIGEST: [u64; 3] = [0, 4, 7];
 
 /// The first version whose metadata names only the files that the contract uses, not all of the input.
 const FIRST_WITH_USED_SOURCES: [u64; 3] = [0, 4, 14];
@@ -408,15 +454,18 @@ fn signatures(abi: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The contract of a submission in the output of solc: its name with the file, all about it, and its code.
-fn find_contract<'a>(
+/// A contract in the output of solc: its name with the file, all about it, and its code.
+type Contract<'a> = (String, &'a Value, &'a str);
+
+/// The contracts in the output of solc that have code, and the name that the submission asks for, if it does.
+fn contracts_with_code<'a>(
     submission: &SubmissionBundle,
     output: &'a Value,
     part: Part,
-) -> Result<(String, &'a Value, &'a str)> {
+) -> Vec<Contract<'a>> {
     let (want_file, want_name) = wanted_contract(submission);
     // Absent if no contract has the name that was asked for.
-    let candidates: Vec<(String, &Value, &str)> = output["contracts"]
+    output["contracts"]
         .as_object()
         .into_iter()
         .flatten()
@@ -439,8 +488,16 @@ fn find_contract<'a>(
             let object = artifact["evm"][part.key()]["object"].as_str()?.trim();
             (!object.is_empty()).then_some((contract, artifact, object))
         })
-        .collect();
-    match candidates.as_slice() {
+        .collect()
+}
+
+/// The contract of a submission.
+fn find_contract<'a>(
+    submission: &SubmissionBundle,
+    output: &'a Value,
+    part: Part,
+) -> Result<Contract<'a>> {
+    match contracts_with_code(submission, output, part).as_slice() {
         [] => bail!(
             "solc produced no non-empty {}.object (contract_name={:?})",
             part.key(),
@@ -448,11 +505,8 @@ fn find_contract<'a>(
         ),
         [found] => Ok(found.clone()),
         many => {
-            let names: Vec<&str> = many.iter().map(|(name, _, _)| name.as_str()).collect();
-            bail!(
-                "solc produced multiple contracts ({}); specify `contract_name` in submission bundle (`new-submission --contract`)",
-                names.join(", ")
-            );
+            let names = many.iter().map(|(name, _, _)| name.clone());
+            Err(SeveralContracts(names.collect()).into())
         }
     }
 }
@@ -462,6 +516,12 @@ pub(super) fn read_solc_output(
     output: &Value,
     part: Part,
 ) -> Result<CompiledRuntime> {
+    check_output(submission, output)?;
+    let contract = find_contract(submission, output, part)?;
+    read_contract(submission, contract, part)
+}
+
+fn check_output(submission: &SubmissionBundle, output: &Value) -> Result<()> {
     check_errors(
         "solc",
         output["errors"].as_array().map_or(&[], Vec::as_slice),
@@ -474,8 +534,14 @@ pub(super) fn read_solc_output(
     {
         bail!("solc used source {name:?}, which is not in the submission bundle");
     }
-    let (contract, artifact, object) = find_contract(submission, output, part)?;
+    Ok(())
+}
 
+fn read_contract(
+    submission: &SubmissionBundle,
+    (contract, artifact, object): Contract,
+    part: Part,
+) -> Result<CompiledRuntime> {
     let metadata: Value = artifact["metadata"]
         .as_str()
         .and_then(|m| serde_json::from_str(m).ok())
@@ -508,14 +574,15 @@ pub(super) fn read_solc_output(
         compiler_version: compiler_version.to_string(),
         embedded_digests: Vec::new(),
         // What looks like metadata at the end of the code is then a constant.
-        without_digest: submission
-            .compiler_settings
-            .as_ref()
-            .is_some_and(|settings| {
-                settings
-                    .get("metadata")
-                    .is_some_and(|m| m["appendCBOR"] == false)
-            }),
+        without_digest: is_before(compiler_version, FIRST_WITH_DIGEST)
+            || submission
+                .compiler_settings
+                .as_ref()
+                .is_some_and(|settings| {
+                    settings
+                        .get("metadata")
+                        .is_some_and(|m| m["appendCBOR"] == false)
+                }),
         signatures: signatures(&metadata["output"]["abi"]),
     })
 }

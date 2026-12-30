@@ -7,9 +7,9 @@
 //! - Versions 0.3.4 to 0.3.7 do not always compile the same input to the same code.
 
 use super::compiler::{
-    COMPILER_LIMITS, CompiledRuntime, HostFault, Limits, Part, check_errors, is_release, release,
-    resolve_compiler, run_and_read, run_standard_json, validate_source_path, wanted_contract,
-    with_other_white_space,
+    COMPILER_LIMITS, CompiledRuntime, HostFault, Limits, Part, SeveralContracts, check_errors,
+    is_release, release, resolve_compiler, run_and_read, run_standard_json, validate_source_path,
+    wanted_contract, with_other_white_space,
 };
 use super::solc::with_digests;
 use super::{
@@ -81,30 +81,35 @@ fn is_before(version: &str, minor: u32) -> bool {
     matches!((parts.next(), parts.next()), (Some(Ok(0)), Some(Ok(m))) if m < minor)
 }
 
-/// The file to compile. A Vyper contract is a file, and its name is the file name without `.vy`.
-fn target_file(submission: &SubmissionBundle) -> Result<&str> {
+/// The files that can be the contract, each with its name as in `contract_name`. A Vyper contract is a file,
+/// and its name is the file name without `.vy`.
+pub(super) fn contract_files(submission: &SubmissionBundle) -> Vec<(&str, String)> {
     let (want_file, want_name) = wanted_contract(submission);
-    let files: Vec<&str> = submission
-        .sources
-        .keys()
-        .map(String::as_str)
+    let files = submission.sources.keys().map(String::as_str);
+    files
         .filter(|file| want_file.is_none_or(|want| want == *file))
-        .filter(|file| {
+        .filter_map(|file| {
             let name = file.rsplit('/').next().unwrap_or(file);
-            name.strip_suffix(".vy")
-                .is_some_and(|name| want_name.is_none_or(|want| want == name))
+            let name = name.strip_suffix(".vy")?;
+            want_name
+                .is_none_or(|want| want == name)
+                .then(|| (file, format!("{file}:{name}")))
         })
-        .collect();
-    match files.as_slice() {
-        [file] => Ok(file),
+        .collect()
+}
+
+/// The file to compile.
+fn target_file(submission: &SubmissionBundle) -> Result<&str> {
+    match contract_files(submission).as_slice() {
+        [(file, _)] => Ok(file),
         [] => bail!(
             "no .vy source for contract_name={:?} in submission bundle",
             submission.contract_name
         ),
-        many => bail!(
-            "several .vy sources ({}); specify `contract_name` in submission bundle (`new-submission --contract`)",
-            many.join(", ")
-        ),
+        many => {
+            let names = many.iter().map(|(_, name)| name.clone());
+            Err(SeveralContracts(names.collect()).into())
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 //! `scripts/dev/solc-from-soljson.cjs`.
 
 use super::*;
+use crate::verify::CompiledRuntime;
 use crate::verify::solc::{digest_candidates, with_digests};
 use crate::verify::{ImmutableRange, VerificationReport, VerificationTier, verify_recompiled};
 

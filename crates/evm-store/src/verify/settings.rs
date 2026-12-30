@@ -1,4 +1,4 @@
-//! Finds out how a contract was compiled, for the author of a source who does not know.
+//! Finds out how a contract was compiled, and which one in the sources it is, for an author who does not know.
 //!
 //! The code of a contract does not say if the optimizer was on, for how many runs, or for which EVM version
 //! it was made, and two of five contracts do not even name the release of the compiler. As long as one of
@@ -10,12 +10,14 @@
 
 use super::comparison::Code;
 use super::compiler::{installed, release};
+use super::solc::compile_all_with_solc;
 use super::solc_before_json::is_before;
+use super::vyper::contract_files;
 use super::{
     CompiledRuntime, Compilers, Metadata, SubmissionBundle, VerificationTier, is_solidity,
-    recompile_any_license, validate_envelope, verify_recompiled,
+    recompile_until, validate_envelope, verify_recompiled,
 };
-use anyhow::{Error, Result, bail, ensure};
+use anyhow::{Context, Error, Result, bail, ensure};
 use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -79,6 +81,9 @@ pub struct Unknown {
 /// says here what is in `compiler_settings`, except `via_ir`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FoundSettings {
+    /// Which of the contracts in the sources it is, if the `contract_name` of the submission fits several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract_name: Option<String>,
     pub compiler_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub optimizer_runs: Option<u32>,
@@ -99,6 +104,9 @@ pub struct FoundSettings {
 /// One way to compile the sources.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Way {
+    /// The contract, for Vyper if there are several: each file is one, and is compiled alone. solc gives all
+    /// contracts at once.
+    file: Option<String>,
     release: String,
     runs: Option<u32>,
     via_ir: bool,
@@ -119,13 +127,25 @@ impl Rating {
         // Code of another length proves nothing, and to look for its functions takes time.
         let is_as_long = compiled.runtime.len() == target.len();
         let tier = is_as_long.then(|| verify_recompiled(target, compiled).tier);
-        Self {
-            proven: tier
-                .flatten()
-                .filter(|&t| t >= VerificationTier::BytecodeExecMatch),
-            alike: alike(target, compiled),
-        }
+        let proven = tier
+            .flatten()
+            .filter(|&t| t >= VerificationTier::BytecodeExecMatch);
+        // Immutables are only known in the target, so proven code does not have to look the same.
+        let alike = match proven {
+            Some(_) => 1_000_000,
+            None => alike(target, compiled),
+        };
+        Self { proven, alike }
     }
+}
+
+/// What one way to compile the sources gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Rated {
+    way: Way,
+    /// The best contract, if there were several.
+    contract: Option<String>,
+    rating: Rating,
 }
 
 /// How many of all runs of [`RUN`] instructions are in both codes, in millionths. It does not matter where:
@@ -175,14 +195,14 @@ struct Search<'a> {
     unknown: Unknown,
     tried: HashSet<Way>,
     /// Those that gave code, in the order in which they were tried.
-    rated: Vec<(Way, Rating)>,
+    rated: Vec<Rated>,
     /// Why others gave none.
     refused: Vec<(Way, Error)>,
 }
 
 impl Search<'_> {
-    /// The submission, compiled in this way.
-    fn compiled_as(&self, way: &Way) -> SubmissionBundle {
+    /// The submission, compiled in this way, and for this contract if there are several.
+    fn compiled_as(&self, way: &Way, contract: Option<&str>) -> SubmissionBundle {
         let mut submission = self.submission.clone();
         submission.compiler_version.clone_from(&way.release);
         if self.unknown.settings {
@@ -190,13 +210,53 @@ impl Search<'_> {
             submission.via_ir = way.via_ir;
             submission.evm_version = way.evm_version.map(str::to_string);
         }
+        if let Some(contract) = contract {
+            submission.contract_name = Some(contract.into());
+        }
         submission
     }
 
-    fn rate(&self, way: &Way) -> Result<Rating> {
-        let submission = self.compiled_as(way);
-        let compiled = recompile_any_license(&submission, self.target, self.compilers)?;
+    fn rate(&self, way: &Way) -> Result<Rated> {
+        let (contract, rating) = if is_solidity(self.submission) {
+            self.rate_contracts(way)?
+        } else {
+            let rating = self.rate_contract(way, way.file.as_deref())?;
+            (way.file.clone(), rating)
+        };
+        Ok(Rated {
+            way: way.clone(),
+            contract,
+            rating,
+        })
+    }
+
+    fn rate_contract(&self, way: &Way, contract: Option<&str>) -> Result<Rating> {
+        let submission = self.compiled_as(way, contract);
+        // Some releases of Vyper order the functions by chance. Only a proof needs the order of the target, and it
+        // takes up to 16 compilations to find, so that is left to the verifier.
+        let compiled = recompile_until(&submission, self.target, self.compilers, |_| true)?;
         Ok(Rating::of(self.target, &compiled))
+    }
+
+    /// The best contract that solc finds in the sources, with its name if there are several that the submission
+    /// can mean.
+    fn rate_contracts(&self, way: &Way) -> Result<(Option<String>, Rating)> {
+        let submission = self.compiled_as(way, None);
+        validate_envelope(&submission, self.target)?;
+        let solc = self.compilers.select(&submission)?;
+        let all = compile_all_with_solc(&submission, solc, self.target, |name, code, digests| {
+            (name, Rating::of(self.target, &code), digests)
+        })?;
+        let is_only_one = all.len() == 1;
+        let best = all.into_iter().rev().max_by_key(|(_, rating, _)| *rating);
+        let (name, mut rating, needs_digests) = best.with_context(|| {
+            let name = submission.contract_name.as_deref().unwrap_or("contract");
+            format!("there is no {name} with code in the sources")
+        })?;
+        if needs_digests {
+            rating = self.rate_contract(way, Some(&name))?;
+        }
+        Ok(((!is_only_one).then_some(name), rating))
     }
 
     /// Compile in each of these ways that is new, several at once.
@@ -222,28 +282,27 @@ impl Search<'_> {
         results.sort_by_key(|(way, _)| ways.iter().position(|other| other == *way));
         for (way, result) in results {
             match result {
-                Ok(rating) => self.rated.push((way.clone(), rating)),
+                Ok(rated) => self.rated.push(rated),
                 Err(err) => self.refused.push((way.clone(), err)),
             }
         }
     }
 
     /// The best one so far, the first one if there are several.
-    fn best(&self) -> Option<&(Way, Rating)> {
-        self.rated.iter().rev().max_by_key(|(_, rating)| *rating)
+    fn best(&self) -> Option<&Rated> {
+        self.rated.iter().rev().max_by_key(|rated| rated.rating)
     }
 
     fn is_proven(&self) -> bool {
-        self.best()
-            .is_some_and(|(_, rating)| rating.proven.is_some())
+        self.best().is_some_and(|best| best.rating.proven.is_some())
     }
 
     /// Try `ways` to change the best one, unless there is nothing left to improve.
     fn improve<T>(&mut self, values: impl IntoIterator<Item = T>, change: impl Fn(&mut Way, T)) {
-        let Some((best, _)) = self.best().filter(|_| !self.is_proven()) else {
+        let Some(best) = self.best().filter(|_| !self.is_proven()) else {
             return;
         };
-        let best = best.clone();
+        let best = best.way.clone();
         self.try_all(values.into_iter().map(|value| {
             let mut way = best.clone();
             change(&mut way, value);
@@ -264,7 +323,7 @@ impl Search<'_> {
 
     /// Numbers of runs between the best one and the next ones on both sides, with the same settings.
     fn runs_around_best(&self) -> Vec<u32> {
-        let Some((best, _)) = self.best() else {
+        let Some(Rated { way: best, .. }) = self.best() else {
             return Vec::new();
         };
         let Some(runs) = best.runs.map(u64::from) else {
@@ -295,6 +354,9 @@ impl Search<'_> {
         let mut refused = self.refused;
         let telling = refused.iter().position(|(_, err)| !is_other_release(err));
         let (_, err) = refused.swap_remove(telling.unwrap_or(0));
+        if count == 1 {
+            return err;
+        }
         err.context(format!("none of {count} ways to compile the sources works"))
     }
 }
@@ -333,7 +395,8 @@ fn releases(
 }
 
 /// Compile `submission` in all ways that are usual, set in it what is `unknown` to those that make its code
-/// most like the target, and say which these are.
+/// most like the target, and say which these are. If its `contract_name` fits several contracts, that is set
+/// to the one which is most like the target, also if nothing else is unknown.
 ///
 /// One thing is changed at a time, and again as long as that helps. So only a few ways out of thousands are
 /// tried, and the best one could be another one.
@@ -364,12 +427,28 @@ pub fn find_settings(
         rated: Vec::new(),
         refused: Vec::new(),
     };
-    search.try_all(releases.iter().map(|release| Way {
-        release: release.clone(),
-        runs: has_optimizer.then_some(RUNS[0]),
-        via_ir: false,
-        evm_version: None,
-    }));
+    let mut files = vec![None];
+    if !is_solidity(submission) {
+        let all = contract_files(submission).into_iter();
+        let all: Vec<_> = all.map(|(_, name)| Some(name)).collect();
+        if all.len() > 1 {
+            files = all;
+        }
+    }
+    let in_release = |release: &String| {
+        let way = Way {
+            file: None,
+            release: release.clone(),
+            runs: has_optimizer.then_some(RUNS[0]),
+            via_ir: false,
+            evm_version: None,
+        };
+        files.clone().into_iter().map(move |file| Way {
+            file,
+            ..way.clone()
+        })
+    };
+    search.try_all(releases.iter().flat_map(in_release));
     if unknown.settings && search.rated.is_empty() {
         // Some sources need a setting: `viaIR` if the stack is too deep without it, or an EVM version that has
         // an instruction which they name.
@@ -397,7 +476,7 @@ pub fn find_settings(
                 search.improve(MODES, |way, mode| (way.runs, way.via_ir) = mode);
             }
             // The runs come before the EVM version: one without shifts writes constants like many runs do.
-            if search.best().is_some_and(|(way, _)| way.runs.is_some()) {
+            if search.best().is_some_and(|best| best.way.runs.is_some()) {
                 search.improve(RUNS, |way, runs| way.runs = Some(runs));
                 search.repeat(|search| {
                     let runs = search.runs_around_best();
@@ -408,23 +487,28 @@ pub fn find_settings(
             search.improve(&releases, |way, release| way.release.clone_from(release));
         });
     }
-    let Some((best, rating)) = search.best().cloned() else {
+    let Some(best) = search.best().cloned() else {
         return Err(search.why_not());
     };
     // Everything that was tried after the best one differs from it in one thing, so these have its settings.
-    let is_equal = |(way, other): &&(Way, Rating)| way.release != best.release && *other == rating;
+    let is_equal = |other: &&Rated| {
+        let is_same = other.contract == best.contract && other.rating == best.rating;
+        is_same && other.way.release != best.way.release
+    };
     let equal = search.rated.iter().filter(is_equal);
-    let equal = equal.map(|(way, _)| release(&way.release).to_string());
-    let used = search.compiled_as(&best);
+    let equal = equal.map(|other| release(&other.way.release).to_string());
+    let equal_releases = equal.collect();
+    let used = search.compiled_as(&best.way, best.contract.as_deref());
     let found = FoundSettings {
+        contract_name: best.contract,
         compiler_version: used.compiler_version.clone(),
         optimizer_runs: used.optimizer_runs,
         via_ir: used.is_via_ir(),
         evm_version: used.evm_version.clone(),
         compiled: search.rated.len(),
         refused: search.refused.len(),
-        alike_percent: rating.alike / 10_000,
-        equal_releases: equal.collect(),
+        alike_percent: best.rating.alike / 10_000,
+        equal_releases,
     };
     *submission = used;
     Ok(found)
