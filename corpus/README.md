@@ -37,6 +37,10 @@ It prints Markdown tables for the description of a PR (`--json`: everything) and
   Most of those are the fault of the ABI. Those of Vyper and of solc before 0.4.17 are always among them. If there are
   clearly more, labels are missing: a run that had ended early left out 16 % of the dev contracts and 18 % of the blind
   ones, and the table looked complete.
+- **`parameters` and `results`: inferred types, only with `--scorers /path/to/main/evm-eval /path/to/yours/evm-eval`** from
+  the same two builds. No report contains these types, so without the option a rule for them changes no row, whether it
+  is right or overfit. A function is right if all its types are known and right, and wrong if one is wrong or if their
+  number is.
 - Fields that differ are listed with the number of reports. No score reads all of them, so look at those that
   the change should not touch.
 - A finding is a question, not a verdict. Example: two functions of a token from solc 0.3 refuse ether, an engine that

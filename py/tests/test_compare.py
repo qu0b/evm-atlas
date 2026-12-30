@@ -9,6 +9,7 @@ import tempfile
 from contextlib import nullcontext
 
 import pytest
+import zstandard
 
 from evm_atlas import cli, eval_loop
 from evm_atlas.cli import format_eval_summary
@@ -19,6 +20,7 @@ from evm_atlas.compare import (
     compare_engines,
     contract_facts,
     format_comparison,
+    type_facts,
     verdict,
 )
 from evm_atlas.eval_loop import (
@@ -590,3 +592,100 @@ def test_contracts_that_others_add_meanwhile_change_no_score(tmp_path, monkeypat
     _, scored = score_store(db)
     assert len(asked) == 4
     assert [contract.result.codehash for contract in scored] == codehashes
+
+
+def types_of(right=(), wrong=(), unknown=(), words="parameters"):
+    """A report of `evm-eval types` about functions with these selectors. `wrong`: with their types."""
+    counts = {"declared": len(right) + len(wrong) + len(unknown)}
+    counts |= {"right": len(right), "wrong": len(wrong)}
+    problems = [("wrong_type", *found) for found in wrong]
+    problems += [("unknown_type", selector, "?", "bool") for selector in unknown]
+    names = ("problem", "selector", "inferred", "declared")
+    differences = [dict(zip(names, p, strict=True)) | {"words": words} for p in problems]
+    nothing = {"declared": 0, "right": 0, "wrong": 0}
+    empty = {"parameters": nothing, "results": nothing}
+    return {**empty, words: counts, "differences": differences}
+
+
+def test_a_function_with_types_is_right_or_wrong_or_not_all_known():
+    def judge(before, after):
+        return verdict(*(type_facts(report)["parameters"] for report in (before, after)))
+
+    wrong = ("0x02", "uint8", "bool")
+    facts = type_facts(types_of(right=["0x01"], wrong=[wrong], unknown=["0x03", "0x03"]))
+    assert facts == {
+        "parameters": Facts(1, 1, 4, frozenset({"wrong 0x02 uint8 for bool", "unknown 0x03"}))
+    }
+    assert type_facts(types_of()) == {}  # nothing to judge, so it says nothing about a gain either
+
+    known, unknown = types_of(right=["0x01"]), types_of(unknown=["0x01"])
+    assert (judge(unknown, known), judge(known, unknown)) == ("better", "worse")
+    assert judge(unknown, types_of(wrong=[("0x01", "uint8", "bool")])) == "worse"
+    # As many as before, but not the same ones.
+    traded = types_of(right=["0x02"], unknown=["0x01"])
+    assert judge(types_of(right=["0x01"], unknown=["0x02"]), traded) == "mixed"
+    # Another word of the function is open now. Nobody counts those.
+    assert judge(unknown, types_of(unknown=["0x01", "0x01"])) is None
+
+
+SCORER = """#!{python} -I
+import json, sys
+assert sys.argv[1:] == ["types", "--jobs", "2"]
+found = {found!r}
+for line in sys.stdin:
+    contract = json.loads(line)
+    assert contract["bytecode"] == "0x00" and len(contract["functions"]) == 3
+    codehash = contract["codehash"]
+    report = {{"codehash": codehash, "engine": {engine!r}, **found.get(codehash, found["*"])}}
+    print(json.dumps(report))
+"""
+
+
+def scorer(path, found, engine):
+    path.write_text(SCORER.format(python=sys.executable, found=found, engine=str(engine)))
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+def test_a_rule_for_types_that_only_helps_dev_is_a_finding(tmp_path, capsys):
+    dev, codehashes = catalog(tmp_path / "dev.db", "dev", range(20))
+    blind, hidden = catalog(tmp_path / "holdout.db", "holdout", range(100, 120))
+    for db in (dev, blind):
+        conn = sqlite3.connect(db)
+        conn.execute("ALTER TABLE bytecodes ADD COLUMN bytecode_zstd BLOB")
+        conn.execute("ALTER TABLE verified_ground_truth ADD COLUMN compiler TEXT")
+        code = zstandard.ZstdCompressor().compress(b"\0")
+        conn.execute("UPDATE bytecodes SET bytecode_zstd = ?", (code,))
+        conn.commit()
+        conn.close()
+    known, unknown = types_of(right=["0x01"]), types_of(unknown=["0x01"])
+    lost, hidden_loss = codehashes[9], hidden[0]
+    before = {"*": unknown, lost: known, hidden_loss: known}
+    after = {"*": unknown, **dict.fromkeys(codehashes[:9], known)}
+    after |= dict.fromkeys((lost, hidden_loss), types_of(wrong=[("0x01", "uint8", "bool")]))
+
+    old, new = (engine(tmp_path / name, {}, extra=f"# {name}") for name in ("old", "new"))
+    command = ["compare", "--before", str(old), "--after", str(new), "--db", str(dev), str(blind)]
+    assert cli.main(command) == 0
+    printed = capsys.readouterr().out
+    assert "NOT JUDGED: inferred types of parameters and results" in printed
+
+    one, other = scorer(tmp_path / "one", before, old), scorer(tmp_path / "other", after, new)
+    assert cli.main([*command, "--scorers", str(one), str(other)]) == 1
+    printed = capsys.readouterr().out
+    assert "inferred types" not in printed
+    assert (
+        "| parameters | 1 → 9 | 0 → 1 | 1.0000 → 0.9000 | 0.0500 → 0.4500 | 9 / 1 / 0 |" in printed
+    )
+    assert (
+        "| parameters | 1 → 0 | 0 → 1 | 1.0000 → 0.0000 | 0.0500 → 0.0000 | 0 / 1 / 0 |" in printed
+    )
+    assert "- NO TRANSFER of parameters: 9 dev contracts are better and 0 blind ones" in printed
+    # The holdout lost one as well, and nobody learns more than that.
+    assert printed.count("- WORSE in ") == 2
+    assert printed.count("now wrong 0x01 uint8 for bool") == printed.count("Token") == 1
+
+    with pytest.raises(ValueError, match="both engines are the same program"):
+        compare_engines(old, new, [dev], [one, one])
+    with pytest.raises(ValueError, match="another engine than the build that it stands for"):
+        compare_engines(old, new, [dev], [other, one])

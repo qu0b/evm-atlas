@@ -160,6 +160,8 @@ pub struct Difference {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TypeReport {
     pub codehash: String,
+    /// The fingerprint of the engine in this program. The analyses that it makes have the same one.
+    pub engine: Option<String>,
     pub parameters: TypeCounts,
     pub results: TypeCounts,
     pub differences: Vec<Difference>,
@@ -174,6 +176,7 @@ pub fn score_types(contract: &DeclaredContract) -> Result<TypeReport, String> {
     let (analysis, _, _) = evm_re::analyze_bytecode(&code);
     let mut report = TypeReport {
         codehash: contract.codehash.clone(),
+        engine: analysis.engine.as_ref().map(|e| e.fingerprint.clone()),
         parameters: TypeCounts::default(),
         results: TypeCounts::default(),
         differences: Vec::new(),

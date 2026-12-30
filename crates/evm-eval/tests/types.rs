@@ -217,6 +217,11 @@ fn both_commands_find_the_same_errors() {
             functions: functions.collect(),
         };
         let report = score_types(&contract).unwrap();
+        assert!(report.engine.is_some());
+        assert_eq!(
+            report.engine,
+            analysis.engine.clone().map(|e| e.fingerprint)
+        );
         for (words, inferred, counts) in [
             (
                 Words::Parameters,

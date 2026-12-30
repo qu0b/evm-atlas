@@ -86,8 +86,10 @@ def _patterns(differences: list[dict[str, str]]) -> list[dict[str, Any]]:
     return sorted(patterns, key=lambda p: (-p["contracts"], -p["count"], str(p)))
 
 
-def evaluate_types(db_path: Path, scorer: Path, jobs: int = 4) -> dict[str, Any]:
-    """Score the engine that `scorer` was built with; blind catalogs yield aggregates only."""
+def declared_contracts(
+    db_path: Path,
+) -> tuple[bool, list[dict[str, Any]], dict[str, tuple[str, str]]]:
+    """The input of `evm-eval types` for a catalog, whether that is blind, and who compiled each contract."""
     if not Path(db_path).is_file():
         raise FileNotFoundError(f"catalog not found: {db_path}")
     conn = sqlite3.connect(db_path)
@@ -108,6 +110,12 @@ def evaluate_types(db_path: Path, scorer: Path, jobs: int = 4) -> dict[str, Any]
         )
         release = str(version or "").lstrip("v").partition("+")[0]
         compilers[codehash] = (compiler_stratum(version, compiler, via_ir), release)
+    return blind, contracts, compilers
+
+
+def evaluate_types(db_path: Path, scorer: Path, jobs: int = 4) -> dict[str, Any]:
+    """Score the engine that `scorer` was built with; blind catalogs yield aggregates only."""
+    blind, contracts, compilers = declared_contracts(db_path)
     reports = run_scorer(scorer, "types", contracts, jobs, blind)
 
     strata = [stratum for stratum, _ in compilers.values()]

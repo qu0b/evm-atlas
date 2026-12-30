@@ -112,6 +112,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_compare.add_argument("--after", type=Path, help="Default: the binary of this checkout")
     p_compare.add_argument("--db", type=Path, nargs="+", action="extend", required=True)
+    p_compare.add_argument(
+        "--scorers",
+        type=Path,
+        nargs=2,
+        metavar=("BEFORE", "AFTER"),
+        default=(),
+        help="The `evm-eval` of both builds. Without them, no inferred type is judged",
+    )
     p_compare.add_argument("--json", action="store_true")
 
     p_sample = sub.add_parser(
@@ -946,7 +954,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "compare":
-        report = compare_engines(args.before, args.after or find_rust_cli(), args.db)
+        after = args.after or find_rust_cli()
+        report = compare_engines(args.before, after, args.db, args.scorers)
         print(json.dumps(report, indent=2) if args.json else format_comparison(report))
         return 1 if report["findings"] else 0
 

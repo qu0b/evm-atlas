@@ -16,19 +16,22 @@ import tempfile
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from math import exp, lgamma, log
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from .eval_loop import ContractEvalResult, ScoredContract, fresh_catalog, score_store
+from .flow_truth import run_scorer
 from .split import MIN_BLIND_STRATUM, is_blind
 from .storage_truth import KINDS
+from .type_truth import declared_contracts
 
 ALL = "all"
 # A gain on dev does not transfer if chance alone would rarely leave so few of it for the holdout.
 UNLIKELY = 0.05
 _CATALOGS_AT_ONCE = 2  # with two engines each
+_SCORER_JOBS = 2
 _LISTED_CONTRACTS = 10
 _LISTED = ("selectors", "events", "errors", "fallback", "compiler", "version")
 
@@ -80,6 +83,27 @@ def contract_facts(result: ContractEvalResult) -> dict[str, Facts]:
         wrong = counts["pred"] - counts["tp"] + counts["misplaced"]
         names = _faults(result.code, "operations")
         facts["operations"] = Facts(counts["tp"], wrong, counts["gt"], names)
+    return facts
+
+
+def type_facts(report: dict[str, Any]) -> dict[str, Facts]:
+    """What `evm-eval types` says about a contract. Each function is right, wrong, or not all known."""
+    facts = {}
+    for words in ("parameters", "results"):
+        problems: dict[str, list[str]] = {}
+        for found in report["differences"]:
+            if found["words"] == words:
+                wrong = problems.setdefault(found["selector"], [])
+                if found["problem"] != "unknown_type":
+                    wrong.append(f"{found['inferred'] or 'nothing'} for {found['declared']}")
+        # How much of a function is unknown is not judged, so that part has no name.
+        faults = frozenset(
+            f"wrong {selector} {', '.join(wrong)}" if wrong else f"unknown {selector}"
+            for selector, wrong in problems.items()
+        )
+        counts = report[words]
+        if counts["declared"] or counts["wrong"]:
+            facts[words] = Facts(counts["right"], counts["wrong"], counts["declared"], faults)
     return facts
 
 
@@ -159,11 +183,16 @@ def _summarize(pairs: Sequence[tuple[Facts, Facts]]) -> dict[str, Any]:
 
 
 def _pairs(
-    before: Sequence[ScoredContract], after: Sequence[ScoredContract]
+    before: Sequence[ScoredContract],
+    after: Sequence[ScoredContract],
+    types: Sequence[dict[str, dict[str, Facts]]],
 ) -> Iterator[tuple[ScoredContract, str, Facts, Facts]]:
     for one, other in zip(before, after, strict=True):
         assert one.result.codehash == other.result.codehash
-        old, new = contract_facts(one.result), contract_facts(other.result)
+        old, new = (
+            contract_facts(scored.result) | known.get(scored.result.codehash, {})
+            for scored, known in zip((one, other), types, strict=True)
+        )
         for metric in dict.fromkeys([*old, *new]):
             yield one, metric, old.get(metric, Facts()), new.get(metric, Facts())
 
@@ -193,13 +222,39 @@ def _analyzed(frozen: Path, engines: Sequence[Path]) -> Iterator[list[Path]]:
         yield [copy.result() for copy in made]
 
 
-def _compare_catalog(frozen: Path, engines: Sequence[Path]) -> dict[str, Any]:
+def _engine_of(analyzed: Path) -> str | None:
+    with closing(sqlite3.connect(analyzed)) as conn:
+        fingerprint = "SELECT json_extract(analysis_json, '$.engine.fingerprint') FROM bytecodes"
+        return next(conn.execute(fingerprint), (None,))[0]
+
+
+def _inferred(
+    frozen: Path, scorers: Sequence[Path], engines: Sequence[str | None]
+) -> list[dict[str, dict[str, Facts]]]:
+    """What the engine in each scorer knows about types, by codehash. No report contains them."""
+    blind, contracts, _ = declared_contracts(frozen)
+
+    def score(scorer: Path, engine: str | None) -> dict[str, dict[str, Facts]]:
+        reports = run_scorer(scorer, "types", contracts, _SCORER_JOBS, blind)
+        if any(report.get("engine") != engine for report in reports):
+            raise ValueError(f"{scorer} has another engine than the build that it stands for")
+        return {report["codehash"]: type_facts(report) for report in reports}
+
+    with ThreadPoolExecutor(len(scorers)) as pool:
+        return list(pool.map(score, scorers, engines))
+
+
+def _compare_catalog(
+    frozen: Path, engines: Sequence[Path], scorers: Sequence[Path]
+) -> dict[str, Any]:
     with _analyzed(frozen, engines) as (one, other):
         reports = _changed_reports(one, other)
         (blind, before), (_, after) = score_store(one), score_store(other)
+        fingerprints = [_engine_of(one), _engine_of(other)]
+    types = _inferred(frozen, scorers, fingerprints) if scorers else [{}, {}]
     groups: dict[str, dict[str, list[tuple[Facts, Facts]]]] = {}
     changes = []
-    for contract, metric, old, new in _pairs(before, after):
+    for contract, metric, old, new in _pairs(before, after, types):
         for group in (ALL, contract.stratum):
             groups.setdefault(group, {}).setdefault(metric, []).append((old, new))
         if change := verdict(old, new):
@@ -271,11 +326,21 @@ def _untransferred(catalogs: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any
             yield {"finding": "no_transfer", "metric": metric, **gain}
 
 
-def compare_engines(before: Path, after: Path, catalogs: Sequence[Path]) -> dict[str, Any]:
-    """Let both engines analyze the same copy of each catalog and compare what they get right."""
-    digests = [hashlib.sha256(Path(engine).read_bytes()).hexdigest() for engine in (before, after)]
-    if digests[0] == digests[1]:
-        raise ValueError(f"both engines are the same program: {before} and {after}")
+def compare_engines(
+    before: Path, after: Path, catalogs: Sequence[Path], scorers: Sequence[Path] = ()
+) -> dict[str, Any]:
+    """Let both engines analyze the same copy of each catalog and compare what they get right.
+
+    `scorers` are the `evm-eval` of both builds. Without them, no inferred type is judged.
+    """
+    programs = [(before, after), *([tuple(scorers)] if scorers else [])]
+    digests = [
+        [hashlib.sha256(Path(program).read_bytes()).hexdigest() for program in pair]
+        for pair in programs
+    ]
+    for (one, other), pair in zip(digests, programs, strict=True):
+        if one == other:
+            raise ValueError(f"both engines are the same program: {pair[0]} and {pair[1]}")
     if len({Path(catalog).name for catalog in catalogs}) != len(catalogs):
         raise ValueError("the files of the catalogs need different names")
     compared: dict[str, dict[str, Any]] = {}
@@ -293,12 +358,15 @@ def compare_engines(before: Path, after: Path, catalogs: Sequence[Path]) -> dict
                 src.close()
             compared[f"{split}: {Path(source).name}"] = {}
         with ThreadPoolExecutor(_CATALOGS_AT_ONCE) as pool:
-            results = pool.map(lambda copy: _compare_catalog(copy, (before, after)), frozen)
+            results = pool.map(
+                lambda copy: _compare_catalog(copy, (before, after), scorers), frozen
+            )
             compared = dict(zip(compared, results, strict=True))
     findings = [loss for name, catalog in compared.items() for loss in _losses(name, catalog)]
     findings += _untransferred(compared.values())
-    engines = {"before": digests[0][:16], "after": digests[1][:16]}
-    return {"engines": engines, "catalogs": compared, "findings": findings}
+    engines = {"before": digests[0][0][:16], "after": digests[0][1][:16]}
+    judged = {"types": bool(scorers)}
+    return {"engines": engines, **judged, "catalogs": compared, "findings": findings}
 
 
 def _row(label: str, s: dict[str, Any]) -> str:
@@ -341,6 +409,8 @@ def format_comparison(report: dict[str, Any]) -> str:
             fields = ", ".join(f"`{field}` {count:,}" for field, count in reports["fields"].items())
             lines += ["", f"Fields that differ, with the number of reports: {fields}"]
         lines.append("")
+    if not report["types"]:
+        lines += ["NOT JUDGED: inferred types of parameters and results, see `--scorers`", ""]
     for f in report["findings"]:
         if f["finding"] == "no_transfer":
             lines.append(
