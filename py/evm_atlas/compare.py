@@ -185,7 +185,7 @@ def _judged_by_abi(
 
 @contextmanager
 def _analyzed(frozen: Path, engines: Sequence[Path]) -> Iterator[list[Path]]:
-    """A copy of the catalog for each engine. They work side by side, because each keeps one core busy."""
+    """A copy of the catalog for each engine, analyzed side by side."""
     with ExitStack() as copies:
         with ThreadPoolExecutor(len(engines)) as pool:
             made = [pool.submit(copies.enter_context, fresh_catalog(frozen, e)) for e in engines]

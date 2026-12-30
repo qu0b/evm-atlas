@@ -6,10 +6,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 
 import pytest
 
-from evm_atlas import cli
+from evm_atlas import cli, eval_loop
 from evm_atlas.cli import format_eval_summary
 from evm_atlas.compare import (
     Facts,
@@ -25,6 +26,7 @@ from evm_atlas.eval_loop import (
     evaluate_contract,
     evaluate_store,
     keccak256_hex,
+    score_store,
 )
 from evm_atlas.split import MIN_BLIND_STRATUM, mark_split
 
@@ -547,3 +549,44 @@ def test_labels_that_an_abi_does_not_have_are_not_judged():
     wrong = frozenset({f"{keccak256_hex('get()')[:10]} view for payable"})
     assert labels([get, said], asks_not) == Facts(1, 1, 2, wrong)
     assert labels([], asks) == Facts()
+
+
+def test_processes_score_a_large_catalog_like_a_single_one(tmp_path, monkeypatch):
+    catalogs = []
+    for split in ("dev", "holdout"):
+        db, _ = catalog(tmp_path / f"{split}.db", split, range(MIN_BLIND_STRATUM))
+        # There are enough of 0.5 to be published, but not in any part. The others are only a stratum together.
+        for start, version, count in (
+            (100, "0.5.17", MIN_BLIND_STRATUM),
+            (200, "0.4.26", MIN_BLIND_STRATUM - 1),
+            (300, "0.6.12", MIN_BLIND_STRATUM - 1),
+        ):
+            for number in range(count):
+                add(db, start + number, version=version)
+        catalogs.append(db)
+    whole = [evaluate_store(db) for db in catalogs]
+    assert set(whole[1]["by_stratum"]) == {"other", "solidity 0.5", "solidity 0.8"}
+
+    monkeypatch.setattr(eval_loop, "_CONTRACTS_AT_ONCE", MIN_BLIND_STRATUM - 1)
+    assert [evaluate_store(db) for db in catalogs] == whole
+
+
+def test_contracts_that_others_add_meanwhile_change_no_score(tmp_path, monkeypatch):
+    db, codehashes = catalog(tmp_path / "dev.db", "dev", range(10, 20))
+    asked = []
+
+    class Pool(nullcontext):
+        def __init__(self, processes, context):
+            super().__init__(self)
+
+        def map(self, score, ranges):
+            asked.extend(ranges)
+            for number in (1, 99):  # in front of all others and behind them
+                add(db, number)
+            return map(score, ranges)
+
+    monkeypatch.setattr(eval_loop, "ProcessPoolExecutor", Pool)
+    monkeypatch.setattr(eval_loop, "_CONTRACTS_AT_ONCE", 3)
+    _, scored = score_store(db)
+    assert len(asked) == 4
+    assert [contract.result.codehash for contract in scored] == codehashes

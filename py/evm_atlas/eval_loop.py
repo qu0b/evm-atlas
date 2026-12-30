@@ -16,14 +16,17 @@ Scores `evm-re` predictions stored in SQLite against verified Sourcify ABIs:
 from __future__ import annotations
 
 import json
+import multiprocessing
 import re
 import sqlite3
 import subprocess
 import tempfile
 from collections import Counter
 from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -54,6 +57,9 @@ _LEGACY_TYPE_ALIASES = {
 _CALLVALUE = b"\x34"
 # Sourcify's new and old name for the same code with other metadata.
 _PARTIAL_MATCHES = ("match", "partial_match")
+# A process scores this many in a few seconds. For fewer, starting others takes longer than it saves.
+_CONTRACTS_AT_ONCE = 300
+_SCORING_PROCESSES = 4
 # `Error(string)` and `Panic(uint256)` are built in and never listed in an ABI.
 _BUILTIN_ERRORS = {"0x08c379a0", "0x4e487b71"}
 _COMPILER_FAMILY_TOKENS = (
@@ -800,10 +806,37 @@ def score_store(db_path: Path) -> tuple[bool, list[ScoredContract]]:
     The strata of a blind catalog are those that may be published. Everything else about a single
     contract of it may only leave the caller as a sum over a stratum.
     """
+    with closing(sqlite3.connect(db_path)) as conn:
+        blind = is_blind(conn)
+        rows = conn.execute(
+            "SELECT codehash FROM verified_ground_truth JOIN bytecodes USING (codehash) ORDER BY 1"
+        )
+        hashes = [codehash for (codehash,) in rows]
+    # By codehash and not by position, because others may add contracts to the catalog meanwhile.
+    starts = range(0, len(hashes), _CONTRACTS_AT_ONCE)
+    ranges = [
+        (part[0], part[-1]) for start in starts if (part := hashes[start:][:_CONTRACTS_AT_ONCE])
+    ]
+    score = partial(_score_range, db_path)
+    if len(ranges) < 2:
+        parts = [score(codehashes) for codehashes in ranges]
+    else:
+        # Not threads: Python runs one at a time. Not forks: `compare` has threads that may hold a lock.
+        spawn = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(min(_SCORING_PROCESSES, len(ranges)), spawn) as pool:
+            parts = list(pool.map(score, ranges))
+    scored = [contract for part in parts for contract in part]
+    if blind:
+        published = blind_strata([contract.stratum for contract in scored])
+        scored = [c._replace(stratum=published[c.stratum]) for c in scored]
+    return blind, scored
+
+
+def _score_range(db_path: Path, codehashes: tuple[str, str]) -> list[ScoredContract]:
+    """Score the contracts from the first to the last of `codehashes`, in order, with their own strata."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     try:
-        blind = is_blind(conn)
         gt_columns = {
             str(row["name"]).lower()
             for row in conn.execute("PRAGMA table_info(verified_ground_truth)")
@@ -825,17 +858,17 @@ def score_store(db_path: Path) -> tuple[bool, list[ScoredContract]]:
                    {own_expr} AS own_instructions, {strictest_expr} AS strictest_labels
             FROM verified_ground_truth gt
             JOIN bytecodes b ON b.codehash = gt.codehash
+            WHERE gt.codehash BETWEEN ? AND ?
             ORDER BY gt.codehash
-            """
+            """,
+            codehashes,
         ).fetchall()
     finally:
         conn.close()
 
     scored: list[ScoredContract] = []
-    strata = [compiler_stratum(r["compiler_version"], r["compiler"], r["via_ir"]) for r in rows]
-    published = blind_strata(strata) if blind else {stratum: stratum for stratum in strata}
-
-    for row, stratum in zip(rows, strata, strict=True):
+    for row in rows:
+        stratum = compiler_stratum(row["compiler_version"], row["compiler"], row["via_ir"])
         abi = _load_json(row["abi_json"], [])
         analysis = _load_json(row["analysis_json"], {})
 
@@ -857,8 +890,8 @@ def score_store(db_path: Path) -> tuple[bool, list[ScoredContract]]:
             is_exact=row["match_type"] not in _PARTIAL_MATCHES,
         )
         group = _compiler_group(compiler_version, compiler)
-        scored.append(ScoredContract(published[stratum], group, result, contract_confusion))
-    return blind, scored
+        scored.append(ScoredContract(stratum, group, result, contract_confusion))
+    return scored
 
 
 def evaluate_store(db_path: Path) -> dict[str, Any]:
