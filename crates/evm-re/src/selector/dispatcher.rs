@@ -27,6 +27,7 @@ use super::word::Word;
 use crate::cfa::hash::Seeded;
 use crate::cfg::ControlFlowGraph;
 use crate::disasm::Instruction;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::ops::RangeInclusive;
@@ -1190,11 +1191,14 @@ impl Machine {
 
     /// The places in the code that are on the stack, such as where a path goes on behind a function that it calls. A
     /// function that calls itself adds the same ones again, so their number has an end.
-    fn code_addresses(&self, cfg: &ControlFlowGraph) -> BTreeSet<usize> {
-        (self.stack.iter().filter_map(Value::as_word))
+    fn code_addresses(&self, cfg: &ControlFlowGraph) -> Vec<usize> {
+        let mut places: Vec<usize> = (self.stack.iter().filter_map(Value::as_word))
             .filter_map(|word| word.as_usize())
             .filter(|pc| cfg.valid_jumpdests.contains(pc))
-            .collect()
+            .collect();
+        places.sort_unstable();
+        places.dedup();
+        places
     }
 
     /// The same path with everything it computed forgotten.
@@ -1402,6 +1406,8 @@ struct Walker<'a> {
     /// Whether the visits of a block in [`Walker::follow_call`] are counted for each place where the path goes on behind
     /// the functions that it is in.
     tells_callers_apart: bool,
+    /// Whether that made a difference: a block was entered with two ways back.
+    has_two_callers: Cell<bool>,
     /// What is known about the selector on each path that may end in success without a function, up to where it does,
     /// is not followed any further, or meets another path. And whether it may take a value.
     ends: Vec<(Facts, bool)>,
@@ -1990,6 +1996,7 @@ pub(super) fn unmatched_calls(
         checked_steps: 0,
         candidates: BTreeSet::new(),
         tells_callers_apart: false,
+        has_two_callers: Cell::new(false),
         ends: Vec::new(),
         elsewhere: BTreeMap::new(),
     };
@@ -2041,6 +2048,7 @@ pub(super) fn walk(code: &[u8], insns: &[Instruction], cfg: &ControlFlowGraph) -
         checked_steps: 0,
         candidates: BTreeSet::new(),
         tells_callers_apart: false,
+        has_two_callers: Cell::new(false),
         ends: Vec::new(),
         elsewhere: BTreeMap::new(),
     };
@@ -2149,6 +2157,31 @@ impl Visits {
         let seen = self.0.entry(keyed_hash((pc, machine))).or_default();
         *seen = seen.saturating_add(1);
         *seen
+    }
+}
+
+/// How often the walk of one call entered each block. A function that many places call is no loop, so they are told apart
+/// by where the path goes on behind it, see [`Machine::code_addresses`].
+#[derive(Default)]
+struct CallVisits {
+    /// The places that were on the stack at the first visit of a block, and the number of visits with the same ones.
+    first: HashMap<usize, (Vec<usize>, usize), Seeded>,
+    /// The visits with others.
+    others: HashMap<(usize, Vec<usize>), usize, Seeded>,
+}
+
+impl CallVisits {
+    /// Count this visit and return the number so far.
+    fn count(&mut self, pc: usize, ways_back: Vec<usize>) -> usize {
+        let count = match self.first.entry(pc) {
+            hash_map::Entry::Vacant(entry) => &mut entry.insert((ways_back, 0)).1,
+            hash_map::Entry::Occupied(entry) if entry.get().0 == ways_back => {
+                &mut entry.into_mut().1
+            }
+            hash_map::Entry::Occupied(_) => self.others.entry((pc, ways_back)).or_default(),
+        };
+        *count += 1;
+        *count
     }
 }
 
@@ -2358,14 +2391,15 @@ impl Walker<'_> {
     /// compiler's dispatcher, and one with a selector that is not compared with anything.
     ///
     /// Callers of one function are told apart, as a second dispatcher may call the same one for each comparison. Where that
-    /// takes too long, the calls are run again without it, which finds fewer functions behind such calls and all others.
+    /// takes too long, the calls are run again without it, which finds fewer functions behind such calls and all others. If
+    /// no block has two callers, that would only repeat the same work.
     fn decide_candidates(&mut self) {
         if self.cfg.blocks.is_empty() {
             return;
         }
         let start = self.found.clone();
         self.tells_callers_apart = true;
-        if self.decide_as_far_as_possible() {
+        if self.decide_as_far_as_possible() || !self.has_two_callers.get() {
             return;
         }
         let exact = std::mem::replace(&mut self.found, start);
@@ -2640,8 +2674,7 @@ impl Walker<'_> {
         }]);
         // Paths that differ from the baseline are counted apart.
         let mut seen = [Visits::default(), Visits::default()];
-        // A function that many places call is no loop. They are told apart by where the path goes on behind it.
-        let mut visits: HashMap<(usize, Option<BTreeSet<usize>>), usize> = HashMap::new();
+        let mut visits = CallVisits::default();
         while let Some(mut path) = paths.pop_front() {
             if until == Some(path.pc) {
                 behavior.join(&path.machine);
@@ -2654,12 +2687,16 @@ impl Walker<'_> {
                 }
                 continue;
             };
-            let callers = (self.tells_callers_apart).then(|| path.machine.code_addresses(self.cfg));
-            let place = (path.pc, callers);
-            let visit = visits.entry(place).or_default();
-            *visit += 1;
-            if *visit > MAX_EXACT_VISITS {
+            let ways_back = if self.tells_callers_apart {
+                path.machine.code_addresses(self.cfg)
+            } else {
+                Vec::new()
+            };
+            if visits.count(path.pc, ways_back) > MAX_EXACT_VISITS {
                 path.machine = path.machine.forget();
+            }
+            if !visits.others.is_empty() {
+                self.has_two_callers.set(true);
             }
             *budget = budget.checked_sub(path.machine.weight())?;
             if seen[usize::from(path.differs)].count(path.pc, &path.machine) > 1 {
@@ -2735,18 +2772,30 @@ impl Walker<'_> {
                     }
                 }
             }
-            paths.extend(next.into_iter().map(|(pc, value_rejected)| {
-                let mut machine = path.machine.clone();
+            let CallPath {
+                machine,
+                entry,
+                differs,
+                ..
+            } = path;
+            let mut go_on = |mut machine: Machine, (pc, value_rejected)| {
                 if value_rejected && !machine.value_rejected {
                     machine.reject_value();
                 }
-                CallPath {
+                paths.push_back(CallPath {
                     pc,
                     machine,
-                    entry: path.entry,
-                    differs: path.differs,
+                    entry,
+                    differs,
+                });
+            };
+            // Most blocks have one way on, which takes the state along.
+            if let Some((last, others)) = next.split_last() {
+                for &other in others {
+                    go_on(machine.clone(), other);
                 }
-            }));
+                go_on(machine, *last);
+            }
         }
         Some(behavior)
     }
