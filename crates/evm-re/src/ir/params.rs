@@ -66,6 +66,9 @@ const PANIC: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
 const IDENTITY: usize = 4;
 /// Where solc keeps the address of the free memory.
 const FREE_POINTER: usize = 0x40;
+/// Where solc keeps a zero since 0.4.22, in front of all that it allocates. A list in memory that the source has not
+/// assigned yet begins here, so its length is zero.
+const ZERO_SLOT: usize = 0x60;
 const MAX_STACK: usize = 1024;
 /// Stack items that `DUP16` and `SWAP16` can reach.
 const MAX_REACH: usize = 17;
@@ -2318,9 +2321,10 @@ impl Machine {
         seed.hash_one(self)
     }
 
-    /// What it takes to copy it or to look at all of it, in instructions.
+    /// What it takes to copy it or to look at all of it, in instructions. The [`ZERO_SLOT`] is on every path.
     fn cost(&self) -> usize {
-        (self.stack.len() + self.memory.len() + self.copied.len()) / ITEMS_PER_STEP
+        let words = self.memory.len().saturating_sub(1);
+        (self.stack.len() + words + self.copied.len()) / ITEMS_PER_STEP
     }
 }
 
@@ -2394,6 +2398,8 @@ struct Runner<'a> {
     steps: usize,
     /// The first word that is stored is the free memory pointer of solc.
     sets_free_pointer: bool,
+    /// It leaves room for the [`ZERO_SLOT`].
+    has_zero_slot: bool,
     is_solar: bool,
 }
 
@@ -2405,11 +2411,13 @@ impl<'a> Runner<'a> {
             targets[pc] = code[pc] == 0x5b;
             pc += 1 + push_len(code[pc]);
         }
+        let free_pointer = first_store(code).filter(|(at, _)| *at == FREE_POINTER);
         Self {
             code,
             targets,
             steps: MAX_CONTRACT_STEPS,
-            sets_free_pointer: sets_free_pointer(code),
+            sets_free_pointer: free_pointer.is_some(),
+            has_zero_slot: matches!(free_pointer, Some((_, Some(start))) if start > ZERO_SLOT),
             is_solar: false,
         }
     }
@@ -2441,10 +2449,18 @@ impl<'a> Runner<'a> {
         let seed = Seeded::default();
         let mut visits: HashMap<Visit, usize, Seeded> = HashMap::default();
         let mut seen: HashSet<u64, Seeded> = HashSet::default();
+        let zero = Stored {
+            value: ZERO,
+            len: 32,
+        };
+        let has_zero_slot = is_solc && self.has_zero_slot;
         let mut pending = Pending::new(Machine {
             pc: 0,
             stack: Vec::new(),
-            memory: BTreeMap::new(),
+            memory: has_zero_slot
+                .then_some((ZERO_SLOT, zero))
+                .into_iter()
+                .collect(),
             copied: Vec::new(),
             region: 0,
             is_written: false,
@@ -3039,8 +3055,8 @@ fn swapped_depths(info: OpcodeInfo, operand: Option<&u8>) -> Option<[u8; 2]> {
     info.swap_depth().map(|depth| [0, depth])
 }
 
-/// Whether the first word that the code stores is where solc keeps the free memory pointer.
-fn sets_free_pointer(code: &[u8]) -> bool {
+/// Where the code stores the first word, and the word if it is a small constant.
+fn first_store(code: &[u8]) -> Option<(usize, Option<usize>)> {
     // Small constants on the stack, and what is not known.
     let mut stack: Vec<Option<usize>> = Vec::new();
     let mut pc = 0;
@@ -3055,30 +3071,28 @@ fn sets_free_pointer(code: &[u8]) -> bool {
                 });
                 stack.push(number);
             }
-            0x80..=0x8f => match below(op - 0x80) {
-                Some(at) => stack.push(stack[at]),
-                None => return false,
-            },
-            0x90..=0x9f => match (below(0), below(op - 0x8f)) {
-                (Some(top), Some(at)) => stack.swap(top, at),
-                _ => return false,
-            },
+            0x80..=0x8f => {
+                let at = below(op - 0x80)?;
+                stack.push(stack[at]);
+            }
+            0x90..=0x9f => {
+                let (top, at) = (below(0)?, below(op - 0x8f)?);
+                stack.swap(top, at);
+            }
             // A constant that marks the version of a contract.
             0x50 if stack.pop().is_some() => {}
-            0x52 => return stack.last() == Some(&Some(FREE_POINTER)),
+            0x52 => return stack.pop().flatten().zip(stack.pop()),
             0x01..=0x1d | 0x30..=0x4a => {
                 let info = crate::opcode::decode_opcode(op);
-                let Some(rest) = stack.len().checked_sub(info.inputs.into()) else {
-                    return false;
-                };
+                let rest = stack.len().checked_sub(info.inputs.into())?;
                 stack.truncate(rest);
                 stack.extend((0..info.outputs).map(|_| None));
             }
-            _ => return false,
+            _ => return None,
         }
         pc += 1 + len;
     }
-    false
+    None
 }
 
 /// Only `PUSH` has an operand that can look like an instruction with one, or like a `JUMPDEST`. So this is enough to

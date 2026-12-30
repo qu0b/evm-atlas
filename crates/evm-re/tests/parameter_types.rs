@@ -494,6 +494,11 @@ const SOLC_REFUSED: &[(&str, &str)] = &[
     ("decoded(uint32,bytes16,address)", "uint32 bytes16 address"),
     ("list(uint64[],address[])", "uint64[] address[]"),
 ];
+const SOLC_EMPTY: &[(&str, &str)] = &[
+    ("sumsOf(address[],uint256)", "address[] uint256"),
+    ("sumsAt(uint256[],uint256)", "uint256[] uint256"),
+    ("maybe(address[],uint256)", "address[] uint256"),
+];
 const VYPER_VALUES: &[(&str, &str)] = &[
     ("nothing()", ""),
     ("numbers(uint256,int128)", "uint256 int128"),
@@ -776,6 +781,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "CopiedProbe" => COPIED_BLOCKS,
             "ElementProbe" => SOLAR_ELEMENTS,
             "RefusedProbe" => SOLC_REFUSED,
+            "EmptyProbe" => SOLC_EMPTY,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -791,7 +797,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 295);
+    assert_eq!(rows, 304);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -1777,6 +1783,51 @@ fn an_element_in_memory_has_not_been_cleaned() {
     // A parameter would have been cleaned before the sum.
     let sum = [&first_parameter()[..], &[PUSH1, 3, ADD], &KEEP].concat();
     assert_eq!(types(&solc(&sum)), "uint256");
+}
+
+/// solc keeps a zero at 0x60. A list that nothing was assigned to begins there, so it has no elements, and what lies
+/// behind belongs to the first list in memory.
+#[test]
+fn a_list_that_nothing_was_assigned_to_has_no_elements() {
+    // The free memory starts at `free`. The source converts the first element of a list to an address, and uses all its
+    // bits if the word at 0x60 is not zero.
+    let program = |free: &[u8], write: &[u8]| {
+        let head = [free, &[PUSH1, 0x40, MSTORE]].concat();
+        let start = head.len() as u8;
+        let mut body = [write, &copy_list(), &FIRST_ELEMENT, &address_mask()].concat();
+        body.extend([&[AND][..], &KEEP, &[PUSH1, 0x60, MLOAD]].concat());
+        let end = start + 16 + body.len() as u8 + 4;
+        body.extend([PUSH1, end, JUMPI, STOP, JUMPDEST]);
+        body.extend([&FIRST_ELEMENT[..], &KEEP].concat());
+        types(&[head, dispatch(start, &body)].concat())
+    };
+    let free = [PUSH1, 0x80];
+    assert_eq!(program(&free, &[]), "address[]");
+    // Behind variables that via-IR code or immutables keep in memory.
+    assert_eq!(program(&[PUSH2, 0x01, 0x20], &[]), "address[]");
+    // solc before 0.4.22 has no such word, and allocates what is there. The start can also be calculated.
+    assert_eq!(program(&[PUSH1, 0x60], &[]), "uint256[]");
+    assert_eq!(program(&[PUSH1, 0x80, NOT, NOT], &[]), "uint256[]");
+    // Assembly can use the word, and what was written there counts.
+    let size = [CALLDATASIZE, PUSH1, 0x60, MSTORE];
+    let part = [CALLDATASIZE, PUSH1, 0x7f, MSTORE8];
+    let over = [CALLDATASIZE, PUSH0, PUSH0, CALLDATACOPY];
+    let returned = [PUSH1, 32, PUSH0, PUSH1, 0x60, RETURNDATACOPY];
+    let called = [
+        &[PUSH1, 32, PUSH1, 0x60, PUSH0, PUSH0, CALLER, GAS][..],
+        &[STATICCALL, POP],
+    ]
+    .concat();
+    for write in [&size[..], &part, &over, &returned, &called] {
+        assert_eq!(program(&free, write), "uint256[]", "{write:x?}");
+    }
+    // A zero again, a word next to it, and one at a place that is not known, as compilers allocate it.
+    let zero = [&size[..], &[PUSH0, PUSH1, 0x60, MSTORE]].concat();
+    let before = [CALLDATASIZE, PUSH0, MSTORE];
+    let elsewhere = [PUSH1, 1, CALLDATASIZE, MSTORE];
+    for write in [&zero[..], &before, &elsewhere] {
+        assert_eq!(program(&free, write), "address[]", "{write:x?}");
+    }
 }
 
 /// solc cleans what it encodes for a call. The identity precompile only copies it.
