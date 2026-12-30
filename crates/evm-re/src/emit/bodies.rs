@@ -3128,6 +3128,21 @@ impl<'a> Speller<'a> {
                 )
             }
             Source::Gas(_) | Source::FailureSize(_) => None,
+            Source::Signer(number) if (run.at, run.from, run.len) == (0, 0, 20) => {
+                let data = self.sources.hashed(number).to_vec();
+                // The address of the contract that says it waits below them.
+                let words = ["bytes32", "uint8", "bytes32", "bytes32"]
+                    .into_iter()
+                    .enumerate();
+                let words = words.map(|(number, ty)| {
+                    let word = word_at(&data, 32 * number)?;
+                    self.inside(RETURN + number, |speller| speller.spell(&word, ty))
+                });
+                let words: Option<Vec<String>> = words.collect();
+                let signer = format!("ecrecover({})", words?.join(", "));
+                (signer.len() <= MAX_EXPRESSION).then(|| (signer, "address".to_string()))
+            }
+            Source::Signer(_) => None,
             Source::About(..) | Source::CodeSize(..) => None,
             Source::Extended(low, len) => {
                 let low = self.sources.bytes(low);

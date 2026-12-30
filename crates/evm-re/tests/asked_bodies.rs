@@ -87,7 +87,6 @@ const LOOKALIKES: &[&str] = &[
     "size(address)",
     "halfError(address)",
     "changedError(address)",
-    "recovered(bytes32,uint8,bytes32,bytes32)",
 ];
 
 /// Builds of `contract`: the compiler and its settings, and the runtime.
@@ -181,11 +180,19 @@ fn calls_that_are_treated_in_another_way_have_no_body() {
     let mut signatures = LOOKALIKES.to_vec();
     signatures.extend(["same(address)", "emptyError(address)"]);
     signatures.extend(["codeOfAnother(address,address)", "codeIsRefused(address)"]);
+    // The contract at address 1 is known. Nobody has to look at the size of its answer.
+    let recovered = "recovered(bytes32,uint8,bytes32,bytes32)";
+    signatures.push(recovered);
     for (build, code) in builds {
         let skeleton = skeleton(&code, &signatures);
         for signature in LOOKALIKES {
             assert_eq!(body(&skeleton, signature), "", "{build} {signature}");
         }
+        assert_eq!(
+            body(&skeleton, recovered),
+            "return ecrecover(arg0, arg1, arg2, arg3);",
+            "{build}"
+        );
         // This one fails without data if the call fails, and has a function that does so, too.
         assert!(
             body(&skeleton, "emptyError(address)").contains("= _askSilently(arg0, "),

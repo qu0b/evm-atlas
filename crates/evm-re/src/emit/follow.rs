@@ -76,6 +76,9 @@ const KEPT_BACK: [usize; 8] = [50, 710, 9_050, 9_710, 25_050, 25_710, 34_050, 34
 /// The contract that returns what it is given, and the gas that it takes, for each call and for each word.
 const IDENTITY: Word = Word::new(4);
 const IDENTITY_GAS: [usize; 2] = [15, 3];
+/// The contract that says who has signed something, and the gas that it takes.
+const ECRECOVER: Word = Word::new(1);
+const ECRECOVER_GAS: usize = 3_000;
 /// The place behind a jump that fails, because its target is no `JUMPDEST`. That is how the first releases of solc
 /// wrote `throw`. For a caller it is the same as `INVALID`: all gas is lost, and nothing is returned.
 const NOWHERE: usize = usize::MAX;
@@ -103,6 +106,8 @@ pub(super) enum Source {
     Behind(Term, u64),
     /// `keccak256` of this one of [`Sources::hashed`], which is neither one word nor two.
     Packed(u32),
+    /// The account that has signed this one of [`Sources::hashed`], which is a hash and a signature, or zero.
+    Signer(u32),
     /// The lowest bytes of a word, so many of them, as a number with a sign: `SIGNEXTEND`.
     Extended(Term, u8),
     /// Whether a word is zero, or not zero.
@@ -699,15 +704,29 @@ impl Sources {
         if data.len() > MAX_HASHED {
             return self.other(false);
         }
+        let number = self.numbered(data);
+        self.word(Source::Packed(number), 32)
+    }
+
+    /// The number of `data` in [`Self::hashed`].
+    fn numbered(&mut self, data: &[Byte]) -> u32 {
         let next = self.hashed.len() as u32;
         let number = *self.hashes.entry(data.to_vec()).or_insert(next);
         if number == next {
             self.hashed.push((data.to_vec(), self.depth_of(data)));
         }
-        self.word(Source::Packed(number), 32)
+        number
     }
 
-    /// The data that [`Source::Packed`] with this number is the hash of.
+    /// The word for who has signed `data`: a hash, and the signature in three words. `None` if the second one can be more
+    /// than a `uint8`: the contract looks at all of it.
+    fn signer(&mut self, data: &[Byte]) -> Option<Bytes> {
+        let is_narrow = data[32..63].iter().all(|byte| *byte == ZERO);
+        let number = is_narrow.then(|| self.numbered(data))?;
+        Some(self.word(Source::Signer(number), 20))
+    }
+
+    /// The data that [`Source::Packed`] with this number is the hash of, or that [`Source::Signer`] has signed.
     pub(super) fn hashed(&self, number: u32) -> &[Byte] {
         &self.hashed[number as usize].0
     }
@@ -735,7 +754,7 @@ impl Sources {
             | Source::CodeSize(a, _)
             | Source::Extended(a, _)
             | Source::About(_, a, _) => 1 + self.depth(a),
-            Source::Packed(number) => 1 + self.hashed[number as usize].1,
+            Source::Packed(number) | Source::Signer(number) => 1 + self.hashed[number as usize].1,
             Source::Returned(call, _)
             | Source::FailureSize(call)
             | Source::AnswerSize(call)
@@ -1617,7 +1636,7 @@ impl Words<'_> {
                     }
                     continue;
                 }
-                Source::Packed(number) => {
+                Source::Packed(number) | Source::Signer(number) => {
                     self.add(sources.hashed(number));
                     continue;
                 }
@@ -2704,6 +2723,28 @@ impl Program<'_> {
                         continue;
                     }
                     let is_all_gas = sources.is_all_gas(a);
+                    // For a wrong signature, it returns nothing, and the word for the answer stays what it was. Compilers clear
+                    // it first, so it is zero then.
+                    if known(&address(b)) == Some(ECRECOVER) && known(&value) == Some(Word::ZERO) {
+                        let has_gas =
+                            is_all_gas || small(a).is_some_and(|gas| gas >= ECRECOVER_GAS);
+                        if !has_gas || (small(d), small(f)) != (Some(4 * WORD), Some(WORD)) {
+                            return None;
+                        }
+                        let from = room(c, 4 * WORD)?;
+                        let to = room(e, WORD)?;
+                        let data = memory[from..from + 4 * WORD].to_vec();
+                        if memory[to..to + WORD].iter().any(|byte| *byte != ZERO) {
+                            return None;
+                        }
+                        for (i, byte) in sources.signer(&data)?.iter().enumerate() {
+                            memory[to + 31 - i] = *byte;
+                        }
+                        *outcome = Outcome::Unclear;
+                        marks.push(stack.len(), None);
+                        stack.push(literal(Word::ONE));
+                        continue;
+                    }
                     let size = small(f)?;
                     if !(is_all_gas || kind == Kind::Send) || !size.is_multiple_of(32) {
                         return None;
@@ -3238,6 +3279,55 @@ mod tests {
             run("5a", "6004", "5f", word, "50 3d 5f 52 6020 5f f3").0,
             None
         );
+    }
+
+    /// The contract at address 1 says who has signed a hash. For a wrong signature it says nothing, so the word for the
+    /// answer has to be zero before.
+    #[test]
+    fn who_has_signed_a_hash_is_a_word() {
+        // Puts a hash and a signature from slots at 32, asks for a word at 0, and returns it.
+        let is_signer = |before: &str, v: &str, call: &str| {
+            let words = format!("6001 54 6020 52 {v} 6040 52 6003 54 6060 52 6004 54 6080 52");
+            let code = format!("{before} {words} {call} 50 6020 5f f3");
+            let (end, sources) = follow(&code, &[], &mut 1000);
+            let Some(End::Return(data)) = end else {
+                return false;
+            };
+            let word: Bytes = std::array::from_fn(|i| data[31 - i]);
+            sources.run(&word).is_some_and(|run| {
+                (run.at, run.from, run.len) == (0, 0, 20) && matches!(run.source, Source::Signer(_))
+            })
+        };
+        let (v, call) = ("6002 54 60ff 16", "6020 5f 6080 6020 5f 6001 5a f1");
+        assert!(is_signer("", v, call));
+        assert!(is_signer("", "601b", call));
+        assert!(is_signer("5f 5f 52", v, call));
+        for other in [
+            "6020 5f 6080 6020 6001 5a fa",
+            "6020 5f 6080 6020 6001 610bb8 fa",
+            "6020 5f 6080 6020 5f 6001 6102c6 5a 03 f1",
+        ] {
+            assert!(is_signer("", v, other), "{other}");
+        }
+        // The contract looks at all of `v`, and Solidity at a `uint8`.
+        assert!(!is_signer("", "6002 54", call));
+        assert!(!is_signer("", "6002 54 61ffff 16", call));
+        // What was there stays if the signature is wrong.
+        for before in ["6001 5f 52", "5f 54 5f 52", "6001 5f 53"] {
+            assert!(!is_signer(before, v, call), "{before}");
+        }
+        for other in [
+            "6020 5f 6080 6020 6001 610bb7 fa",
+            "6020 5f 6080 6020 6001 5f 54 fa",
+            "6020 5f 6080 6020 6002 5a fa",
+            "6020 5f 6080 6020 33 5a fa",
+            "6020 5f 6060 6020 6001 5a fa",
+            "6040 5f 6080 6020 6001 5a fa",
+            "601f 5f 6080 6020 6001 5a fa",
+            "6020 5f 6080 6020 6001 6001 5a f1",
+        ] {
+            assert!(!is_signer("", v, other), "{other}");
+        }
     }
 
     /// What a slot, a balance, and the size of a code are may be something else after a `CALL`.
