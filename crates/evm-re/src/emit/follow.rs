@@ -70,6 +70,12 @@ const FREE_POINTER: Place = Place::Memory(2);
 /// How often a call may go another way than all calls that the ABI wants, because of bits that a type does not have.
 /// Code that looks at them refuses the call the first time.
 const MAX_STRAYED: usize = 16;
+/// What solc keeps back when it sends all gas, as long as it does not count on EIP-150: 10 for `SUB` and for what comes
+/// with it, 40 or 700 for the call, 9,000 more if it can have a value, and 25,000 if nobody knows if the account exists.
+const KEPT_BACK: [usize; 8] = [50, 710, 9_050, 9_710, 25_050, 25_710, 34_050, 34_710];
+/// The contract that returns what it is given, and the gas that it takes, for each call and for each word.
+const IDENTITY: Word = Word::new(4);
+const IDENTITY_GAS: [usize; 2] = [15, 3];
 /// The place behind a jump that fails, because its target is no `JUMPDEST`. That is how the first releases of solc
 /// wrote `throw`. For a caller it is the same as `INVALID`: all gas is lost, and nothing is returned.
 const NOWHERE: usize = usize::MAX;
@@ -553,6 +559,23 @@ impl Sources {
                     .any(|(a, b)| self.are_different(&self.bytes(*a), &self.bytes(*b), left)),
                 _ => true,
             },
+            _ => false,
+        }
+    }
+
+    /// Whether `gas` is all that is left, for the source. What the call itself costs may be missing, see [`KEPT_BACK`].
+    fn is_all_gas(&self, gas: &Bytes) -> bool {
+        let whole = |word: &Bytes| {
+            let run = self.run(word).filter(|run| run.len == 32)?;
+            Some(run.source)
+        };
+        match whole(gas) {
+            Some(Source::Gas(_)) => true,
+            Some(Source::Difference(0x03, all, kept)) => {
+                let is_known = |kept: usize| KEPT_BACK.contains(&kept);
+                matches!(whole(&self.bytes(all)), Some(Source::Gas(_)))
+                    && small(&self.bytes(kept)).is_some_and(is_known)
+            }
             _ => false,
         }
     }
@@ -2644,8 +2667,43 @@ impl Program<'_> {
                         _ if sources.is_stipend(a, &value, answers) => Kind::Send,
                         _ => Kind::Call,
                     };
-                    let is_all_gas = (sources.run(a))
-                        .is_some_and(|run| run.len == 32 && matches!(run.source, Source::Gas(_)));
+                    // Compilers copy memory like this. It is no call for the source, and nothing is known to look at the
+                    // size of the answer.
+                    if known(&address(b)) == Some(IDENTITY) && known(&value) == Some(Word::ZERO) {
+                        let len = small(d).filter(|&len| small(f) == Some(len))?;
+                        let [once, for_word] = IDENTITY_GAS;
+                        let needed = once + for_word * len.div_ceil(32);
+                        let is_copied = match small(a) {
+                            Some(gas) => {
+                                // What is enough for this length may be too little for a longer one. This is the third
+                                // decision of the instruction, so it takes the place behind it.
+                                if let Some(log) = log {
+                                    let [gas, needed] = [gas, needed].map(|n| Word::new(n as u128));
+                                    let decision = Decision::Between(0x10, gas, needed);
+                                    log.borrow_mut().push((2 * insn.pc + 2, decision));
+                                }
+                                gas >= needed
+                            }
+                            None if sources.is_all_gas(a) => true,
+                            None => return None,
+                        };
+                        // Some releases give too little if there is nothing to copy, and ignore the failure.
+                        if !is_copied && len > 0 {
+                            return None;
+                        }
+                        let from = room(c, len)?;
+                        let to = room(e, len)?;
+                        memory.copy_within(from..from + len, to);
+                        *outcome = Outcome::Unclear;
+                        let flag = match is_copied {
+                            true => literal(Word::ONE),
+                            false => sources.other(true),
+                        };
+                        marks.push(stack.len(), None);
+                        stack.push(flag);
+                        continue;
+                    }
+                    let is_all_gas = sources.is_all_gas(a);
                     let size = small(f)?;
                     if !(is_all_gas || kind == Kind::Send) || !size.is_multiple_of(32) {
                         return None;
@@ -3095,6 +3153,91 @@ mod tests {
         assert!([taken, other].contains(&End::Invalid));
         let reverted = either("5f 54 6002 57 5f 5f fd");
         assert!(reverted.contains(&End::Invalid) && reverted.contains(&End::Revert(Vec::new())));
+    }
+
+    /// Old releases of solc keep back what a call costs, and call that all gas. Any other amount is a choice of the source.
+    #[test]
+    fn all_gas_can_be_less_what_the_call_costs() {
+        let is_all = |gas: &str| {
+            let code = format!("5f 5f 5f 5f 5f 33 {gas} f1 50 00");
+            let (end, sources) = follow(&code, &[], &mut 1000);
+            let Some(End::Sent(call, _)) = end else {
+                assert_eq!(end, None);
+                return false;
+            };
+            sources.called(call).kind == Kind::Call
+        };
+        assert!(is_all("5a"));
+        for amount in KEPT_BACK {
+            assert!(is_all(&format!("61{amount:04x} 5a 03")), "{amount}");
+            assert!(!is_all(&format!("5a 61{amount:04x} 03")), "{amount} - gas");
+            assert!(!is_all(&format!("61{amount:04x}")), "only {amount}");
+            assert!(!is_all(&format!("61{amount:04x} 5a 04")), "gas / {amount}");
+            for other in [amount - 1, amount + 1] {
+                assert!(!is_all(&format!("61{other:04x} 5a 03")), "{other}");
+            }
+        }
+        for gas in ["5f 54 5a 03", "6032 45 03", "6032 5f 54 03", "5f 54"] {
+            assert!(!is_all(gas), "{gas}");
+        }
+    }
+
+    /// The contract at address 4 returns what it is given, so a call of it copies memory. It does nothing without the gas
+    /// for that, and no other contract is known.
+    #[test]
+    fn a_call_of_the_identity_copies_memory() {
+        // Puts slot 0 at 0, asks for `sizes` bytes of an answer at 64, and does `then`.
+        let run = |gas: &str, address: &str, value: &str, sizes: [&str; 2], then: &str| {
+            let [given, taken] = sizes;
+            let code =
+                format!("5f 54 5f 52 {taken} 6040 {given} 5f {value} {address} {gas} f1 {then}");
+            let (end, mut sources) = follow(&code, &[], &mut 1000);
+            let slot = sources.load(&[ZERO; 32]);
+            (end, slot)
+        };
+        let answer = "50 6020 6040 f3";
+        let copies = |gas: &str, address: &str, value: &str, sizes: [&str; 2]| {
+            let (end, slot) = run(gas, address, value, sizes, answer);
+            end == Some(End::Return(slot.iter().rev().copied().collect()))
+        };
+        let word = ["6020"; 2];
+        // All gas, what one word costs, and what 0.4.6 gives for it.
+        for gas in ["5a", "61646e 5a 03", "6012", "6103e8"] {
+            assert!(copies(gas, "6004", "5f", word), "{gas}");
+        }
+        for (gas, address, value, sizes) in [
+            ("6011", "6004", "5f", word),
+            ("5f 54", "6004", "5f", word),
+            ("5a", "6003", "5f", word),
+            ("5a", "6005", "5f", word),
+            ("5a", "33", "5f", word),
+            ("5a", "6004", "6001", word),
+            ("5a", "6004", "5f 54", word),
+            ("5a", "6004", "5f", ["6020", "6010"]),
+            ("5a", "6004", "5f", ["6010", "6020"]),
+            ("5a", "6004", "5f", ["5f 54", "6020"]),
+        ] {
+            assert!(
+                !copies(gas, address, value, sizes),
+                "{gas} {address} {value} {sizes:?}"
+            );
+        }
+        // The other half stays what it was.
+        let (end, slot) = run("6012", "6004", "5f", ["6010"; 2], answer);
+        let half: Vec<Byte> = slot[16..].iter().rev().copied().chain([ZERO; 16]).collect();
+        assert_eq!(end, Some(End::Return(half)));
+        // The flag is known with enough gas only, and nothing else that comes back is.
+        let flag = "5f 52 6020 5f f3";
+        let is_one = |gas: &str, size: &str| {
+            let (end, _) = run(gas, "6004", "5f", [size; 2], flag);
+            matches!(end, Some(End::Return(data)) if data[31] == Byte::Literal(1))
+        };
+        assert!(is_one("6012", "6020") && is_one("600f", "5f"));
+        assert!(!is_one("6003", "5f") && !is_one("6011", "6020"));
+        assert_eq!(
+            run("5a", "6004", "5f", word, "50 3d 5f 52 6020 5f f3").0,
+            None
+        );
     }
 
     /// What a slot, a balance, and the size of a code are may be something else after a `CALL`.
