@@ -682,6 +682,29 @@ fn an_immutable_has_any_value_but_a_constant_does_not() {
         shown(&result),
         [text("0x11111111", &constant, "PUSH32 <immutable>")]
     );
+
+    // The other way around, the zeros in front show what it is. A hash can be either.
+    let hash = "7f11000000000000000000000000000000000000000000000000000000000000ff";
+    let code = contract(&FUNCTIONS, &blocks(address, "6000"));
+    for (word, remark) in [(word, " <immutable>"), (zero, " <immutable>"), (hash, "")] {
+        let result = compare(&contract(&FUNCTIONS, &blocks(word, "6000")), &code);
+        let of_target = format!("PUSH32 0x{}{remark}", &word[2..]);
+        assert_eq!(shown(&result), [text("0x11111111", &of_target, &constant)]);
+    }
+}
+
+/// Code can end in the middle of a push, and the bytes that it lacks read as zeros.
+#[test]
+fn a_push_that_is_cut_off_is_no_immutable() {
+    for (len, is_whole) in [(0, false), (1, false), (31, false), (32, true)] {
+        let target = [&[0x5f, 0x7f][..], &vec![0; len]].concat();
+        let result = compare(&target, &[0x5f, 0x50, 0x00]);
+        let [(_, of_target, _)] = &shown(&result)[..] else {
+            panic!("{result:?}");
+        };
+        assert!(of_target.starts_with("PUSH32"), "{of_target}");
+        assert_eq!(of_target.contains("immutable"), is_whole, "{of_target}");
+    }
 }
 
 /// `PUSH1 0x40` is the most usual instruction, and there can be a block at 0x40 in both codes.

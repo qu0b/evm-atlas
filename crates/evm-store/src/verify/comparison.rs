@@ -237,6 +237,20 @@ impl Code {
         }
     }
 
+    /// Whether an instruction pushes what is only known when the contract is created, and pushes zeros here.
+    fn is_open(&self, insn: &Instruction) -> bool {
+        self.open.contains(&(insn.pc + 1))
+    }
+
+    /// Whether an instruction pushes an immutable of solc, whose value is filled in when the contract is created.
+    /// solc leaves 32 bytes for one, and writes a constant with as few as it needs, so none starts with a zero.
+    /// Without a zero in front, it can be either.
+    fn is_immutable(&self, insn: &Instruction) -> bool {
+        // Code can end in the middle of a push, and the rest reads as zeros.
+        let is_whole = insn.pc + insn.byte_len() <= self.bytes.len();
+        insn.opcode.byte == 0x7f && insn.immediate.first() == Some(&0) && is_whole
+    }
+
     /// The block that the instruction pushes the place of.
     pub(crate) fn place(&self, at: usize) -> Option<usize> {
         let insn = &self.insns[at];
@@ -304,11 +318,12 @@ impl Code {
                 let insn = &self.insns[at];
                 let text = insn.to_string();
                 let text = text.split_once(": ").map_or(&text[..], |(_, text)| text);
-                match (self.open.contains(&(insn.pc + 1)), insn.immediate.len()) {
+                match (self.is_open(insn), insn.immediate.len()) {
                     (true, 32) => format!("{} <immutable>", insn.opcode.name),
                     (true, _) => format!("{} <library>", insn.opcode.name),
                     (false, _) => match self.copied(at) {
                         Some(bytes) => format!("{text} {}", in_words(bytes)),
+                        None if self.is_immutable(insn) => format!("{text} <immutable>"),
                         None => text.to_string(),
                     },
                 }
@@ -369,7 +384,7 @@ impl Comparer {
     fn is_same(&self, target: usize, compiled: usize) -> bool {
         let (a, b) = (&self.target.insns[target], &self.compiled.insns[compiled]);
         let same_text = a.opcode.byte == b.opcode.byte
-            && (a.immediate == b.immediate || self.compiled.open.contains(&(b.pc + 1)));
+            && (a.immediate == b.immediate || self.compiled.is_open(b));
         // Another place can have the same text, and the same place another one.
         let copied = self.target.copied(target);
         if let Some((a, b)) = copied.zip(self.compiled.copied(compiled)) {
