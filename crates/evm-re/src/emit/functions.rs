@@ -169,18 +169,17 @@ pub(crate) fn write_functions(
             "    // `jumps=unresolved`: nobody could follow a jump, so the function may run more than was found."
         );
     }
-    for row in rows {
+    // All functions share what may be done for a contract, so those with few blocks come first. Otherwise a large one in
+    // front would take what many small ones need.
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by_key(|&number| rows[number].func.reachable_blocks);
+    let mut written = BTreeMap::new();
+    for number in order {
+        let row = &rows[number];
         let func = row.func;
-        let mut params: Vec<String> = row.sig.as_ref().map_or_else(Vec::new, |sig| {
-            sig.params
-                .iter()
-                .zip(coder.data_locations(&sig.params))
-                .map(|(ty, location)| structs.render(ty) + location)
-                .collect()
-        });
         let sig_params = row.sig.as_ref().map_or(&[][..], |sig| &sig.params);
         let returned = returns.get(&func.selector).map_or(&[][..], Vec::as_slice);
-        let (mut declared, note) = declared_returns(sig_params, returned, coder);
+        let (declared, _) = declared_returns(sig_params, returned, coder);
         let known_params = row.sig.as_ref().map(|sig| sig.params.as_slice());
         // Without a type, the body may show what it is.
         let is_unknown = |name: &String| name.contains(UNKNOWN);
@@ -201,6 +200,21 @@ pub(crate) fn write_functions(
                 None => true,
             });
         let found = body.as_ref().and_then(|body| body.returns.clone());
+        written.insert(number, (body, found));
+    }
+    for (number, row) in rows.iter().enumerate() {
+        let func = row.func;
+        let mut params: Vec<String> = row.sig.as_ref().map_or_else(Vec::new, |sig| {
+            sig.params
+                .iter()
+                .zip(coder.data_locations(&sig.params))
+                .map(|(ty, location)| structs.render(ty) + location)
+                .collect()
+        });
+        let sig_params = row.sig.as_ref().map_or(&[][..], |sig| &sig.params);
+        let returned = returns.get(&func.selector).map_or(&[][..], Vec::as_slice);
+        let (mut declared, note) = declared_returns(sig_params, returned, coder);
+        let (body, found) = written.remove(&number).unwrap_or_default();
         let note = if found.is_some() { String::new() } else { note };
         declared = found.unwrap_or(declared);
         let names_results = body.as_ref().is_some_and(|body| body.names_results);

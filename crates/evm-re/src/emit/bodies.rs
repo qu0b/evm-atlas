@@ -75,7 +75,7 @@ const MAX_CALL_WORK: usize = 20_000;
 const MAX_FIRST_WORK: usize = 200_000;
 /// And so many per contract for functions with more than [`USUAL_FORKS`] jumps, and as many again for those that call
 /// contracts whose answer is optional. Otherwise a few of them would take what all others need.
-const MAX_WIDE_WORK: usize = 500_000;
+const MAX_WIDE_WORK: usize = 1_000_000;
 /// Texts longer than this are not repeated in the skeleton.
 const MAX_TEXT: usize = 1024;
 /// From this length on, a text of solc is not in its slot but behind the hash of it.

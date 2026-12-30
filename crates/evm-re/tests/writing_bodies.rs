@@ -444,11 +444,12 @@ fn only_so_many_effects_are_written() {
     assert_eq!(kept(9), "");
 }
 
-/// A function that takes too long uses up 20,000 steps. All first calls together have 200,000 of them, in the order of
-/// the selectors.
+/// A function that takes too long uses up 20,000 steps. All first calls together have 200,000 of them. Functions with few
+/// blocks come first, and those with as many in the order of their selectors.
 #[test]
 fn functions_that_take_too_long_use_up_the_steps_for_first_calls() {
-    let last = |slow: usize| {
+    // The last of so many functions, which has so many blocks. Each of the slow ones has three.
+    let last = |slow: usize, blocks: usize| {
         let selector = keccak256_hex(b"f(uint256,uint256)")[2..10].to_string();
         let selectors = (1..=slow).map(|n| format!("{n:08x}")).chain([selector]);
         // PUSH0 CALLDATALOAD 224 SHR, 11 bytes for each function, STOP
@@ -460,7 +461,7 @@ fn functions_that_take_too_long_use_up_the_steps_for_first_calls() {
             code += &format!("8063{selector}1461{at:04x}57");
             bodies += &match number == slow {
                 // sstore(1, 7)
-                true => "5b600760015500".to_string(),
+                true => "5b".repeat(blocks) + "600760015500",
                 // for (i = 0; i < 0xffff; i++) {}
                 false => format!("5b5f5b6001018061ffff1161{:04x}5700", at + 2),
             };
@@ -470,8 +471,10 @@ fn functions_that_take_too_long_use_up_the_steps_for_first_calls() {
         assert_eq!(skeleton.matches("selector=").count(), slow + 1);
         body(&skeleton, "f(uint256,uint256)")
     };
-    assert_eq!(last(9), "slot_1 = 7;");
-    assert_eq!(last(10), "");
+    assert_eq!(last(9, 3), "slot_1 = 7;");
+    assert_eq!(last(10, 3), "");
+    assert_eq!(last(10, 2), "slot_1 = 7;");
+    assert_eq!(last(60, 1), "slot_1 = 7;");
 }
 
 /// A function that is declared `view` cannot write. The label comes from the same code, so nothing but a
