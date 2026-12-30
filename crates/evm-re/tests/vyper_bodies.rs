@@ -48,6 +48,11 @@ const EXPECTED: &[(&str, &str)] = &[
         "approve(address,uint256)",
         "_store(hash(hash(2, msg.sender), arg0), arg1);",
     ),
+    // A flag takes a whole word.
+    (
+        "set_minter(address,bool,uint256)",
+        "_store(hash(4, arg0), uint256(arg1 ? 1 : 0)); _store(hash(5, arg2), uint160(arg0));",
+    ),
 ];
 
 /// Members of a struct, which releases before 0.2.16 keep behind another hash.

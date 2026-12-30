@@ -971,6 +971,19 @@ impl Sources {
         {
             return self.binary(0x14, &self.bytes(a), &self.bytes(b));
         }
+        // Nothing is left of a number that is below the divisor. Vyper asks with `x >> 1` whether `x` is a `bool`. Other
+        // quotients stay what they are, because they may be divisors themselves, which this shows not to be zero.
+        if let Some(run) = self.run(bytes)
+            && let Source::Computed(0x04, number, divisor) = run.source
+            && run.len == 32
+            && known(&self.bytes(divisor)).is_some_and(|divisor| divisor > Word::ZERO)
+        {
+            let number = self.bytes(number);
+            let is_below = self.binary(0x10, &number, &self.bytes(divisor));
+            if known(&is_below).is_some() || self.is_given_flag(&number) {
+                return is_below;
+            }
+        }
         if self.is_bool(bytes)
             && let Some(run) = self.run(bytes)
         {
@@ -3274,6 +3287,43 @@ mod tests {
             run("5a", "6004", "5f", word, "50 3d 5f 52 6020 5f f3").0,
             None
         );
+    }
+
+    /// `x / d == 0` is the same as `x < d` if `d` is not zero. A shift to the right is such a quotient.
+    #[test]
+    fn a_quotient_is_zero_below_the_divisor() {
+        let mut sources = Sources::default();
+        let number = |n: u128| literal(Word::new(n));
+        let [x, y] = [0, 1].map(|n| sources.word(Source::Argument(n, false), 32));
+        let small = sources.word(Source::Argument(2, false), 1);
+        let flag = sources.word(Source::Argument(3, true), 1);
+        // A shift that leaves nothing, and one that may leave something.
+        for (word, bits, is_known) in [(flag, 1, true), (small, 9, true), (small, 7, false)] {
+            let quotient = sources.binary(0x1c, &number(bits), &word);
+            let is_zero = sources.is_zero(&quotient);
+            assert_eq!(is_zero == number(1), is_known, "{bits}");
+        }
+        // The caller may write a `bool` as any number, and this asks whether it is one.
+        sources.given = Some(Vec::new());
+        let given = sources.given(flag, 0..0);
+        for (op, a, b) in [(0x1c, number(1), given), (0x04, given, number(2))] {
+            let half = sources.binary(op, &a, &b);
+            let is_flag = sources.binary(0x10, &given, &number(2));
+            assert_eq!(sources.is_zero(&half), is_flag);
+        }
+        // Nothing divided by a word that may be zero, a remainder, or a product is decided by a comparison. Of other
+        // numbers, the quotient itself is asked about.
+        for (op, a, by) in [
+            (0x04, given, y),
+            (0x04, x, number(100)),
+            (0x06, x, number(100)),
+            (0x02, x, number(100)),
+        ] {
+            let word = sources.binary(op, &a, &by);
+            let is_zero = sources.is_zero(&word);
+            let term = sources.term(&word);
+            assert_eq!(is_zero, sources.word(Source::IsZero(term), 1), "{op:#x}");
+        }
     }
 
     /// The contract at address 1 says who has signed a hash. For a wrong signature it says nothing, so the word for the

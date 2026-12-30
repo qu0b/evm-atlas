@@ -2783,8 +2783,22 @@ impl<'a> Speller<'a> {
     fn spell(&mut self, word: &Bytes, ty: &str) -> Option<String> {
         match known(word) {
             Some(word) => literal_value(word, ty),
-            None => converted(self.typed(word)?, ty),
+            None => {
+                let typed = self.typed(word)?;
+                self.converted(word, typed, ty)
+            }
         }
+    }
+
+    /// `typed`, an expression for `word`, as one of type `to` with the same word. A flag is a number only if it is
+    /// certainly zero or one: a variable may hold another byte, which is `true` for Solidity.
+    fn converted(&self, word: &Bytes, typed: Typed, to: &str) -> Option<String> {
+        if typed.1 != "bool" || width(to, "uint").is_none() {
+            return converted(typed, to);
+        }
+        // `1 : 0` is a `uint8`, and nothing would be left of that behind a shift.
+        let number = format!("{to}({} ? 1 : 0)", typed.0);
+        self.sources.is_bool(word).then_some(number)
     }
 
     /// An expression that `abi.encode` turns into `word`.
@@ -3311,11 +3325,9 @@ impl<'a> Speller<'a> {
             };
         }
         let (expression, ty) = self.typed(word)?;
-        let is_wide = matches!(ty.as_str(), "uint256" | "int256" | "bytes32");
-        Some((
-            in_brackets(converted((expression, ty), "uint256")?),
-            is_wide,
-        ))
+        let is_wide = matches!(ty.as_str(), "uint256" | "int256" | "bytes32" | "bool");
+        let number = self.converted(word, (expression, ty), "uint256")?;
+        Some((in_brackets(number), is_wide))
     }
 
     /// Whether both of two flags are one, or one of them for `OR`, if `holds`. The code computes both, but
@@ -3583,7 +3595,7 @@ impl<'a> Speller<'a> {
                     known(&b).is_some_and(|word| literal_value(word, &left.1).is_none());
                 let left = match width(&left.1, "int") {
                     Some(..256) if ty == "int256" && is_beyond => format!("int256({})", left.0),
-                    _ => converted(left, ty)?,
+                    _ => self.converted(&a, left, ty)?,
                 };
                 (left, right)
             }
@@ -3803,7 +3815,8 @@ mod tests {
         assert_eq!(speller.spell(&piece(&bytes, 28, 4, 0), "uint32"), None);
         let flag = argument(&mut speller.sources, 2, "bool").unwrap();
         assert_eq!(speller.spell(&flag, "bool").as_deref(), Some("arg2"));
-        assert_eq!(speller.spell(&flag, "uint256"), None);
+        let number_of = speller.spell(&flag, "uint256");
+        assert_eq!(number_of.as_deref(), Some("uint256(arg2 ? 1 : 0)"));
         // A part of a number is a number.
         let word = argument(&mut speller.sources, 3, "uint256").unwrap();
         let some = |text: &str| Some(text.to_string());
@@ -3853,6 +3866,63 @@ mod tests {
         );
         let exchanged = assigned(&|old, _| both(&high(old), old));
         assert!(exchanged.starts_with("_store(0, "), "{exchanged}");
+    }
+
+    /// Vyper writes a flag to a slot as a whole word, and hand-written code counts with flags.
+    #[test]
+    fn a_flag_can_be_a_number() {
+        let variables = variables(vec![value("bool", 1)]);
+        let params = types(&["bool", "uint256", "address", "int256"]);
+        let mut speller = speller(&variables, &params);
+        let [flag, n, who, signed] = [(0, "bool"), (1, "uint256"), (2, "address"), (3, "int256")]
+            .map(|(number, ty)| argument(&mut speller.sources, number, ty).unwrap());
+        let mut spelled = |word: &Bytes, ty: &str| speller.spell(word, ty);
+        assert_eq!(
+            spelled(&flag, "uint256").as_deref(),
+            Some("uint256(arg0 ? 1 : 0)")
+        );
+        assert_eq!(
+            spelled(&flag, "uint8").as_deref(),
+            Some("uint8(arg0 ? 1 : 0)")
+        );
+        for ty in ["address", "bytes32", "bytes1", "int256"] {
+            assert_eq!(spelled(&flag, ty), None, "{ty}");
+        }
+        for (op, a, b, expected) in [
+            (0x10, n, number(7), "uint256(arg1 < 7 ? 1 : 0)"),
+            (0x02, n, flag, "arg1 * uint256(arg0 ? 1 : 0)"),
+            (0x01, flag, n, "arg1 + uint256(arg0 ? 1 : 0)"),
+            (
+                0x10,
+                flag,
+                n,
+                "uint256(uint256(arg0 ? 1 : 0) < arg1 ? 1 : 0)",
+            ),
+            (
+                0x10,
+                n,
+                flag,
+                "uint256(arg1 < uint256(arg0 ? 1 : 0) ? 1 : 0)",
+            ),
+        ] {
+            let word = speller.sources.binary(op, &a, &b);
+            assert_eq!(speller.spell(&word, "uint256").as_deref(), Some(expected));
+        }
+        // Next to an address in one word. Without the type, the shift would leave nothing of it.
+        let shifted = speller.sources.binary(0x1b, &number(160), &flag);
+        let word = speller.sources.binary(0x17, &shifted, &who);
+        let text = speller.spell(&word, "uint256").unwrap();
+        assert!(text.contains("uint256(arg0 ? 1 : 0) << 160"), "{text}");
+        // A comparison of numbers with a sign has no common type with it.
+        let word = speller.sources.binary(0x12, &flag, &signed);
+        assert_eq!(speller.spell(&word, "bool"), None);
+        // A byte of a variable that is called `bool` can be 2, which Solidity takes for one.
+        let slot = speller.sources.load(&number(0));
+        let stored = piece(&slot, 0, 1, 0);
+        assert_eq!(speller.spell(&stored, "bool").as_deref(), Some("v0"));
+        assert_eq!(speller.spell(&stored, "uint256"), None);
+        let sum = speller.sources.binary(0x01, &stored, &n);
+        assert_eq!(speller.spell(&sum, "uint256"), None);
     }
 
     #[test]
