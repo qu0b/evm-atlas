@@ -78,40 +78,43 @@ fn read_row(json: &str, chain_id: u64) -> Result<Option<(JsonlRow, Vec<u8>)>> {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    let mut store = AtlasStore::open(&args.db)?.on_chain(args.chain_id)?;
+    // Before the catalog, which would be created for a wrong path.
     let file = File::open(&args.path)
         .with_context(|| format!("failed to open {}", args.path.display()))?;
+    let mut store = AtlasStore::open(&args.db)?.on_chain(args.chain_id)?;
     let reader = BufReader::new(file);
-    let mut batch: Vec<(JsonlRow, Vec<u8>)> = Vec::new();
+    let mut batch: Vec<(usize, JsonlRow, Vec<u8>)> = Vec::new();
     let mut count = 0u64;
     let mut skipped = 0u64;
     let source = args.source;
 
     let flush_batch =
-        |store: &mut AtlasStore, batch: &mut Vec<(JsonlRow, Vec<u8>)>| -> Result<u64> {
+        |store: &mut AtlasStore, batch: &mut Vec<(usize, JsonlRow, Vec<u8>)>| -> Result<u64> {
             if batch.is_empty() {
                 return Ok(0);
             }
             // Parallelize EVM reverse-engineering + zstd compression across all CPU cores
             let analyzed: Vec<_> = batch
                 .par_iter()
-                .map(|(row, bytes)| {
+                .map(|(number, row, bytes)| {
                     let (analysis, _, _) = analyze_bytecode(bytes);
                     let compressed =
                         zstd::stream::encode_all(bytes.as_slice(), 3).expect("zstd encode failed");
-                    (row, analysis, compressed)
+                    (number, row, analysis, compressed)
                 })
                 .collect();
             let n = analyzed.len() as u64;
-            for (row, analysis, compressed) in analyzed {
-                store.upsert_preanalyzed(
-                    &analysis,
-                    &compressed,
-                    row.address.as_deref(),
-                    row.block_number,
-                    &source,
-                    row.proxy_impl_addr.as_deref(),
-                )?;
+            for (number, row, analysis, compressed) in analyzed {
+                store
+                    .upsert_preanalyzed(
+                        &analysis,
+                        &compressed,
+                        row.address.as_deref(),
+                        row.block_number,
+                        &source,
+                        row.proxy_impl_addr.as_deref(),
+                    )
+                    .with_context(|| format!("failed to store the row on line {number}"))?;
             }
             batch.clear();
             Ok(n)
@@ -124,11 +127,11 @@ pub fn run(args: Args) -> Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        let Some(row) = read_row(trimmed, args.chain_id).with_context(context)? else {
+        let Some((row, bytes)) = read_row(trimmed, args.chain_id).with_context(context)? else {
             skipped += 1;
             continue;
         };
-        batch.push(row);
+        batch.push((index + 1, row, bytes));
         if batch.len() >= 1024 {
             count += flush_batch(&mut store, &mut batch)?;
         }

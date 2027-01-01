@@ -56,8 +56,15 @@ pub fn import_signatures(
 ) -> Result<ImportReport> {
     let (staged, mut report) = Staged::read(input)?;
     if staged.entries.is_empty() {
+        let examples = match &report.rejected_examples[..] {
+            [] => String::new(),
+            lines => format!(
+                ", such as {lines:?}. A signature has no spaces, no names of parameters, and no \
+                 short types: \"transfer(address,uint256)\""
+            ),
+        };
         bail!(
-            "no signatures to import: {} lines, {} rejected",
+            "no signatures to import: {} lines, {} rejected{examples}",
             report.lines,
             report.rejected
         );

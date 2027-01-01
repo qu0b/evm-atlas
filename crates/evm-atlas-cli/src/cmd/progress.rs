@@ -1,4 +1,4 @@
-use crate::util::{http_client, print, read_answer, without_credentials};
+use crate::util::{http_client, print, print_err, read_answer, without_credentials};
 use anyhow::{Context, Result, bail};
 use evm_store::AtlasStore;
 use evm_store::dataset::{
@@ -96,6 +96,22 @@ fn run_rollup(args: RollupArgs) -> Result<()> {
     if let Some(manifest_path) = &args.manifest_out {
         check_replaces(manifest_path, &manifest, &args.withdrawn)?;
         use_bucket_paths(&mut manifest, manifest_path)?;
+    }
+    // That looks like no progress, but more often a path or the chain is wrong.
+    if report.totals.unique_codehashes == 0 {
+        let contracts = manifest
+            .segments
+            .iter()
+            .filter(|segment| segment.kind != evm_store::progress::SegmentKind::Submissions);
+        print_err(match contracts.map(|segment| segment.row_count).sum() {
+            0u64 => "note: --indexed and --sourcify have no rows; in a directory, only *.ndjson \
+                     and *.ndjson.zst are read"
+                .to_string(),
+            rows => format!(
+                "note: none of the {rows} rows is about chain {}",
+                args.chain_id
+            ),
+        });
     }
     if let Some(out_path) = &args.out {
         write_json_atomic(out_path, &report)?;

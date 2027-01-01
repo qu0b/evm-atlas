@@ -1,4 +1,4 @@
-use crate::util::{print, printable};
+use crate::util::{print, print_err, printable};
 use anyhow::{Result, bail};
 use evm_store::AtlasStore;
 use evm_store::dataset::{
@@ -133,7 +133,7 @@ pub struct PromoteArgs {
 pub fn run(args: Args) -> Result<()> {
     match args.action {
         DatasetAction::ExportIndexed(a) => {
-            let store = AtlasStore::open_existing(&a.db)?;
+            let store = AtlasStore::open_existing(&a.db)?.on_chain(a.chain_id)?;
             let entry = export_indexed_segment(
                 &store,
                 &a.out,
@@ -159,7 +159,7 @@ pub fn run(args: Args) -> Result<()> {
             print(&out)
         }
         DatasetAction::ExportSourcifyRefs(a) => {
-            let store = AtlasStore::open_existing(&a.db)?;
+            let store = AtlasStore::open_existing(&a.db)?.on_chain(a.chain_id)?;
             let entry = export_sourcify_refs_segment(&store, &a.out, a.chain_id)?;
             let out = if a.json {
                 format!("{}\n", serde_json::to_string_pretty(&entry)?)
@@ -193,6 +193,13 @@ pub fn run(args: Args) -> Result<()> {
             print(&out)
         }
         DatasetAction::Promote(a) => {
+            // Copying an empty bucket creates no directory, so that is no error.
+            if !a.staging.exists() {
+                print_err(printable(&format!(
+                    "note: there is no directory {}, so nothing is staged",
+                    a.staging.display()
+                )));
+            }
             let summary = promote_staging(&PromoteOptions {
                 staging_dir: a.staging,
                 segments_dir: a.segments,

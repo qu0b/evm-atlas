@@ -1,7 +1,8 @@
+use crate::util::{print, print_err};
 use anyhow::{Context, Result};
 use evm_store::sigs::{IMPORT_LOCK_WAIT, Placement, import_signatures};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
@@ -33,19 +34,17 @@ pub fn run(args: Args) -> Result<()> {
     };
     let report = import_signatures(&args.sigs_db, input, placement, IMPORT_LOCK_WAIT)?;
     if report.rejected > 0 {
-        eprintln!(
+        print_err(format_args!(
             "warning: skipped {} lines that are not canonical signatures, such as {:?}",
             report.rejected, report.rejected_examples
-        );
+        ));
     }
-    writeln!(
-        io::stdout(),
-        "{} lines, {} rejected, {} new signatures; {} now has {} selectors",
+    print(&format!(
+        "{} lines, {} rejected, {} new signatures; {} now has {} selectors\n",
         report.lines,
         report.rejected,
         report.added,
         args.sigs_db.display(),
         report.selectors
-    )?;
-    Ok(())
+    ))
 }

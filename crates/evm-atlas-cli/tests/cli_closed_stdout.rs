@@ -47,8 +47,19 @@ impl Drop for TempDir {
     }
 }
 
+/// The path of another file in the directory of the catalog `db`.
+fn beside(db: &str, name: &str) -> &'static str {
+    let path = Path::new(db).with_file_name(name);
+    path.into_os_string().into_string().unwrap().leak()
+}
+
 fn commands<'a>(db: &'a Path, rows: &'a Path) -> Vec<Vec<&'a str>> {
     let [db, rows] = [db, rows].map(|path| path.to_str().unwrap());
+    let [segment, staging, segments, index] =
+        ["a.ndjson", "staging", "segments", "index"].map(|name| beside(db, name));
+    let [names, sigs] = ["names.txt", "sigs.redb"].map(|name| beside(db, name));
+    std::fs::write(names, "totalSupply()\n").unwrap();
+    std::fs::create_dir_all(staging).unwrap();
     vec![
         vec!["version"],
         vec!["version", "--format", "ndjson"],
@@ -62,6 +73,28 @@ fn commands<'a>(db: &'a Path, rows: &'a Path) -> Vec<Vec<&'a str>> {
         vec!["progress", "show", "--db", db],
         vec!["reanalyze", "--db", db],
         vec!["ingest-jsonl", rows, "--db", db],
+        vec!["import-signatures", names, "--sigs-db", sigs],
+        vec![
+            "dataset",
+            "export-sourcify-refs",
+            "--db",
+            db,
+            "--out",
+            segment,
+        ],
+        vec!["dataset", "export-indexed", "--db", db, "--out", segment],
+        vec!["dataset", "verify-segment", "--kind", "indexed", segment],
+        vec!["progress", "rollup", "--indexed", segment],
+        vec![
+            "dataset",
+            "promote",
+            "--staging",
+            staging,
+            "--segments",
+            segments,
+            "--index",
+            index,
+        ],
     ]
 }
 
@@ -98,7 +131,11 @@ fn closed_pipes_for_both_outputs_are_no_error() {
     // These have something to say on stderr.
     let query = vec!["query-selector", SELECTOR, "--limit", "1", "--db", db];
     let disasm = vec!["disasm", &with_metadata];
-    for args in [&query, &disasm] {
+    let names = beside(db, "two.txt");
+    std::fs::write(names, "totalSupply()\nmint(uint)\n").unwrap();
+    let sigs = beside(db, "sigs.redb");
+    let import = vec!["import-signatures", names, "--sigs-db", sigs];
+    for args in [&query, &disasm, &import] {
         let output = run(args, Stdio::piped());
         assert!(!output.stderr.is_empty(), "{args:?}");
         all.push(args.clone());
