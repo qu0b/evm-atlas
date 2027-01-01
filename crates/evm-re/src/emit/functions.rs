@@ -1,4 +1,5 @@
 use super::abicoder::AbiCoder;
+use super::bodies::{ARGUMENT, Bodies, RESULT};
 use super::returns::UNKNOWN;
 use super::structs::StructRegistry;
 use super::types::AbiType;
@@ -136,6 +137,7 @@ pub(crate) fn write_functions(
     returns: &BTreeMap<String, Vec<String>>,
     coder: AbiCoder,
     structs: &mut StructRegistry,
+    mut bodies: Option<Bodies>,
 ) {
     if !rows.is_empty() {
         let _ = writeln!(out, "    // --- Recovered External Functions ---");
@@ -147,6 +149,20 @@ pub(crate) fn write_functions(
     // `bytes32`, `address` can be `uint160`, `string` can be `bytes`, and an enum is a `uint8`."
         );
     }
+    if bodies.is_some() && !rows.is_empty() {
+        let _ = writeln!(
+            out,
+            "    // A body is only written if it does what the code does for all arguments that are encoded as the ABI says, and
+    // in every state in which texts are stored as Solidity stores them. An empty one was not recovered. Old code also
+    // takes arguments with bits that their type does not have, and does nothing else then. `assembly` returns a word
+    // whose type the code does not show."
+        );
+    }
+    let (mut loads, mut stores, mut panics) = (false, false, false);
+    let mut logs = [false; 5];
+    let mut texts = [false; 2];
+    let mut divides = [false; 2];
+    let mut asks = [false; 16];
     if rows.iter().any(|row| row.func.has_dynamic_jumps) {
         let _ = writeln!(
             out,
@@ -155,7 +171,7 @@ pub(crate) fn write_functions(
     }
     for row in rows {
         let func = row.func;
-        let params: Vec<String> = row.sig.as_ref().map_or_else(Vec::new, |sig| {
+        let mut params: Vec<String> = row.sig.as_ref().map_or_else(Vec::new, |sig| {
             sig.params
                 .iter()
                 .zip(coder.data_locations(&sig.params))
@@ -164,7 +180,58 @@ pub(crate) fn write_functions(
         });
         let sig_params = row.sig.as_ref().map_or(&[][..], |sig| &sig.params);
         let returned = returns.get(&func.selector).map_or(&[][..], Vec::as_slice);
-        let (results, note) = render_returns(sig_params, returned, coder, structs);
+        let (mut declared, note) = declared_returns(sig_params, returned, coder);
+        let known_params = row.sig.as_ref().map(|sig| sig.params.as_slice());
+        // Without a type, the body may show what it is.
+        let is_unknown = |name: &String| name.contains(UNKNOWN);
+        let wanted: Option<Vec<Option<AbiType>>> = if returned.is_empty() {
+            None
+        } else if returned.iter().any(is_unknown) {
+            let known = |name: &String| (name != UNKNOWN).then(|| AbiType::from_return(name));
+            Some(returned.iter().map(known).collect())
+        } else {
+            Some(declared.iter().cloned().map(Some).collect())
+        };
+        let body = (bodies.as_mut())
+            .and_then(|bodies| bodies.body(func, known_params, wanted.as_deref()))
+            .filter(|body| match &body.returns {
+                Some(types) => {
+                    coder.declarable_returns(sig_params, types.clone()).as_ref() == Some(types)
+                }
+                None => true,
+            });
+        let found = body.as_ref().and_then(|body| body.returns.clone());
+        let note = if found.is_some() { String::new() } else { note };
+        declared = found.unwrap_or(declared);
+        let names_results = body.as_ref().is_some_and(|body| body.names_results);
+        let results = render_returns(&declared, names_results, structs);
+        if body.as_ref().is_some_and(|body| body.names_arguments) {
+            for (number, param) in params.iter_mut().enumerate() {
+                let _ = write!(param, " {ARGUMENT}{number}");
+            }
+        }
+        loads |= body.as_ref().is_some_and(|body| body.loads);
+        stores |= body.as_ref().is_some_and(|body| body.stores);
+        panics |= body.as_ref().is_some_and(|body| body.panics);
+        let needed = body.as_ref().map_or([false; 5], |body| body.logs);
+        for (logs, needed) in logs.iter_mut().zip(needed) {
+            *logs |= needed;
+        }
+        let needed = body.as_ref().map_or([false; 2], |body| body.texts);
+        for (texts, needed) in texts.iter_mut().zip(needed) {
+            *texts |= needed;
+        }
+        let needed = body.as_ref().map_or([false; 2], |body| body.divides);
+        for (divides, needed) in divides.iter_mut().zip(needed) {
+            *divides |= needed;
+        }
+        for (asks, needed) in asks
+            .iter_mut()
+            .zip(body.as_ref().map_or([false; 16], |body| body.asks))
+        {
+            *asks |= needed;
+        }
+        let text = body.map_or_else(String::new, |body| format!(" {}", body.text));
         let alts = if row.alts.is_empty() {
             String::new()
         } else {
@@ -177,7 +244,7 @@ pub(crate) fn write_functions(
         };
         let _ = writeln!(
             out,
-            "    function {}({}) external{}{results} {{ /* selector={} mutability={} entry=0x{:x} blocks={}{jumps}{note}{alts} */ }}",
+            "    function {}({}) external{}{results} {{ /* selector={} mutability={} entry=0x{:x} blocks={}{jumps}{note}{alts} */{text} }}",
             row.name,
             params.join(","),
             mutability_keyword(func.mutability),
@@ -186,6 +253,21 @@ pub(crate) fn write_functions(
             func.entry_pc,
             func.reachable_blocks,
         );
+    }
+    if let Some(bodies) = bodies {
+        if loads {
+            let _ = writeln!(out, "{}", bodies.loader());
+        }
+        if stores {
+            let _ = writeln!(out, "{}", bodies.writer());
+        }
+        out.push_str(&bodies.loggers(logs));
+        out.push_str(&bodies.text_loaders(texts));
+        if panics {
+            let _ = writeln!(out, "{}", bodies.panic());
+        }
+        out.push_str(&bodies.dividers(divides));
+        out.push_str(&bodies.askers(asks));
     }
 }
 
@@ -218,30 +300,40 @@ pub(super) fn write_fallbacks(
     }
 }
 
-/// The `returns (...)` clause, or a remark for the comment if the types cannot be declared.
-fn render_returns(
+/// The types to declare as returned, or a remark for the comment if they cannot be declared.
+fn declared_returns(
     params: &[AbiType],
     returned: &[String],
     coder: AbiCoder,
-    structs: &mut StructRegistry,
-) -> (String, String) {
+) -> (Vec<AbiType>, String) {
     if returned.is_empty() {
         return Default::default();
     }
     let is_known = returned.iter().all(|name| !name.contains(UNKNOWN));
     let types = returned.iter().map(|name| AbiType::from_return(name));
     match coder.declarable_returns(params, types.collect()) {
-        Some(types) if is_known => {
-            let types: Vec<String> = (types.iter())
-                .map(|ty| {
-                    let location = if ty.is_reference() { " memory" } else { "" };
-                    structs.render(ty) + location
-                })
-                .collect();
-            (format!(" returns ({})", types.join(",")), String::new())
-        }
-        _ => (String::new(), format!(" returns={}", returned.join(","))),
+        Some(types) if is_known => (types, String::new()),
+        _ => (Vec::new(), format!(" returns={}", returned.join(","))),
     }
+}
+
+/// The `returns (...)` clause.
+fn render_returns(types: &[AbiType], are_named: bool, structs: &mut StructRegistry) -> String {
+    if types.is_empty() {
+        return String::new();
+    }
+    let types: Vec<String> = (types.iter().enumerate())
+        .map(|(number, ty)| {
+            let location = if ty.is_reference() { " memory" } else { "" };
+            let name = if are_named {
+                format!(" {RESULT}{number}")
+            } else {
+                String::new()
+            };
+            structs.render(ty) + location + &name
+        })
+        .collect();
+    format!(" returns ({})", types.join(","))
 }
 
 #[cfg(test)]
@@ -268,5 +360,53 @@ mod tests {
             assert!(declared(unmatched, true).contains("fallback() external payable"));
             assert_eq!(declared(unmatched, false), "");
         }
+    }
+
+    /// solc has no stack for too many results, whether their types are known or only the body shows them.
+    #[test]
+    fn results_that_cannot_be_declared_are_not_returned() {
+        // Returns `count` times the caller, which is an address.
+        let returned = |count: usize, types: &[&str], coder| {
+            let words = (0..count).map(|number| format!("3361{:04x}52", 32 * number));
+            let start = "5f3560e01c63123456781461001057005b";
+            let end = format!("61{:04x}5ff3", 32 * count);
+            let code = hex::decode(start.to_string() + &words.collect::<String>() + &end).unwrap();
+            let mut analysis = crate::analyze_bytecode(&code).0;
+            analysis.dispatch.functions = vec![FunctionEntry {
+                selector: "0x12345678".to_string(),
+                entry_pc: 0x10,
+                mutability: Mutability::View,
+                reachable_blocks: 1,
+                has_dynamic_jumps: false,
+                has_nonpayable_guard: false,
+            }];
+            let types = types.iter().map(ToString::to_string).collect();
+            let returns = BTreeMap::from([("0x12345678".to_string(), types)]);
+            let rows = plan(&analysis, &BTreeMap::new(), "Contract");
+            let taken = BTreeSet::new();
+            let names = BTreeMap::new();
+            let (none, events) = (std::iter::empty(), BTreeMap::new());
+            let bodies = Bodies::new(&code, &analysis, &[], none, events, &taken, &names);
+            let mut structs = StructRegistry::new(&taken);
+            let mut out = String::new();
+            write_functions(&mut out, &rows, &returns, coder, &mut structs, Some(bodies));
+            let line = out.lines().find(|line| line.contains("function")).unwrap();
+            let is_declared = line.contains(") external view returns (address");
+            assert_eq!(is_declared, line.contains("msg.sender"), "{line}");
+            assert_eq!(
+                is_declared,
+                !line.contains(" returns=") && !line.contains("Struct"),
+                "{line}"
+            );
+            is_declared
+        };
+        assert!(returned(1, &["?"], AbiCoder::V2));
+        assert!(returned(12, &["?"; 12], AbiCoder::V2));
+        assert!(!returned(13, &["?"; 13], AbiCoder::V2));
+        assert!(!returned(13, &["address"; 13], AbiCoder::V2));
+        assert!(returned(7, &["?"; 7], AbiCoder::V1));
+        assert!(returned(7, &["address"; 7], AbiCoder::V1));
+        assert!(!returned(8, &["?"; 8], AbiCoder::V1));
+        assert!(!returned(8, &["address"; 8], AbiCoder::V1));
     }
 }

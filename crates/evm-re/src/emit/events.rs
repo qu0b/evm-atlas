@@ -2,6 +2,7 @@ use super::structs::StructRegistry;
 use super::{ParsedSig, SigKind, parse_signature, sanitize_line_comment};
 use crate::ContractAnalysis;
 use crate::selector::EventTopic;
+use crate::selector::word::Word;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -61,6 +62,19 @@ impl IndexedParams {
             assumed: count < total,
         })
     }
+}
+
+/// The declared events of `rows` by topic 0, and which of their parameters are indexed.
+pub(super) fn declared<'a>(rows: &'a [(&EventTopic, EventDecl)]) -> super::bodies::Events<'a> {
+    let declared = rows.iter().filter_map(|(ev, decl)| match decl {
+        EventDecl::Declared(sig, indexed) => {
+            let topic0 = hex::decode(ev.topic0.strip_prefix("0x")?).ok()?;
+            let topic0 = Word::from_be_bytes(topic0.try_into().ok()?);
+            Some((topic0, (sig, &indexed.flags[..])))
+        }
+        _ => None,
+    });
+    declared.collect()
 }
 
 /// Pick a declaration for each recovered topic0. Names in `taken` (functions and the contract)

@@ -31,7 +31,8 @@ pub struct FunctionEntry {
     pub selector: String,
     /// Byte offset (`JUMPDEST` or fallthrough PC) of the function's entry block.
     pub entry_pc: usize,
-    /// Inferred state mutability from reachable CFG blocks.
+    /// Inferred state mutability: what a call with this selector can do, also where code in front of the function ends
+    /// it, or sends it somewhere else.
     pub mutability: Mutability,
     /// True if a `CALLVALUE` non-zero revert guard was detected at the function prologue.
     pub has_nonpayable_guard: bool,
@@ -71,6 +72,13 @@ pub fn analyze_dispatch_and_events(
     insns: &[Instruction],
     cfg: &ControlFlowGraph,
 ) -> DispatchAnalysis {
+    analyze(insns, cfg).0
+}
+
+/// As [`analyze_dispatch_and_events`], and whether functions may be missing because the evaluation of the dispatcher
+/// ended at a limit. A fallback that takes too long to follow hides none. `false` is no proof that all are there: in code
+/// that was not run, not every form of a comparison is recognized.
+pub(crate) fn analyze(insns: &[Instruction], cfg: &ControlFlowGraph) -> (DispatchAnalysis, bool) {
     let code = dispatcher::assemble(insns);
     let dispatcher = dispatcher::walk(&code, insns, cfg);
 
@@ -101,7 +109,7 @@ pub fn analyze_dispatch_and_events(
         }
     }
 
-    DispatchAnalysis {
+    let analysis = DispatchAnalysis {
         functions,
         events,
         has_fallback_or_receive: dispatcher.accepts_unmatched_calls,
@@ -110,7 +118,8 @@ pub fn analyze_dispatch_and_events(
             .collect(),
         resolved_dynamic_jump_blocks: cfa.resolved_dynamic_edges.len(),
         cfa_states_explored: cfa.states_explored,
-    }
+    };
+    (analysis, dispatcher.is_cut)
 }
 
 /// How the contract accepts calls that match none of `functions`. `None` if that cannot be followed.
@@ -202,7 +211,8 @@ fn describe_functions(
             });
             let effects = body.effects.or(entry.before);
             // A library cannot declare `payable`, so solc emits no call-value check for it.
-            let mutability = if !has_nonpayable_guard && !library {
+            let takes_value = !has_nonpayable_guard || entry.takes_value_elsewhere;
+            let mutability = if takes_value && !library {
                 Mutability::Payable
             } else if effects.writes {
                 Mutability::Nonpayable
@@ -231,6 +241,11 @@ struct Effects {
 }
 
 impl Effects {
+    const ANY: Self = Self {
+        writes: true,
+        reads: true,
+    };
+
     fn or(self, other: Self) -> Self {
         Self {
             writes: self.writes || other.writes,
@@ -429,6 +444,87 @@ fn compares_selectors_like_vyper(
 mod tests {
     use super::*;
     use crate::disasm::disassemble;
+
+    /// Code in pieces. In each of them, `0xffNN` stands for the address of a label: piece `NN`, which starts with a
+    /// `JUMPDEST`.
+    fn joined(pieces: &[Vec<u8>]) -> Vec<u8> {
+        let mut end = 0;
+        let mut starts = Vec::new();
+        for piece in pieces {
+            starts.push(end);
+            end += piece.len();
+        }
+        let mut code = pieces.concat();
+        for at in 0..code.len().saturating_sub(2) {
+            if code[at..at + 2] == [0x61, 0xff] {
+                let address = starts[usize::from(code[at + 2])] as u16;
+                code[at + 1..at + 3].copy_from_slice(&address.to_be_bytes());
+            }
+        }
+        code
+    }
+
+    /// `forks` decisions about the time, each of which leaves another number on the stack.
+    fn costly(forks: usize) -> Vec<u8> {
+        // `TIMESTAMP`, and a jump over `PUSH1 1` to the next decision, or not.
+        let fork = |i: usize| [0x42, 0x58, 0x60, 7, 0x01, 0x57, 0x60, i as u8, 0x5b];
+        (0..forks).flat_map(fork).collect()
+    }
+
+    /// Comparisons of the selector with `count` numbers. All functions are in piece 1.
+    fn chain(count: u32) -> Vec<u8> {
+        let mut code = vec![0x5f, 0x35, 0x60, 0xe0, 0x1c];
+        for i in 0..count {
+            code.extend([0x80, 0x63]);
+            code.extend((0x1000_0000 + i).to_be_bytes());
+            code.extend([0x14, 0x61, 0xff, 1, 0x57]);
+        }
+        code
+    }
+
+    /// The report says that functions may be missing if and only if some are.
+    #[test]
+    fn a_walk_that_ends_early_says_if_functions_may_be_missing() {
+        let function = vec![0x5b, 0x5f, 0x54, 0x00];
+        let refuse = [0x5f, 0x5f, 0xfd];
+        for (what, start, expected, is_cut) in [
+            (
+                "a short chain",
+                [chain(80), refuse.to_vec()].concat(),
+                80,
+                false,
+            ),
+            (
+                "a costly fallback",
+                [chain(80), costly(14), vec![0x00]].concat(),
+                80,
+                false,
+            ),
+            ("no dispatcher", [costly(14), vec![0x00]].concat(), 0, false),
+            // One path gets through in time, and others run the same comparisons again until the budget ends.
+            (
+                "a way to it that costs less",
+                [costly(12), chain(80), refuse.to_vec()].concat(),
+                80,
+                false,
+            ),
+            (
+                "a costly way to it",
+                [costly(20), chain(80), refuse.to_vec()].concat(),
+                0,
+                true,
+            ),
+        ] {
+            let code = joined(&[start, function.clone()]);
+            let insns = disassemble(&code);
+            let (found, cut) = analyze(&insns, &ControlFlowGraph::build(&insns));
+            assert_eq!((found.functions.len(), cut), (expected, is_cut), "{what}");
+        }
+        let code = joined(&[[chain(5_000), refuse.to_vec()].concat(), function]);
+        let insns = disassemble(&code);
+        let (found, cut) = analyze(&insns, &ControlFlowGraph::build(&insns));
+        assert!((1_000..5_000).contains(&found.functions.len()) && cut);
+    }
 
     #[test]
     fn extracts_selector_and_nonpayable_guard() {
