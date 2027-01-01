@@ -588,6 +588,19 @@ const VYPER_LATE: &[(&str, &str)] = &[
     ("nothing()", ""),
     ("plain(address,uint256)", "address uint256"),
 ];
+/// The source loads each element of an array of constant size where it uses it.
+const SOLC_ACCESS: &[(&str, &str)] = &[
+    ("converted(uint256[3])", "? ? uint256"),
+    ("convertedInLoop(uint256[2])", "uint256 uint256"),
+    ("convertedLast(uint256[3])", "? ? uint256"),
+    ("stored(uint256[3])", "? ? uint256"),
+    ("taken(uint256[3])", "? ? uint256"),
+    ("numbers(uint8[3])", "? ? uint8"),
+    ("addresses(address[3])", "? ? address"),
+    ("numbersInLoop(uint8[2])", "uint8 uint8"),
+    ("readAgain(address,uint8)", "address uint8"),
+    ("noted(address,uint256)", "address uint256"),
+];
 const VYPER_EXACT: &[(&str, &str)] = &[
     ("unread(address,uint256,uint256)", "address uint256 uint256"),
     ("ignored(uint256)", "uint256"),
@@ -766,6 +779,8 @@ fn known_gap(signature: &str, contract: &str, compiler: &str, mode: &str) -> Opt
         ("text(uint256,bytes,uint256)", _) if (minor, patch) < (3, 4) || minor == 4 => {
             Some("uint256 bytes")
         }
+        // No type fits both conversions, and only a decoder that checks would have shown that it is narrow.
+        ("taken(uint256[3])", _) if minor < 8 || !mode.ends_with("-v2") => Some("? ? ?"),
         // WRONG: a limit of 255 at the start of a function is joined with the check of the size.
         ("low(uint256)", "SolarProbe") => Some("uint8"),
         _ => None,
@@ -820,6 +835,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             "EmptyProbe" => SOLC_EMPTY,
             "LateProbe" => VYPER_LATE,
             "ExactProbe" => VYPER_EXACT,
+            "AccessProbe" => SOLC_ACCESS,
             _ => VYPER_VALUES,
         };
         let selectors: Vec<_> = (functions.iter())
@@ -835,7 +851,7 @@ fn compiled_functions_have_the_types_of_their_source() {
             }
         }
     }
-    assert_eq!(rows, 318);
+    assert_eq!(rows, 326);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -1200,6 +1216,39 @@ fn the_first_load_of_a_parameter_is_the_decoders() {
         types(&dispatch(0, &[&cleaned[..], &raw].concat())),
         "uint256"
     );
+}
+
+/// A decoder loads each value once, and all bits that are used later are those of the type. The source loads an element of an
+/// array of constant size wherever it uses it, so the first load can belong to a conversion.
+#[test]
+fn an_element_that_no_decoder_has_loaded_is_judged_by_all_of_its_loads() {
+    // The jump to the function, behind which ABI coder v1 loads nothing.
+    let jump = |start: usize, before: &[u8]| {
+        let to = start as u8 + before.len() as u8 + 3;
+        [before, &[PUSH1, to, JUMP, JUMPDEST]].concat()
+    };
+    let element = [PUSH1, 4, PUSH0, ADD, CALLDATALOAD];
+    let convert = [&address_mask()[..], &[AND], &KEEP].concat();
+    let converted = [&element[..], &convert].concat();
+    let whole = [&element[..], &KEEP].concat();
+    let behind = |loads: [&[u8]; 2]| types(&solc(&[jump(21, &[]), loads.concat()].concat()));
+    assert_eq!(behind([&converted, &whole]), "uint256");
+    assert_eq!(behind([&whole, &converted]), "uint256");
+    // An `address[1]`.
+    assert_eq!(behind([&converted, &converted]), "address");
+    // No type fits two conversions.
+    let low = [&element[..], &[PUSH1, 0xff, AND], &KEEP].concat();
+    assert_eq!(behind([&converted, &low]), "?");
+    // Assembly that reads a parameter again pushes its address. In its first releases, ABI coder v2 clears values as v1 does,
+    // but in a function that the code jumps to.
+    let by_hand = [&first_parameter()[..], &KEEP].concat();
+    assert_eq!(behind([&converted, &by_hand]), "address");
+    // In front of the jump is the decoder, and not behind a jump that leads to the dispatcher.
+    let body = [jump(21, &converted), whole.clone()].concat();
+    assert_eq!(types(&solc(&body)), "address");
+    let start = jump(0, &[PUSH1, 0x80, PUSH1, 0x40, MSTORE]);
+    let code = dispatch(start.len() as u8, &[&converted[..], &whole].concat());
+    assert_eq!(types(&[start, code].concat()), "address");
 }
 
 #[test]

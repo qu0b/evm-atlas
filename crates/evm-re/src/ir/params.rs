@@ -381,6 +381,9 @@ struct Evidence {
     is_left_in_place: bool,
     /// More than one `CALLDATALOAD` loads it.
     is_loaded_again: bool,
+    /// The function has jumped before it loads it for the first time, and that address is calculated. ABI coder v1 loads all
+    /// values before the first jump, so this is an element of an array of constant size, or a member of a struct.
+    is_loaded_late: bool,
     /// The first address in memory that the checked value goes to as it is, which is where Vyper keeps the variable. Not
     /// if the code hashes it there, as it does with the key of a mapping.
     kept_at: Option<usize>,
@@ -394,6 +397,10 @@ struct Evidence {
     uses: Uses,
     /// By the instruction that has loaded a parameter first.
     first_uses: Uses,
+    /// By all instructions that load it from an address that is calculated. The source loads an element of an array of
+    /// constant size like this wherever it uses it, so the first load can belong to a conversion. Assembly that reads a
+    /// parameter again pushes the address.
+    own_uses: Uses,
     /// The code asks first whether it is below a small number, as it does with an enum.
     is_member: bool,
     /// If it is not, the code halts as solc does for a number that is no member of an enum.
@@ -449,6 +456,7 @@ impl Evidence {
         let mut out = self;
         out.uses = self.uses.join(other.uses);
         out.first_uses = self.first_uses.join(other.first_uses);
+        out.own_uses = self.own_uses.join(other.own_uses);
         out.limited = self.limited.or(other.limited);
         out.limit = self.limit.or(other.limit);
         out.checked = self.checked.or(other.checked);
@@ -458,6 +466,7 @@ impl Evidence {
         out.is_left_in_place |= self.checked.is_none() && other.is_left_in_place;
         out.is_loaded |= other.is_loaded;
         out.is_loaded_again |= other.is_loaded_again;
+        out.is_loaded_late |= other.is_loaded_late;
         out.kept_at = self.kept_at.or(other.kept_at);
         out.below = self.below.or(other.below);
         out.is_member |= other.is_member;
@@ -605,19 +614,21 @@ impl Evidence {
             }
             // The decoder has loaded the word first. Assembly that loads it again gets all bits.
             // Other compilers load a parameter wherever they need it, and so does a source without a decoder.
-            _ => (self
-                .first_uses
-                .read(compiler)
-                .narrow()
-                .filter(|_| compiler.is_solc && !compiler.reads_by_hand))
-            .or_else(|| {
-                let uses = self.uses.read(compiler);
+            _ => {
+                let first = (self.first_uses.read(compiler).narrow())
+                    .filter(|_| compiler.is_solc && !compiler.reads_by_hand);
+                let uses = match first {
+                    Some(_) if self.is_loaded_late => self.own_uses,
+                    Some(_) => self.first_uses,
+                    None => self.uses,
+                };
+                let uses = uses.read(compiler);
                 if uses.used {
                     Some(Cleanup::Uint(256))
                 } else {
                     uses.narrow()
                 }
-            }),
+            }
         };
         // Only conditions depend on it. A number that the source compares with zero gets to the function as it is.
         let is_flag = compiler.is_solc
@@ -679,6 +690,8 @@ struct Loaded {
     pc: usize,
     /// The same parameter, as another instruction has loaded it before. That one has the evidence.
     first: Option<WordId>,
+    /// The address was pushed right in front of it, and not calculated.
+    is_by_hand: bool,
     evidence: Evidence,
 }
 
@@ -864,6 +877,7 @@ impl Calldata {
                 repeated,
                 pc,
                 first: first.map(|first| first as WordId),
+                is_by_hand: false,
                 evidence: Evidence {
                     is_inside: parent.is_some(),
                     ..Evidence::default()
@@ -886,8 +900,12 @@ impl Calldata {
 
     fn record(&mut self, word: WordId, change: impl Fn(&mut Uses)) {
         let is_first = self.first(word) == word;
+        let is_by_hand = self.words[usize::from(word)].is_by_hand;
         let evidence = self.evidence(word);
         change(&mut evidence.uses);
+        if !is_by_hand {
+            change(&mut evidence.own_uses);
+        }
         if is_first {
             change(&mut evidence.first_uses);
         }
@@ -2163,6 +2181,8 @@ struct Machine {
     rounds: Vec<(WordId, usize)>,
     /// What this side of the last branch knows about the word that it depends on, as in [`Value::Member`].
     decided_by: Option<(WordId, Few)>,
+    /// It has jumped since the function was entered.
+    has_jumped: bool,
 }
 
 impl Machine {
@@ -2493,6 +2513,7 @@ impl<'a> Runner<'a> {
             progress: Progress::default(),
             rounds: Vec::new(),
             decided_by: None,
+            has_jumped: false,
         });
         let mut is_complete = true;
         let mut steps = self.share.min(self.steps);
@@ -2743,6 +2764,7 @@ impl<'a> Runner<'a> {
                 calldata.is_lost |= !matches!(target, Value::Const(_));
                 machine.pc = self.target(target)?;
                 calldata.pass_on(&machine.stack);
+                machine.has_jumped |= calldata.is_entered;
                 return Some(None);
             }
             0x57 => {
@@ -2834,6 +2856,10 @@ impl<'a> Runner<'a> {
                     // A `CALLDATACOPY` says less: Vyper can copy a checked value with those next to it.
                     let is_first = calldata.first(word) == word;
                     calldata.evidence(word).is_loaded_again |= !is_first;
+                    let is_by_hand = machine.progress.is_behind_push;
+                    calldata.words[usize::from(word)].is_by_hand = is_by_hand;
+                    calldata.evidence(word).is_loaded_late |=
+                        is_first && machine.has_jumped && !is_by_hand;
                 }
                 for &round in &machine.rounds {
                     calldata.load_in_round(round, value);
