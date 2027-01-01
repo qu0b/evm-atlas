@@ -334,13 +334,15 @@ pub(super) fn installed(path: &Path, name: &str) -> Result<Vec<String>> {
             releases.push(release.to_string());
         }
     }
-    let numbers = |release: &String| -> Vec<u64> {
-        let numbers = release.split(|c: char| !c.is_ascii_digit());
-        numbers.filter_map(|number| number.parse().ok()).collect()
-    };
     releases.sort_by_cached_key(|release| std::cmp::Reverse((numbers(release), release.clone())));
     releases.dedup();
     Ok(releases)
+}
+
+/// The numbers in a release. The newer one has the larger ones.
+pub(super) fn numbers(release: &str) -> Vec<u64> {
+    let numbers = release.split(|c: char| !c.is_ascii_digit());
+    numbers.filter_map(|number| number.parse().ok()).collect()
 }
 
 /// A new, empty working directory, so that the compiler finds no files besides the sources it is given.

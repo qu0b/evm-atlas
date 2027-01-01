@@ -9,7 +9,7 @@
 //! This only chooses what to verify. It accepts nothing.
 
 use super::comparison::Code;
-use super::compiler::{NoSuchContract, installed, release};
+use super::compiler::{NoSuchContract, installed, numbers, release};
 use super::solc::compile_all_with_solc;
 use super::solc_before_json::is_before;
 use super::vyper::contract_files;
@@ -261,7 +261,7 @@ impl Search<'_> {
 
     /// Whether this release has said that it does not take the sources, whatever the settings are.
     fn is_refused_for_good(&self, way: &Way) -> bool {
-        let is_same = |other: &Way| other.release == way.release && other.file == way.file;
+        let is_same = |other: &Way| is_source_of(other, way);
         let mut refused = self.refused.iter().filter(|(other, _)| is_same(other));
         refused.any(|(_, err)| !may_need_settings(self.submission, err))
             && !self.rated.iter().any(|rated| is_same(&rated.way))
@@ -361,12 +361,20 @@ impl Search<'_> {
         let count = self.refused.len();
         let mut refused = self.refused;
         let telling = refused.iter().position(|(_, err)| !is_other_release(err));
-        let (_, err) = refused.swap_remove(telling.unwrap_or(0));
+        let (way, err) = refused.swap_remove(telling.unwrap_or(0));
         if count == 1 {
             return err;
         }
-        err.context(format!("none of {count} ways to compile the sources works"))
+        let release = release(&way.release);
+        err.context(format!(
+            "none of {count} ways to compile the sources works, this is what {release} says"
+        ))
     }
+}
+
+/// Whether both give the same files to the same release, maybe with other settings.
+fn is_source_of(way: &Way, other: &Way) -> bool {
+    way.release == other.release && way.file == other.file
 }
 
 /// Whether the compiler only says that the sources are for another release.
@@ -494,22 +502,47 @@ pub fn find_settings(
         // an instruction which they name.
         let refused = search.refused.iter();
         let refused = refused.filter(|(_, err)| may_need_settings(submission, err));
-        let refused: Vec<Way> = refused.map(|(way, _)| way.clone()).collect();
+        let refused: Vec<(String, Way)> = refused
+            .map(|(way, err)| (format!("{err:#}"), way.clone()))
+            .collect();
         let modes = if has_optimizer { &MODES[..] } else { &[] };
-        let other_modes = refused.iter().flat_map(|way| {
-            modes.iter().map(|&(runs, via_ir)| Way {
-                runs,
-                via_ir,
-                ..way.clone()
-            })
-        });
-        let other_evms = refused.iter().flat_map(|way| {
-            EVM_VERSIONS.map(|evm| Way {
-                evm_version: Some(evm),
-                ..way.clone()
-            })
-        });
-        search.try_all(other_modes.chain(other_evms));
+        let with_settings = |ways: &[&(String, Way)]| {
+            let other_modes = ways.iter().flat_map(|(_, way)| {
+                modes.iter().map(|&(runs, via_ir)| Way {
+                    runs,
+                    via_ir,
+                    ..way.clone()
+                })
+            });
+            let other_evms = ways.iter().flat_map(|(_, way)| {
+                EVM_VERSIONS.map(|evm| Way {
+                    evm_version: Some(evm),
+                    ..way.clone()
+                })
+            });
+            other_modes.chain(other_evms).collect::<Vec<Way>>()
+        };
+        // The newest of the releases that say the same knows the most settings. If none helps there, the others
+        // are left out: with 99 releases, a typo would cost 1,782 compilations.
+        let is_newest = |(text, way): &&(String, Way)| {
+            let mut same = refused.iter().filter(|(other, _)| other == text);
+            same.all(|(_, other)| numbers(&other.release) <= numbers(&way.release))
+        };
+        let newest: Vec<_> = refused.iter().filter(is_newest).collect();
+        search.try_all(with_settings(&newest));
+        // `viaIR` can also leave the stack too deep in one release and not in an older one.
+        let helps = |text: &str| {
+            let mut asked = newest.iter().filter(|(other, _)| other == text);
+            let compiles = |way: &Way| {
+                search
+                    .rated
+                    .iter()
+                    .any(|rated| is_source_of(&rated.way, way))
+            };
+            text.contains("too deep") || asked.any(|(_, way)| compiles(way))
+        };
+        let others: Vec<_> = refused.iter().filter(|(text, _)| helps(text)).collect();
+        search.try_all(with_settings(&others));
     }
     if unknown.settings {
         search.repeat(|search| {

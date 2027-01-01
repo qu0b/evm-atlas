@@ -39,6 +39,8 @@ if body == "typo":
     fail("Expected ';' but got '}'")
 if hides == "deep" and not settings.get("viaIR"):
     fail("Stack too deep.")
+if hides == "deeper" and not (settings.get("viaIR") and patch < 11):
+    fail("Stack too deep.")
 if hides == "chainid" and settings.get("evmVersion") != "istanbul":
     fail("chainid is only available for istanbul")
 def push(number):
@@ -220,6 +222,38 @@ fn a_source_can_need_a_setting() {
         assert_eq!(found.evm_version.as_deref(), expected, "{needs}");
         assert!(found.via_ir || !via_ir, "{needs}");
     }
+}
+
+/// The newest release answers for all that say the same. If a setting helps there, or if the stack is too deep,
+/// an older one can still be the right one.
+#[test]
+fn an_older_release_can_need_a_setting() {
+    let dir = Directory::new("older", &["0.8.10", "0.8.20"]);
+    let target = code([5, 2, 1, 1], &[1, 2]);
+    for needs in ["deep", "chainid", "deeper"] {
+        let mut draft = submission(&target, &format!("// 0.8 | 1 2 3 | {needs}"));
+        let found = find_settings(&mut draft, &target, &dir.compilers(), ALL).unwrap();
+        assert_eq!(found.compiler_version, "0.8.10", "{needs}");
+        assert_eq!(found.evm_version.as_deref(), Some("istanbul"), "{needs}");
+        assert!(found.via_ir, "{needs}");
+    }
+}
+
+/// No setting repairs a typo. With solc, one of 99 releases is asked for that, and not each of them.
+#[test]
+fn a_typo_is_tried_with_all_settings_of_one_release() {
+    let dir = Directory::new("typo", &RELEASES);
+    let target = code([5, 2, 4, 0], &[1]);
+    let mut draft = submission(&target, "// 0. | typo");
+    let error = find_settings(&mut draft, &target, &dir.compilers(), ALL).unwrap_err();
+    let error = format!("{error:#}");
+    let expected = "none of 22 ways to compile the sources works, this is what 0.8.20 says: ";
+    assert!(error.starts_with(expected), "{error}");
+    let mut log = dir.log();
+    log.retain(|run| !run.starts_with("0.8.20 "));
+    log.sort();
+    let once = |release: &str| format!("{release} 200 None False");
+    assert_eq!(log, ["0.7.6", "0.8.0", "0.8.10", "0.8.11"].map(once));
 }
 
 /// Any number of runs can be the right one, not only one of the list.
