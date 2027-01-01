@@ -540,8 +540,9 @@ impl Evidence {
             _ => None,
         };
         let by_limit = by_limit().filter(|unit| unit.is_multiple_of(32) || *unit == 1);
-        (self.unit.or(self.unit_in_memory))
-            .or(self.unit_of_rounds)
+        // What the rounds load is in the calldata, while the source can also fill a list of larger elements in memory.
+        (self.unit.or(self.unit_of_rounds))
+            .or(self.unit_in_memory)
             .or(by_limit)
     }
 

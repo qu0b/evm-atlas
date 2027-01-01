@@ -3294,19 +3294,27 @@ fn read_after(length: u8, distance: u8, body: &mut Vec<u8>) {
 
 #[test]
 fn an_element_is_as_large_as_the_step_of_each_round() {
-    let list = |rounds: &[(u8, u8)]| {
-        let mut body = vec![];
+    let list_behind = |start: &[u8], rounds: &[(u8, u8)]| {
+        let mut body = start.to_vec();
         for &(length, distance) in rounds {
             read_after(length, distance, &mut body);
         }
         vyper(&body)
     };
+    let list = |rounds: &[(u8, u8)]| list_behind(&[], rounds);
     assert_eq!(list(&[(0, 32), (1, 64), (2, 96)]), "?[]");
     assert_eq!(list(&[(0, 32), (1, 96), (2, 160)]), "(?,?)[]");
     // Constant indexes: two are no loop, and neither is what skips a number or moves by different steps.
     assert_eq!(list(&[(0, 32), (1, 96)]), "?");
     assert_eq!(list(&[(0, 32), (2, 96), (4, 160)]), "?");
     assert_eq!(list(&[(0, 32), (1, 64), (2, 160)]), "?");
+    // The source makes a list of pairs in memory that is as long. That says something about the elements only if nothing else
+    // does.
+    let length = [PUSH1, 4, CALLDATALOAD, PUSH1, 4, ADD, CALLDATALOAD];
+    let pairs = [&length[..], &[PUSH1, 64, MUL, POP]].concat();
+    let rounds = [(0, 32), (1, 64), (2, 96)];
+    assert_eq!(list_behind(&pairs, &rounds), "?[]");
+    assert_eq!(list_behind(&pairs, &rounds[..2]), "(?,?)[]");
 }
 
 #[test]
