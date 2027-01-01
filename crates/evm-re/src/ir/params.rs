@@ -3302,9 +3302,7 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
     if !is_solc && !asks && functions.iter().any(|(_, c)| c.is_incomplete) {
         let listing = Listing::new(code);
         let places = analysis.dispatch.functions.iter();
-        let places: BTreeMap<_, _> = places
-            .map(|f| (f.selector.as_str(), f.entry_pc as usize))
-            .collect();
+        let places: BTreeMap<_, _> = places.map(|f| (f.selector.as_str(), f.entry_pc)).collect();
         let entries = places.values().copied().collect();
         for (name, calldata) in functions.iter_mut().filter(|(_, c)| c.is_incomplete) {
             let entry = places.get(name.as_str());
