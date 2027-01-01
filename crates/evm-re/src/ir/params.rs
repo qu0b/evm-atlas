@@ -733,6 +733,8 @@ struct Calldata {
     is_out_of_steps: bool,
     /// The same, or there was no room for some of its paths. What it loads behind them was not seen.
     is_incomplete: bool,
+    /// The instructions do not show either how many parameters there are, see [`Listing`].
+    has_unknown_end: bool,
     /// The code has found out which function is called, or a path ended at a jump to an unknown place before that. Then
     /// no code of the function was seen.
     is_entered: bool,
@@ -2044,7 +2046,7 @@ impl Calldata {
         let is_lost = self.is_lost && !self.is_entered && self.size.is_none();
         let is_unseen = (self.is_cut_off || is_lost) && self.words.is_empty();
         let is_unseen = is_unseen || is_cut_loop && self.size.is_none();
-        if count > MAX_PARAMETER_WORDS || is_unseen {
+        if count > MAX_PARAMETER_WORDS || is_unseen || self.has_unknown_end {
             return vec![UNKNOWN_TYPE.to_string()];
         }
         let mut words = vec![Vec::new(); count];
@@ -3332,8 +3334,9 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
         let entries = places.values().copied().collect();
         for (name, calldata) in functions.iter_mut().filter(|(_, c)| c.is_incomplete) {
             let entry = places.get(name.as_str());
-            if let Some(end) = entry.and_then(|&entry| listing.last_load(entry, &entries)) {
-                calldata.least_size = calldata.least_size.max(end);
+            match entry.and_then(|&entry| listing.last_load(entry, &entries)) {
+                Some(end) => calldata.least_size = calldata.least_size.max(end),
+                None => calldata.has_unknown_end = true,
             }
         }
     }

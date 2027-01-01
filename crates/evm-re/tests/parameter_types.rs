@@ -1832,10 +1832,17 @@ fn a_copied_selector_is_known() {
 #[test]
 fn functions_that_were_not_run_have_unknown_parameters() {
     // Each function uses up its share, so nothing is left for the last ones.
-    let code = [PUSH0, POP].repeat(12_000);
+    let rest = [PUSH0, POP].repeat(12_000);
     let selectors: Vec<_> = (0..200).map(|i| format!("0x{i:08x}")).collect();
-    let found = types_of(&code, &selectors);
-    assert_eq!((&found[0][..], &found[199][..]), ("", "?"));
+    let first_and_last = |start: &[u8]| {
+        let found = types_of(&[start, &rest].concat(), &selectors);
+        (found[0].clone(), found[199].clone())
+    };
+    // The decoder of solc would have loaded a parameter within the share of the first one.
+    let of_solc = first_and_last(&[PUSH1, 0x80, PUSH1, 0x40, MSTORE]);
+    assert_eq!(of_solc, (String::new(), "?".to_string()));
+    // Another compiler can load it where the source uses it.
+    assert_eq!(first_and_last(&[]), ("?".to_string(), "?".to_string()));
 }
 
 /// Where [`copy_list`] puts the first element.
@@ -3557,8 +3564,10 @@ fn the_code_of_a_function_ends_where_other_selectors_go_on() {
         types_of(&code, &["0xaabbcc01".into(), "0xaabbcc02".into()])
     };
     for ends_at_the_next in [true, false] {
+        // Another function begins before the code of this one ends, so nothing shows that it loads no more.
+        let expected = if ends_at_the_next { "address" } else { "?" };
         let types = grouped(ends_at_the_next);
-        assert_eq!(types[0], "address", "{ends_at_the_next}");
+        assert_eq!(types[0], expected, "{ends_at_the_next}");
     }
 }
 
@@ -3702,8 +3711,8 @@ fn a_jump_back_is_not_the_end_of_a_function() {
     ));
     code.resize(256, INVALID);
     code.extend([JUMPDEST, PUSH0, PUSH0, REVERT]);
-    // The code does not show where the function ends, so only what the run has seen counts.
-    assert_eq!(types(&code), "address");
+    // The run did not get to the second parameter, and the code does not show where the function ends.
+    assert_eq!(types(&code), "?");
 }
 
 #[test]
@@ -3720,7 +3729,7 @@ fn a_jump_out_of_all_functions_leads_to_no_shared_body() {
 }
 
 #[test]
-fn a_function_with_more_loads_than_any_real_one_shows_only_what_was_run() {
+fn a_function_with_more_loads_than_any_real_one_has_an_unknown_number_of_parameters() {
     // Many functions can lead to the same loads, so there is a limit.
     let program = |count: usize| {
         let loads = [PUSH1, 36, CALLDATALOAD, POP].repeat(count);
@@ -3733,7 +3742,7 @@ fn a_function_with_more_loads_than_any_real_one_shows_only_what_was_run() {
         types(&code)
     };
     assert_eq!(program(200), "? ?");
-    assert_eq!(program(2_000), "");
+    assert_eq!(program(2_000), "?");
 }
 
 #[test]
