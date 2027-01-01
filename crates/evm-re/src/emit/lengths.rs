@@ -496,15 +496,21 @@ fn by_place(log: &Decided) -> BTreeMap<usize, Vec<Decision>> {
 }
 
 /// The places in the code where one of `logs` decides about something else than the first one.
+///
+/// Each of the others is compared with the first one on its own. A text in storage has a log for every few of its
+/// lengths, and to look for each place of each log in all of them took a quarter of the time for a skeleton.
 pub(super) fn moved_places(logs: &[&Decided]) -> BTreeSet<usize> {
     let Some((first, rest)) = logs.split_first() else {
         return BTreeSet::new();
     };
     let first = by_place(first);
-    let rest: Vec<_> = rest.iter().map(|log| by_place(log)).collect();
-    let places = first.keys().chain(rest.iter().flat_map(BTreeMap::keys));
-    let moves = |place: &usize| rest.iter().any(|log| log.get(place) != first.get(place));
-    places.copied().filter(moves).collect()
+    let mut moved = BTreeSet::new();
+    for log in rest {
+        let log = by_place(log);
+        let places = first.keys().chain(log.keys()).copied();
+        moved.extend(places.filter(|place| log.get(place) != first.get(place)));
+    }
+    moved
 }
 
 /// Whether one number of each comparison is always the same, and the other one starts so far from it and from where
@@ -865,6 +871,41 @@ mod tests {
         // This does not grow evenly.
         assert_eq!(between(|length| length * length, 65), None);
         assert_eq!(between(|length| length % 100, 65), None);
+    }
+
+    /// A place has moved if one of the logs decides something else there than the first one, or the same in another order.
+    #[test]
+    fn a_place_moves_if_one_log_differs_there() {
+        let memory = |at: usize| Decision::Memory(word(at), word(32));
+        let first = [
+            (2, memory(1)),
+            (4, memory(1)),
+            (6, memory(1)),
+            (4, memory(2)),
+        ];
+        let moved = |others: &[&Decided]| -> Vec<usize> {
+            let logs: Vec<&Decided> = [&first[..]].into_iter().chain(others.to_vec()).collect();
+            moved_places(&logs).into_iter().collect()
+        };
+        assert!(moved(&[]).is_empty());
+        // Which place comes first does not matter.
+        let same = [first[2], first[1], first[3], first[0]];
+        assert!(moved(&[&first, &same]).is_empty());
+        // Another number, something more, nothing, and another order, each at one place of one log.
+        let mut number = first;
+        number[0].1 = memory(3);
+        let more = [&first[..], &[(6, memory(1))]].concat();
+        let less = [first[0], first[1], first[3]];
+        let order = [first[0], first[3], first[2], first[1]];
+        assert_eq!(moved(&[&number]), [2]);
+        assert_eq!(moved(&[&more]), [6]);
+        assert_eq!(moved(&[&less]), [6]);
+        assert_eq!(moved(&[&order]), [4]);
+        // A place that only one of them has, and all of them together, whatever comes between them.
+        let new = [&first[..], &[(7, memory(1))]].concat();
+        assert_eq!(moved(&[&new]), [7]);
+        assert_eq!(moved(&[&same, &number, &order, &first, &new]), [2, 4, 7]);
+        assert!(moved_places(&[]).is_empty());
     }
 
     /// All constants from 2^100 on count as the same, so a number that gets there is not compared with one.
