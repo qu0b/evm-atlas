@@ -56,9 +56,13 @@ const MAX_COPIED: usize = 16;
 const MAX_ELEMENT_STORES: usize = 256;
 /// The selector of `Panic(uint256)`.
 const PANIC: [u8; 4] = [0x4e, 0x48, 0x7b, 0x71];
+/// The address of the precompile that copies memory.
+const IDENTITY: usize = 4;
 /// Where solc keeps the address of the free memory.
 const FREE_POINTER: usize = 0x40;
 const MAX_STACK: usize = 1024;
+/// Stack items that `DUP16` and `SWAP16` can reach.
+const MAX_REACH: usize = 17;
 /// Stack items that take as long to copy as one instruction.
 const ITEMS_PER_STEP: usize = 8;
 /// Known words of the calldata that take as long to search as one instruction. Each word that is copied is looked up.
@@ -316,6 +320,16 @@ struct Evidence {
     /// It does so after something used all bits. The decoder of solc checks a value first, so this is a check in
     /// the source, as in `require(x == uint8(x))`.
     is_late_check: bool,
+    /// It does so where the decoder of Vyper has done its work: the value was in memory before, or the function has
+    /// done something else.
+    is_check_in_body: bool,
+    /// The check is that of a release of Vyper before 0.3.0, which leaves all values in the calldata: it uses up the
+    /// loaded value, or shifts it with its sign.
+    is_left_in_place: bool,
+    /// More than one `CALLDATALOAD` loads it.
+    is_loaded_again: bool,
+    /// The checked value goes to memory as it is, to where Vyper keeps variables.
+    is_kept: bool,
     /// The code rejects a value above the largest one of this type, in one condition with the size of the
     /// calldata or with other checks. Only the decoder of Solar does so. Without its optimizer, it compares the value
     /// on its own and cuts it off at the same limit afterwards.
@@ -380,6 +394,10 @@ impl Evidence {
         out.checked = self.checked.or(other.checked);
         out.is_shift_check |= self.checked.is_none() && other.is_shift_check;
         out.is_late_check |= self.checked.is_none() && other.is_late_check;
+        out.is_check_in_body |= self.checked.is_none() && other.is_check_in_body;
+        out.is_left_in_place |= self.checked.is_none() && other.is_left_in_place;
+        out.is_loaded_again |= other.is_loaded_again;
+        out.is_kept |= other.is_kept;
         out.below = self.below.or(other.below);
         out.is_member |= other.is_member;
         out.is_enum |= other.is_enum;
@@ -409,6 +427,17 @@ impl Evidence {
     fn check_shift(&mut self, cleanup: Cleanup) {
         self.is_shift_check |= self.checked.is_none();
         self.checked.get_or_insert(cleanup);
+    }
+
+    /// The source converts a value of the full width, and Vyper checks the result like a parameter of that type.
+    /// Its decoder loads a value once and checks it. What needs no check stays in the calldata, and is loaded wherever the
+    /// source uses it. Unless the experimental pipeline has ordered the code in its own way, the decoder also keeps what it
+    /// has checked in memory, and does all this before anything else.
+    fn is_converted(&self, compiler: Compiler) -> bool {
+        let is_elsewhere = !self.is_kept && !self.is_open;
+        !self.is_left_in_place
+            && (self.is_loaded_again
+                || compiler.decodes_first && (self.is_check_in_body || is_elsewhere))
     }
 
     fn unit(&self) -> Option<u32> {
@@ -443,7 +472,10 @@ impl Evidence {
         let checks = compiler.checks && !self.is_in_copy();
         // An index into two elements is checked like a `bool`, but only a number is calculated with.
         let below = (self.below).filter(|&c| !self.is_number || c != Cleanup::Uint(1));
-        let by_decoder = !(compiler.is_solc && (self.is_shift_check || self.is_late_check));
+        let by_decoder = match compiler.is_solc {
+            true => !self.is_shift_check && !self.is_late_check,
+            false => !(compiler.is_vyper() && self.is_converted(compiler)),
+        };
         let checked = (self.checked.filter(|_| by_decoder)).or(below.filter(|_| compiler.compares));
         let checked = if compiler.is_solar {
             self.solar_check()
@@ -514,6 +546,9 @@ struct Compiler {
     is_solar: bool,
     /// Solar has built the code without its optimizer: each check is a condition of its own.
     has_separate_checks: bool,
+    /// Vyper has built the code without its experimental pipeline, which came with 0.4.0. Then parameters are decoded
+    /// before anything else, and what was checked goes to memory next.
+    decodes_first: bool,
 }
 
 impl Compiler {
@@ -537,11 +572,28 @@ struct Loaded {
     evidence: Evidence,
 }
 
+/// How far a path has come in a function of Vyper, see [`Evidence::is_converted`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Progress {
+    /// It has done something that no decoder does.
+    is_in_body: bool,
+    /// The parameter that an earlier jump on this path has checked, if no other path has come in since then.
+    last_checked: Option<i64>,
+    /// The last parameter that is checked by the next jump. Its condition can join several checks in any order.
+    checked_now: Option<i64>,
+    /// The instruction before was a `PUSH`, or `RETURNDATASIZE` in place of one.
+    is_behind_push: bool,
+}
+
 /// The calldata as one function reads it.
 #[derive(Debug, Default)]
 struct Calldata {
     /// The instruction that runs.
     pc: usize,
+    /// Where the path is that it runs on.
+    progress: Progress,
+    /// The words that this instruction is the first one to check.
+    new_checks: Vec<WordId>,
     /// An instruction has run that solc did not write before 0.4.10: those of later forks, `REVERT`, and
     /// `INVALID`, for which it had jumped to no `JUMPDEST`.
     is_recent: bool,
@@ -552,6 +604,10 @@ struct Calldata {
     is_cut_off: bool,
     /// The function used up its steps, so what was not read may be read.
     is_unfinished: bool,
+    /// The code has found out which function is called, or a path ended at a jump to an unknown place before that. Then
+    /// no code of the function was seen.
+    is_entered: bool,
+    is_lost: bool,
     words: Vec<Loaded>,
     /// Size of the parameters that the code asks for.
     size: Option<i64>,
@@ -560,6 +616,10 @@ struct Calldata {
     rooms: BTreeSet<(i64, i64)>,
     /// It does so with a signed comparison, as solc's ABI coder v2 does since 0.4.19. Coder v1 never does.
     is_size_signed: bool,
+    /// The code compares the size of the calldata, or shifts a parameter, and the first operand is evaluated last, so it
+    /// comes right before the instruction. The other flag: it does not.
+    is_evaluated_backwards: bool,
+    is_reordered: bool,
     /// Elements of arrays in memory that are stored as they are: by which instruction, and where to.
     element_stores: Vec<(usize, WordId, Option<Place>)>,
     /// Where each round of a loop over an array starts to read it.
@@ -995,6 +1055,10 @@ impl Calldata {
                 }
                 return ZERO;
             }
+            // `0 < x >> 112`, as Solar can write `x > type(uint112).max`.
+            (ZERO, Value::High(word, bits)) if Cleanup::Uint(bits).is_type() => {
+                return Value::Above(word, Cleanup::Uint(bits));
+            }
             // An offset inside of other data is compared with the room for the shortest thing there.
             (Value::Raw(word), Value::Room(outer, at))
                 if self.words[usize::from(word)].parent == Some(outer) =>
@@ -1126,12 +1190,38 @@ impl Calldata {
         }
     }
 
+    /// The code checks a word. `is_old` if it does so in a way that only releases of Vyper before 0.3.0 have.
+    fn begin_check(&mut self, word: WordId, is_old: bool) {
+        let word = self.first(word);
+        let Loaded {
+            parent,
+            at,
+            evidence,
+            ..
+        } = self.words[usize::from(word)];
+        if parent.is_none() {
+            // The decoder of Vyper goes over the parameters from the first to the last one. Those with a default value
+            // come before the others, but then all functions that take these others go on at one `JUMPDEST`.
+            let progress = &mut self.progress;
+            progress.is_in_body |= progress.last_checked.is_some_and(|last| last > at);
+            progress.checked_now = progress.checked_now.max(Some(at));
+        }
+        if evidence.checked.is_none() {
+            let is_in_body = self.progress.is_in_body || evidence.is_decoded;
+            let evidence = self.evidence(word);
+            evidence.is_check_in_body = is_in_body;
+            evidence.is_left_in_place = is_old;
+            self.new_checks.push(word);
+        }
+    }
+
     /// `EQ`, `SUB`, or `XOR` of a word with its cleaned self.
     fn check(&mut self, a: Value, b: Value) -> bool {
         for (a, b) in [(a, b), (b, a)] {
             if let (Value::Raw(word), Value::Cleaned(same, cleanup)) = (a, b)
                 && self.first(word) == self.first(same)
             {
+                self.begin_check(word, false);
                 self.evidence(word).check(cleanup);
                 return true;
             }
@@ -1140,6 +1230,7 @@ impl Calldata {
                 && (self.first(word), bits + 1) == (self.first(same), more)
                 && Cleanup::Int(more).is_type()
             {
+                self.begin_check(word, true);
                 self.evidence(word).check(Cleanup::Int(more));
                 return true;
             }
@@ -1204,6 +1295,8 @@ impl Calldata {
             Value::IsZero(word) => Value::Cleaned(word, Cleanup::Bool),
             Value::Member(..) => value,
             Value::High(word, bits) => {
+                let is_inverted = self.evidence(word).is_inverted;
+                self.begin_check(word, is_inverted);
                 let evidence = self.evidence(word);
                 if Cleanup::Uint(bits).is_type() {
                     evidence.check_shift(Cleanup::Uint(bits));
@@ -1214,6 +1307,7 @@ impl Calldata {
             }
             Value::Low(word, bits) => {
                 let cleanup = Cleanup::Bytes(bits / 8);
+                self.begin_check(word, false);
                 self.evidence(word).check_shift(cleanup);
                 Value::Unknown
             }
@@ -1235,13 +1329,23 @@ impl Calldata {
             }
             return fold_binary(op, &x, &y)
                 .or_else(|| divide_by_power(op, &x, &y))
+                .or_else(|| (op == 0x1a).then(|| byte_at(&x, &y)))
                 .map_or(Value::Unknown, Value::Const);
         }
+        // The decoder of Vyper divides nothing. It compares and shifts parameters, and adds to offsets.
+        let is_parameter =
+            |v| matches!(v, Value::Raw(word) if self.words[usize::from(word)].parent.is_none());
+        self.progress.is_in_body |= matches!(op, 0x04..=0x0a)
+            || matches!(op, 0x02 | 0x16) && (is_parameter(a) || is_parameter(b));
+        let is_shift = matches!(op, 0x1b | 0x1c) && matches!(a, Value::Const(_)) && is_parameter(b);
+        self.is_reordered |= is_shift && !self.progress.is_behind_push;
         if matches!(op, 0x03 | 0x14 | 0x18) && self.check(a, b) {
             // Solar joins it with others.
             return self.join(PASSED_CHECK.0, PASSED_CHECK.1);
         }
         if matches!(op, 0x10..=0x13) {
+            self.is_evaluated_backwards |= matches!((a, b), (Value::Size(_), Value::Const(_)));
+            self.is_reordered |= matches!((a, b), (Value::Const(_), Value::Size(_)));
             if matches!(op, 0x12 | 0x13) {
                 self.compare_signed(a, b);
             }
@@ -1374,9 +1478,11 @@ impl Calldata {
                 self.use_operand(op, b);
                 return self.subtract(a, b);
             }
-            // `x | 0` and `x ^ 0`.
+            // `x | 0` and `x ^ 0`. The zero can also be a check of the size, which matters to conditions.
             (0x17 | 0x18, Some(word), _)
-                if word == [0; 32] && !matches!(other, Value::Member(..) | Value::Above(..)) =>
+                if word == [0; 32]
+                    && !matches!(other, Value::Member(..) | Value::Above(..))
+                    && !(op == 0x17 && matches!(other, Value::Joined(_))) =>
             {
                 self.joins_checks |=
                     matches!(other, Value::High(..) | Value::Low(..) | Value::Joined(_));
@@ -1406,10 +1512,12 @@ impl Calldata {
 
     /// Where the data starts that the word is an offset to, counted as in [`Value::Pointer`].
     fn start(&self, word: WordId) -> i64 {
-        let parent = self.words[usize::from(word)].parent;
-        // Offsets in an array count from its first element, those in a struct from the struct.
-        let in_array = parent.is_some_and(|p| self.words[usize::from(p)].evidence.unit().is_some());
-        if in_array { 32 } else { 0 }
+        let parent = |word: &WordId| self.words[usize::from(*word)].parent;
+        // Offsets in an array count from its first element, those in a struct from the struct, which can be an element.
+        let around = std::iter::successors(parent(&word), parent).take(MAX_DEPTH);
+        let in_arrays =
+            around.filter(|&word| self.words[usize::from(word)].evidence.unit().is_some());
+        32 * in_arrays.count() as i64
     }
 
     /// The offset leads to a struct, in code of Vyper: there is no limit for a length, but another offset. A
@@ -1543,7 +1651,8 @@ impl Calldata {
         }
         // A loop over an array of constant size among the parameters, which the run left before its end.
         let is_cut_loop = self.loads.values().any(|words| words.len() >= MAX_VISITS);
-        let is_unseen = self.is_cut_off && self.words.is_empty();
+        let is_lost = self.is_lost && !self.is_entered && self.size.is_none();
+        let is_unseen = (self.is_cut_off || is_lost) && self.words.is_empty();
         let is_unseen = is_unseen || is_cut_loop && self.size.is_none();
         if count > MAX_PARAMETER_WORDS || is_unseen {
             return vec![UNKNOWN_TYPE.to_string()];
@@ -1586,6 +1695,16 @@ impl Calldata {
     }
 }
 
+/// Whether Vyper can write this in front of a check of its decoder: everything but hashes, the storage, logs, and calls.
+/// The default value of a parameter can come from the transaction, the block, and the balance and code of an address.
+/// Old releases copy it with a call of the identity precompile, see [`IDENTITY`].
+fn can_decode(op: u8) -> bool {
+    !matches!(
+        op,
+        0x20 | 0x54 | 0x55 | 0x5c | 0x5d | 0xa0..=0xa4 | 0xf0 | 0xf5
+    )
+}
+
 /// The low bits of the result do not depend on the high bits of the operands.
 fn is_modular(op: u8) -> bool {
     matches!(op, 0x01..=0x03 | 0x16..=0x18 | 0x1b)
@@ -1606,6 +1725,21 @@ fn divide_by_power(op: u8, a: &Word, b: &Word) -> Option<Word> {
     fold_binary(0x1c, &by, a)
 }
 
+/// Whether the value is the selector, at either end of a word. `head` is the first word of the calldata.
+fn is_selector(value: Value, head: &Word) -> bool {
+    let Value::Const(word) = value else {
+        return false;
+    };
+    word == *head || word[..28] == [0; 28] && word[28..] == head[..4]
+}
+
+/// `BYTE`, which [`fold_binary`] leaves out. Solar finds the code of a function in a table of up to 32 bytes.
+fn byte_at(at: &Word, word: &Word) -> Word {
+    let mut byte = [0; 32];
+    byte[31] = offset(at).and_then(|at| word.get(at)).map_or(0, |&b| b);
+    byte
+}
+
 /// A word in memory, of which the first `len` bytes are left.
 #[derive(Debug, Clone, Copy)]
 struct Stored {
@@ -1623,6 +1757,9 @@ struct Machine {
     region: u16,
     /// Something that is not in `memory` was written, so what is missing there need not be zero.
     is_written: bool,
+    /// Something was called or created on this path. Until then, there is no return data.
+    has_called: bool,
+    progress: Progress,
     /// The round that this path is in, of each loop over an array of the calldata.
     rounds: Vec<(WordId, usize)>,
     /// The comparison that the last branch depends on, as in [`Value::Member`].
@@ -1882,6 +2019,8 @@ impl<'a> Runner<'a> {
             copied: Vec::new(),
             region: 0,
             is_written: false,
+            has_called: false,
+            progress: Progress::default(),
             rounds: Vec::new(),
             decided_by: None,
         });
@@ -1907,7 +2046,7 @@ impl<'a> Runner<'a> {
                 }
                 let words = self.copied_words(&machine);
                 steps = steps.saturating_sub(words * (1 + calldata.words.len() / KNOWN_PER_STEP));
-                let Some(branch) = self.step(&mut machine, &mut calldata, head) else {
+                let Some(branch) = self.step_on_path(&mut machine, &mut calldata, head) else {
                     break;
                 };
                 is_complete &= branch.is_none() || pending.len() < MAX_PENDING;
@@ -1960,6 +2099,38 @@ impl<'a> Runner<'a> {
         offset(&word).filter(|&at| self.targets.get(at) == Some(&true))
     }
 
+    /// Run one instruction, and note how far this path has come.
+    fn step_on_path(
+        &self,
+        machine: &mut Machine,
+        calldata: &mut Calldata,
+        head: Word,
+    ) -> Option<Option<usize>> {
+        let op = *self.code.get(machine.pc)?;
+        calldata.progress = machine.progress;
+        calldata.progress.is_in_body |= !can_decode(op);
+        let next = self.step(machine, calldata, head);
+        while let Some(word) = calldata.new_checks.pop() {
+            // What `DUP` and `SWAP` do not reach was not put there for the check.
+            let mut top = machine.stack.iter().rev().take(MAX_REACH);
+            let is_used_up =
+                !top.any(|&v| matches!(v, Value::Raw(copy) if calldata.first(copy) == word));
+            calldata.evidence(word).is_left_in_place |= is_used_up;
+        }
+        let progress = &mut calldata.progress;
+        match op {
+            0x57 => {
+                let checked = progress.checked_now.take();
+                progress.last_checked = checked.or(progress.last_checked);
+            }
+            0x5b => progress.last_checked = None,
+            _ => {}
+        }
+        progress.is_behind_push = matches!(op, 0x3d | 0x5f..=0x7f);
+        machine.progress = *progress;
+        next
+    }
+
     /// Run one instruction. `None` at the end of the path, and `Some` address if it goes on there too.
     fn step(
         &self,
@@ -2005,7 +2176,9 @@ impl<'a> Runner<'a> {
                 return Some(None);
             }
             0x56 => {
-                machine.pc = self.target(machine.stack.pop()?)?;
+                let target = machine.stack.pop()?;
+                calldata.is_lost |= !matches!(target, Value::Const(_));
+                machine.pc = self.target(target)?;
                 return Some(None);
             }
             0x57 => {
@@ -2051,6 +2224,8 @@ impl<'a> Runner<'a> {
                 {
                     machine.begin_round(round);
                 }
+                calldata.is_entered |=
+                    matches!(op, 0x03 | 0x14 | 0x18) && a == b && is_selector(a, &head);
                 // solc writes `if (a != b)` as a jump on `a - b`, which is no arithmetic.
                 let is_condition = op == 0x03 && self.is_jump_condition(machine.pc);
                 if is_condition && !matches!((a, b), (Value::Const(_), Value::Const(_))) {
@@ -2070,6 +2245,9 @@ impl<'a> Runner<'a> {
                 let value = calldata.load_at(address, head);
                 if let (Value::Const(_), Value::Raw(word)) = (address, value) {
                     calldata.loads.entry(pc).or_default().insert(word);
+                    // A `CALLDATACOPY` says less: Vyper can copy a checked value with those next to it.
+                    let is_first = calldata.first(word) == word;
+                    calldata.evidence(word).is_loaded_again |= !is_first;
                 }
                 for &round in &machine.rounds {
                     calldata.load_in_round(round, value);
@@ -2077,13 +2255,22 @@ impl<'a> Runner<'a> {
                 value
             }
             0x36 => Value::Size(0),
+            // Solar checks it in one condition with the size of the calldata and the parameters.
+            0x34 => calldata.join(Value::Unknown, Value::Unknown),
             0x38 => number(self.code.len()),
+            // Hand-optimized code writes its zeros like this.
+            0x3d if !machine.has_called => ZERO,
             0x51 => {
                 let address = machine.stack.pop()?;
                 let at = known(address);
                 // Also if only some of the bytes were.
                 let is_stored = at.is_some_and(|at| machine.overlapping(at, 32).next().is_some());
                 let stored = at.map_or(Value::Unknown, |at| machine.load(at));
+                if let Value::Raw(word) = stored {
+                    // A decoder can do so with the length of a list.
+                    let is_parameter = calldata.words[usize::from(word)].parent.is_none();
+                    calldata.progress.is_in_body |= is_parameter;
+                }
                 if is_stored || stored != Value::Unknown {
                     stored
                 } else {
@@ -2104,7 +2291,11 @@ impl<'a> Runner<'a> {
                     }
                     _ => {
                         if let Value::Raw(word) = value {
-                            calldata.evidence(word).is_decoded = true;
+                            // Vyper hashes and copies with the words in front.
+                            let is_variable = known(address).is_none_or(|at| at >= 0x40);
+                            let evidence = calldata.evidence(word);
+                            evidence.is_decoded = true;
+                            evidence.is_kept |= is_variable && evidence.checked.is_some();
                         }
                         calldata.use_operand(op, value);
                     }
@@ -2239,6 +2430,9 @@ impl<'a> Runner<'a> {
                 if info.is_terminator {
                     return None;
                 }
+                machine.has_called |= matches!(op, 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa);
+                calldata.progress.is_in_body |=
+                    address == Some(1) && known(operands[1]) != Some(IDENTITY);
                 // What is written here is no longer the word that was stored before.
                 let written = match op {
                     // EXTCODECOPY
@@ -2422,10 +2616,20 @@ pub fn parameter_types(code: &[u8], analysis: &ContractAnalysis) -> BTreeMap<Str
         has_separate_checks: is_solar
             && checked > 0
             && !functions.iter().any(|(_, calldata)| calldata.joins_checks),
+        decodes_first: false,
     };
+    // The normal pipeline evaluates the operands of an instruction from the last to the first one: `36, calldatasize, lt`
+    // and `x, 160, shr`. The experimental one orders them in other ways: `calldatasize, 36, gt` or `160, x, swap, shr`.
+    let any = |test: fn(&Calldata) -> bool| functions.iter().any(|(_, calldata)| test(calldata));
+    compiler.decodes_first =
+        compiler.is_vyper() && any(|c| c.is_evaluated_backwards) && !any(|c| c.is_reordered);
     // Vyper since 0.4.0, which does not name itself in the runtime. A parameter shows it that the older versions
     // would not have asked for, or a size that they would not have.
-    compiler.asks_for_heads = functions.iter().any(|(_, calldata)| {
+    // Without an offset, both ask for the same, and a function that reads the calldata on its own says nothing about it.
+    let is_offset = |w: &Loaded| w.parent.is_none() && w.evidence.is_offset;
+    let has_offset = |calldata: &Calldata| calldata.words.iter().any(is_offset);
+    let mut with_offsets = functions.iter().filter(|(_, c)| has_offset(c));
+    compiler.asks_for_heads = with_offsets.any(|(_, calldata)| {
         let size = calldata.size.map(|size| (size / 32) as usize);
         let heads = size.and_then(|size| calldata.heads(size, compiler));
         heads.map_or(calldata.size == Some(calldata.end()), |heads| {
