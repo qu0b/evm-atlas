@@ -1,7 +1,8 @@
 //! Code in front of the dispatcher runs in each call of a function, so what it writes and reads counts.
 //!
 //! No compiler does that on its own, except for libraries, but assembly and the fallbacks of proxies
-//! can. `view` would hide such a write from the report, and `pure` such a read.
+//! can. `view` would hide such a write from the report, and `pure` such a read. The same is true if that code ends
+//! some of these calls itself: the label of a function is about all calls with its selector.
 
 use evm_re::analyze_bytecode;
 use evm_re::selector::Mutability;
@@ -134,13 +135,19 @@ fn what_a_library_reads_besides_its_check_counts() {
     }
 }
 
-/// The proxy pattern in which only the admin gets to the functions: the write is on the other path.
+/// The proxy pattern in which only the admin gets to the functions. The calls of all others go to another contract, with
+/// their value, and it can do anything.
 #[test]
-fn only_what_happens_on_the_path_to_a_function_counts() {
+fn what_happens_to_the_calls_of_others_counts() {
     let before = "5f5433 14 @admin 57
         5f5f5f5f 731111111111111111111111111111111111111111 5af4 5f5ff3 admin:";
+    assert_eq!(mutability(before), [Mutability::Payable; 2]);
+    let refuses = before.replace("57\n", "57 3415 @on 57 5f5ffd on:\n");
+    assert_eq!(mutability(&refuses), [Mutability::Nonpayable; 2]);
     // Each call reads the admin.
-    assert_eq!(mutability(before), [Mutability::View; 2]);
+    let fails = before.replace("5f5ff3", "5f5ffd");
+    assert_eq!(mutability(&fails), [Mutability::View; 2]);
+    // A call without data calls no function.
     let before = "36 @functions 57 5f54 5f5260205ff3 functions:";
     assert_eq!(mutability(before), [Mutability::View, Mutability::Pure]);
 }
@@ -213,14 +220,22 @@ fn a_detour_that_is_not_followed_to_its_end_may_write() {
             format!("@back 5f 52 @end {count} end:"),
         ),
     ] {
-        let before = format!("5f54 @log 57 @back 56 log: {log} {elsewhere} 00 back:");
-        assert_eq!(mutability(&before), [Mutability::View; 2], "{name}");
+        let before = |end| format!("5f54 @log 57 @back 56 log: {log} {elsewhere} {end} back:");
+        let label = |end| mutability(&before(end));
+        // If such a call succeeds, it has written, and nobody has refused its value.
+        assert_eq!(label("00"), [Mutability::Payable; 2], "{name}");
+        // Behind so many rounds of a loop, nobody knows any more where the jump goes. It could be a success.
+        let fails = match elsewhere.contains(count) {
+            true => Mutability::Payable,
+            false => Mutability::View,
+        };
+        assert_eq!(label("5f5ffd"), [fails; 2], "{name}");
     }
     // `end + 2` is the address of the dispatcher by chance. It stays on the stack, also below an address that
     // a jump takes.
     for elsewhere in [sled.clone(), format!("@other {sled} 56 other:")] {
         let before =
-            format!("5f54 @log 57 @back 56 log: {log} @end 600201 {elsewhere} 00 end: 00 back:");
+            format!("5f54 @log 57 @back 56 log: {log} @end 600201 {elsewhere} fe end: 00 back:");
         assert_eq!(
             mutability(&before),
             [Mutability::View; 2],
@@ -231,7 +246,7 @@ fn a_detour_that_is_not_followed_to_its_end_may_write() {
     let sum = assemble("+back back:");
     let sum = format!("61{:02x}{:02x} 34 01", sum[1], sum[2] + 4);
     let before =
-        format!("5f54 @log 57 @back 56 log: {log} {sled} @end next: {sum} 50 56 end: 00 back:");
+        format!("5f54 @log 57 @back 56 log: {log} {sled} @end next: {sum} 50 56 end: fe back:");
     assert_eq!(mutability(&before), [Mutability::View; 2]);
 }
 
@@ -247,14 +262,14 @@ fn a_detour_may_come_back_to_an_address_relative_to_pc() {
         let before = format!("5f54 @log 57 @back 56 log: +back {detour} back:");
         assert_eq!(mutability(&before), [Mutability::Nonpayable; 2], "{name}");
         // It writes the same, but does not come back.
-        let ends = format!("5f54 @log 57 @back 56 log: +end {detour} end: 00 back:");
+        let ends = format!("5f54 @log 57 @back 56 log: +end {detour} end: fe back:");
         assert_eq!(mutability(&ends), [Mutability::View; 2], "{name}");
     }
     // Written behind the place where the walk stops.
     let before = format!("5f54 @log 57 @back 56 log: 5f5fa0 {sled} +back 56 back:");
     assert_eq!(mutability(&before), [Mutability::Nonpayable; 2]);
     // The address is the sum, neither `n` alone nor another number that is added to it.
-    let before = format!("5f54 @log 57 @back 56 log: 5f5fa0 @back 6001 01 {sled} 00 back:");
+    let before = format!("5f54 @log 57 @back 56 log: 5f5fa0 @back 6001 01 {sled} fe back:");
     assert_eq!(mutability(&before), [Mutability::View; 2]);
 }
 
@@ -264,7 +279,7 @@ fn a_known_jump_leaves_no_address_behind() {
     let sled = "5b".repeat(12_000);
     let before = format!(
         "5f54 @log 57 @back 56 log: {sled} 600435 @other 57 @back 56
-         other: @end next: 5f5fa0 56 end: 00 back:"
+         other: @end next: 5f5fa0 56 end: fe back:"
     );
     assert_eq!(mutability(&before), [Mutability::View; 2]);
 }
