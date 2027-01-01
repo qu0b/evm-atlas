@@ -31,5 +31,11 @@
 - And the gate could not show it, because no generated contract had a struct or an array as a local variable. Five have now.
 - Retry of: no
 - Killed by: -
-- Worth retrying: yes, for solc's memory. The walk there gives up in other places, and nobody has asked this question.
+- Worth retrying: no. The same question for solc's memory was asked on 2027-01-01, and it does not arise there. 638 random
+  contracts from 25 releases (0.4.16 to 0.8.39, 79 of them with via-IR) return values out of structs and arrays that they
+  fill, overwrite, choose at run time, or get from calls: 3,774 functions, 0 wrong types. That zero alone proves nothing,
+  because six planted ways to miss a write (an unknown place, an unknown length, the answer of a call, and so on) gave no
+  wrong type on 492 of them either. In Solidity a place in memory keeps one type for life, and solc cleans a value again
+  each time it loads one, so an old word has the same type as the new one. Old Vyper has neither: its functions share
+  memory, and nothing is cleaned.
 - Evidence: `test_structs_and_arrays_are_overwritten_in_memory` names each form, and `corpus/generated` has the contracts.
